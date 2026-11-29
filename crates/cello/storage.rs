@@ -1,4 +1,4 @@
-// Modified by Ryuz Corp (Cello): D1 export; D1 export hardening; D1 batch tests; D1 export sequence scoping; binding-forgery enforcement; per-connection SQLite page-cache budget (CELLO_SQLITE_CACHE_KB); 0.5.1 facet-image import repair (upstream #292); broken-SQL scopes restart the cell (upstream #291); per-statement SQL time bound (upstream #274).
+// Modified by Ryuz Corp (Cello): D1 export; D1 export hardening; D1 batch tests; D1 export sequence scoping; binding-forgery enforcement; per-connection SQLite page-cache budget (CELLO_SQLITE_CACHE_KB); 0.5.1 facet-image import repair (upstream #292); broken-SQL scopes restart the cell (upstream #291); per-statement SQL time bound (upstream #274); facet first-open lock eviction.
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
 
 // This is V8-thread SQLite plumbing outside the Actor execution domain.
@@ -1511,6 +1511,38 @@ fn facet_file_lock(path: &std::path::Path) -> Arc<Mutex<()>> {
         .clone()
 }
 
+/// RAII cleanup for one `FACET_FILE_OPENS` entry: drops the map entry once
+/// the last opener releases it, so the map cannot grow with the number of
+/// distinct facet files over the process lifetime.
+///
+/// Declare this before the per-file lock: it then drops last, after the file
+/// lock released and `file_lock` dropped, so the entry's strong count is
+/// exactly 1 (map alone) only when no other opener holds a clone. Checking
+/// after our own decrement keeps the baseline independent of this thread's
+/// scheduling: a concurrent opener either cloned before this drop (count
+/// above 1: skip, the last opener removes) or looks up after the removal
+/// (inserts a fresh entry for the decided file). Removing only at uniqueness
+/// keeps the #302 serialization: overlapping openers always share one mutex.
+/// The map lock is taken only for the check-and-remove, never across SQLite
+/// work, and poisoning is recovered, never panicked — this runs in `Drop`.
+struct FacetFileOpenCleanup {
+    path: std::path::PathBuf,
+}
+
+impl Drop for FacetFileOpenCleanup {
+    fn drop(&mut self) {
+        let mut opens = FACET_FILE_OPENS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if opens
+            .get(&self.path)
+            .is_some_and(|lock| Arc::strong_count(lock) == 1)
+        {
+            opens.remove(&self.path);
+        }
+    }
+}
+
 /// Disable a fresh connection's lookaside arena, before its first SQL.
 ///
 /// SQLite's default lookaside arena reserves 48 KiB for every connection. A
@@ -1572,6 +1604,13 @@ pub(crate) fn open_embedded(
     compat: crate::engine_api::Compat,
 ) -> anyhow::Result<()> {
     anyhow::ensure!(parent.facet_path.len() < 3, "Facet nesting depth limit exceeded. The maximum depth including the root Durable Object is 4.");
+    // Declared before the lock, so it drops last, after the guard released
+    // and `file_lock` dropped: the entry is removed only once no other
+    // opener holds a clone (see `FacetFileOpenCleanup`), on every return
+    // path including `?` failures.
+    let _file_cleanup = FacetFileOpenCleanup {
+        path: path.to_path_buf(),
+    };
     let file_lock = facet_file_lock(path);
     let _file_guard = file_lock
         .lock()
@@ -8256,6 +8295,135 @@ mod legacy_import_tests {
             crate::engine_api::Compat::default(),
         )
         .expect("decided reopen succeeds");
+    }
+    /// Sequential opens of distinct facet files must not accumulate map
+    /// entries: without eviction the map holds one entry per path for the
+    /// process lifetime, growing with every cell x epoch x facet name.
+    #[test]
+    fn distinct_first_opens_leave_no_locks() {
+        let (_root_dir, root_path) = temp_db("root.sqlite3");
+        {
+            let root = Connection::open(&root_path).expect("open root");
+            root.execute_batch(
+                "CREATE TABLE _cf_FACETS(scope TEXT NOT NULL, path TEXT NOT NULL,
+                  image BLOB NOT NULL, PRIMARY KEY(scope, path)) WITHOUT ROWID;",
+            )
+            .expect("table");
+        }
+        let facet_dir = tempfile::tempdir().expect("facet dir");
+        let cells = Cells::default();
+        let _installed = cells.install();
+        let parent = StorageIdentity {
+            root_path: root_path.to_str().expect("utf-8").to_string(),
+            root_scope: "Root:test".to_string(),
+            facet_path: vec![],
+            epoch: 1,
+            root_position: 0,
+            root_observed: None,
+        };
+        const OPENS: usize = 8;
+        let mut paths = Vec::with_capacity(OPENS);
+        for index in 0..OPENS {
+            let facet_path = facet_dir.path().join(format!("facet-{index}.sqlite3"));
+            open_embedded(
+                &format!("Seq:{index}"),
+                &parent,
+                "child",
+                &facet_path,
+                crate::engine_api::Compat::default(),
+            )
+            .expect("open succeeds");
+            paths.push(facet_path);
+        }
+        // Per-path absence, not global emptiness: sibling tests may hold
+        // their own entries on another thread while this asserts.
+        let opens = FACET_FILE_OPENS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for path in &paths {
+            assert!(
+                !opens.contains_key(path),
+                "released lock for {path:?} must leave the map"
+            );
+        }
+    }
+    /// Concurrent first-opens of one facet file leave no entry behind: an
+    /// opener that finishes while a peer still holds the lock must skip the
+    /// removal, and the last opener drops it.
+    #[test]
+    fn concurrent_first_opens_leave_no_lock() {
+        let (_root_dir, root_path) = temp_db("root.sqlite3");
+        let (_img_dir, img_path) = temp_db("img.sqlite3");
+        {
+            let image = Connection::open(&img_path).expect("open image");
+            image
+                .execute_batch(
+                    "CREATE TABLE items(id INTEGER PRIMARY KEY, v TEXT NOT NULL);
+                     INSERT INTO items(id, v) VALUES (5, 'a1'), (9, 'a2');
+                     CREATE TABLE log(n TEXT NOT NULL);
+                     INSERT INTO log(n) VALUES ('a1'), ('a2');",
+                )
+                .expect("seed image");
+        }
+        let image_bytes = std::fs::read(&img_path).expect("read image");
+        {
+            let root = Connection::open(&root_path).expect("open root");
+            root.execute_batch(
+                "CREATE TABLE _cf_FACETS(scope TEXT NOT NULL, path TEXT NOT NULL,
+                  image BLOB NOT NULL, PRIMARY KEY(scope, path)) WITHOUT ROWID;",
+            )
+            .expect("table");
+            root.execute(
+                "INSERT INTO _cf_FACETS(scope, path, image) VALUES (?1, ?2, ?3)",
+                rusqlite::params!["Root:test", "[\"child\"]", image_bytes],
+            )
+            .expect("insert");
+        }
+        let (_facet_dir, facet_path) = temp_db("facet.sqlite3");
+        // The replica holds the file the way activation leaves it.
+        let _replica = cello_ltx::Db::open(&facet_path).expect("replica open");
+        let barrier = std::sync::Barrier::new(3);
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = ["Child:d", "Child:e", "Child:f"]
+                .into_iter()
+                .map(|cell| {
+                    scope.spawn(|| {
+                        let cells = Cells::default();
+                        let _installed = cells.install();
+                        let parent = StorageIdentity {
+                            root_path: root_path.to_str().expect("utf-8").to_string(),
+                            root_scope: "Root:test".to_string(),
+                            facet_path: vec![],
+                            epoch: 1,
+                            root_position: 0,
+                            root_observed: None,
+                        };
+                        barrier.wait();
+                        open_embedded(
+                            cell,
+                            &parent,
+                            "child",
+                            &facet_path,
+                            crate::engine_api::Compat::default(),
+                        )
+                        .map_err(|error| format!("{error:#}"))
+                    })
+                })
+                .collect();
+            for handle in handles {
+                handle
+                    .join()
+                    .expect("join")
+                    .expect("all first opens succeed");
+            }
+        });
+        let opens = FACET_FILE_OPENS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        assert!(
+            !opens.contains_key(&facet_path),
+            "the last opener must drop the file's lock"
+        );
     }
 }
 
