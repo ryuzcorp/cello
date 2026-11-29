@@ -15,16 +15,16 @@ export class EchoFacet extends DurableObject {
 }
 
 export class Cell extends DurableObject {
+  facet() {
+    return this.ctx.facets.get('echo', () => ({
+      class: this.ctx.exports.EchoFacet({ props: {} }),
+      id: 'echo-id',
+    }));
+  }
   async op(how, origin, name) {
     if (how === 'fetch') return (await fetch(`${origin}/plain`)).text();
     if (how === 'hangfetch') return (await fetch(`${origin}/hang?name=${name}`)).text();
-    if (how === 'facet') {
-      const facet = this.ctx.facets.get('echo', () => ({
-        class: this.ctx.exports.EchoFacet({ props: {} }),
-        id: 'echo-id',
-      }));
-      return await facet.ping('x');
-    }
+    if (how === 'facet') return await this.facet().ping('x');
     await this.ctx.storage.put('k', 1);
     return 'stored';
   }
@@ -80,6 +80,34 @@ export class Cell extends DurableObject {
         this.result = `cancelled:${e.message}`;
         throw e;
       }
+    }
+    if (url.pathname === '/ws') {
+      // Upstream denoland/celld#287 shape (capnweb
+      // newWorkersWebSocketRpcResponse): the fetch returns 101 with a
+      // WebSocket, and a read loop started by that fetch makes a facet
+      // call per incoming message — after the origin event retired, on a
+      // continuation woken by another event. `mode=handler` is the
+      // control: the facet call runs in the message event handler.
+      const mode = url.searchParams.get('mode');
+      const [client, server] = Object.values(new WebSocketPair());
+      server.accept();
+      if (mode === 'handler') {
+        server.addEventListener('message', async (ev) => {
+          try { server.send(await this.facet().ping(ev.data)); }
+          catch (e) { server.send(`threw:${e.message}`); }
+        });
+      } else {
+        let wake;
+        server.addEventListener('message', (ev) => wake(ev.data));
+        (async () => {
+          for (;;) {
+            const msg = await new Promise((resolve) => { wake = resolve; });
+            try { server.send(await this.facet().ping(msg)); }
+            catch (e) { server.send(`threw:${e.message}`); }
+          }
+        })();
+      }
+      return new Response(null, { status: 101, webSocket: client });
     }
     if (url.pathname === '/expose-scope') {
       return new Response(`${this.ctx.storage._scope}\n`);

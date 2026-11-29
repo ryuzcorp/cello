@@ -334,3 +334,116 @@ fn executing_cell_scope_refuses_foreign_claim() {
         "unexpected refusal shape: {body}"
     );
 }
+
+/// The finished-fetch 101/WebSocket shape (upstream denoland/celld#287,
+/// capnweb `newWorkersWebSocketRpcResponse`): the DO fetch returns 101 and
+/// a read loop started by that fetch makes a facet call per incoming
+/// message, after the origin event retired. The `handler` leg is the
+/// control: the facet call runs in the message event handler. The `loop`
+/// leg resumes the loop per message; pre-adoption it never answered (the
+/// woken continuation had no live ambient to run as), so the read hits the
+/// deadline — that hang is what this leg pins against.
+#[test]
+fn woken_ws_read_loop_facet_settles() {
+    let dir = tempfile::Builder::new()
+        .prefix("cello-woken-ws-")
+        .tempdir()
+        .expect("tempdir");
+    let project = dir.path().join("app");
+    copy_dir(&fixture_dir(), &project);
+    let node = TestNode::boot(&project);
+
+    for mode in ["handler", "loop"] {
+        let reply = ws_facet_roundtrip(&node.public, mode, "go", Duration::from_secs(10));
+        assert_eq!(reply, "pong:go", "mode={mode}");
+    }
+}
+
+/// One raw-TCP WebSocket round trip against `/ws`: handshake, one masked
+/// `go` text frame, then the first server text frame within `deadline`. A
+/// silent server trips the read timeout, which panics as the pre-#299
+/// hang rather than a slow-test failure.
+fn ws_facet_roundtrip(addr: &str, mode: &str, message: &str, deadline: Duration) -> String {
+    let mut stream = TcpStream::connect(addr).expect("connect");
+    stream
+        .set_read_timeout(Some(deadline))
+        .expect("read timeout");
+    let handshake = format!(
+        "GET /ws?mode={mode}&name=ws-{mode} HTTP/1.1\r\n\
+         Host: {addr}\r\n\
+         Upgrade: websocket\r\n\
+         Connection: Upgrade\r\n\
+         Sec-WebSocket-Key: MDEyMzQ1Njc4OWFiY2RlZg==\r\n\
+         Sec-WebSocket-Version: 13\r\n\
+         \r\n"
+    );
+    stream.write_all(handshake.as_bytes()).expect("handshake");
+    let mut head = Vec::new();
+    let mut byte = [0u8; 1];
+    loop {
+        if stream.read_exact(&mut byte).is_err() {
+            panic!("mode={mode}: no 101 within {deadline:?}");
+        }
+        head.push(byte[0]);
+        if head.ends_with(b"\r\n\r\n") {
+            break;
+        }
+        if head.len() > 8192 {
+            panic!("mode={mode}: handshake head too long");
+        }
+    }
+    let head = String::from_utf8(head).expect("handshake utf8");
+    assert!(
+        head.starts_with("HTTP/1.1 101"),
+        "expected 101, got: {head:?}"
+    );
+    stream
+        .write_all(&masked_text_frame(message))
+        .expect("go frame");
+    loop {
+        match read_ws_frame(&mut stream) {
+            Ok(frame) if frame.opcode == 0x1 => {
+                return String::from_utf8(frame.payload).expect("reply utf8");
+            }
+            Ok(_) => continue,
+            Err(error) => panic!("mode={mode}: no reply within {deadline:?}: {error}"),
+        }
+    }
+}
+
+struct WsFrame {
+    opcode: u8,
+    payload: Vec<u8>,
+}
+
+/// One masked client text frame (RFC 6455): server replies are unmasked,
+/// but a client frame must carry a mask or the server drops it.
+fn masked_text_frame(text: &str) -> Vec<u8> {
+    let bytes = text.as_bytes();
+    assert!(bytes.len() < 126, "probe message too long");
+    let mask = [0x11u8, 0x22, 0x33, 0x44];
+    let mut frame = vec![0x81, 0x80 | bytes.len() as u8];
+    frame.extend_from_slice(&mask);
+    frame.extend(bytes.iter().enumerate().map(|(i, byte)| byte ^ mask[i % 4]));
+    frame
+}
+
+/// One server frame: unmasked, so the length bits read directly.
+fn read_ws_frame(stream: &mut TcpStream) -> std::io::Result<WsFrame> {
+    let mut hdr = [0u8; 2];
+    stream.read_exact(&mut hdr)?;
+    let opcode = hdr[0] & 0x0f;
+    let mut length = (hdr[1] & 0x7f) as u64;
+    if length == 126 {
+        let mut ext = [0u8; 2];
+        stream.read_exact(&mut ext)?;
+        length = u16::from_be_bytes(ext) as u64;
+    } else if length == 127 {
+        let mut ext = [0u8; 8];
+        stream.read_exact(&mut ext)?;
+        length = u64::from_be_bytes(ext);
+    }
+    let mut payload = vec![0u8; length as usize];
+    stream.read_exact(&mut payload)?;
+    Ok(WsFrame { opcode, payload })
+}
