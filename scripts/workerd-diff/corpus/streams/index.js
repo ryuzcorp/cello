@@ -3147,6 +3147,32 @@ const routes = {
     return report(out);
   },
 
+  async "/writable-abort-write-order"() {
+    // Issue #290: on an idle plain WritableStream, abort(err) then write()
+    // in the same turn — the settlement order workerd reports for the
+    // abort promise, the write promise, and writer.closed.
+    const ws = new WritableStream({});
+    const writer = ws.getWriter();
+    const order = [];
+    const abort = writer.abort(new Error("abort-boom")).then(
+      () => (order.push("abort-ok"), "aborted"),
+      (error) => (order.push("abort-rejected"), errorInfo(error)));
+    const write = writer.write("a").then(
+      () => (order.push("w-ok"), "ok"),
+      (error) => (order.push("w-rejected"), errorInfo(error)));
+    const closed = writer.closed.then(
+      () => (order.push("closed-ok"), "closed"),
+      (error) => (order.push("closed-rejected"), errorInfo(error)));
+    const out = {
+      abort: await abort,
+      write: await write,
+      closed: await closed,
+      order,
+    };
+    writer.releaseLock();
+    return report(out);
+  },
+
   async "/transform-abort-order"() {
     // Issue #290: on a plain TransformStream workerd rejects writer.closed
     // before the abort() promise settles. A write in the same turn as the

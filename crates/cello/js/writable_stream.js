@@ -52,6 +52,11 @@ class WritableStreamState {
     this.closeRequest = null;
     this.pendingAbort = null;
     this.abortPromise = null;
+    // Whether the abort request (if any) has settled. A plain-stream
+    // write landing between abort() and its settlement chains on the
+    // request so the abort settles first, as on workerd (#290); once the
+    // abort has settled, writes reject at once in __write.
+    this.abortSettled = false;
     this.backpressure = false;
     this.hwm = 1;
     this.started = false;
@@ -413,6 +418,17 @@ function __write(st, chunk) {
       // writes, not before them (#283).
       throw new TypeError("This WritableStream has been closed.");
     });
+  // A write landing between abort() and its settlement on a plain stream
+  // chains on the abort request: the state below already flipped, but the
+  // request has not settled, and workerd settles the abort before a
+  // same-turn write (#290). Internal streams chain above (#283); a write
+  // landing after the abort settled falls through to the immediate
+  // rejection below.
+  if (!st.closesOnError && st.abortPromise !== null && !st.abortSettled &&
+      st.state === 'errored')
+    return st.abortPromise.then(() => {
+      throw st.storedError;
+    });
   if (st.state === 'errored')
     return Promise.reject(st.storedError);
   // Workerd names each state separately here (#132), and its message
@@ -520,6 +536,7 @@ function __abortRequest(st, reason) {
     st.pendingAbort =
       { resolve, reject, reason, wasErroring };
   });
+  st.abortSettled = false;
   st.abortPromise = p;
   // No-op sink: a dropped abort() that ends up rejecting
   // must not fire the unhandled-rejection hook.
@@ -585,17 +602,19 @@ function __finishErroring(st) {
   if (abortReq.wasErroring) {
     // The stream was already erroring when abort() was
     // called: the sink abort is not run.
+    st.abortSettled = true;
     abortReq.reject(err);
     __rejectCloseAndClosed(st);
     return;
   }
   // A plain TransformStream's writable runs the pair's sink abort, and
-  // workerd rejects writer.closed before that abort settles. Every other
-  // shape keeps the abort-first order: an idle plain WritableStream and a
-  // gated-sink in-flight abort already agree, and internal streams end in
-  // the closed shape with their own deferral below. The writable side of
-  // a plain TransformStream is the only one with the backpressure
-  // handshake and no closed-shape flag.
+  // workerd rejects writer.closed before that abort settles. An idle
+  // plain WritableStream settles its abort first, but a write from the
+  // same turn chains on the abort request and closed settles after that
+  // write (#290). Internal streams end in the closed shape with their
+  // own deferral below. The writable side of a plain TransformStream is
+  // the only one with the backpressure handshake and no closed-shape
+  // flag.
   const plainTransformFirst =
     !st.closesOnError && st.unblockWrite !== undefined;
   let result;
@@ -606,6 +625,7 @@ function __finishErroring(st) {
   } catch (e) { result = Promise.reject(e); }
   Promise.resolve(result).then(
     () => {
+      st.abortSettled = true;
       if (plainTransformFirst) {
         __rejectCloseAndClosed(st);
         abortReq.resolve();
@@ -632,10 +652,14 @@ function __finishErroring(st) {
         // writes instead of rejecting them in the same tick (#283).
         Promise.resolve().then(() => __rejectCloseAndClosed(st));
       } else {
-        __rejectCloseAndClosed(st);
+        // An idle plain WritableStream: same-turn writes chain on the
+        // abort request above, so defer the close/closed rejections past
+        // them the way internal streams do (#290).
+        Promise.resolve().then(() => __rejectCloseAndClosed(st));
       }
     },
     (e) => {
+      st.abortSettled = true;
       if (plainTransformFirst) {
         __rejectCloseAndClosed(st);
         abortReq.reject(e);
@@ -643,11 +667,8 @@ function __finishErroring(st) {
       }
       abortReq.reject(e);
       // Same ordering as the fulfilling arm: chained writes settle before
-      // closed does (#283).
-      if (st.closesOnError)
-        Promise.resolve().then(() => __rejectCloseAndClosed(st));
-      else
-        __rejectCloseAndClosed(st);
+      // closed does (#283, #290).
+      Promise.resolve().then(() => __rejectCloseAndClosed(st));
     },
   );
 }

@@ -113,8 +113,10 @@ export const cases = [
   { name: "transform-same-turn-cancel", fixture: "streams", path: "/transform-same-turn-cancel" },
   { name: "identity-fixed-write-during-abort", fixture: "streams", path: "/identity-fixed-write-during-abort" },
   // #290: plain-TransformStream abort() settles after writer.closed, with
-  // and without a write parked in transform.
+  // and without a write parked in transform; plus the idle plain
+  // WritableStream abort(err)-then-write() settlement order.
   { name: "transform-abort-order", fixture: "streams", path: "/transform-abort-order" },
+  { name: "writable-abort-write-order", fixture: "streams", path: "/writable-abort-write-order" },
   { name: "gzip-roundtrip", fixture: "streams", path: "/gzip-roundtrip" },
   { name: "deflate-roundtrip", fixture: "streams", path: "/deflate-roundtrip" },
   { name: "text-encoder-stream", fixture: "streams", path: "/text-encoder-stream" },
