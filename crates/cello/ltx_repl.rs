@@ -1,4 +1,4 @@
-// Modified by Ryuz Corp (Cello): an eviction skips the visibility LISTs its own uploads already prove and the time-based checkpoint before the handoff; an eviction deletes the per-cell L0/L1 objects its handoff snapshot supersedes; bucket-posture group commit: paged gate judges PAGED_FORMAT (0059); bucket-posture group commit: bucket bundle gate, sync pacing and event-driven bundle flush (0060); the eviction guard proves a journaled epoch with a HEAD on the newest journaled key, falling back to the listing on a miss, an error, or an empty journal (0061); bucket-posture group commit: bundled-cell eviction guard, graceful-close per-cell drain, bundle GC without ensemble, linger holds only while the dirty set is shared (0064).; bucket-posture group commit: bucket switch on by default (0070); bucket-posture group commit: a sync worker yields once the bundle loop owns tiering, and a lone-cell round uploads per-cell instead of bundling (0071); bucket-posture group commit: bundle switch defaults off (0075); MergeTree-style lazy handoff: an eviction skips the snapshot for a short chain born in this epoch (0078); local L0/epoch LTX retention on compaction, activation, and startup (upstream #311); unclean-restart prune of live-named epochs (upstream #290).
+// Modified by Ryuz Corp (Cello): an eviction skips the visibility LISTs its own uploads already prove and the time-based checkpoint before the handoff; an eviction deletes the per-cell L0/L1 objects its handoff snapshot supersedes; bucket-posture group commit: paged gate judges PAGED_FORMAT (0059); bucket-posture group commit: bucket bundle gate, sync pacing and event-driven bundle flush (0060); the eviction guard proves a journaled epoch with a HEAD on the newest journaled key, falling back to the listing on a miss, an error, or an empty journal (0061); bucket-posture group commit: bundled-cell eviction guard, graceful-close per-cell drain, bundle GC without ensemble, linger holds only while the dirty set is shared (0064).; bucket-posture group commit: bucket switch on by default (0070); bucket-posture group commit: a sync worker yields once the bundle loop owns tiering, and a lone-cell round uploads per-cell instead of bundling (0071); bucket-posture group commit: bundle switch defaults off (0075); MergeTree-style lazy handoff: an eviction skips the snapshot for a short chain born in this epoch (0078); local L0/epoch LTX retention on compaction, activation, and startup (upstream #311); unclean-restart prune of live-named epochs (upstream #290); #298 non-collapse pinning test: eight dirty cells upload together and 64 writes over 8 cells finish within 3x the single-cell wall.
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
 
 //! In-process replication backend built on `cello-ltx`.
@@ -9492,6 +9492,12 @@ mod fanout_repro_tests {
             self.puts_err.load(Ordering::SeqCst)
         }
 
+        /// Forget recorded PUT spans (not the counters): activation uploads
+        /// precede the measured phase, and only the phase's overlap is asserted.
+        fn clear_spans(&self) {
+            self.spans_us.lock().unwrap().clear();
+        }
+
         fn set_fail_puts(&self, fail: bool) {
             self.fail_puts.store(fail, Ordering::SeqCst);
         }
@@ -9943,6 +9949,127 @@ mod fanout_repro_tests {
             assert_eq!(source, cello_logic::ProofSource::Bucket);
             assert_eq!(synced_seq(&repl, "c", 1), 3, "every ticket credited once");
             shutdown(repl).await;
+        });
+    }
+
+    /// Pins the #298 non-collapse: spreading writes over more cells must
+    /// not serialize their durability rounds. Eight cells with one pending
+    /// write each prove concurrently (their PUT spans overlap eight deep),
+    /// and the same 64 writes finish no slower spread over 8 cells than on
+    /// one. A loop that ran one cell's round at a time would show overlap 1
+    /// and a C=8 wall ~8x the C=1 wall (one programmed PUT per round per
+    /// cell); the 3x bound leaves a wide margin the other way, and each leg
+    /// runs twice with the faster rep kept so a one-sided stall cannot flake
+    /// it. Regression test for ryuzcorp/cello#298 (upstream
+    /// denoland/celld#286): the end-to-end bench (K=32 writers against one
+    /// node, DELAY_MS 10 and 100) shows req/s flat-to-rising from C=1 to
+    /// C=32, so this pins the structure, not one machine's numbers.
+    #[test]
+    fn fanout_cell_spread_does_not_serialize_rounds() {
+        let runtime = asyncrt::shared_test_runtime();
+        runtime.block_on(async {
+            // Overlap leg: 8 cells, one concurrent write each. Every round's
+            // upload lasts one programmed PUT (50 ms), so concurrent rounds
+            // overlap eight deep; serialized rounds would show one at a time.
+            {
+                let _temp = test_watch();
+                let watch = _temp.path().to_path_buf();
+                let store = Arc::new(ProbeStore::new(Duration::from_millis(50)));
+                let repl = LtxRepl::start_with_store_for_test(&watch, store.clone());
+                for i in 0..8 {
+                    activate_epoch(&repl, &format!("c{i}"), 1).await;
+                }
+                // Activation uploads are not the phase's rounds.
+                store.clear_spans();
+                let puts_at_start = store.puts();
+                let phase = async {
+                    let repl = &repl;
+                    let mut waits = Vec::new();
+                    for i in 0..8 {
+                        let cell = format!("c{i}");
+                        let db = db_path(&watch, &cell, 1);
+                        asyncrt::blocking(move || sql_write(&db)).await.unwrap();
+                        let cell_owned = cell.clone();
+                        waits.push(async move { repl.await_durable(&cell_owned, 1, 0).await });
+                    }
+                    futures_util::future::join_all(waits).await
+                };
+                let results = asyncrt::timeout(Duration::from_secs(30), phase)
+                    .await
+                    .expect("eight concurrent single writes resolve together");
+                assert_eq!(results.len(), 8, "every cell's write resolved");
+                for result in &results {
+                    let (_, source) = result.as_ref().expect("every waiter resolves");
+                    assert_eq!(
+                        *source,
+                        cello_logic::ProofSource::Bucket,
+                        "the lone-node ack rides the per-cell bucket upload"
+                    );
+                }
+                assert_eq!(
+                    store.puts() - puts_at_start,
+                    8,
+                    "one concurrent write per cell costs one PUT each, no more"
+                );
+                assert_eq!(
+                    store.max_concurrent_puts(),
+                    8,
+                    "eight dirty cells upload together; serialized rounds would show 1"
+                );
+                shutdown(repl).await;
+            }
+            // Throughput leg: the same 64 writes (8 writers x 8) on one cell
+            // vs spread over eight, faster rep of two kept per shape.
+            let mut walls_ms = Vec::new();
+            for (cells, writers, writes_each) in
+                [(1usize, 8usize, 8usize), (8usize, 8usize, 8usize)]
+            {
+                let mut best = u64::MAX;
+                for _ in 0..2 {
+                    let _temp = test_watch();
+                    let watch = _temp.path().to_path_buf();
+                    let store = Arc::new(ProbeStore::new(Duration::from_millis(50)));
+                    let repl = LtxRepl::start_with_store_for_test(&watch, store.clone());
+                    for i in 0..cells {
+                        activate_epoch(&repl, &format!("c{i}"), 1).await;
+                    }
+                    let phase = async {
+                        let (repl, watch) = (&repl, &watch);
+                        let mut writer_futs = Vec::new();
+                        for w in 0..writers {
+                            let cell = format!("c{}", w % cells);
+                            writer_futs.push(async move {
+                                for _ in 0..writes_each {
+                                    let db = db_path(watch, &cell, 1);
+                                    asyncrt::blocking(move || sql_write(&db)).await.unwrap();
+                                    repl.await_durable(&cell, 1, 0)
+                                        .await
+                                        .expect("the background loop proves every ticket");
+                                }
+                            });
+                        }
+                        futures_util::future::join_all(writer_futs).await;
+                    };
+                    let begin_us = asyncrt::mono_us();
+                    if asyncrt::timeout(Duration::from_secs(60), phase)
+                        .await
+                        .is_err()
+                    {
+                        panic!("fan-out throughput leg with {cells} cells stalled past 60 s");
+                    }
+                    best = best.min(asyncrt::mono_us().saturating_sub(begin_us) / 1_000);
+                    shutdown(repl).await;
+                }
+                eprintln!("fanout non-collapse cells={cells} best_wall_ms={best}");
+                walls_ms.push(best);
+            }
+            assert!(
+                walls_ms[1] <= walls_ms[0] * 3,
+                "64 writes spread over 8 cells finish within 3x the single-cell wall \
+                 ({} ms vs {} ms); serialized rounds would take ~8x",
+                walls_ms[1],
+                walls_ms[0],
+            );
         });
     }
 }
