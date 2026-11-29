@@ -283,7 +283,8 @@ async function bootCello(dir) {
  * One HTTP/1.1 exchange over a raw socket: the client half of a differential
  * harness has to control chunked uploads and read bodies byte-exactly, which
  * `fetch` does not offer. `body` is an array of chunks, staged one write per
- * chunk; an empty array sends no body at all.
+ * chunk; an empty array sends no body at all. A header value shaped
+ * `{ bytes: [...] }` is sent as raw wire bytes, bypassing string encoding.
  */
 function exchange(addr, spec) {
   const { method = "GET", path = "/", headers = {}, body = [], noFraming = false } = spec;
@@ -309,22 +310,29 @@ function exchange(addr, spec) {
       }
     });
     socket.once("connect", () => {
-      const lines = [
-        `${method} ${path} HTTP/1.1`,
-        `Host: ${addr}`,
-        "Connection: close",
-        ...Object.entries(headers).map(([name, value]) => `${name}: ${value}`),
+      // The head is assembled from Buffers: most values are strings, but
+      // a `{ bytes: [...] }` value (issue #295) carries raw wire bytes
+      // that bypass string encoding, so lone non-UTF-8 bytes reach the
+      // server exactly.
+      const head = [
+        Buffer.from([`${method} ${path} HTTP/1.1`, `Host: ${addr}`, "Connection: close"].join("\r\n") + "\r\n"),
       ];
+      for (const [name, value] of Object.entries(headers)) {
+        if (value !== null && typeof value === "object" && "bytes" in value) {
+          head.push(Buffer.concat([Buffer.from(`${name}: `), Buffer.from(value.bytes), Buffer.from("\r\n")]));
+        } else {
+          head.push(Buffer.from(`${name}: ${value}\r\n`));
+        }
+      }
       if (chunks.length === 0) {
         // A request with no body at all carries no framing header. Sending
         // `Content-Length: 0` instead frames an empty body, which workerd
         // reports as a present body stream rather than `null` (#142).
-        if (!noFraming) lines.push("Content-Length: 0");
-        socket.write(lines.join("\r\n") + "\r\n\r\n");
+        if (!noFraming) head.push(Buffer.from("Content-Length: 0\r\n"));
+        socket.write(Buffer.concat([...head, Buffer.from("\r\n")]));
         return;
       }
-      lines.push("Transfer-Encoding: chunked");
-      socket.write(lines.join("\r\n") + "\r\n\r\n");
+      socket.write(Buffer.concat([...head, Buffer.from("Transfer-Encoding: chunked\r\n\r\n")]));
       for (const chunk of chunks) {
         const bytes = Buffer.from(chunk);
         socket.write(Buffer.concat([Buffer.from(bytes.length.toString(16) + "\r\n"), bytes, Buffer.from("\r\n")]));

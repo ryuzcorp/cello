@@ -12,6 +12,24 @@ export const cases = [
   { name: "shape-details", fixture: "shape", path: "/details" },
   { name: "shape-bindings", fixture: "shape", path: "/bindings" },
   { name: "shape-websocket", fixture: "shape", path: "/websocket" },
+  // #295: request headers carrying raw non-ASCII bytes (valid UTF-8
+  // `caf` + U+00E9, a lone Latin-1 byte, and invalid sequences). The
+  // Worker echoes what it sees as code-point lists; `{ bytes }` values
+  // bypass string encoding in the runner so the bytes hit the wire exactly.
+  {
+    name: "header-non-ascii-bytes",
+    fixture: "header-bytes",
+    requests: [
+      {
+        path: "/headers",
+        headers: {
+          Cookie: { bytes: [0x78, 0x3d, 0x63, 0x61, 0x66, 0xc3, 0xa9] },
+          "X-Broken": { bytes: [0x61, 0xe9, 0x62] },
+          "X-Invalid": { bytes: [0x71, 0xff, 0x77, 0xc3] },
+        },
+      },
+    ],
+  },
   { name: "readable-basics", fixture: "streams", path: "/readable-basics" },
   { name: "readable-pull-order", fixture: "streams", path: "/readable-pull-order" },
   { name: "readable-byob", fixture: "streams", path: "/readable-byob" },
