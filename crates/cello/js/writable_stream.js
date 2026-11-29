@@ -52,10 +52,10 @@ class WritableStreamState {
     this.closeRequest = null;
     this.pendingAbort = null;
     this.abortPromise = null;
-    // Whether the abort request (if any) has settled. A plain-stream
-    // write landing between abort() and its settlement chains on the
-    // request so the abort settles first, as on workerd (#290); once the
-    // abort has settled, writes reject at once in __write.
+    // Whether the abort request (if any) has settled. A write landing
+    // after it settled chains on the request and throws the stored error
+    // on either outcome (#318); a write landing while it is still
+    // settling rejects at once in __write.
     this.abortSettled = false;
     this.backpressure = false;
     this.hwm = 1;
@@ -418,17 +418,17 @@ function __write(st, chunk) {
       // writes, not before them (#283).
       throw new TypeError("This WritableStream has been closed.");
     });
-  // A write landing between abort() and its settlement on a plain stream
-  // chains on the abort request: the state below already flipped, but the
-  // request has not settled, and workerd settles the abort before a
-  // same-turn write (#290). Internal streams chain above (#283); a write
-  // landing after the abort settled falls through to the immediate
-  // rejection below.
-  if (!st.closesOnError && st.abortPromise !== null && !st.abortSettled &&
-      st.state === 'errored')
-    return st.abortPromise.then(() => {
-      throw st.storedError;
-    });
+  // A write landing after the abort settled chains on the settled request
+  // and throws the stored error on either outcome: the abort's own
+  // rejection must not replace the stream error (#318). A write landing
+  // while the abort is still settling rejects at once below with the
+  // error recorded so far: workerd settles that write before the abort
+  // settles, unless the abort settles in the same turn (#290).
+  if (st.abortPromise !== null && st.abortSettled && st.state === 'errored')
+    return st.abortPromise.then(
+      () => { throw st.storedError; },
+      () => { throw st.storedError; },
+    );
   if (st.state === 'errored')
     return Promise.reject(st.storedError);
   // Workerd names each state separately here (#132), and its message
@@ -608,13 +608,13 @@ function __finishErroring(st) {
     return;
   }
   // A plain TransformStream's writable runs the pair's sink abort, and
-  // workerd rejects writer.closed before that abort settles. An idle
-  // plain WritableStream settles its abort first, but a write from the
-  // same turn chains on the abort request and closed settles after that
-  // write (#290). Internal streams end in the closed shape with their
-  // own deferral below. The writable side of a plain TransformStream is
-  // the only one with the backpressure handshake and no closed-shape
-  // flag.
+  // workerd rejects writer.closed before that abort settles. A plain
+  // WritableStream whose sink has no abort work settles the abort in the
+  // same turn instead: a same-turn write rejects at once, after the abort
+  // (its handlers attach later), and closed settles a tick later (#290).
+  // Internal streams end in the closed shape with their own deferral
+  // below. The writable side of a plain TransformStream is the only one
+  // with the backpressure handshake and no closed-shape flag.
   const plainTransformFirst =
     !st.closesOnError && st.unblockWrite !== undefined;
   let result;
@@ -623,6 +623,17 @@ function __finishErroring(st) {
       ? st.abortFn.call(st.sink, abortReq.reason)
       : undefined;
   } catch (e) { result = Promise.reject(e); }
+  if (result === undefined && !st.closesOnError && !plainTransformFirst) {
+    // No sink abort work to wait for: settle the abort before returning,
+    // as workerd does. The settled flag flips a tick later so a write
+    // from the same turn still rejects at once below (after the abort,
+    // whose handlers attach first); only genuinely later writes chain
+    // on the request above.
+    Promise.resolve().then(() => { st.abortSettled = true; });
+    abortReq.resolve();
+    Promise.resolve().then(() => __rejectCloseAndClosed(st));
+    return;
+  }
   Promise.resolve(result).then(
     () => {
       st.abortSettled = true;
@@ -652,9 +663,9 @@ function __finishErroring(st) {
         // writes instead of rejecting them in the same tick (#283).
         Promise.resolve().then(() => __rejectCloseAndClosed(st));
       } else {
-        // An idle plain WritableStream: same-turn writes chain on the
-        // abort request above, so defer the close/closed rejections past
-        // them the way internal streams do (#290).
+        // A plain stream whose sink abort resolved asynchronously: the
+        // abort settles first, same-turn writes rejected at once above,
+        // and closed settles after them.
         Promise.resolve().then(() => __rejectCloseAndClosed(st));
       }
     },
@@ -893,9 +904,11 @@ function __finishCloseWithError(st, e) {
   st.inFlightClose.reject(e);
   st.inFlightClose = null;
   // A pending abort is rejected with the close error;
-  // the sink abort is not run.
+  // the sink abort is not run. Later writes chain on the settled request
+  // and throw the stored error instead of propagating this rejection (#318).
   if (abortReq) {
     st.pendingAbort = null;
+    st.abortSettled = true;
     abortReq.reject(e);
   }
   if (st.closesOnError) __closeAfterError(st, e);

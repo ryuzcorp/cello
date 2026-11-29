@@ -3149,7 +3149,7 @@ const routes = {
 
   async "/writable-abort-write-order"() {
     // Issue #290: on an idle plain WritableStream, abort(err) then write()
-    // in the same turn — the settlement order workerd reports for the
+    // in the same turn: the settlement order workerd reports for the
     // abort promise, the write promise, and writer.closed.
     const ws = new WritableStream({});
     const writer = ws.getWriter();
@@ -3173,6 +3173,70 @@ const routes = {
     return report(out);
   },
 
+  async "/writable-abort-throw-order"() {
+    // Review on #318: the sink abort callback throws, so the abort
+    // promise rejects: the value (and order) a same-turn write settles
+    // with on workerd.
+    const ws = new WritableStream({ abort() { throw new Error("cleanup"); } });
+    const writer = ws.getWriter();
+    const order = [];
+    const abort = writer.abort(new Error("reason")).then(
+      () => (order.push("abort-ok"), "aborted"),
+      (error) => (order.push("abort-rejected"), errorInfo(error)));
+    const write = writer.write("a").then(
+      () => (order.push("w-ok"), "ok"),
+      (error) => (order.push("w-rejected"), errorInfo(error)));
+    const closed = writer.closed.then(
+      () => (order.push("closed-ok"), "closed"),
+      (error) => (order.push("closed-rejected"), errorInfo(error)));
+    const out = {
+      abort: await abort,
+      write: await write,
+      closed: await closed,
+      order,
+    };
+    writer.releaseLock();
+    return report(out);
+  },
+
+  async "/writable-abort-close-race"() {
+    // Review on #318: abort() racing an in-flight plain close that fails.
+    // The close wins on plain streams, the abort rejects with the close
+    // error, and a write landing after the abort settled must reject at
+    // once. The tick race against an already-resolved promise makes an
+    // extra hop observable.
+    let releaseClose;
+    const gate = new Promise((resolve) => (releaseClose = resolve));
+    const ws = new WritableStream({ close: () => gate.then(() => { throw new Error("close-fail"); }) });
+    const writer = ws.getWriter();
+    const order = [];
+    const close = writer.close().then(
+      () => (order.push("close-ok"), "closed"),
+      (error) => (order.push("close-rejected"), errorInfo(error)));
+    const abort = writer.abort(new Error("abort-boom")).then(
+      () => (order.push("abort-ok"), "aborted"),
+      (error) => (order.push("abort-rejected"), errorInfo(error)));
+    const closed = writer.closed.then(
+      () => (order.push("closed-ok"), "closed"),
+      (error) => (order.push("closed-rejected"), errorInfo(error)));
+    releaseClose();
+    const abortOutcome = await abort;
+    const write = writer.write("a").then(
+      () => (order.push("w-ok"), "ok"),
+      (error) => (order.push("w-rejected"), errorInfo(error)));
+    const tick = Promise.resolve().then(() => order.push("tick"));
+    const out = {
+      close: await close,
+      abort: abortOutcome,
+      write: await write,
+      closed: await closed,
+      order,
+    };
+    await tick;
+    writer.releaseLock();
+    return report(out);
+  },
+
   async "/transform-abort-order"() {
     // Issue #290: on a plain TransformStream workerd rejects writer.closed
     // before the abort() promise settles. A write in the same turn as the
@@ -3181,6 +3245,33 @@ const routes = {
     const noInflight = async () => {
       const ts = new TransformStream();
       const writer = ts.writable.getWriter();
+      const order = [];
+      const abort = writer.abort(new Error("abort-boom")).then(
+        () => (order.push("abort-ok"), "aborted"),
+        (error) => (order.push("abort-rejected"), errorInfo(error)));
+      const write = writer.write("a").then(
+        () => (order.push("w-ok"), "ok"),
+        (error) => (order.push("w-rejected"), errorInfo(error)));
+      const closed = writer.closed.then(
+        () => (order.push("closed-ok"), "closed"),
+        (error) => (order.push("closed-rejected"), errorInfo(error)));
+      const out = {
+        abort: await abort,
+        write: await write,
+        closed: await closed,
+        order,
+      };
+      writer.releaseLock();
+      return out;
+    };
+    const settledStart = async () => {
+      // Review on #318: the writable finished starting with no write in
+      // flight, so abort() reaches errored synchronously and a same-turn
+      // write lands after the flip: the order workerd reports for
+      // exactly this shape.
+      const ts = new TransformStream();
+      const writer = ts.writable.getWriter();
+      await writer.ready;
       const order = [];
       const abort = writer.abort(new Error("abort-boom")).then(
         () => (order.push("abort-ok"), "aborted"),
@@ -3243,7 +3334,7 @@ const routes = {
       writer.releaseLock();
       return out;
     };
-    return report({ noInflight: await noInflight(), parked: await parked() });
+    return report({ noInflight: await noInflight(), parked: await parked(), settledStart: await settledStart() });
   },
 };
 
