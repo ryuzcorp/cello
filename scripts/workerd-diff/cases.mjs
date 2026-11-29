@@ -117,6 +117,10 @@ export const cases = [
   // WritableStream abort(err)-then-write() settlement order.
   { name: "transform-abort-order", fixture: "streams", path: "/transform-abort-order" },
   { name: "writable-abort-write-order", fixture: "streams", path: "/writable-abort-write-order" },
+  // #318 review: a throwing sink abort's rejection value for a same-turn
+  // write, and abort() racing an in-flight plain close that fails.
+  { name: "writable-abort-throw-order", fixture: "streams", path: "/writable-abort-throw-order" },
+  { name: "writable-abort-close-race", fixture: "streams", path: "/writable-abort-close-race" },
   { name: "gzip-roundtrip", fixture: "streams", path: "/gzip-roundtrip" },
   { name: "deflate-roundtrip", fixture: "streams", path: "/deflate-roundtrip" },
   { name: "text-encoder-stream", fixture: "streams", path: "/text-encoder-stream" },
