@@ -1222,6 +1222,247 @@ const routes = {
     };
     return out;
   },
+  // #320: outbound streaming uploads. The helper's sink waits 2 s before it
+  // reads a 32 MiB body whose production the sink observes through the
+  // helper's shared source flag, so the transcript records streaming as
+  // booleans (plus exact totals): a runtime that streams shows the first
+  // byte arriving before the source finishes, a buffering one the reverse.
+  "/fetch/upload-modes": async (_request, _url, env) => {
+    const base = env.HELPER;
+    const size = 32 * 1024 * 1024;
+    const pause = 2000;
+    const summarize = (sink) => ({
+      status: 200,
+      received: sink.received,
+      streamed: sink.receivedBeforeSourceDone > 0,
+      sourceDoneAtFirstRead: sink.sourceDoneAtFirstRead,
+      contentLength: sink.contentLength,
+      transferEncoding: sink.transferEncoding,
+    });
+    const concat = (parts) => {
+      let index = 0;
+      let reader = null;
+      return new ReadableStream({
+        async pull(controller) {
+          while (index < parts.length) {
+            const part = parts[index];
+            if (part instanceof Uint8Array) {
+              index++;
+              controller.enqueue(part);
+              return;
+            }
+            reader ??= part.getReader();
+            const { done, value } = await reader.read();
+            if (!done) return controller.enqueue(value);
+            reader = null;
+            index++;
+          }
+          controller.close();
+        },
+      });
+    };
+    const encoder = new TextEncoder();
+    const out = {};
+    // The control: the source is drained into memory before the send starts.
+    {
+      const source = await fetch(`${base}/upload-source?bytes=${size}`);
+      const body = new Uint8Array(await source.arrayBuffer());
+      const sink = await fetch(`${base}/upload-sink?pause=${pause}`, {
+        method: "POST",
+        headers: { "content-type": "application/octet-stream" },
+        body,
+      });
+      out.bytes = summarize(await sink.json());
+    }
+    // A fetch response body uploads as the next fetch's body, with the
+    // length its response advertised.
+    {
+      const source = await fetch(`${base}/upload-source?bytes=${size}`);
+      const sink = await fetch(`${base}/upload-sink?pause=${pause}`, {
+        method: "POST",
+        headers: { "content-type": "application/octet-stream" },
+        body: source.body,
+      });
+      out.passthrough = summarize(await sink.json());
+    }
+    // A JavaScript stream with multipart framing uploads through a
+    // FixedLengthStream, with that length on the wire.
+    {
+      const boundary = "----probeBoundary";
+      const head = encoder.encode(
+        `--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="video.mov"\r\n` +
+        `Content-Type: video/quicktime\r\n\r\n`,
+      );
+      const tail = encoder.encode(`\r\n--${boundary}--\r\n`);
+      const fixed = new FixedLengthStream(head.byteLength + size + tail.byteLength);
+      const source = await fetch(`${base}/upload-source?bytes=${size}`);
+      const piping = concat([head, source.body, tail]).pipeTo(fixed.writable);
+      const sink = await fetch(`${base}/upload-sink?pause=${pause}`, {
+        method: "POST",
+        headers: { "content-type": `multipart/form-data; boundary=${boundary}` },
+        body: fixed.readable,
+      });
+      const seen = summarize(await sink.json());
+      await piping;
+      out.multipart = { ...seen, framed: head.byteLength + size + tail.byteLength };
+    }
+    return out;
+  },
+  // #320: how each body shape frames its upload. An explicit worker
+  // content-length is ignored on a stream body; only the stream's own
+  // advertised length (FixedLengthStream, the expectedLength source
+  // extension) travels as Content-Length.
+  "/fetch/upload-framing": async (_request, _url, env) => {
+    const base = env.HELPER;
+    const encoder = new TextEncoder();
+    const send = (body, init = {}) => fetch(`${base}/echo`, {
+      method: "POST", body, duplex: "half", ...init,
+    }).then(async (r) => ({ status: r.status, echo: await r.json() }));
+    // The runner's echo reports every wire header, including the runtimes'
+    // differing defaults, so keep only the framing and the byte count.
+    const shape = (sent) => ({
+      status: sent.status,
+      contentLength: sent.echo.headers["content-length"] ?? null,
+      transferEncoding: sent.echo.headers["transfer-encoding"] ?? null,
+      bodyBytes: sent.echo.bodyBytes,
+    });
+    const sendShape = (body, init = {}) => send(body, init).then(shape);
+    const streamOf = (bytes) => new ReadableStream({
+      start(c) { c.enqueue(encoder.encode(bytes)); c.close(); },
+    });
+    const out = {};
+    {
+      const fixed = new FixedLengthStream(3);
+      const writer = fixed.writable.getWriter();
+      const writing = (async () => {
+        await writer.write(encoder.encode("abc"));
+        await writer.close();
+      })();
+      out.fixed = await sendShape(fixed.readable);
+      await writing;
+    }
+    out.plain = await sendShape(streamOf("abc"));
+    out.explicitLength = await sendShape(streamOf("abc"), { headers: { "content-length": "3" } });
+    out.customLength = await sendShape(new ReadableStream({
+      start(c) { c.enqueue(encoder.encode("abc")); c.close(); },
+      expectedLength: 3,
+    }));
+    {
+      const ident = new IdentityTransformStream();
+      const writer = ident.writable.getWriter();
+      const writing = (async () => {
+        await writer.write(encoder.encode("abc"));
+        await writer.close();
+      })();
+      out.identity = await sendShape(ident.readable);
+      await writing;
+    }
+    return out;
+  },
+  // #320: a source error truncates the upload instead of rejecting the
+  // fetch: the server answers what arrived. An invalid chunk errors the
+  // stream the same way, before a byte leaves.
+  "/fetch/upload-errors": async (_request, _url, env) => {
+    const base = env.HELPER;
+    const send = (body) => fetch(`${base}/echo`, {
+      method: "POST", body, duplex: "half",
+    }).then(async (r) => {
+      const echo = await r.json();
+      return {
+        status: r.status,
+        contentLength: echo.headers["content-length"] ?? null,
+        transferEncoding: echo.headers["transfer-encoding"] ?? null,
+        bodyBytes: echo.bodyBytes,
+      };
+    });
+    let n = 0;
+    const failing = new ReadableStream({
+      pull(c) {
+        n++;
+        if (n === 3) throw new TypeError("boom-mid-stream");
+        c.enqueue(new Uint8Array(100));
+        if (n > 5) c.close();
+      },
+    });
+    const invalid = new ReadableStream({
+      start(c) { c.enqueue(42); c.close(); },
+    });
+    return {
+      midError: await send(failing),
+      invalidChunk: await send(invalid),
+    };
+  },
+  // #320: aborting mid-upload rejects with the abort reason and cancels the
+  // producer. The sink pauses so the upload is still in flight; the flag is
+  // polled, so the transcript never depends on cancellation timing.
+  "/fetch/upload-abort": async (_request, _url, env) => {
+    const base = env.HELPER;
+    let producerCancelled = false;
+    const reason = await (async () => {
+      const controller = new AbortController();
+      const infinite = new ReadableStream({
+        start() {},
+        pull(c) { c.enqueue(new Uint8Array(65536)); },
+        cancel() { producerCancelled = true; },
+      });
+      const upload = fetch(`${base}/upload-sink?pause=5000`, {
+        method: "POST",
+        body: infinite,
+        duplex: "half",
+        signal: controller.signal,
+      });
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      controller.abort(new Error("stop-it"));
+      try {
+        await upload;
+        return null;
+      } catch (error) {
+        return { name: error?.name ?? null, message: String(error?.message ?? error) };
+      }
+    })();
+    const deadline = Date.now() + 5000;
+    while (!producerCancelled && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    return { reason, producerCancelled };
+  },
+  // #320: the buffer-independent streaming proof. The helper emits 4 MiB
+  // over ~3 s while the sink reads immediately: a runtime that streams shows
+  // the first byte arriving long before the source ends on any machine,
+  // whatever its socket buffers hold.
+  "/fetch/upload-drip": async (_request, _url, env) => {
+    const base = env.HELPER;
+    const size = 4 * 1024 * 1024;
+    const summarize = (sink) => ({
+      status: 200,
+      received: sink.received,
+      streamed: sink.receivedBeforeSourceDone > 0,
+      sourceDoneAtFirstRead: sink.sourceDoneAtFirstRead,
+      contentLength: sink.contentLength,
+      transferEncoding: sink.transferEncoding,
+    });
+    const out = {};
+    {
+      const source = await fetch(`${base}/upload-source?bytes=${size}&chunkMs=50`);
+      const sink = await fetch(`${base}/upload-sink?pause=0`, {
+        method: "POST",
+        headers: { "content-type": "application/octet-stream" },
+        body: source.body,
+      });
+      out.passthrough = summarize(await sink.json());
+    }
+    {
+      const source = await fetch(`${base}/upload-source?bytes=${size}&chunkMs=50`);
+      const body = new Uint8Array(await source.arrayBuffer());
+      const sink = await fetch(`${base}/upload-sink?pause=0`, {
+        method: "POST",
+        headers: { "content-type": "application/octet-stream" },
+        body,
+      });
+      out.bytes = summarize(await sink.json());
+    }
+    return out;
+  },
 
 };
 

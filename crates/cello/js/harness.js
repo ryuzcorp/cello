@@ -545,15 +545,36 @@ const __nullBodyStatus = (status) =>
 // A Response body from a host reply: null for a null-body status (cancelling
 // a stream handle the host registered anyway), otherwise the stream, the
 // inline body or the bytes the reply carries.
-const __hostReplyBody = (status, reply) => {
+const __hostReplyBody = (status, reply, method) => {
   if (__nullBodyStatus(status)) {
     if (reply.streamId !== undefined) __http_stream_cancel(reply.streamId);
     return null;
   }
-  return reply.streamId !== undefined
-    ? new CelloHttpBodyStream(reply.streamId)
-    : reply.body !== undefined ? reply.body
+  if (reply.streamId === undefined) {
+    return reply.body !== undefined ? reply.body
       : Uint8Array.from(reply.bodyBytes || []);
+  }
+  const stream = new CelloHttpBodyStream(reply.streamId);
+  // A forwarded host body uploads with the length its response advertised,
+  // as workerd's does: only a definite, undecodable length qualifies. A
+  // content coding means the host may decode the bytes (so the advertised
+  // length no longer describes them), and a HEAD response describes the GET
+  // body rather than the empty stream it carries.
+  if (method !== "HEAD" && Array.isArray(reply.headers)) {
+    let length;
+    let encoded = false;
+    for (const [name, value] of reply.headers) {
+      const lower = String(name).toLowerCase();
+      if (lower === "content-length") length = String(value).trim();
+      else if (lower === "content-encoding") encoded = true;
+    }
+    if (!encoded && length !== undefined && /^(0|[1-9][0-9]*)$/.test(length)) {
+      const stated = Number(length);
+      if (stated <= Number.MAX_SAFE_INTEGER)
+        __cello.$$readableState(stream).expectedLength = stated;
+    }
+  }
+  return stream;
 };
 
 // ---- WebIDL reflection helpers ---------------------------------------------
@@ -1383,8 +1404,11 @@ Object.defineProperty(globalThis.console, Symbol.toStringTag, {
 
 // async-op shims: outbound fetch + timers, driven by the host event loop.
 // Move one request body through a host subrequest seam. A body that already
-// names a host stream keeps that stream incremental. An ordinary JavaScript
-// stream has no host owner, so it uses the existing byte fallback.
+// names a host stream keeps that stream incremental: the receiver adopts it
+// into the request's owned set, so the op's ownership transfer accepts even
+// a fetched response's body. An ordinary JavaScript stream uploads through a
+// fresh host stream the pump below feeds, with backpressure from the receiver
+// instead of the old byte fallback.
 const __subrequestBody = async (req, absent = false) => {
   // `body === null` is the Request's own statement that none was supplied
   // (#142): a bodyless POST must cross as an absent body, not as the empty
@@ -1395,14 +1419,109 @@ const __subrequestBody = async (req, absent = false) => {
   if (state.bytes !== null)
     return { body: state.bytes, streamId: undefined };
   const streamId = __cello.$$httpStreamId(req.body);
-  if (streamId === undefined)
-    return { body: await __bodyConsume(req), streamId: undefined };
-  // The receiver now owns the one host source. Lock the wrapper so a later
-  // read fails instead of racing the receiver, and expose the transfer through
-  // the standard Body flag.
+  if (streamId !== undefined) {
+    // The receiver now owns the one host source. Adopt it first: the op
+    // transfers only streams this request owns, and a fetched response's
+    // body is not one until now. Lock the wrapper so a later read fails
+    // instead of racing the receiver, and expose the transfer through
+    // the standard Body flag.
+    __request_stream_own(streamId);
+    __markBodyUsed(req);
+    req.body.getReader();
+    return {
+      body: new Uint8Array(),
+      streamId,
+      expectedLength: __streamExpectedLength(req.body),
+    };
+  }
+  return __streamingUpload(req);
+};
+// The length the host frames a streaming upload with, when the stream
+// advertises one: a FixedLengthStream readable, a `new ReadableStream` with
+// the `expectedLength` source extension, or a forwarded host body whose
+// receipt recorded one. Anything else uploads chunked, as workerd's does.
+const __streamExpectedLength = (stream) => {
+  const length = __cello.$$readableState(stream).expectedLength;
+  return Number.isInteger(length) && length >= 0 &&
+      length <= Number.MAX_SAFE_INTEGER
+    ? length
+    : undefined;
+};
+// Upload one JavaScript request body as it is read, with backpressure from
+// the receiver. `__subrequestBody` calls this for every stream with no host
+// owner and returns before the pump finishes, so the send starts while the
+// source still produces; the op transfers the stream the pump feeds.
+const __streamingUpload = (req) => {
+  const body = req.body;
+  const expectedLength = __streamExpectedLength(body);
+  const streamId = __request_stream_create();
   __markBodyUsed(req);
-  req.body.getReader();
-  return { body: new Uint8Array(), streamId };
+  const reader = body.getReader();
+  // The consumer end going away (an abort, a timeout, an early response)
+  // drops the receiver, which the close watch reports: cancel the producer
+  // instead of parking the pump on a stream nobody reads.
+  const consumerGone = __response_stream_closed(streamId).then(
+    (status) => status === "cancelled" ? { gone: true } : new Promise(() => {}),
+    () => ({ gone: true }),
+  );
+  const cancelProducer = async () => {
+    try { await reader.cancel(new Error("The client has disconnected")); } catch {}
+    try { reader.releaseLock(); } catch {}
+  };
+  const endClean = async () => {
+    try { await __response_stream_close(streamId, ""); } catch {}
+    try { reader.releaseLock(); } catch {}
+  };
+  (async () => {
+    try {
+      for (;;) {
+        const next = await Promise.race([
+          reader.read().then(
+            (read) => ({ read }),
+            (error) => ({ error }),
+          ),
+          consumerGone,
+        ]);
+        if (next.gone === true) {
+          await cancelProducer();
+          return;
+        }
+        if (next.error !== undefined || next.read.done) {
+          // A source error truncates the upload: the host ends the body
+          // cleanly and the fetch resolves with what arrived, as workerd's
+          // does, instead of rejecting the whole request.
+          await endClean();
+          return;
+        }
+        let bytes;
+        try {
+          bytes = __bodyPumpChunk(next.read.value);
+        } catch {
+          await endClean();
+          return;
+        }
+        let delivered = true;
+        for (let offset = 0; offset < bytes.byteLength; offset += 64 * 1024) {
+          try {
+            await __request_stream_write(
+              streamId,
+              bytes.subarray(offset, offset + 64 * 1024),
+            );
+          } catch {
+            delivered = false;
+            break;
+          }
+        }
+        if (!delivered) {
+          await cancelProducer();
+          return;
+        }
+      }
+    } catch {
+      await endClean();
+    }
+  })();
+  return { body: new Uint8Array(), streamId, expectedLength };
 };
 // A data: URL carries its response inline; RFC 2397 percent-decoding
 // happens byte-wise, so a payload that is deliberately invalid UTF-8
@@ -1508,7 +1627,7 @@ globalThis.fetch = async (input, init) => {
   // subrequest op takes a body. Encoding them as a JSON number array cost
   // roughly ten times the body in transient allocation, and it corrupted
   // nothing only because the host decoded the same shape back.
-  const { body, streamId } = await __subrequestBody(
+  const { body, streamId, expectedLength } = await __subrequestBody(
     req, ["GET", "HEAD"].includes(req.method));
   // The header list, not the iterator: the iterator sorts, lower-cases and
   // combines, so `Array.from(req.headers)` would send one `X-Trace: a, b`
@@ -1520,7 +1639,7 @@ globalThis.fetch = async (input, init) => {
     const dispatch = __op_fetch(
       req.method, req.url, body,
       JSON.stringify(__cello.$$headerList(req.headers)), req.redirect,
-      streamId, signal != null,
+      streamId, signal != null, expectedLength,
     );
     if (signal) {
       // An abort and the response can cross, leaving a body stream nobody
@@ -1558,7 +1677,7 @@ globalThis.fetch = async (input, init) => {
   // globalOutbound Fetcher can answer with an inline body, as service
   // bindings do, so preserve both response representations -- except for a
   // null-body status, where workerd's response has no body at all (#165).
-  const responseBody = __hostReplyBody(r.status, r);
+  const responseBody = __hostReplyBody(r.status, r, req.method);
   const response = new Response(
     responseBody,
     { status: r.status, headers: r.headers },
@@ -1636,7 +1755,7 @@ __cello.__makeAssetsBinding = (script) => ({
       JSON.stringify(Array.from(req.headers)),
     ));
     // An asset 304 answers with no body, as workerd's does (#165).
-    const responseBody = __hostReplyBody(r.status, r);
+    const responseBody = __hostReplyBody(r.status, r, req.method);
     const response = new Response(
       responseBody,
       { status: r.status, headers: r.headers },
@@ -3966,7 +4085,7 @@ class DurableObjectFacets {
         const response = JSON.parse(await __facet_fetch(
           loader, className, manager._state._scope, record.owner, name, id,
           propsSc, req.url, req.method, body, headers, streamId));
-        const responseBody = __hostReplyBody(response.status, response);
+        const responseBody = __hostReplyBody(response.status, response, req.method);
         // The facet's socket lives in the facet's isolate. The target lets
         // the root return the upgrade, or accept the client end that the
         // wrapper binds to the facet's socket.
@@ -5513,7 +5632,7 @@ __cello.__makeLoader = () => {
           __registerWaitUntil(delivery);
         }
         const r = JSON.parse(await response);
-        const responseBody = __hostReplyBody(r.status, r);
+        const responseBody = __hostReplyBody(r.status, r, req.method);
         // A 101 from the loaded worker carries its socket as a join target;
         // `__wrapServiceResponse` binds the caller end to it, as for a
         // Durable Object upgrade.
@@ -5856,7 +5975,7 @@ const __makeServiceBinding = __cello.__makeServiceBinding =
       : __svc_call(
         script, req.url, req.method, body, headers, streamId, entrypoint,
         propsSc)));
-    const responseBody = __hostReplyBody(r.status, r);
+    const responseBody = __hostReplyBody(r.status, r, req.method);
     return __finishServiceFetch(
       new Response(responseBody, {
         status: r.status, headers: r.headers, __wsTarget: r.wsTarget,
@@ -9038,7 +9157,7 @@ class DurableObjectNamespace {
             brokenFailure = r.__celloCellError;
           throw failure;
         }
-        const body = __hostReplyBody(r.status, r);
+        const body = __hostReplyBody(r.status, r, req.method);
         // An upgrade the cell answered with. The pair straddles two isolates,
         // so the client end cannot be the peer object itself -- it is a new
         // socket the host joins to the cell's on `accept()`. A caller that

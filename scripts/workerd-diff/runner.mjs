@@ -91,6 +91,11 @@ async function verifyWorkerd() {
 /** A second origin the Worker can fetch: the fixture itself cannot serve as one. */
 function startHelper() {
   const server = createServer((req, res) => {
+  // The source/sink pair behind the upload-streaming probes: completion of
+  // the source response is visible to the sink through this shared flag, so
+  // the transcript records whether the first byte arrived before the source
+  // finished.
+  let uploadSource = { done: true };
     const url = new URL(req.url, "http://helper.test");
     if (url.pathname === "/target") {
       res.writeHead(200, { "content-type": "text/plain", "x-helper": "yes" });
@@ -127,6 +132,59 @@ function startHelper() {
         res.writeHead(200, { "content-type": "application/json" });
         res.end(JSON.stringify({ method: req.method, url: req.url, headers, bodyBytes }));
       });
+    } else if (url.pathname === "/upload-source") {
+      const chunkMs = Number(url.searchParams.get("chunkMs") ?? "0");
+      const total = Number(url.searchParams.get("bytes") ?? "33554432");
+      uploadSource = { done: false };
+      const chunk = Buffer.alloc(65536, 0x61);
+      res.writeHead(200, { "content-type": "application/octet-stream", "content-length": String(total) });
+      let sent = 0;
+      // A drip feed (`chunkMs` > 0) emits one chunk per interval instead of
+      // as fast as the peer reads: the sink then observes bytes long before
+      // the source ends on any machine, whatever its socket buffers hold.
+      const pump = () => {
+        if (sent >= total) {
+          uploadSource.done = true;
+          res.end();
+          return;
+        }
+        const n = Math.min(chunk.length, total - sent);
+        sent += n;
+        const writable = res.write(chunk.subarray(0, n));
+        const after = () => {
+          if (chunkMs > 0) setTimeout(pump, chunkMs);
+          else pump();
+        };
+        if (writable) after();
+        else res.once("drain", after);
+      };
+      pump();
+    } else if (url.pathname === "/upload-sink") {
+      const pause = Number(url.searchParams.get("pause") ?? "0");
+      const framing = {
+        contentLength: req.headers["content-length"] ?? null,
+        transferEncoding: req.headers["transfer-encoding"] ?? null,
+      };
+      // The sink waits before it reads: a runtime that streams holds its
+      // producer back, so the first byte arrives with the source unfinished,
+      // while a buffering runtime finished its source long before. Node
+      // decodes a chunked upload before these listeners see it, so both
+      // framings are measured the same way.
+      setTimeout(() => {
+        let received = 0;
+        let receivedBeforeSourceDone = 0;
+        let sourceDoneAtFirstRead = null;
+        req.on("data", (chunk) => {
+          sourceDoneAtFirstRead ??= uploadSource.done;
+          received += chunk.length;
+          if (!uploadSource.done) receivedBeforeSourceDone = received;
+        });
+        req.on("end", () => {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ ...framing, received, receivedBeforeSourceDone, sourceDoneAtFirstRead }));
+        });
+        req.on("error", () => {});
+      }, pause);
     } else {
       res.writeHead(418);
       res.end();
