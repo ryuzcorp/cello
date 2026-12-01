@@ -1,0 +1,76 @@
+{
+  "workerd": "workerd 2026-11-21",
+  "pinned": "1.20261121.1",
+  "cases": {
+    "timer": {
+      "afterDisconnectMs": 2042,
+      "started": true,
+      "signalFired": false,
+      "settled": "resolved",
+      "afterAwait": true,
+      "signalAtEnd": false,
+      "laps": 0,
+      "done": true
+    },
+    "rpc": {
+      "afterDisconnectMs": 2037,
+      "started": true,
+      "signalFired": false,
+      "settled": "resolved: slow-done",
+      "afterAwait": true,
+      "signalAtEnd": false,
+      "laps": 0,
+      "done": true
+    },
+    "fetch": {
+      "afterDisconnectMs": 2552,
+      "started": true,
+      "signalFired": false,
+      "settled": "resolved: helper-slow-body",
+      "afterAwait": true,
+      "signalAtEnd": false,
+      "laps": 0,
+      "done": true
+    },
+    "d1": {
+      "dispatchedToDisconnectMs": 1500,
+      "started": true,
+      "signalFired": false,
+      "settled": "resolved",
+      "laps": 20000,
+      "done": true,
+      "doneMarker": "present",
+      "signalAtEnd": false,
+      "lapLog": [
+        [
+          "run-start",
+          0
+        ],
+        [
+          "lap-0",
+          10
+        ],
+        [
+          "lap-5000",
+          6125
+        ],
+        [
+          "lap-10000",
+          12403
+        ],
+        [
+          "lap-15000",
+          18599
+        ]
+      ]
+    },
+    "doTimer": {
+      "afterDisconnectMs": 4052,
+      "events": [
+        "do-start",
+        "do-timer-resolved",
+        "do-after aborted=false"
+      ]
+    }
+  }
+}
