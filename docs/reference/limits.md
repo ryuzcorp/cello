@@ -60,10 +60,11 @@ services, APIs, and Wrangler configuration.
   cancels the unfinished `waitUntil` promises about 30 seconds after the
   response instead of rejecting them.
 - An open response still ends: when the body completes or errors, when the
-  client disconnects (which cancels the producer), after `CELLO_HANDLER_BUDGET_S`
-  if the handler has not answered, when the node shuts down, and after
-  `CELLO_HTTP_STREAM_IDLE_S` (60 s by default) without progress: the body
-  produces nothing, or the client stops reading.
+  client disconnects (writes to the disconnected stream park on the first
+  post-disconnect write and the stream ends at the idle deadline below),
+  after `CELLO_HANDLER_BUDGET_S` if the handler has not answered, when the
+  node shuts down, and after `CELLO_HTTP_STREAM_IDLE_S` (60 s by default)
+  without progress: the body produces nothing, or the client stops reading.
 - A Worker `fetch()` is bounded the same way, and not by a total deadline:
   `CELLO_FETCH_TIMEOUT_S` bounds the connect, a streamed request body, and
   the wait for the response head (both knobs accept 1–86400 seconds). The
@@ -206,6 +207,19 @@ services, APIs, and Wrangler configuration.
   cells share one, and a node runs as many isolates as its pools allow. Size
   it against `CELLO_MAX_RSS_MB` and the isolate count, not against the
   fleet's memory.
+
+## Bound CPU per invocation
+
+- Each deployment invocation may use 30 s of CPU by default. Set wrangler
+  `limits.cpu_ms` (an integer from 1 to 300000, workerd's 5 minute ceiling)
+  to raise or lower it. See [Cloudflare
+  compatibility](cloudflare-compat.md) for the accepted configuration keys.
+- Past the limit the event fails with `Worker exceeded CPU limit of N ms`
+  (HTTP 500) and the isolate recovers: the cell keeps serving and Durable
+  Object state is kept. A synchronous infinite loop no longer wedges the
+  isolate. An alarm handler killed this way retries, as a throw would.
+- Time spent awaiting I/O or timers is not charged: only CPU time counts
+  against the limit.
 
 ## Run on Linux or Apple Silicon
 

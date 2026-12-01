@@ -915,8 +915,14 @@ The accepted top-level keys:
   `r2_buckets`
 - `worker_loaders` and `containers`
 - `define` and `rules`
+- `limits`
 
 Any other top-level key, including `routes`, stops the deployment.
+
+`limits` holds one key, `cpu_ms`: the per-invocation CPU limit in whole
+milliseconds, from 1 to 300000 (workerd's 5 minute ceiling), defaulting to
+30000. Unknown `limits` sub-keys stop the deployment. See
+[Limitations](limits.md) for what happens past the limit.
 
 `define` and `rules` go to the esbuild run. Each `define` value is a
 JavaScript expression, as in Wrangler. A rule `type` must be `Text`,
