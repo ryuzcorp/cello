@@ -10,6 +10,7 @@ use crate::engine_api::QueueBatch;
 use crate::engine_api::RequestBody;
 use crate::engine_api::RpcData;
 use crate::http_streams::RequestBodyGuard;
+use crate::js::RequestId;
 use crate::ws_registry::OutboundWsReq;
 use anyhow::Result;
 #[cfg(cello_internal_tests)]
@@ -79,6 +80,7 @@ pub fn set_gate_tx(tx: tokio::sync::mpsc::UnboundedSender<GateReq>) {
 pub struct SvcCallReq {
     /// Fires when the caller's request signal aborts, so the router stops
     /// waiting on the target instead of leaving the call outstanding.
+    pub request_id: Option<RequestId>,
     pub cancel: Option<tokio::sync::oneshot::Receiver<()>>,
     /// The application generation of the calling isolate. The target is
     /// resolved in that generation's service graph, so a caller built for

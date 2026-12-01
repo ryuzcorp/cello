@@ -143,6 +143,7 @@ await new Promise((r) => helper.listen(0, "127.0.0.1", r));
 const helperOrigin = `http://127.0.0.1:${helper.address().port}`;
 const sandbox = await mkdtemp(join(tmpdir(), "cello-disconnect-transcript-"));
 await copyFile(join(here, "worker-core.js"), join(sandbox, "worker-core.js"));
+await copyFile(join(here, "worker-svc.js"), join(sandbox, "worker-svc.js"));
 await writeFile(
   join(sandbox, "workerd-core.gen.capnp"),
   (await readFile(join(here, "workerd-core.capnp"), "utf8")).replaceAll("__HELPER__", helperOrigin),
@@ -161,6 +162,13 @@ try {
       );
       transcript.cases[name] = { afterDisconnectMs, ...state[name] };
     }
+    const late = await disconnectCase(
+      node.addr, "/run-latewait", "/state",
+      (s) => s.late.started, (s) => s.late.done && s.late.wuCtx && s.late.wuImported,
+    );
+    transcript.cases.lateWait = { afterDisconnectMs: late.afterDisconnectMs, ...late.state.late };
+    const svcAbort = JSON.parse(await get(node.addr, "/run-svcabort"));
+    transcript.cases.svcAbort = svcAbort;
     const oldStream = await streamCase(node.addr, "?gap=5000&n=3", (s) => s.laps >= 2);
     transcript.cases.stream = { afterDisconnectMs: oldStream.afterDisconnectMs, ...oldStream.state };
   } finally {
@@ -214,7 +222,7 @@ async function streamCase(addr, query, finished) {
     join(sandbox, "workerd-flag.gen.capnp"),
     (await readFile(join(here, "workerd-core.capnp"), "utf8"))
       .replaceAll("__HELPER__", helperOrigin)
-      .replace("2026-11-01", "2026-11-18"),
+      .replaceAll("2026-11-01", "2026-11-18"),
   );
   const flagged = await boot(sandbox, "workerd-flag.gen.capnp");
   try {
@@ -223,12 +231,14 @@ async function streamCase(addr, query, finished) {
       flagged.addr, "/run-timer", "/state",
       (s) => s.timer.started, (s) => s.timer.done,
     );
+    const svcAbortFlag = JSON.parse(await get(flagged.addr, "/run-svcabort"));
     const streamFlag = await streamCase(flagged.addr, "?gap=200&n=25", (s) => s.signalFired);
     transcript.signalGated = {
       compatibilityDate: "2026-11-18",
       flag: "enable_request_signal",
       timer: { afterDisconnectMs: timerFlag.afterDisconnectMs, ...timerFlag.state.timer },
       stream: { afterDisconnectMs: streamFlag.afterDisconnectMs, ...streamFlag.state },
+      svcAbort: svcAbortFlag,
     };
   } finally {
     flagged.stop();

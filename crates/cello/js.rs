@@ -4917,8 +4917,15 @@ impl InFlight {
         // on its own. Publishing aborts the callee's driver directly; the
         // adopted op then settles (or was already dropped) and the entry
         // retires. Own ops are untouched: handler-phase work survives expiry.
+        // In-flight subrequests recorded as plain children end here too: an
+        // answered entry's budget is over, and a callee no caller awaits
+        // must observe the abort (its signal, when compat enables it) rather
+        // than run detached. Disconnects never reach this path, so the
+        // disconnect branch still keeps its callees.
         let adopted = self.context.take_adopted_child_cancels();
         publish_child_aborts(adopted);
+        let children = self.context.take_child_cancels();
+        publish_child_aborts(children);
     }
 
     /// Nothing this request awaits can move it, so it will never settle on
@@ -7390,7 +7397,10 @@ fn cancel(tc: &mut v8::PinScope, entry: &mut InFlight, shutdown: bool, request_s
     // date, and the old shutdown always fired too.
     let id = entry.active_request_id.or(entry.request_id);
     let explicit = id.is_some_and(take_explicit_abort);
-    if request_signal || shutdown || explicit {
+    // An explicit caller abort delivers the signal only when compat
+    // enables it: workerd tears the callee down either way,
+    // and with the flag off its signal never fires (not even here).
+    if request_signal || shutdown {
         if let Some(id) = id {
             let _ = abort_incoming_request(tc, id);
         }
@@ -7399,12 +7409,39 @@ fn cancel(tc: &mut v8::PinScope, entry: &mut InFlight, shutdown: bool, request_s
     if let Some(id) = entry.active_request_id {
         finish_incoming_request(tc, id);
     }
+    // A first `waitUntil()` after the disconnect must still register: the
+    // harvest above popped the event frame, so without this the late list
+    // stays closed and both the `ctx` method and the imported function
+    // refuse post-disconnect background work workerd accepts and runs.
+    // Answered entries cannot use it (no handler code runs after settle),
+    // so arming it here is bounded to the still-running event.
+    entry.context.set_wait_until_active();
     let background = end_event_context(tc).ok().flatten();
     entry.background = background.map(|promise| v8::Global::new(tc, promise));
     if shutdown {
         finish_retired_input_gate_context(tc, &entry.context);
     }
     drop(guard);
+    if explicit {
+        // The caller aborted this call (AbortController, loader cancel):
+        // workerd tears the callee down instead of letting it run on, with
+        // the incoming signal only when compat enables it (fired above).
+        // Mark the recorded children explicit first, so the teardown
+        // cascades through the subtree instead of parking each child on
+        // the disconnect branch to run detached. The caller itself already
+        // holds its AbortError from its own select; nobody reads this reply.
+        for id in entry
+            .io_context()
+            .child_cancels()
+            .into_iter()
+            .chain(entry.io_context().adopted_child_cancels())
+        {
+            mark_explicit_abort(id);
+        }
+        entry.fail_cancelled(anyhow!("The caller aborted the request"));
+        entry.abandon();
+        return;
+    }
     if !shutdown {
         // The client is gone but the event is not: the waitUntil claim is
         // harvested, and the driver keeps polling the entry's operations
@@ -7479,15 +7516,26 @@ fn settle(tc: &mut v8::PinScope, entry: &mut InFlight) {
             }
         }
     }
-    if let Some(background) = &entry.background {
-        let promise = v8::Local::new(tc, background);
-        if !matches!(promise.state(), v8::PromiseState::Pending) {
-            let late = entry.context.take_late_wait_until();
-            entry.background =
-                wait_until_aggregate(tc, &late).map(|promise| v8::Global::new(tc, promise));
-            if !late.is_empty() && entry.background.is_none() {
-                entry.context.seal_wait_until();
-            }
+    // Late registrations join the background claim once it settles. They
+    // also found it: a handler whose frame was harvested before it
+    // registered anything (a disconnect mid-handler) settles with no
+    // aggregate, and without this the late work it registered would never
+    // be tracked — the entry would retire and drop its operations. Adopting
+    // the late list as the background claim keeps the entry polling until
+    // the work lands, under the background budget like any other
+    // post-response work.
+    let background_settled = entry.background.as_ref().is_none_or(|background| {
+        !matches!(
+            v8::Local::new(tc, background).state(),
+            v8::PromiseState::Pending
+        )
+    });
+    if background_settled && (entry.background.is_some() || entry.context.has_late_wait_until()) {
+        let late = entry.context.take_late_wait_until();
+        entry.background =
+            wait_until_aggregate(tc, &late).map(|promise| v8::Global::new(tc, promise));
+        if !late.is_empty() && entry.background.is_none() {
+            entry.context.seal_wait_until();
         }
     }
     // Response body pumps (upstream #275): take the ones the answer started —
@@ -9180,10 +9228,12 @@ fn op_svc_call_impl(
     let (tx, rx) = tokio::sync::oneshot::channel();
     // Shares the Durable Object cancel registry and the id encoding
     // `attach_cancel_id` writes, so `__do_call_cancel` works unchanged for a
-    // service call. Only a cancellable call registers: a caller with no
-    // AbortSignal has nothing that can cancel it, and the router already ends
-    // the call when the reply sender drops.
-    let (request_id, cancel, cancel_guard) = if cancellable {
+    // service call. Every call registers, like a DO call: the id names the
+    // callee entry downstream (see `fetch_service`), so an abort published
+    // for the call — an explicit caller abort, a background expiry, a
+    // shutdown — reaches the callee even when no AbortSignal named it from
+    // JavaScript.
+    let (request_id, cancel, cancel_guard) = {
         let request_id = next_do_request_id();
         let (cancel_sender, cancel_receiver) = tokio::sync::oneshot::channel();
         do_call_cancels()
@@ -9192,16 +9242,22 @@ fn op_svc_call_impl(
             .insert(request_id, (cancel_sender, None));
         // The caller owns this call's cancellation (see `op_do_call_impl`).
         event.record_child_cancel(request_id);
+        maybe_record_adopted_call(scope, &event, request_id);
         (
             Some(request_id),
-            Some(cancel_receiver),
+            // Without a caller signal nothing cancels from JavaScript, but
+            // the router still watches the channel for teardown.
+            if cancellable {
+                Some(cancel_receiver)
+            } else {
+                None
+            },
             Some(DoCallCancelGuard::new(request_id)),
         )
-    } else {
-        (None, None, None)
     };
     let gate = egress_gate_request(&event, cello_logic::Channel::Service);
     let request = SvcCallReq {
+        request_id,
         cancel,
         generation: current_generation(scope),
         script,
@@ -10771,6 +10827,35 @@ fn op_do_call_cancellable(
     op_do_call_impl(scope, args, &mut rv, true);
 }
 
+/// Record an adopted child call when the caller's origin cannot drive it:
+/// a continuation resumed in a foreign checkpoint creates the call under a
+/// dead origin token, so settle adopts the op into the live turn owner's
+/// drive and the adopter owns the callee's abort at background expiry.
+/// Shared by DO, service-binding and egress calls.
+fn maybe_record_adopted_call(
+    scope: &mut v8::PinScope,
+    event: &Arc<IoContext>,
+    request_id: RequestId,
+) {
+    TURN_OWNER.with(|owner| {
+        let Some(adopter) = owner.borrow().as_ref().cloned() else {
+            return;
+        };
+        let unpollable = match reaction_continuation_id(scope) {
+            Some(dead) => actor_runtime_state(scope)
+                .io_context(dead)
+                .is_none_or(|context| !context.accepts_handed_ops()),
+            None => false,
+        };
+        if Arc::ptr_eq(&adopter, event) && !unpollable {
+            return;
+        }
+        if unpollable {
+            adopter.record_adopted_child_cancel(request_id);
+        }
+    });
+}
+
 fn op_do_call_impl(
     scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
@@ -10868,23 +10953,7 @@ fn op_do_call_impl(
     // origin. That is why the old `ptr_eq` early return skipped the adopted
     // record for same-cell continuations: adopter and event are the same
     // context there, while the origin token is dead.
-    TURN_OWNER.with(|owner| {
-        let Some(adopter) = owner.borrow().as_ref().cloned() else {
-            return;
-        };
-        let unpollable = match reaction_continuation_id(scope) {
-            Some(dead) => actor_runtime_state(scope)
-                .io_context(dead)
-                .is_none_or(|context| !context.accepts_handed_ops()),
-            None => false,
-        };
-        if Arc::ptr_eq(&adopter, &event) && !unpollable {
-            return;
-        }
-        if unpollable {
-            adopter.record_adopted_child_cancel(request_id);
-        }
-    });
+    maybe_record_adopted_call(scope, &event, request_id);
     let gate = egress_gate_request(&event, cello_logic::Channel::CellRpc);
     let request = DoCallReq {
         request_id: Some(request_id),
@@ -11926,7 +11995,10 @@ fn op_fetch(
         other => return loader_throw(scope, &format!("fetch: unknown redirect mode {other}")),
     }
     if let EgressPolicy::Broker(broker) = egress {
-        let (request_id, cancel, cancel_guard) = if cancellable {
+        // Every call registers, like a DO call: the id is the callee entry
+        // downstream (see `fetch_service`), so background expiry and
+        // shutdown reach callees no AbortSignal named.
+        let (request_id, cancel, cancel_guard) = {
             let request_id = next_do_request_id();
             let (cancel_sender, cancel_receiver) = tokio::sync::oneshot::channel();
             do_call_cancels()
@@ -11935,17 +12007,21 @@ fn op_fetch(
                 .insert(request_id, (cancel_sender, None));
             // The caller owns this call's cancellation (see `op_do_call_impl`).
             context.record_child_cancel(request_id);
+            maybe_record_adopted_call(scope, &context, request_id);
             (
                 Some(request_id),
-                Some(cancel_receiver),
+                if cancellable {
+                    Some(cancel_receiver)
+                } else {
+                    None
+                },
                 Some(DoCallCancelGuard::new(request_id)),
             )
-        } else {
-            (None, None, None)
         };
         let (tx, rx) = tokio::sync::oneshot::channel();
         let gate = egress_gate_request(&context, cello_logic::Channel::Fetch);
         let request = SvcCallReq {
+            request_id,
             cancel,
             generation: broker.generation,
             script: broker.script,
@@ -12040,22 +12116,27 @@ fn op_fetch(
     let gate = egress_gate_request(&context, cello_logic::Channel::Fetch);
     // Shares the cancel registry, the id encoding and the `__do_call_cancel`
     // op that a Durable Object call and a service binding call already use.
-    // Only a caller that supplied an AbortSignal registers: without one there
-    // is nothing that can cancel, and the op then costs no registry entry.
-    let (request_id, cancel, cancel_guard) = if cancellable {
+    // Every call registers, like a DO call, so background expiry and
+    // shutdown can name it; without a caller signal the receiver is dropped
+    // and only the registry entry (and its child records) remains.
+    let (request_id, cancel, cancel_guard) = {
         let request_id = next_do_request_id();
         let (cancel_sender, cancel_receiver) = tokio::sync::oneshot::channel();
         do_call_cancels()
             .lock()
             .unwrap()
             .insert(request_id, (cancel_sender, None));
+        context.record_child_cancel(request_id);
+        maybe_record_adopted_call(scope, &context, request_id);
         (
             Some(request_id),
-            Some(cancel_receiver),
+            if cancellable {
+                Some(cancel_receiver)
+            } else {
+                None
+            },
             Some(DoCallCancelGuard::new(request_id)),
         )
-    } else {
-        (None, None, None)
     };
     let stream_service = http_stream_service();
     let id = asyncrt::enqueue(async move {
@@ -15246,6 +15327,10 @@ impl IoContext {
     /// Take registrations made while the current background aggregate ran.
     /// An empty batch seals the registration window together with the
     /// driver's decision to retire that aggregate.
+    fn has_late_wait_until(&self) -> bool {
+        !self.events.lock().unwrap().late_wait_until.is_empty()
+    }
+
     fn take_late_wait_until(&self) -> Vec<v8::Global<v8::Promise>> {
         let mut events = self.events.lock().unwrap();
         let late = std::mem::take(&mut events.late_wait_until);
@@ -15259,6 +15344,14 @@ impl IoContext {
         let mut events = self.events.lock().unwrap();
         events.wait_until_active = false;
         events.late_wait_until.clear();
+    }
+
+    /// Reopen the late `waitUntil` list. Used once, when a disconnect
+    /// harvests the event frame while the handler still runs: work after
+    /// the disconnect can then still register background work. Sealing
+    /// (retire, expiry, shutdown) still closes it.
+    pub(crate) fn set_wait_until_active(&self) {
+        self.events.lock().unwrap().wait_until_active = true;
     }
 
     fn register_arm_gate(&self, gate: ArmGateRx) -> Result<(), ArmGateRx> {

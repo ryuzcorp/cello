@@ -2859,6 +2859,7 @@ async fn dispatch_service_call(app: AppHandle, call: SvcCallReq) {
         Some(runtime) => {
             runtime
                 .fetch_service(ServiceFetch {
+                    request_id: call.request_id,
                     generation: call.generation,
                     script: call.script,
                     entrypoint: call.entrypoint,
