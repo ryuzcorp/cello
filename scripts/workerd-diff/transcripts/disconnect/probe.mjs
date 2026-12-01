@@ -105,6 +105,9 @@ async function disconnectCase(addr, path, statePath, inFlight, finished, timeout
     if (Date.now() - start > 30000) throw new Error(`${path} never reached in-flight`);
     await new Promise((r) => setTimeout(r, 50));
   }
+  // Mid-flight only: destroying after the work already finished would
+  // record a vacuous survival. Fail loudly instead.
+  if (finished(await state())) throw new Error(path + ' finished before the disconnect; not mid-flight');
   const destroyedAt = Date.now();
   socket.destroy();
   const finishStart = Date.now();
@@ -254,14 +257,28 @@ async function streamCase(addr, query, finished) {
     let final;
     const finishStart = Date.now();
     for (;;) {
-      final = JSON.parse(await get(d1.addr, "/state"));
+      const remaining = 60000 - (Date.now() - finishStart);
+      if (remaining <= 0) break;
+      // The poll queues behind the batch loop; bound the wait by the
+      // remaining overall budget instead of the default request timeout.
+      final = JSON.parse(await get(d1.addr, "/state", Math.min(90000, remaining + 10000)));
       if (final.d1.done) break;
-      if (Date.now() - finishStart > 60000) break;
       await new Promise((r) => setTimeout(r, 100));
     }
+    // Survival only counts mid-loop: require a lap well after the
+    // disconnect, so a loop that finished first cannot pass. The base
+    // is the worker-side run-start instant; entry delay compares it with
+    // the probe-side dispatch instant (same machine, shared clock).
     const base = final.log.length ? final.log[0][1] : 0;
+    const postLaps = final.log.filter(([name, at]) => name !== 'run-start' && at - base > destroyedAt + 2000);
+    if (postLaps.length === 0) throw new Error('D1 loop did not span the disconnect; no mid-flight evidence');
     const lapLog = final.log.map(([name, at]) => [name, at - base]);
-    transcript.cases.d1 = { dispatchedToDisconnectMs: destroyedAt, ...final.d1, lapLog };
+    transcript.cases.d1 = {
+      dispatchedToDisconnectMs: destroyedAt,
+      handlerEntryDelayMs: base - dispatchedAt,
+      ...final.d1,
+      lapLog,
+    };
   } finally {
     d1.stop();
   }
@@ -281,6 +298,8 @@ async function streamCase(addr, query, finished) {
     socket.on("data", () => {});
     socket.on("error", () => {});
     await new Promise((r) => setTimeout(r, 1000));
+    // Mid-flight only: the 5 s sleep must still be pending here.
+    if ((JSON.parse(await get(door.addr, '/events'))).some((entry) => String(entry).startsWith('do-after'))) throw new Error('DO sleep finished before the disconnect; not mid-flight');
     socket.destroy();
     const destroyedAt = Date.now();
     let events = [];

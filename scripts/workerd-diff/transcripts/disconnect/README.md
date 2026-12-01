@@ -8,7 +8,9 @@ records the invocation's observable state on a second connection.
 `observed.json` is the canonical output.
 
 Rerun: `node probe.mjs` (rewrites `observed.json`). The run refuses to
-proceed unless the binary reports the version `../package.json` pins.
+proceed unless the binary reports the version `../package.json` pins,
+so the transcript cannot silently drift across the compat window the
+`signalGated` section documents.
 
 ## Result
 
@@ -48,10 +50,14 @@ which is why the timer row stays silent), and the awaits still resolve.
   service with `allow = ["private", "public"]` (same pattern as the
   `fetchapi` corpus fixture). D1 and DO cases boot from `wrangler-*.json`.
 - D1 quirk: local `serve` serializes the `/state` poll behind the batch
-  loop, so the disconnect lands by timing. `lapLog` (offsets from loop
-  start) proves it landed mid-loop: disconnect at ~1500 ms, lap-5000 at
-  ~+6 s, lap-10000 at ~+12 s — and every later batch still committed
-  (`laps: 20000`, `doneMarker: present`).
+  loop, so the disconnect lands by a fixed 1.5 s offset. The probe
+  refuses to record unless a lap lands 2+ s after the disconnect
+  (`lapLog` offsets from loop start: disconnect at ~1500 ms, lap-5000
+  at ~+6 s, lap-10000 at ~+12 s) — a loop that finished first fails
+  instead of reporting a vacuous survival. `d1.handlerEntryDelayMs`
+  records the dispatch-to-handler-entry lag the fixed offset absorbs,
+  so a slow machine that breaks the offset fails loudly too. Every later
+  batch still committed (`laps: 20000`, `doneMarker: present`).
 - DO quirk: the object's `/events` poll interleaves fine — the timer
   resolves ~4 s after the disconnect and the post-await line runs with
 ## Long-lived streams (`observed-long.json`, `probe-long.mjs`)

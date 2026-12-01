@@ -201,9 +201,11 @@ fn cancelled_request_leaves_no_pending_lazy_init() {
     let node = TestNode::boot(&project);
 
     // Start the lazy timer, then give up once init has provably started,
-    // well before the 3 s timer fires.
-    abort_request_after_start(&node.public);
+    // well before the 3 s timer fires. The clock starts before the
+    // handshake: the bound below measures the timer's full duration, not
+    // what remains after a variable-latency exchange.
     let abort_at = std::time::Instant::now();
+    abort_request_after_start(&node.public);
 
     // The retry must answer once the surviving init fires naturally.
     // Pre-fix the shared promise never settled and this read died on its
@@ -216,7 +218,7 @@ fn cancelled_request_leaves_no_pending_lazy_init() {
     assert_eq!(status, 200, "{body}");
     assert_eq!(body, "timer fired", "{body}");
     assert!(
-        abort_at.elapsed() >= Duration::from_millis(2000),
+        abort_at.elapsed() >= Duration::from_millis(2500),
         "the retry must wait out the surviving timer, answered after {:?}",
         abort_at.elapsed()
     );

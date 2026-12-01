@@ -2273,6 +2273,14 @@ fn shutdown_aborts() -> &'static std::sync::Mutex<std::collections::HashSet<Requ
     SHUTDOWN_ABORTS.get_or_init(Default::default)
 }
 
+// The abort of `request_id` is a shutdown teardown, not a disconnect:
+// whichever driver samples it next must take the shutdown branch. Marked
+// ahead of the purge so a child published by `abort_ops` still tears
+// down at shutdown instead of surviving on the disconnect branch.
+pub(crate) fn mark_shutdown_abort(request_id: RequestId) {
+    shutdown_aborts().lock().unwrap().insert(request_id);
+}
+
 fn explicit_aborts() -> &'static std::sync::Mutex<std::collections::HashSet<RequestId>> {
     EXPLICIT_ABORTS.get_or_init(Default::default)
 }
@@ -7397,6 +7405,18 @@ fn cancel(tc: &mut v8::PinScope, entry: &mut InFlight, shutdown: bool, request_s
     // during an operation turn. Keep the background cleanup here so both
     // paths retire the same work.
     entry.retire_background_for_shutdown();
+    // The purge below publishes this entry's recorded child aborts with a
+    // plain abort, which would land the callees on the disconnect branch
+    // to keep running. Mark them for shutdown first, so every in-process
+    // child the parent still owns tears down as the shutdown requires.
+    for id in entry
+        .io_context()
+        .child_cancels()
+        .into_iter()
+        .chain(entry.io_context().adopted_child_cancels())
+    {
+        mark_shutdown_abort(id);
+    }
     // The drive purges this entry's ops below, and the purge publishes
     // the recorded child aborts (see `abort_ops`): the caller's futures
     // stay polled until then, so their drop-guards would never fire and
@@ -14655,6 +14675,27 @@ impl IoContext {
         }
     }
 
+    /// Clone this event's recorded child calls without draining them, so a
+    /// shutdown cancel can mark them for teardown before the purge
+    /// publishes. Only still-registered calls are returned: a completed
+    /// call already disarmed its guard, and marking it would leave a stale
+    /// shutdown entry behind.
+    pub(crate) fn child_cancels(&self) -> Vec<RequestId> {
+        let live = do_call_cancels().lock().unwrap();
+        self.child_cancels
+            .get()
+            .map(|cancels| {
+                cancels
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .copied()
+                    .filter(|id| live.contains_key(id))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     /// Take and clear this event's recorded child calls.
     pub(crate) fn take_child_cancels(&self) -> Vec<RequestId> {
         self.child_cancels
@@ -14680,6 +14721,24 @@ impl IoContext {
             let live = do_call_cancels().lock().unwrap();
             cancels.retain(|id| live.contains_key(id));
         }
+    }
+
+    /// Clone this event's recorded adopted child calls without draining
+    /// them; see `child_cancels`.
+    pub(crate) fn adopted_child_cancels(&self) -> Vec<RequestId> {
+        let live = do_call_cancels().lock().unwrap();
+        self.adopted_child_cancels
+            .get()
+            .map(|cancels| {
+                cancels
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .copied()
+                    .filter(|id| live.contains_key(id))
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     /// Take and clear this event's recorded adopted child calls.
