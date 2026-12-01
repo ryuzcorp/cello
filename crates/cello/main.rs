@@ -4723,6 +4723,9 @@ async fn async_main(
                     crons,
                     containers: Vec::new(),
                     fence_image: None,
+                    // A bare script has no manifest to read a limit from; it
+                    // runs under the workerd default like any deployment.
+                    cpu_ms: cello::js::DEFAULT_CPU_LIMIT_MS,
                 }),
                 GenerationOptions {
                     node: node.clone(),

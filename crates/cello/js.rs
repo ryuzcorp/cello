@@ -2639,6 +2639,36 @@ enum WorkerOrigin {
 
 type ResourceLimits = crate::WorkerInvocationLimits;
 
+/// The per-invocation CPU limit for a deployment isolate that sets none, in
+/// milliseconds: workerd's default (30 s). Deployment isolates previously ran
+/// with no limit at all, so a synchronous infinite loop wedged the shared
+/// isolate; the watchdog and the exact per-turn accounting already cover any
+/// isolate whose config carries a limit.
+pub const DEFAULT_CPU_LIMIT_MS: u32 = 30_000;
+/// workerd's ceiling for wrangler `limits.cpu_ms` (5 minutes). A deployment
+/// asking for more is refused at build time; the loader reads only what the
+/// build accepted.
+pub const MAX_CPU_LIMIT_MS: u32 = 300_000;
+
+/// The deployment's CPU limit in milliseconds: wrangler `limits.cpu_ms` from
+/// the manifest's raw metadata when it carries a usable one, else
+/// [`DEFAULT_CPU_LIMIT_MS`]. Lenient on purpose: `cello deploy` validates the
+/// shape up front, so anything unexpected here is an old manifest (which
+/// predates `limits`) or a hand-written one, and both run with the default
+/// rather than refusing to load.
+pub(crate) fn deployment_cpu_limit_ms(raw_metadata: &serde_json::Value) -> u32 {
+    let usable = raw_metadata
+        .get("limits")
+        .and_then(|limits| limits.get("cpu_ms"))
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|cpu_ms| {
+            (1..=u64::from(MAX_CPU_LIMIT_MS))
+                .contains(&cpu_ms)
+                .then_some(cpu_ms as u32)
+        });
+    usable.unwrap_or(DEFAULT_CPU_LIMIT_MS)
+}
+
 fn effective_resource_limits(
     configured: Option<ResourceLimits>,
     invocation: Option<ResourceLimits>,
@@ -2988,6 +3018,19 @@ impl WorkerConfig {
     /// Install the limits that every invocation of this Dynamic Worker owns.
     fn with_resource_limits(mut self, limits: Option<ResourceLimits>) -> Self {
         self.resource_limits = limits;
+        self
+    }
+
+    /// Install the deployment CPU limit: wrangler `limits.cpu_ms` resolved by
+    /// [`deployment_cpu_limit_ms`], so every event on the isolate — fetch,
+    /// alarm, queue, RPC, waitUntil — runs under the workerd default unless
+    /// the deployment overrides it. Deployments declare no subrequest cap,
+    /// so only the CPU half is set.
+    pub(crate) fn with_cpu_limit(mut self, cpu_ms: u32) -> Self {
+        self.resource_limits = Some(ResourceLimits {
+            cpu_ms: Some(cpu_ms),
+            sub_requests: None,
+        });
         self
     }
 

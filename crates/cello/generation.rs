@@ -1066,6 +1066,7 @@ impl Generation {
                 crons,
                 containers,
                 fence_image: fence,
+                cpu_ms,
                 ..
             } = deployment;
             all_containers.extend(containers.iter().cloned());
@@ -1076,6 +1077,7 @@ impl Generation {
             let classes = options.do_classes.clone();
             let config = Arc::new(
                 WorkerConfig::new(options)
+                    .with_cpu_limit(cpu_ms)
                     .with_services(services)
                     .with_asset_binding(asset_binding)
                     .with_loaders(loader_bindings)

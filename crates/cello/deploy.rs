@@ -60,6 +60,7 @@ const SUPPORTED_KEYS: &[&str] = &[
     "r2_buckets",
     "worker_loaders",
     "containers",
+    "limits",
     "no_bundle",
     "define",
     "rules",
@@ -3800,6 +3801,23 @@ fn read_project(path: &Path, root: &Path, overrides: &VarOverrides) -> anyhow::R
                  sql_boolean_text vs no_sql_boolean_text"
             );
         }
+    }
+    if let Some(limits) = object.get("limits") {
+        let limits = limits
+            .as_object()
+            .ok_or_else(|| anyhow!("config `limits` must be an object"))?;
+        if let Some(cpu_ms) = limits.get("cpu_ms") {
+            let cpu_ms = cpu_ms.as_u64().ok_or_else(|| {
+                anyhow!("config `limits.cpu_ms` must be an integer number of milliseconds")
+            })?;
+            if !(1..=u64::from(crate::js::MAX_CPU_LIMIT_MS)).contains(&cpu_ms) {
+                bail!(
+                    "config `limits.cpu_ms` must be between 1 and {} (workerd's 5 minute ceiling)",
+                    crate::js::MAX_CPU_LIMIT_MS
+                );
+            }
+        }
+        metadata.insert("limits".into(), Value::Object(limits.clone()));
     }
     metadata.insert("bindings".into(), Value::Array(bindings));
     if !queue_consumers.is_empty() {
