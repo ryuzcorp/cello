@@ -4591,7 +4591,15 @@ impl InFlight {
                 )
             }
         };
-        self.background = background;
+        // A late `waitUntil` claim built by an earlier settle survives the
+        // answer: a disconnect harvests the event frame mid-handler, so the
+        // fresh harvest is empty, and overwriting the claim here would
+        // retire the entry and drop the background work it still drives
+        // (late waitUntil registered before the handler's final await).
+        // The fresh harvest wins when it names work, as before.
+        if background.is_some() {
+            self.background = background;
+        }
         self.gated_reply = gated_reply;
     }
 
@@ -6041,7 +6049,6 @@ fn adopt(tc: &mut v8::PinScope, entry: &mut InFlight) -> Vec<Op> {
     }
     ops
 }
-
 /// What starting a request produced.
 enum Begun {
     /// In flight. Its ops must be adopted and its promise driven.
