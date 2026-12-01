@@ -2655,18 +2655,75 @@ pub const MAX_CPU_LIMIT_MS: u32 = 300_000;
 /// [`DEFAULT_CPU_LIMIT_MS`]. Lenient on purpose: `cello deploy` validates the
 /// shape up front, so anything unexpected here is an old manifest (which
 /// predates `limits`) or a hand-written one, and both run with the default
-/// rather than refusing to load.
-pub(crate) fn deployment_cpu_limit_ms(raw_metadata: &serde_json::Value) -> u32 {
-    let usable = raw_metadata
+/// rather than refusing to load. A `limits.cpu_ms` that is present but
+/// unusable is warned about once per load, naming the script and the rejected
+/// value, so a hand-written manifest does not silently under-enforce.
+pub(crate) fn deployment_cpu_limit_ms(raw_metadata: &serde_json::Value, script_name: &str) -> u32 {
+    let cpu_ms = raw_metadata
         .get("limits")
-        .and_then(|limits| limits.get("cpu_ms"))
+        .and_then(|limits| limits.get("cpu_ms"));
+    let usable = cpu_ms
         .and_then(serde_json::Value::as_u64)
         .and_then(|cpu_ms| {
             (1..=u64::from(MAX_CPU_LIMIT_MS))
                 .contains(&cpu_ms)
                 .then_some(cpu_ms as u32)
         });
-    usable.unwrap_or(DEFAULT_CPU_LIMIT_MS)
+    match (cpu_ms, usable) {
+        (_, Some(limit)) => limit,
+        (None, None) => DEFAULT_CPU_LIMIT_MS,
+        (Some(rejected), None) => {
+            tracing::warn!(
+                script = script_name,
+                rejected = %rejected,
+                default_ms = DEFAULT_CPU_LIMIT_MS,
+                "deployment carries an unusable limits.cpu_ms; running with the default CPU limit"
+            );
+            DEFAULT_CPU_LIMIT_MS
+        }
+    }
+}
+
+#[cfg(test)]
+mod deployment_cpu_limit_tests {
+    use super::{deployment_cpu_limit_ms, DEFAULT_CPU_LIMIT_MS};
+    use serde_json::json;
+
+    #[test]
+    fn absent_limits_take_the_default() {
+        assert_eq!(
+            deployment_cpu_limit_ms(&json!({}), "s"),
+            DEFAULT_CPU_LIMIT_MS
+        );
+        assert_eq!(
+            deployment_cpu_limit_ms(&json!({"limits": {}}), "s"),
+            DEFAULT_CPU_LIMIT_MS
+        );
+    }
+
+    #[test]
+    fn usable_cpu_ms_wins_up_to_the_ceiling() {
+        assert_eq!(
+            deployment_cpu_limit_ms(&json!({"limits": {"cpu_ms": 1000}}), "s"),
+            1000
+        );
+        assert_eq!(
+            deployment_cpu_limit_ms(&json!({"limits": {"cpu_ms": 300000}}), "s"),
+            300000
+        );
+    }
+
+    #[test]
+    fn unusable_cpu_ms_falls_back_to_the_default() {
+        for raw in [
+            json!({"limits": {"cpu_ms": 0}}),
+            json!({"limits": {"cpu_ms": 300001}}),
+            json!({"limits": {"cpu_ms": "1000"}}),
+            json!({"limits": {"cpu_ms": 1.5}}),
+        ] {
+            assert_eq!(deployment_cpu_limit_ms(&raw, "s"), DEFAULT_CPU_LIMIT_MS);
+        }
+    }
 }
 
 fn effective_resource_limits(

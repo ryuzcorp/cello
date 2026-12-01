@@ -1381,7 +1381,7 @@ async fn load_worker_at_pointer(
     let crons = manifest.crons.clone();
     let containers = manifest.containers.clone();
     let fence_image = manifest.fence_image.clone();
-    let cpu_ms = crate::js::deployment_cpu_limit_ms(&manifest.raw_metadata);
+    let cpu_ms = crate::js::deployment_cpu_limit_ms(&manifest.raw_metadata, &manifest.script_name);
     Ok(LoadedDeployment {
         options: WorkerConfigOptions {
             src,
