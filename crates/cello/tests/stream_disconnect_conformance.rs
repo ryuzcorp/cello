@@ -16,7 +16,7 @@
 //! transcript in scripts/workerd-diff/transcripts/disconnect (long cases,
 //! `observed-long.json`) pins the reference: the first post-disconnect
 //! write still resolves, the next pends indefinitely (no error, no close
-//! within 75 s), `writer.closed` rejects ~2 s after the disconnect, the
+//! within 75 s), `writer.closed` rejects ~1 s after the disconnect (~2 s into the handler), the
 //! signal fires only with the flag on, and the handler never ends. The
 //! fixture declares compatibility date 2026-09-01, like the guide, so
 //! `request.signal` stays silent (upstream `enable_request_signal` is
@@ -26,9 +26,12 @@
 //! disconnect, then no write ever rejects, no signal fires, and neither
 //! the stream nor the handler ends within the window. (Cello parks on the
 //! first post-disconnect write where workerd resolves one more before
-//! parking; neither errors, ends, or fires the signal.) A parked handler
-//! is still bounded by the handler budget, as workerd's own limits bound
-//! its parked event.
+//! parking; neither errors, ends, or fires the signal.) Here the handler
+//! already returned, so it is the stream that is parked, bounded by the
+//! HTTP stream idle deadline (`CELLO_HTTP_STREAM_IDLE_S`, default 60 s):
+//! a handler still awaiting its response is bounded by the handler budget
+//! (`CELLO_HANDLER_BUDGET_S`) instead, as workerd's own limits bound its
+//! parked event either way.
 
 mod common;
 
@@ -233,9 +236,11 @@ fn disconnected_stream_parks_without_error_matching_workerd() {
     // The stream must park without error, exactly as on workerd: ticks
     // flowed before the disconnect, then nothing rejects, no signal fires
     // (2026-09-01 predates enable_request_signal), and neither the stream
-    // nor the handler ends within the window. A parked handler is still
-    // bounded by the handler budget, as workerd's own limits bound its
-    // parked event.
+    // nor the handler ends within the window. The handler already
+    // returned, so the parked stream is bounded by the HTTP stream idle
+    // deadline (`CELLO_HTTP_STREAM_IDLE_S`, default 60 s); a handler still
+    // awaiting its response would be bounded by the handler budget
+    // (`CELLO_HANDLER_BUDGET_S`) instead.
     let disconnect_at = Instant::now();
     poll_until("first tick lands", Duration::from_secs(30), || {
         let state = run_state(&node.public);

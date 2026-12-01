@@ -65,15 +65,15 @@ the signal; whether the handler ends.
 
 | case | post-disconnect writes | `writer.closed` | signal | handler ends |
 |---|---|---|---|---|
-| FIN, flag off | tick 1 ok (~+1–3 s); tick 2 pends ≥75 s | rejects ~+2 s | silent | **never** (no error, no cancel, no close in 75 s) |
-| RST, flag off | tick 1 ok; tick 2 pends ≥75 s | rejects ~+2 s | silent | **never** |
-| FIN, flag on | tick 1 ok; tick 2 pends ≥75 s | rejects ~+2 s | **fires** | **never** |
-| RST, flag on | tick 1 ok; tick 2 pends ≥75 s | rejects ~+2 s | **fires** | **never** |
+| FIN, flag off | tick 1 ok (~+1–3 s); tick 2 pends ≥75 s | rejects ~1 s after the disconnect (~2 s into the handler) | silent | **never** (no error, no cancel, no close in 75 s) |
+| RST, flag off | tick 1 ok; tick 2 pends ≥75 s | rejects ~1 s after the disconnect (~2 s into the handler) | silent | **never** |
+| FIN, flag on | tick 1 ok; tick 2 pends ≥75 s | rejects ~1 s after the disconnect (~2 s into the handler) | **fires** | **never** |
+| RST, flag on | tick 1 ok; tick 2 pends ≥75 s | rejects ~1 s after the disconnect (~2 s into the handler) | **fires** | **never** |
 
 Precise answer to the leak question: workerd never errors or cancels the
 flag-off stream after the disconnect, and within the 75 s window the tail
 write does not settle either — the handler stays parked on it. The only
-prompt cues are `writer.closed` rejecting ~2 s after the disconnect and,
+prompt cues are `writer.closed` rejecting ~1 s after the disconnect (~2 s into the handler) and,
 with the flag on, the abort signal. A framework that only awaits the next
 write (or `stream.closed` without racing the abort) leaks the handler
 past the disconnect; ending it takes the signal (flag on) or the
