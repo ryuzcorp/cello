@@ -97,6 +97,25 @@ impl RequestCancellationLifetime {
         self.request_id
     }
 
+    /// Publish a shutdown teardown from an embedder that owns this lifetime.
+    /// Unlike [`publish_abort`], the entry takes the shutdown branch (fail →
+    /// retire background → abandon) instead of surviving detached, so a node
+    /// drain ends in-flight work instead of sitting out its deadline on it.
+    #[doc(hidden)]
+    pub fn publish_shutdown_abort(&self) {
+        #[cfg(all(test, cello_internal_tests))]
+        // Same seam as the plain publish: retirement must win the ordering
+        // without deadlocking on the lock under test.
+        js::pause_abort_request_if_armed_for_test(self.request_id);
+        let finished = self
+            .finished
+            .lock()
+            .expect("request cancellation lifetime poisoned");
+        if !*finished {
+            js::abort_request_for_shutdown(self.request_id);
+        }
+    }
+
     /// Publish an abort from an embedder that owns this lifetime.
     #[doc(hidden)]
     pub fn publish_abort(&self) {

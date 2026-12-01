@@ -3938,6 +3938,15 @@ fn serve_http_connection(
             let result = cello::asyncrt::select! {
                 result = &mut connection => Some(result),
                 _ = connection_drain.changed() => {
+                    // Shutdown, not a disconnect: tear the in-flight entries
+                    // down through the shutdown branch (fail → retire
+                    // background → abandon, children pre-marked) so the drain
+                    // completes. Plain aborts would land them on the
+                    // disconnect branch to run detached — a child DO call in
+                    // its sleep pins its dispatch and the drain sits out its
+                    // whole stall deadline. Failing first also lets the
+                    // connection finish gracefully instead of forced-closing.
+                    connection_requests.abort_all_for_shutdown();
                     connection.as_mut().graceful_shutdown();
                     tokio::time::timeout(connection_grace, &mut connection)
                         .await
