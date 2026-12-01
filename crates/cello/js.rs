@@ -2401,6 +2401,12 @@ pub(crate) fn clear_request_cancellation(request_id: RequestId) {
     let _ = take_pending_abort(request_id);
     cancelled_requests().lock().unwrap().remove(&request_id);
     shutdown_aborts().lock().unwrap().remove(&request_id);
+    // The mark is consumed by the callee's `cancel()` before its request
+    // ends, so clearing here cannot beat the consumer: an abort observed
+    // takes first, and a request that ends without one simply drops the
+    // stale mark instead of leaking it (a loaded-worker fetch aborted
+    // while loading that then fails to compile is one such path).
+    explicit_aborts().lock().unwrap().remove(&request_id);
 }
 
 pub fn take_shutdown_cancellation(request_id: Option<RequestId>) -> bool {
@@ -10945,6 +10951,17 @@ fn op_do_call_cancel(
         if let Some(lifetime) = lifetime {
             mark_explicit_abort(lifetime.request_id());
             lifetime.publish_abort();
+        } else {
+            // Stub, service-binding and egress fetch calls register no
+            // lifetime: the call id itself is the callee entry's request
+            // id (propagated through the routed request), so mark and
+            // publish it directly. Without the mark the callee's
+            // `request.signal` stays silent when the compat flag is off,
+            // even though an explicit caller abort must always fire it.
+            // Disconnect aborts never pass through this op, so the compat
+            // gate keeps applying to them.
+            mark_explicit_abort(request_id);
+            abort_request(request_id);
         }
     }
 }

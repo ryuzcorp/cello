@@ -1,5 +1,6 @@
 {
   "workerd": "workerd 2026-11-21",
+  "pinned": "1.20261121.1",
   "cases": {
     "fin@2026-01-01": {
       "dispatchedToDisconnectMs": 1205,
@@ -15,11 +16,11 @@
         [
           1,
           "ok",
-          2004
+          2005
         ]
       ],
       "laps": 2,
-      "writerClosed": "rejected@2004:undefined",
+      "writerClosed": "rejected@2006:undefined",
       "afterAwait": false,
       "signalAtEnd": null,
       "done": false
@@ -34,6 +35,24 @@
           0,
           "ok",
           1002
+        ]
+      ],
+      "laps": 1,
+      "writerClosed": "rejected@1002:undefined",
+      "afterAwait": false,
+      "signalAtEnd": null,
+      "done": false
+    },
+    "fin@2026-11-18": {
+      "dispatchedToDisconnectMs": 1203,
+      "afterDisconnectMs": "TIMEOUT",
+      "started": true,
+      "signalFired": true,
+      "writes": [
+        [
+          0,
+          "ok",
+          1002
         ],
         [
           1,
@@ -42,36 +61,13 @@
         ]
       ],
       "laps": 2,
-      "writerClosed": "rejected@2003:undefined",
-      "afterAwait": false,
-      "signalAtEnd": null,
-      "done": false
-    },
-    "fin@2026-11-18": {
-      "dispatchedToDisconnectMs": 1204,
-      "afterDisconnectMs": "TIMEOUT",
-      "started": true,
-      "signalFired": true,
-      "writes": [
-        [
-          0,
-          "ok",
-          1002
-        ],
-        [
-          1,
-          "ok",
-          2004
-        ]
-      ],
-      "laps": 2,
-      "writerClosed": "rejected@2005:undefined",
+      "writerClosed": "rejected@2004:undefined",
       "afterAwait": false,
       "signalAtEnd": null,
       "done": false
     },
     "rst@2026-11-18": {
-      "dispatchedToDisconnectMs": 1003,
+      "dispatchedToDisconnectMs": 1002,
       "afterDisconnectMs": "TIMEOUT",
       "started": true,
       "signalFired": true,
@@ -79,16 +75,11 @@
         [
           0,
           "ok",
-          1002
-        ],
-        [
-          1,
-          "ok",
-          2004
+          1001
         ]
       ],
-      "laps": 2,
-      "writerClosed": "rejected@2004:undefined",
+      "laps": 1,
+      "writerClosed": "rejected@1002:undefined",
       "afterAwait": false,
       "signalAtEnd": null,
       "done": false

@@ -72,13 +72,16 @@ the signal; whether the handler ends.
 | case | post-disconnect writes | `writer.closed` | signal | handler ends |
 |---|---|---|---|---|
 | FIN, flag off | tick 1 ok (~+1–3 s); tick 2 pends ≥75 s | rejects ~1 s after the disconnect (~2 s into the handler) | silent | **never** (no error, no cancel, no close in 75 s) |
-| RST, flag off | tick 1 ok; tick 2 pends ≥75 s | rejects ~1 s after the disconnect (~2 s into the handler) | silent | **never** |
+| RST, flag off | tick 0 only; tick 1 never settles | rejects at once (~at the disconnect) | silent | **never** |
 | FIN, flag on | tick 1 ok; tick 2 pends ≥75 s | rejects ~1 s after the disconnect (~2 s into the handler) | **fires** | **never** |
-| RST, flag on | tick 1 ok; tick 2 pends ≥75 s | rejects ~1 s after the disconnect (~2 s into the handler) | **fires** | **never** |
+| RST, flag on | tick 0 only; tick 1 never settles | rejects at once (~at the disconnect) | **fires** | **never** |
 
 Precise answer to the leak question: workerd never errors or cancels the
 flag-off stream after the disconnect, and within the 75 s window the tail
-write does not settle either — the handler stays parked on it. The only
+write does not settle either — the handler stays parked on it. (Under a
+true RST there is no buffered extra write at all: only tick 0 lands and
+`writer.closed` rejects at once. Earlier transcripts recorded two writes
+for RST because the probe sent FIN-then-close under that label.) The only
 prompt cues are `writer.closed` rejecting ~1 s after the disconnect (~2 s into the handler) and,
 with the flag on, the abort signal. A framework that only awaits the next
 write (or `stream.closed` without racing the abort) leaks the handler

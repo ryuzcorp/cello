@@ -4,7 +4,8 @@
 // full per-write log, writer.closed, the signal, and handler end.
 // Usage: node probe-long.mjs   (writes observed-long.json)
 
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
+import { readFileSync } from "node:fs";
 import { createConnection } from "node:net";
 import { readFile, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
@@ -14,7 +15,14 @@ const here = dirname(fileURLToPath(import.meta.url));
 const diffDir = resolve(here, "../..");
 const platform = { linux: "linux", darwin: "darwin", win32: "windows" }[process.platform];
 const arch = process.arch === "x64" ? "64" : process.arch;
-const workerdBin = join(diffDir, `node_modules/@cloudflare/workerd-linux-64/bin/workerd`);
+const workerdBin = join(diffDir, `node_modules/@cloudflare/workerd-${platform}-${arch}/bin/workerd`);
+
+const pinned = JSON.parse(readFileSync(join(diffDir, "package.json"), "utf8")).dependencies.workerd;
+const reported = execFileSync(workerdBin, ["--version"], { encoding: "utf8" }).trim();
+if (!reported.endsWith(pinned.slice(2, 6) + "-" + pinned.slice(6, 8) + "-" + pinned.slice(8, 10))) {
+  console.error(`pinned workerd is ${pinned}, binary reports "${reported}"`);
+  process.exit(2);
+}
 
 const boot = (config) =>
   new Promise((resolve, reject) => {
@@ -91,8 +99,10 @@ async function longCase(addr, how) {
             resolve(at);
           }, 200);
         } else {
+          // An RST, not a FIN: resetAndDestroy sends the transport
+          // condition the case label claims.
           const at = Date.now();
-          socket.destroy();
+          socket.resetAndDestroy();
           resolve(at);
         }
       }
@@ -120,7 +130,7 @@ async function longCase(addr, how) {
   }
 }
 
-const out = { workerd: "workerd 2026-11-21", cases: {} };
+const out = { workerd: reported, pinned, cases: {} };
 for (const [date, wrangler] of [["2026-01-01", "wrangler-long-old.json"], ["2026-11-18", "wrangler-long-new.json"]]) {
   const node = await boot(wrangler);
   try {
