@@ -2,5 +2,7 @@
   "name": "fetch-streaming-upload",
   "main": "worker.js",
   "compatibility_date": "2026-10-08",
-  "no_bundle": true
+  "no_bundle": true,
+  "durable_objects": { "bindings": [{ "name": "OBSERVER", "class_name": "Observer" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Observer"] }]
 }

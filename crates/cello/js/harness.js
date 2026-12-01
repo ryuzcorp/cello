@@ -1457,6 +1457,9 @@ const __streamingUpload = (req) => {
   const streamId = __request_stream_create();
   __markBodyUsed(req);
   const reader = body.getReader();
+  // Bytes handed to the host so far, against the advertised length when
+  // the stream carries one.
+  let sentBytes = 0;
   // The consumer end going away (an abort, a timeout, an early response)
   // drops the receiver, which the close watch reports: cancel the producer
   // instead of parking the pump on a stream nobody reads.
@@ -1468,8 +1471,15 @@ const __streamingUpload = (req) => {
     try { await reader.cancel(new Error("The client has disconnected")); } catch {}
     try { reader.releaseLock(); } catch {}
   };
-  const endClean = async () => {
-    try { await __response_stream_close(streamId, ""); } catch {}
+  // Ends the upload: a stream that advertised its length but ends short of
+  // it leaves a Content-Length framing unfulfilled, and ending the body
+  // cleanly would deadlock a keep-alive peer (it waits for the rest of the
+  // body while we wait for its response), so fail the upload and the fetch
+  // rejects instead. Without a committed length the upload is chunked and
+  // ends cleanly, truncating as before.
+  const endBody = async () => {
+    const short = expectedLength !== undefined && sentBytes < expectedLength;
+    try { await __response_stream_close(streamId, short ? "fetch: the request body ended before its advertised length" : ""); } catch {}
     try { reader.releaseLock(); } catch {}
   };
   (async () => {
@@ -1487,30 +1497,26 @@ const __streamingUpload = (req) => {
           return;
         }
         if (next.error !== undefined || next.read.done) {
-          // A source error truncates the upload: the host ends the body
-          // cleanly and the fetch resolves with what arrived, as workerd's
-          // does, instead of rejecting the whole request.
-          await endClean();
+          await endBody();
           return;
         }
         let bytes;
         try {
           bytes = __bodyPumpChunk(next.read.value);
         } catch {
-          await endClean();
+          await endBody();
           return;
         }
         let delivered = true;
         for (let offset = 0; offset < bytes.byteLength; offset += 64 * 1024) {
+          const piece = bytes.subarray(offset, offset + 64 * 1024);
           try {
-            await __request_stream_write(
-              streamId,
-              bytes.subarray(offset, offset + 64 * 1024),
-            );
+            await __request_stream_write(streamId, piece);
           } catch {
             delivered = false;
             break;
           }
+          sentBytes += piece.byteLength;
         }
         if (!delivered) {
           await cancelProducer();
@@ -1518,7 +1524,7 @@ const __streamingUpload = (req) => {
         }
       }
     } catch {
-      await endClean();
+      await endBody();
     }
   })();
   return { body: new Uint8Array(), streamId, expectedLength };
@@ -9090,34 +9096,19 @@ class DurableObjectNamespace {
         if (adoptsBody) __fetchTakeBody(input, usedBefore);
         const signal = __requestState(req).signalForSubrequests;
         if (signal?.aborted) throw signal.reason;
-        // A body already backed by a host stream forwards to the cell as its
-        // stream id, so a proxied upload to a cell on this node costs a chunk
-        // rather than the whole body (#156). The host keeps it a stream for a
-        // local cell and collects it only to sign a cross-node frame. A held
-        // body -- or a stream with no host id -- crosses as its bytes.
-        const hostStreamId = __cello.$$httpStreamId(req.body);
-        const bodyStreamId =
-          __requestState(req).bytes === null && hostStreamId !== undefined
-            ? hostStreamId
-            : undefined;
-        // A null body forwards as absent, not as an empty typed array: the
-        // cell's revived request must also report `body === null` (#142).
-        const body_ = req.body === null
-          ? undefined
-          : bodyStreamId !== undefined
-            ? new Uint8Array()
-            : __requestState(req).bytes === null
-              ? await __bodyConsume(req)
-              : __requestState(req).bytes;
-        if (bodyStreamId !== undefined) {
-          // The cell reads this upload through the same host stream id, so the
-          // Worker's wrapper must not also read it: lock it (a late read throws
-          // instead of racing the cell over one host stream) and mark it used,
-          // which is what awaiting the old _consume() did and what workerd
-          // reports as request.bodyUsed after the forward.
-          __markBodyUsed(req);
-          req.body.getReader();
-        }
+        // A body already backed by a host stream is adopted into this
+        // request's owned set -- the same seam `__subrequestBody` gives an
+        // outbound fetch -- so a proxied upload to a cell on this node costs
+        // a chunk rather than the whole body (#156), and a fetched
+        // Response's body forwards instead of failing the ownership check.
+        // A plain JavaScript stream uploads through `__streamingUpload`,
+        // with backpressure from the receiver, instead of buffering without
+        // a cap. A null body forwards as absent, not as an empty typed
+        // array: the cell's revived request must also report `body === null`
+        // (#142). A held body crosses as its bytes, as before.
+        const adopted = await __subrequestBody(req, req.body === null);
+        const body_ = adopted.body;
+        const bodyStreamId = adopted.streamId;
         // Forward the request's headers to the cell as JSON. When they were
         // never materialized -- a Worker that only routes to a cell reads
         // none -- pass the raw header string straight through, so the whole
@@ -9127,10 +9118,33 @@ class DurableObjectNamespace {
         // wire list the host handed in, so the materialized branch must send
         // the header list too, not the iterator; see the note on the
         // outbound `fetch`. Reading `.headers` on a forwarded request used
-        // to change what the cell received.
-        const headersJson = __requestState(req).headersJson !== undefined
+        let headersJson = __requestState(req).headersJson !== undefined
           ? __requestState(req).headersJson
           : JSON.stringify(__cello.$$headerList(req.headers));
+        // The host frames the cell-bound request itself, as workerd's does:
+        // a stream that advertises its length travels with that
+        // Content-Length, a held byte body with its byte length, and any
+        // other stream uploads chunked. Only a framing the worker never set
+        // is added, so an explicit worker header keeps whatever the forward
+        // already carried.
+        const frameCellBody = () => {
+          const list = JSON.parse(headersJson);
+          const has = (name) => list.some(([candidate]) => String(candidate).toLowerCase() === name);
+          if (adopted.streamId !== undefined) {
+            if (adopted.expectedLength !== undefined) {
+              if (!has("content-length"))
+                list.push(["content-length", String(adopted.expectedLength)]);
+            } else if (!has("content-length") && !has("transfer-encoding")) {
+              list.push(["transfer-encoding", "chunked"]);
+            }
+          } else if (adopted.body !== undefined && !has("content-length")) {
+            list.push(["content-length", String(adopted.body.byteLength)]);
+          } else {
+            return;
+          }
+          headersJson = JSON.stringify(list);
+        };
+        frameCellBody();
         const r = JSON.parse(await invoke(() => {
           if (!signal) return __do_call(
             scope, dispatchName ?? null, req.url, req.method, body_,

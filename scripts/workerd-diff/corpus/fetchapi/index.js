@@ -1463,12 +1463,157 @@ const routes = {
     }
     return out;
   },
+  // #320: uploads to a Durable Object stub. The object observes the upload
+  // the way the helper sink does for plain fetches: what framing it sees,
+  // how many bytes arrive, and whether the source response was already
+  // done when its handler started (checked through the helper's shared
+  // flag, so streaming is a boolean, not wall time).
+  "/fetch/do-upload-modes": async (_request, _url, env) => {
+    const base = env.HELPER;
+    const size = 32 * 1024 * 1024;
+    const stateParam = encodeURIComponent(`${base}/upload-state`);
+    const observe = (stubId, body, init = {}) =>
+      env.EMPTY_BODY.get(env.EMPTY_BODY.idFromName(stubId))
+        .fetch(`https://do.test/observe?state=${stateParam}`, {
+          method: "POST",
+          headers: { "content-type": "application/octet-stream" },
+          body,
+          ...init,
+        })
+        .then((r) => r.json());
+    const out = {};
+    {
+      const source = await fetch(`${base}/upload-source?bytes=${size}`);
+      out.passthrough = await observe("do-modes", source.body, { duplex: "half" });
+    }
+    {
+      const source = await fetch(`${base}/upload-source?bytes=${size}&chunkMs=50`);
+      const reader = source.body.getReader();
+      const pumped = new ReadableStream({
+        async pull(controller) {
+          const { done, value } = await reader.read();
+          if (done) controller.close();
+          else controller.enqueue(value);
+        },
+      });
+      out.jsStream = await observe("do-modes", pumped, { duplex: "half" });
+    }
+    {
+      const source = await fetch(`${base}/upload-source?bytes=${size}`);
+      out.buffered = await observe("do-modes", new Uint8Array(await source.arrayBuffer()));
+    }
+    return out;
+  },
+  // #320: actual-vs-advertised length mismatches that both runtimes answer
+  // deterministically. A short FixedLengthStream closes cleanly while its
+  // readable errors with the unfulfilled length; sending it rejects the
+  // fetch on both (only the error class is compared -- the messages name
+  // different failures). A stream that yields past its advertised length
+  // is truncated to it on the wire by both. Shapes where workerd never
+  // answers (the over-write flow, a lying origin, an aborted stub upload)
+  // stay out of the gate: the reference hangs, so a case could never
+  // agree; cello-only conformance legs pin cello's behavior instead.
+  "/fetch/upload-length-mismatch": async (_request, _url, env) => {
+    const base = env.HELPER;
+    const encoder = new TextEncoder();
+    const out = {};
+    const sendEcho = (body) => fetch(`${base}/echo`, {
+      method: "POST", body, duplex: "half",
+    }).then(async (r) => {
+      const echo = await r.json();
+      return { status: r.status, contentLength: echo.headers["content-length"] ?? null, bodyBytes: echo.bodyBytes, truncated: echo.truncated ?? false };
+    }).catch((error) => ({ threw: error?.name ?? null }));
+    {
+      // The close resolves while the readable errors with the unfulfilled
+      // length; a reader drains concurrently, since a write parks without
+      // one and would deadlock the probe rather than exercise the runtime.
+      const fixed = new FixedLengthStream(100);
+      const reader = fixed.readable.getReader();
+      const drain = (async () => {
+        let received = 0;
+        try {
+          for (;;) {
+            const { done, value } = await reader.read();
+            if (done) return { received, ended: true };
+            received += value.byteLength;
+          }
+        } catch (error) {
+          return { received, readError: error?.name ?? String(error) };
+        }
+      })();
+      const writer = fixed.writable.getWriter();
+      await writer.write(encoder.encode("short"));
+      let close = "closed";
+      try {
+        await writer.close();
+      } catch (error) {
+        close = { name: error?.name ?? null, message: String(error?.message ?? error) };
+      }
+      out.fixedShortClose = { close, drain: await drain };
+    }
+    {
+      // The send starts first so the write and the close have a reader.
+      const fixed = new FixedLengthStream(100);
+      const sending = sendEcho(fixed.readable);
+      const writer = fixed.writable.getWriter();
+      await writer.write(encoder.encode("short"));
+      let close = "closed";
+      try {
+        await writer.close();
+      } catch (error) {
+        close = { name: error?.name ?? null, message: String(error?.message ?? error) };
+      }
+      out.fixedShort = { close, send: await sending };
+    }
+    {
+      const stream = new ReadableStream({
+        start(c) {
+          c.enqueue(encoder.encode("abcde"));
+          c.close();
+        },
+        expectedLength: 3,
+      });
+      out.expectedOver = await sendEcho(stream);
+    }
+    return out;
+  },
 
 };
 
 export class NullBodyObject extends DurableObject {
-  async fetch() {
-    return new Response("", { status: 204 });
+  async fetch(request) {
+    const url = new URL(request.url);
+    if (url.pathname !== "/observe") return new Response("", { status: 204 });
+    const seen = {
+      received: 0,
+      ended: false,
+      readError: null,
+      sourceDoneAtEntry: null,
+      contentLength: null,
+      transferEncoding: null,
+    };
+    const headers = {};
+    for (const [name, value] of request.headers) headers[name.toLowerCase()] = value;
+    seen.contentLength = headers["content-length"] ?? null;
+    seen.transferEncoding = headers["transfer-encoding"] ?? null;
+    const stateUrl = url.searchParams.get("state");
+    try {
+      seen.sourceDoneAtEntry = stateUrl ? (await (await fetch(stateUrl)).json()).sourceDone : null;
+    } catch {
+      seen.sourceDoneAtEntry = "state-unreachable";
+    }
+    try {
+      const reader = request.body.getReader();
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        seen.received += value.byteLength;
+      }
+      seen.ended = true;
+    } catch (error) {
+      seen.readError = error?.name ?? String(error);
+    }
+    return report(seen);
   }
 }
 

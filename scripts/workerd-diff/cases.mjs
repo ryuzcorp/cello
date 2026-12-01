@@ -445,6 +445,11 @@ export const cases = [
   { name: "fetch-upload-errors", fixture: "fetchapi", path: "/fetch/upload-errors" },
   { name: "fetch-upload-abort", fixture: "fetchapi", path: "/fetch/upload-abort" },
   { name: "fetch-upload-drip", fixture: "fetchapi", path: "/fetch/upload-drip" },
+  // #320: the same uploads through a Durable Object stub (the object
+  // observes framing, totals and whether the source was done at entry),
+  // plus stub-upload abort; and actual-vs-advertised length mismatches.
+  { name: "fetch-do-upload-modes", fixture: "fetchapi", path: "/fetch/do-upload-modes" },
+  { name: "fetch-upload-length-mismatch", fixture: "fetchapi", path: "/fetch/upload-length-mismatch" },
   // These three agreed once #140/#142's body-presence rules landed on main
   // (#174's body stream); the rest of the sweep's `issue-*` replicas stay out
   // until their own slices pass.

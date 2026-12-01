@@ -320,6 +320,33 @@ fn serve_connection(mut stream: TcpStream, state: Arc<Mutex<OriginState>>) {
         }
         let _ = stream.flush();
         state.lock().expect("origin state").source_done = true;
+    } else if is_get && path.starts_with("/lying-source") {
+        // A source whose Content-Length lies: `declared` travels on the wire
+        // while `bytes` are sent, then the connection closes. Raw TCP has no
+        // layer validating the framing, so both directions of the lie go out
+        // exactly as declared.
+        let declared: u64 = query_param(&path, "declared")
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(100);
+        let total: u64 = query_param(&path, "bytes")
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(50);
+        let _ = stream.write_all(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {declared}\r\nConnection: close\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        let chunk = [0x61u8; CHUNK_BYTES];
+        let mut sent = 0u64;
+        while sent < total {
+            let n = (total - sent).min(CHUNK_BYTES as u64) as usize;
+            if stream.write_all(&chunk[..n]).is_err() {
+                return;
+            }
+            sent += n as u64;
+        }
+        let _ = stream.flush();
     } else if path.starts_with("/sink") && (is_post || is_get) {
         // The worker always POSTs; a GET with no body still answers the
         // counters (never used by the fixture, only by hand probes).
@@ -373,6 +400,19 @@ fn serve_connection(mut stream: TcpStream, state: Arc<Mutex<OriginState>>) {
     } else if is_get && path.starts_with("/sink-state") {
         let state = state.lock().expect("origin state");
         let body = serde_json::json!({ "received": state.received }).to_string();
+        let _ = stream.write_all(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .as_bytes(),
+        );
+    } else if is_get && path.starts_with("/upload-state") {
+        // The callee side of the stub-upload legs observes streaming
+        // through this flag: the object checks whether the source response
+        // has finished when its own handler starts.
+        let state = state.lock().expect("origin state");
+        let body = serde_json::json!({ "sourceDone": state.source_done }).to_string();
         let _ = stream.write_all(
             format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -557,6 +597,140 @@ fn abort_mid_upload_cancels_the_producer() {
             .and_then(serde_json::Value::as_str)
             .is_some_and(|message| message.contains("stop-it")),
         "fetch rejected with the abort reason: {out}"
+    );
+    assert_eq!(
+        field(&out, "producerCancelled"),
+        &serde_json::Value::Bool(true),
+        "abort cancelled the producer: {out}"
+    );
+}
+
+#[test]
+fn short_fixed_length_upload_rejects() {
+    // A FixedLengthStream that ends short of its advertised length closes
+    // cleanly while its readable errors; sending it rejects the fetch
+    // instead of deadlocking against a sink waiting for the rest of a
+    // Content-Length framing both sides would otherwise wait out.
+    let (_project, node, _origin) = boot_case("cello-fetch-streaming-short-");
+    let (status, body) = get(&node.public, "/upload/short-fixed").expect("short-fixed route");
+    assert_eq!(status, 200, "short-fixed route: {body}");
+    let out = json_of(&body);
+    assert_eq!(
+        field(&out, "close"),
+        &serde_json::Value::from("closed"),
+        "{out}"
+    );
+    let send = field(&out, "send");
+    assert_eq!(
+        send.get("threw").and_then(serde_json::Value::as_str),
+        Some("Error"),
+        "short upload rejects: {out}"
+    );
+    assert!(
+        send.get("message")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|message| message.contains("advertised length")),
+        "rejection names the cause: {out}"
+    );
+}
+
+#[test]
+fn over_long_extension_stream_truncates_to_advertised_length() {
+    // A plain stream carrying the length extension but yielding past it
+    // sends exactly the advertised bytes with that Content-Length.
+    let (_project, node, _origin) = boot_case("cello-fetch-streaming-over-");
+    let (status, body) = get(&node.public, "/upload/expected-over").expect("expected-over route");
+    assert_eq!(status, 200, "expected-over route: {body}");
+    let out = json_of(&body);
+    assert_eq!(field(&out, "received").as_u64(), Some(3), "{out}");
+    assert_eq!(field(&out, "contentLength").as_str(), Some("3"), "{out}");
+}
+
+#[test]
+fn lying_short_source_rejects() {
+    // A source whose Content-Length lies short fails the fetch instead of
+    // delivering a truncated body.
+    let (_project, node, _origin) = boot_case("cello-fetch-streaming-lieshort-");
+    let (status, body) = get(&node.public, "/upload/lie-short").expect("lie-short route");
+    assert_eq!(status, 200, "lie-short route: {body}");
+    let out = json_of(&body);
+    assert_eq!(
+        field(&out, "threw").as_str(),
+        Some("Error"),
+        "short lie rejects: {out}"
+    );
+}
+
+#[test]
+fn lying_long_source_resolves_declared_bytes() {
+    // A source whose Content-Length lies long resolves with exactly the
+    // declared bytes.
+    let (_project, node, _origin) = boot_case("cello-fetch-streaming-lielong-");
+    let (status, body) = get(&node.public, "/upload/lie-long").expect("lie-long route");
+    assert_eq!(status, 200, "lie-long route: {body}");
+    let out = json_of(&body);
+    assert_eq!(field(&out, "status").as_u64(), Some(200), "{out}");
+    assert_eq!(field(&out, "byteLength").as_u64(), Some(50), "{out}");
+}
+
+#[test]
+fn do_stub_passthrough_upload_streams() {
+    // A fetched Response body uploads into a Durable Object stub adopted,
+    // not owned-checked: the object sees all 32 MiB with the advertised
+    // Content-Length, starting before the source finishes.
+    let (_project, node, _origin) = boot_case("cello-do-stub-passthrough-");
+    let (status, body) = get(&node.public, "/do/passthrough").expect("do passthrough route");
+    assert_eq!(status, 200, "do passthrough route: {body}");
+    let out = json_of(&body);
+    assert_eq!(field(&out, "received").as_u64(), Some(BODY_BYTES), "{out}");
+    assert_eq!(
+        field(&out, "contentLength").as_str(),
+        Some(BODY_BYTES.to_string()).as_deref(),
+        "{out}"
+    );
+    assert_eq!(
+        field(&out, "sourceDoneAtEntry"),
+        &serde_json::Value::Bool(false),
+        "object started before the source finished: {out}"
+    );
+}
+
+#[test]
+fn do_stub_js_stream_upload_streams_chunked() {
+    // A plain JavaScript stream uploads into a stub chunked and streaming,
+    // not buffered without a cap.
+    let (_project, node, _origin) = boot_case("cello-do-stub-jsstream-");
+    let (status, body) = get(&node.public, "/do/jsstream").expect("do jsstream route");
+    assert_eq!(status, 200, "do jsstream route: {body}");
+    let out = json_of(&body);
+    assert_eq!(field(&out, "received").as_u64(), Some(BODY_BYTES), "{out}");
+    assert_eq!(
+        field(&out, "transferEncoding").as_str(),
+        Some("chunked"),
+        "{out}"
+    );
+    assert_eq!(
+        field(&out, "sourceDoneAtEntry"),
+        &serde_json::Value::Bool(false),
+        "object started before the source finished: {out}"
+    );
+}
+
+#[test]
+fn do_stub_abort_cancels_the_producer() {
+    // Aborting a stub upload mid-body rejects with the abort reason and
+    // cancels the producer.
+    let (_project, node, _origin) = boot_case("cello-do-stub-abort-");
+    let (status, body) = get(&node.public, "/do/abort").expect("do abort route");
+    assert_eq!(status, 200, "do abort route: {body}");
+    let out = json_of(&body);
+    let reason = field(&out, "reason");
+    assert!(
+        reason
+            .get("message")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|message| message.contains("stop-it")),
+        "stub fetch rejected with the abort reason: {out}"
     );
     assert_eq!(
         field(&out, "producerCancelled"),

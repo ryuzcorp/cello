@@ -129,10 +129,59 @@ function startHelper() {
       // would frame it wrongly and a strict client would stall (#180).
       let bodyBytes = 0;
       req.on("data", (chunk) => { bodyBytes += chunk.length; });
-      req.on("end", () => {
+      let responded = false;
+      const answer = (truncated) => {
+        if (responded) return;
+        responded = true;
         res.writeHead(200, { "content-type": "application/json" });
-        res.end(JSON.stringify({ method: req.method, url: req.url, headers, bodyBytes }));
-      });
+        res.end(JSON.stringify({ method: req.method, url: req.url, headers, bodyBytes, ...(truncated ? { truncated } : {}) }));
+      };
+      // A truncated upload (fewer bytes than the framing promises) never
+      // sees `end`: the connection closes first, so answer there too or a
+      // short body would hang the probe. Clean uploads end normally and the
+      // `close` after is ignored, so their transcripts do not change.
+      req.on("end", () => answer(false));
+      req.on("close", () => answer(true));
+    } else if (url.pathname === "/upload-state") {
+      // The callee side of the DO-upload probes observes streaming through
+      // this flag: it checks whether the source response has finished when
+      // its own upload handler starts, so the transcript records streaming
+      // as a boolean instead of wall time.
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ sourceDone: uploadSource.done }));
+    } else if (url.pathname === "/lying-source") {
+      // A source whose Content-Length lies: `declared` travels on the wire
+      // while `bytes` are actually sent. A short lie ends the response
+      // early; a long lie takes over the raw socket, because Node's HTTP
+      // layer would truncate the body to the declared length itself.
+      const declared = Number(url.searchParams.get("declared") ?? "100");
+      const total = Number(url.searchParams.get("bytes") ?? "50");
+      const chunk = Buffer.alloc(Math.min(total, 65536), 0x61);
+      if (total <= declared) {
+        // The connection must close: a keep-alive response that ends short
+        // of its Content-Length leaves the client waiting for the rest of
+        // the body, which is a hang, not a truncation.
+        res.writeHead(200, { "content-type": "application/octet-stream", "content-length": String(declared), connection: "close" });
+        let sent = 0;
+        while (sent < total) {
+          const n = Math.min(chunk.length, total - sent);
+          sent += n;
+          res.write(chunk.subarray(0, n));
+        }
+        res.end();
+      } else {
+        const socket = req.socket;
+        socket.write(
+          `HTTP/1.1 200 OK\r\ncontent-type: application/octet-stream\r\ncontent-length: ${declared}\r\nconnection: close\r\n\r\n`,
+        );
+        let sent = 0;
+        while (sent < total) {
+          const n = Math.min(chunk.length, total - sent);
+          sent += n;
+          socket.write(chunk.subarray(0, n));
+        }
+        socket.end();
+      }
     } else if (url.pathname === "/upload-source") {
       const chunkMs = Number(url.searchParams.get("chunkMs") ?? "0");
       const total = Number(url.searchParams.get("bytes") ?? "33554432");
