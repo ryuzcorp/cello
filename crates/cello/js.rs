@@ -12069,8 +12069,7 @@ fn op_fetch(
     // chunked. A worker-supplied content-length stays stripped (see below).
     let expected_length = args.get(7).number_value(scope).and_then(|length| {
         (length.is_finite()
-            && length >= 0.0
-            && length < 18446744073709551616.0
+            && (0.0..18446744073709551616.0).contains(&length)
             && length.fract() == 0.0)
             .then_some(length as u64)
     });
