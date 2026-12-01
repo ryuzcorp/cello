@@ -888,6 +888,10 @@ Cello honors these compatibility flags:
   after 2026-03-17; `no_websocket_standard_binary_type` opts out
 - `sql_boolean_text`, implied for compatibility dates on or after
   2026-11-24; `no_sql_boolean_text` opts out. Setting both refuses startup.
+- `enable_request_signal`, implied for compatibility dates on or after
+  2026-11-17; `disable_request_signal` opts out. A client disconnect
+  aborts the incoming request's `signal`; without the flag the signal
+  stays silent while every other await still settles normally.
 - The static-assets navigation flags
 
 Cello accepts every other flag without effect.

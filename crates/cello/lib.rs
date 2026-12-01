@@ -348,6 +348,17 @@ pub fn worker_compat(metadata: &serde_json::Value) -> js::Compat {
         nodejs_process_env: (has_flag("nodejs_compat")
             || has_flag("nodejs_compat_populate_process_env"))
             && !has_flag("nodejs_compat_do_not_populate_process_env"),
+        // No compatibility_date behaves as workerd's default (the newest
+        // date), so the signal fires; only an older date or the explicit
+        // opt-out silences it. Upstream names: `enable_request_signal` /
+        // `disable_request_signal`, default on for dates >= 2026-11-17.
+        request_signal: if has_flag("disable_request_signal") {
+            false
+        } else if has_flag("enable_request_signal") {
+            true
+        } else {
+            date.is_none_or(|date| date >= "2026-11-17")
+        },
     }
 }
 
@@ -405,5 +416,24 @@ mod compat_tests {
         assert!(boolean_text(Some("2026-11-01"), &["sql_boolean_text"]));
         assert!(!boolean_text(Some("2027-01-01"), &["no_sql_boolean_text"]));
         assert!(!boolean_text(None, &["no_sql_boolean_text"]));
+    }
+
+    #[test]
+    fn request_signal_follows_date_flags_and_absence() {
+        let signal = |date: Option<&str>, flags: &[&str]| {
+            worker_compat(&metadata(date, flags)).request_signal
+        };
+        // Upstream `enable_request_signal`, default on for dates >=
+        // 2026-11-17: the day before stays silent.
+        assert!(!signal(Some("2026-11-16"), &[]));
+        assert!(signal(Some("2026-11-17"), &[]));
+        assert!(signal(Some("2027-01-01"), &[]));
+        // No compatibility_date behaves as workerd's default (the newest
+        // date), so the signal fires.
+        assert!(signal(None, &[]));
+        // Either explicit flag wins over the date, in both directions.
+        assert!(signal(Some("2026-11-01"), &["enable_request_signal"]));
+        assert!(!signal(Some("2027-01-01"), &["disable_request_signal"]));
+        assert!(!signal(None, &["disable_request_signal"]));
     }
 }

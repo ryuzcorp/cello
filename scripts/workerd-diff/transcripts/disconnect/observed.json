@@ -3,7 +3,7 @@
   "pinned": "1.20261121.1",
   "cases": {
     "timer": {
-      "afterDisconnectMs": 2042,
+      "afterDisconnectMs": 2046,
       "started": true,
       "signalFired": false,
       "settled": "resolved",
@@ -13,7 +13,7 @@
       "done": true
     },
     "rpc": {
-      "afterDisconnectMs": 2037,
+      "afterDisconnectMs": 2036,
       "started": true,
       "signalFired": false,
       "settled": "resolved: slow-done",
@@ -23,7 +23,7 @@
       "done": true
     },
     "fetch": {
-      "afterDisconnectMs": 2552,
+      "afterDisconnectMs": 2553,
       "started": true,
       "signalFired": false,
       "settled": "resolved: helper-slow-body",
@@ -32,8 +32,18 @@
       "laps": 0,
       "done": true
     },
+    "stream": {
+      "afterDisconnectMs": 3570,
+      "started": true,
+      "signalFired": false,
+      "settled": null,
+      "afterAwait": false,
+      "signalAtEnd": null,
+      "laps": 2,
+      "done": false
+    },
     "d1": {
-      "dispatchedToDisconnectMs": 1500,
+      "dispatchedToDisconnectMs": 1504,
       "started": true,
       "signalFired": false,
       "settled": "resolved",
@@ -48,29 +58,53 @@
         ],
         [
           "lap-0",
-          10
+          9
         ],
         [
           "lap-5000",
-          6125
+          6155
         ],
         [
           "lap-10000",
-          12403
+          12312
         ],
         [
           "lap-15000",
-          18599
+          18475
         ]
       ]
     },
     "doTimer": {
-      "afterDisconnectMs": 4052,
+      "afterDisconnectMs": 4049,
       "events": [
         "do-start",
         "do-timer-resolved",
         "do-after aborted=false"
       ]
+    }
+  },
+  "signalGated": {
+    "compatibilityDate": "2026-11-18",
+    "flag": "enable_request_signal",
+    "timer": {
+      "afterDisconnectMs": 2036,
+      "started": true,
+      "signalFired": false,
+      "settled": "resolved",
+      "afterAwait": true,
+      "signalAtEnd": false,
+      "laps": 0,
+      "done": true
+    },
+    "stream": {
+      "afterDisconnectMs": 205,
+      "started": true,
+      "signalFired": true,
+      "settled": null,
+      "afterAwait": false,
+      "signalAtEnd": null,
+      "laps": 9,
+      "done": false
     }
   }
 }

@@ -4,7 +4,7 @@ const fresh = () => ({
   started: false, signalFired: false, settled: null, afterAwait: false,
   signalAtEnd: null, laps: 0, done: false,
 });
-let state = { timer: fresh(), rpc: fresh(), fetch: fresh() };
+let state = { timer: fresh(), rpc: fresh(), fetch: fresh(), stream: fresh() };
 
 export class Sleeper {
   async fetch(request) {
@@ -22,7 +22,7 @@ export default {
     const url = new URL(request.url);
     if (url.pathname === "/state") return Response.json(state);
     if (url.pathname === "/reset") {
-      state = { timer: fresh(), rpc: fresh(), fetch: fresh() };
+      state = { timer: fresh(), rpc: fresh(), fetch: fresh(), stream: fresh() };
       return Response.json({ ok: true });
     }
     if (url.pathname === "/run-timer") {
@@ -64,6 +64,33 @@ export default {
       rec.signalAtEnd = request.signal.aborted;
       rec.done = true;
       return new Response("fetch-done");
+    }
+    if (url.pathname === "/run-stream") {
+      const rec = state.stream;
+      const gap = Number(url.searchParams.get("gap") || "5000");
+      const count = Number(url.searchParams.get("n") || "3");
+      rec.started = true;
+      request.signal.addEventListener("abort", () => { rec.signalFired = true; });
+      const { readable, writable } = new TransformStream();
+      const writer = writable.getWriter();
+      const enc = new TextEncoder();
+      (async () => {
+        try {
+          // Sparse by default (gap=5000, n=3): the tail fits the void.
+          // Dense when asked (gap=200, n=25): writes drive detection.
+          for (let i = 0; i < count; i++) {
+            if (i > 0) await new Promise((r) => setTimeout(r, gap));
+            await writer.write(enc.encode("tick" + i + "\n"));
+            rec.laps = i + 1;
+          }
+          await writer.close();
+          rec.settled = "closed";
+        } catch (e) { rec.settled = "rejected: " + (e && e.message ? e.message : String(e)); }
+        rec.afterAwait = true;
+        rec.signalAtEnd = request.signal.aborted;
+        rec.done = true;
+      })();
+      return new Response(readable, { headers: { "content-type": "text/plain" } });
     }
     return new Response("not found", { status: 404 });
   },

@@ -5778,7 +5778,8 @@ impl Worker {
             entry.context.remaining_cpu_budget(),
             entry.context.cpu_limit_ms(),
         );
-        cancel(tc, entry, shutdown);
+        let request_signal = inner.compat.request_signal;
+        cancel(tc, entry, shutdown, request_signal);
         drop(cpu_watchdog);
         let ops = finish_turn(tc, entry);
         restore_trace(tc, previous);
@@ -5849,7 +5850,8 @@ impl Worker {
             entry.context.cpu_limit_ms(),
         );
         deliver(tc, entry, op, res);
-        cancelled(tc, entry);
+        let request_signal = inner.compat.request_signal;
+        cancelled(tc, entry, request_signal);
         drop(cpu_watchdog);
         let ops = finish_turn(tc, entry);
         restore_trace(tc, previous);
@@ -7330,14 +7332,14 @@ fn deliver(
     tc.perform_microtask_checkpoint();
     drop(guard);
 }
-
-/// End a request whose client has hung up, so its handler stops running.
-fn cancelled(tc: &mut v8::PinScope, entry: &mut InFlight) {
+/// End a request whose client has hung up. The event keeps running (see
+/// `cancel`); this only observes the cancellation outside the isolate.
+fn cancelled(tc: &mut v8::PinScope, entry: &mut InFlight, request_signal: bool) {
     if entry.reply.is_none() || !take_request_cancellation(entry.request_id) {
         return;
     }
     let shutdown = take_shutdown_cancellation(entry.request_id);
-    cancel(tc, entry, shutdown);
+    cancel(tc, entry, shutdown, request_signal);
 }
 /// Publish aborts for an entry's recorded child calls still in flight. The
 /// guard channel cannot carry a purge or an expiry: its receiver lives
@@ -7364,25 +7366,31 @@ pub(crate) fn publish_child_aborts(ids: Vec<RequestId>) {
 /// V8 — and only then enters to act on it.
 ///
 /// Workerd keeps the event alive after the disconnect: the abort fires
-/// `request.signal`, but every other await — timers, stub and service
-/// calls, D1 batches, subrequest fetches — still settles normally, the
-/// handler runs to its end, and the response is discarded. The entry keeps
-/// its operations and the driver keeps polling them, so nothing here fails
-/// the event, rejects, or abandons. The handler budget still bounds the
-/// run, exactly as workerd's own limits do.
+/// `request.signal` when the worker's compat enables it (upstream
+/// `enable_request_signal`, dates >= 2026-11-17), but every other await —
+/// timers, stub and service calls, D1 batches, subrequest fetches — still
+/// settles normally, the handler runs to its end, and the response is
+/// discarded. The entry keeps its operations and the driver keeps polling
+/// them, so nothing here fails the event, rejects, or abandons. The
+/// handler budget still bounds the run, exactly as workerd's own limits
+/// do.
 ///
-/// Shutdown is the one exception: nothing will run the event to its end,
-/// so the entry fails, rejects, and abandons as a disconnect used to.
-fn cancel(tc: &mut v8::PinScope, entry: &mut InFlight, shutdown: bool) {
+/// Shutdown keeps its exact previous sequence: the entry fails, its
+/// background retires, pending refed ops reject unless the event keeps
+/// native work past the disconnect anyway, and the entry abandons.
+fn cancel(tc: &mut v8::PinScope, entry: &mut InFlight, shutdown: bool, request_signal: bool) {
     let guard = CurrentGuard::enter(entry.context.clone());
     // The id that names this request to the JS side. A stateless handler is
     // registered by the shell, and only once it suspends, so the shell holds
     // the id; a cell's dispatcher registers the request itself, so the job's
     // own id is the one to abort. Aborting the wrong one — or neither —
     // leaves the target's `request.signal` unfired while the caller is told
-    // the client has gone.
-    if let Some(id) = entry.active_request_id.or(entry.request_id) {
-        let _ = abort_incoming_request(tc, id);
+    // the client has gone. Gated on compat, as workerd gates the signal
+    // itself: older dates never see the abort.
+    if request_signal {
+        if let Some(id) = entry.active_request_id.or(entry.request_id) {
+            let _ = abort_incoming_request(tc, id);
+        }
     }
     // Finishing is the shell's to undo only where the shell registered.
     if let Some(id) = entry.active_request_id {
@@ -7395,11 +7403,11 @@ fn cancel(tc: &mut v8::PinScope, entry: &mut InFlight, shutdown: bool) {
     }
     drop(guard);
     if !shutdown {
-        // The client is gone but the event is not: the signal fired above,
-        // the waitUntil claim is harvested, and the driver keeps polling
-        // the entry's operations until the handler settles. The answer it
-        // produces is discarded — the reply receiver died with the
-        // connection — and no failure is recorded, as workerd records none.
+        // The client is gone but the event is not: the waitUntil claim is
+        // harvested, and the driver keeps polling the entry's operations
+        // until the handler settles. The answer it produces is discarded —
+        // the reply receiver died with the connection — and no failure is
+        // recorded, as workerd records none.
         return;
     }
     entry.fail_cancelled(anyhow!("The client has disconnected"));
@@ -7407,10 +7415,14 @@ fn cancel(tc: &mut v8::PinScope, entry: &mut InFlight, shutdown: bool) {
     // during an operation turn. Keep the background cleanup here so both
     // paths retire the same work.
     entry.retire_background_for_shutdown();
-    // The process is leaving, so nothing observes the teardown: dropped ops
-    // reject rather than purge silently, and no script runs on the way out,
-    // so no internal watchdog mistakes the quiet for a timeout.
-    entry.reject_pending_ops(tc, "The client has disconnected");
+    // Dropped ops reject first, unless the event keeps its native ops past
+    // the disconnect anyway (answered waitUntil, streams, gates): their
+    // promises may be awaited by other events, and purging the resolvers
+    // left those promises pending until the co-awaiters' own budgets
+    // (denoland/celld#317, denoland/celld#294).
+    if !entry.keeps_native_ops_after_disconnect() {
+        entry.reject_pending_ops(tc, "The client has disconnected");
+    }
     // The drive purges this entry's ops below, and the purge publishes
     // the recorded child aborts (see `abort_ops`): the caller's futures
     // stay polled until then, so their drop-guards would never fire and

@@ -286,6 +286,13 @@ pub struct Compat {
     /// with it set, no vars populate `process.env`, whichever enable flag
     /// is present.
     pub nodejs_process_env: bool,
+    /// `enable_request_signal` (default on for dates >= 2026-11-17):
+    /// a client disconnect aborts the incoming request's `signal`, as
+    /// workerd aborts it. Without it — a compatibility date before
+    /// 2026-11-17 — the signal stays silent while every await still
+    /// settles normally. The explicit `disable_request_signal` opts out
+    /// whichever date is set.
+    pub request_signal: bool,
 }
 
 impl Compat {
@@ -345,6 +352,7 @@ impl Compat {
             sql_boolean_text: self.sql_boolean_text || other.sql_boolean_text,
             queue_json_messages: self.queue_json_messages || other.queue_json_messages,
             nodejs_process_env: self.nodejs_process_env || other.nodejs_process_env,
+            request_signal: self.request_signal || other.request_signal,
         }
     }
 }
