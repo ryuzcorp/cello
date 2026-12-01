@@ -158,14 +158,83 @@ try {
       );
       transcript.cases[name] = { afterDisconnectMs, ...state[name] };
     }
+    const oldStream = await streamCase(node.addr, "?gap=5000&n=3", (s) => s.laps >= 2);
+    transcript.cases.stream = { afterDisconnectMs: oldStream.afterDisconnectMs, ...oldStream.state };
   } finally {
     node.stop();
   }
 
+// Streaming case: hold the response open, read the first chunk like a live
+// client, then destroy the socket mid-stream. What the runtime does next
+// — finishing the remaining small writes into the void, or firing the
+// abort signal — is the observable state.
+async function streamCase(addr, query, finished) {
+  const [host, port] = [addr.split(":")[0], Number(addr.split(":")[1])];
+  const socket = createConnection({ host, port });
+  await new Promise((resolve, reject) => {
+    socket.on("connect", resolve);
+    socket.on("error", reject);
+  });
+  const dispatchedAt = Date.now();
+  socket.write(`GET /run-stream${query} HTTP/1.1\r\nHost: ${addr}\r\nConnection: close\r\n\r\n`);
+  socket.on("data", () => {});
+  socket.on("error", () => {});
+  // Fixed offset: the stream runs several seconds either way, so +1500 ms
+  // lands provably mid-stream without depending on chunk timing.
+  await new Promise((r) => setTimeout(r, 1500));
+  socket.destroy();
+  const destroyedAt = Date.now();
+  const dispatchedToDisconnectMs = destroyedAt - dispatchedAt;
+  const state = async () => JSON.parse(await get(addr, "/state"));
+  const finishStart = Date.now();
+  for (;;) {
+    const current = await state();
+    if (finished(current.stream)) {
+      return {
+        state: current.stream,
+        dispatchedToDisconnectMs,
+        afterDisconnectMs: Date.now() - destroyedAt,
+      };
+    }
+    if (Date.now() - finishStart > 25000) {
+      return { state: current.stream, dispatchedToDisconnectMs, afterDisconnectMs: "TIMEOUT" };
+    }
+    await new Promise((r) => setTimeout(r, 100));
+  }
+}
+
+  // The same core worker with the compatibility flag on
+  // (compatibilityDate 2026-11-18 >= the 2026-11-17 default-on date):
+  // the incoming abort signal fires once the dead socket is noticed,
+  // while every await still settles normally.
+  await writeFile(
+    join(sandbox, "workerd-flag.gen.capnp"),
+    (await readFile(join(here, "workerd-core.capnp"), "utf8"))
+      .replaceAll("__HELPER__", helperOrigin)
+      .replace("2026-11-01", "2026-11-18"),
+  );
+  const flagged = await boot(sandbox, "workerd-flag.gen.capnp");
+  try {
+    await get(flagged.addr, "/reset");
+    const timerFlag = await disconnectCase(
+      flagged.addr, "/run-timer", "/state",
+      (s) => s.timer.started, (s) => s.timer.done,
+    );
+    const streamFlag = await streamCase(flagged.addr, "?gap=200&n=25", (s) => s.signalFired);
+    transcript.signalGated = {
+      compatibilityDate: "2026-11-18",
+      flag: "enable_request_signal",
+      timer: { afterDisconnectMs: timerFlag.afterDisconnectMs, ...timerFlag.state.timer },
+      stream: { afterDisconnectMs: streamFlag.afterDisconnectMs, ...streamFlag.state },
+    };
+  } finally {
+    flagged.stop();
+  }
+
   // D1: local `serve` serializes the /state poll behind the batch loop, so
-  // the disconnect lands by timing. The loop runs ~5.5 s; destroying the
-  // socket 1500 ms after dispatch lands provably mid-loop (lap-5000 lands
-  // at ~1.4 s, lap-10000 at ~2.8 s), and the final state shows whether
+  // the disconnect lands by timing. The loop runs ~20-25 s on this hardware; destroying the
+  // socket 1500 ms after dispatch lands provably mid-loop (lap-5000
+  // lands at ~+6 s, lap-10000 at ~+12 s), and the final state shows whether
   // every batch still committed.
   const d1 = await boot(here, "wrangler-d1.json");
   try {

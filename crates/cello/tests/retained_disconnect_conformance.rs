@@ -60,7 +60,10 @@ fn load_worker(src: &str, script_name: &str) -> Worker {
         vars: Vec::new(),
         node: String::new(),
         modules: Vec::new(),
-        compat: Compat::default(),
+        compat: Compat {
+            request_signal: true,
+            ..Compat::default()
+        },
     });
     Worker::load_config(std::sync::Arc::new(config)).expect("load worker")
 }
