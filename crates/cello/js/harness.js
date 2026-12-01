@@ -1460,23 +1460,29 @@ const __streamingUpload = (req) => {
   // Bytes handed to the host so far, against the advertised length when
   // the stream carries one.
   let sentBytes = 0;
-  // The consumer end going away (an abort, a timeout, an early response)
-  // drops the receiver, which the close watch reports: cancel the producer
-  // instead of parking the pump on a stream nobody reads.
-  const consumerGone = __response_stream_closed(streamId).then(
+  // Whether the loop is parked in `read()`, and whether the receiver went
+  // away: one watch for the whole upload, not a race per read (a reaction
+  // per read would retain every chunk until the upload ends). If the
+  // receiver goes away while a read is parked on a stalled source, the
+  // watch cancels the reader so the parked read fails and the loop below
+  // releases the producer instead of parking on a stream nobody reads.
+  let reading = false;
+  let gone = false;
+  __response_stream_closed(streamId).then(
     (status) => status === "cancelled" ? { gone: true } : new Promise(() => {}),
     () => ({ gone: true }),
-  );
+  ).then((outcome) => {
+    if (outcome?.gone === true) {
+      gone = true;
+      if (reading) {
+        try { reader.cancel(new Error("The client has disconnected")); } catch {}
+      }
+    }
+  });
   const cancelProducer = async () => {
     try { await reader.cancel(new Error("The client has disconnected")); } catch {}
     try { reader.releaseLock(); } catch {}
   };
-  // Ends the upload: a stream that advertised its length but ends short of
-  // it leaves a Content-Length framing unfulfilled, and ending the body
-  // cleanly would deadlock a keep-alive peer (it waits for the rest of the
-  // body while we wait for its response), so fail the upload and the fetch
-  // rejects instead. Without a committed length the upload is chunked and
-  // ends cleanly, truncating as before.
   const endBody = async () => {
     const short = expectedLength !== undefined && sentBytes < expectedLength;
     try { await __response_stream_close(streamId, short ? "fetch: the request body ended before its advertised length" : ""); } catch {}
@@ -1485,31 +1491,51 @@ const __streamingUpload = (req) => {
   (async () => {
     try {
       for (;;) {
-        const next = await Promise.race([
-          reader.read().then(
-            (read) => ({ read }),
-            (error) => ({ error }),
-          ),
-          consumerGone,
-        ]);
-        if (next.gone === true) {
-          await cancelProducer();
-          return;
-        }
-        if (next.error !== undefined || next.read.done) {
+        // One direct read, not a race: the receiver watch above cancels a
+        // parked read, and a cancelled read fails instead of hanging.
+        let value;
+        reading = true;
+        try {
+          const read = await reader.read();
+          reading = false;
+          if (gone) {
+            await cancelProducer();
+            return;
+          }
+          if (read.done) {
+            await endBody();
+            return;
+          }
+          value = read.value;
+        } catch {
+          reading = false;
+          if (gone) {
+            await cancelProducer();
+            return;
+          }
           await endBody();
           return;
         }
         let bytes;
         try {
-          bytes = __bodyPumpChunk(next.read.value);
+          bytes = __bodyPumpChunk(value);
         } catch {
           await endBody();
           return;
         }
         let delivered = true;
         for (let offset = 0; offset < bytes.byteLength; offset += 64 * 1024) {
-          const piece = bytes.subarray(offset, offset + 64 * 1024);
+          // Cap the wire bytes at the advertised length: hyper truncates to
+          // Content-Length over HTTP/1, but no layer does over HTTP/2, so
+          // the pump enforces the same prefix on every protocol. The rest
+          // stays unread; the producer parks on its buffer instead of
+          // hanging the upload or seeing a spurious cancel.
+          let piece = bytes.subarray(offset, offset + 64 * 1024);
+          if (expectedLength !== undefined) {
+            const remaining = expectedLength - sentBytes;
+            if (remaining <= 0) break;
+            if (piece.byteLength > remaining) piece = piece.subarray(0, remaining);
+          }
           try {
             await __request_stream_write(streamId, piece);
           } catch {

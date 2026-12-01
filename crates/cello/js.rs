@@ -12767,7 +12767,12 @@ fn op_request_stream_create(
     _args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
-    let Some(context) = reaction_or_current_context(scope) else {
+    // Resolve like the subrequest ops (not the bare reaction lookup): a
+    // continuation woken by a live event of its own cell after its origin
+    // retired adopts that event, so creation, ownership and transfer share
+    // one context. A foreign cell still refuses to adopt, preserving the
+    // rejection.
+    let Some(context) = event_context(scope) else {
         return retired_event_throw(scope);
     };
     let (writer, receiver) = tokio::sync::mpsc::channel(1);
@@ -12796,7 +12801,7 @@ fn op_request_stream_own(
     _rv: v8::ReturnValue<v8::Value>,
 ) {
     let stream_id = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
-    if let Some(context) = reaction_or_current_context(scope) {
+    if let Some(context) = event_context(scope) {
         context.own_body_stream(stream_id);
     }
 }
@@ -12827,7 +12832,12 @@ fn op_request_stream_write(
     let gate = egress_gate_request(&event, cello_logic::Channel::Fetch);
     let service = http_stream_service();
     let id = asyncrt::enqueue(async move {
-        await_egress_gate(gate).await?;
+        if let Err(error) = await_egress_gate(gate).await {
+            // A rejected gate must end the upload stream: without it the
+            // origin waits for EOF while the fetch waits for the body.
+            let _ = response_stream_close(service, stream_id, error.clone()).await;
+            return Err(error);
+        }
         response_stream_write(service, stream_id, bytes).await?;
         Ok(String::new())
     });
@@ -16017,13 +16027,14 @@ fn reaction_or_current_context(scope: &mut v8::PinScope) -> Option<Arc<IoContext
         None => Some(current_context()),
     }
 }
-
-/// Move a request-owned body stream into its transfer guard. The owner is the
-/// running entry's request: a continuation resumed in a foreign checkpoint
-/// forwards its own stream, and resolving the turn owner instead would refuse
-/// a transfer the caller owns.
+/// Move a request-owned body stream into its transfer guard. Resolve like
+/// the subrequest ops: a live caller keeps its own context (a continuation
+/// resumed in a foreign checkpoint still forwards its own stream), while a
+/// caller whose event retired adopts the live event of its own cell, so
+/// creation, ownership and transfer share one context. A foreign cell
+/// refuses to adopt, preserving the rejection.
 fn transfer_own_body_stream(scope: &mut v8::PinScope, stream_id: u64) -> Option<RequestBodyGuard> {
-    reaction_or_current_context(scope).and_then(|context| context.transfer_body_stream(stream_id))
+    event_context(scope).and_then(|context| context.transfer_body_stream(stream_id))
 }
 
 fn op_pending_event_begin(
