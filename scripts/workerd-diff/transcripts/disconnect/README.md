@@ -42,6 +42,8 @@ which is why the timer row stays silent), and the awaits still resolve.
 | D1 `batch` x20000 (disconnect 1.5 s, lap-5000 ~+6 s) | all resolve, done marker lands | runs | silent | — | to completion |
 | DO handler + timer | resolves | runs | silent | — | full sleep |
 | streaming (sparse tail: 3 ticks, 5 s gap) | ticks flow; first post-disconnect write resolves, no rejection | runs | silent, tail may park on backpressure | **fires** on the dead socket (dense ticks); producer stops | to handler end |
+| late `waitUntil` (registered after the disconnect) | resolves; late ctx + imported work accepted and run | runs | silent | — | to completion |
+| explicit service-subrequest abort (no disconnect) | caller rejects `The operation was aborted` | runs | silent on the caller; callee starts, abort unobserved | callee observes the abort (signal, ~+0.5 s) | callee torn down |
 
 ## Notes
 
