@@ -3445,8 +3445,18 @@ class DurableObjectStorage {
     // The tail orders transactions one event starts concurrently, which the
     // gate does not separate. Its slot is taken here, in call order: taken
     // inside the block it would be taken in the order the gate woke the
-    // callers, which is not theirs to keep. It is released inside the block,
-    // when the callback has settled, and not when the block has: a second
+    // callers, which is not theirs to keep. The slot is waited for here as
+    // well, before the block takes the gate: the gate wakes waiters
+    // asynchronously without transferring ownership, so a transaction the
+    // event starts after `await` on an earlier one would otherwise take the
+    // gate synchronously ahead of the still-queued earlier one, then wait
+    // inside the block for its tail while it waits outside for the gate --
+    // a cycle nothing releases until the block limit resets the object
+    // (#321). Waiting first keeps the two orders the same: the slot is
+    // released inside the block, while the predecessor still holds the
+    // gate, so this transaction always queues behind (or nests within) the
+    // holder it waits for. The slot is released inside the block, when the
+    // callback has settled, and not when the block has: a second
     // transaction the same event starts while the first runs rides the
     // outer hold as a nested block, and the outer block waits for nested
     // ones before it releases, so a slot held until the block's end would
@@ -3454,6 +3464,7 @@ class DurableObjectStorage {
     const previous = root._transactionTail;
     let release;
     root._transactionTail = new Promise((resolve) => { release = resolve; });
+    await previous;
     let control = null;
     let started = false;
     let abandoned = null;
@@ -3461,10 +3472,9 @@ class DurableObjectStorage {
       started = true;
       let ownsTransaction = false;
       try {
-        await previous;
-        // The block ended while this waited for its slot, or the object was
-        // reset under it by an enclosing block that failed: the caller has
-        // its rejection and the gate is open again, so starting the
+        // The block failed before this started, or the object was reset
+        // under it by an enclosing block that failed: the caller has its
+        // rejection and the gate is open again, so starting the
         // transaction now would run it beside whatever the object serves.
         if (abandoned !== null) return { error: abandoned };
         if (root._state._aborted) {
