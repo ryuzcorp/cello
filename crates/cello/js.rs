@@ -8955,6 +8955,9 @@ ops! { OP_NAMES, install_op_functions,
         "__response_stream_write" => op_response_stream_write,
         "__response_stream_closed" => op_response_stream_closed,
         "__response_stream_close" => op_response_stream_close,
+        "__request_stream_create" => op_request_stream_create,
+        "__request_stream_write" => op_request_stream_write,
+        "__request_stream_own" => op_request_stream_own,
         "__op_timer" => op_timer,
         "__op_timer_unrefed" => op_timer_unrefed,
         "__isolate_condemn" => op_isolate_condemn,
@@ -12058,6 +12061,19 @@ fn op_fetch(
     // An absent argument is `false`, so a direct caller gets the uncancellable
     // request it asked for.
     let cancellable = args.get(6).boolean_value(scope);
+    // The harness passes the body stream's advertised length, when the stream
+    // carries one: a FixedLengthStream readable, a `new ReadableStream` with
+    // the `expectedLength` source extension, or a forwarded host body whose
+    // receipt recorded one. The host frames the request itself, as workerd
+    // does: a known length travels as Content-Length, an unknown one as
+    // chunked. A worker-supplied content-length stays stripped (see below).
+    let expected_length = args.get(7).number_value(scope).and_then(|length| {
+        (length.is_finite()
+            && length >= 0.0
+            && length < 18446744073709551616.0
+            && length.fract() == 0.0)
+            .then_some(length as u64)
+    });
     let mut body_guard = match body.as_ref().and_then(RequestBody::stream_id) {
         Some(stream_id) => match transfer_own_body_stream(scope, stream_id) {
             Some(guard) => guard,
@@ -12341,7 +12357,17 @@ fn op_fetch(
                 RequestBody::Absent => rb,
                 RequestBody::Bytes(bytes) => rb.body(bytes),
                 RequestBody::Stream(stream_id) => match body_guard.take_stream(stream_id) {
-                    Ok(stream) => rb.body(reqwest::Body::wrap_stream(stream)),
+                    Ok(stream) => {
+                        // A stream that advertises its length goes out with
+                        // that Content-Length; any other stream uploads
+                        // chunked, which is what `wrap_stream` frames by
+                        // default. The length is the host's own framing, not
+                        // the worker's header (still stripped above).
+                        if let Some(length) = expected_length {
+                            rb = rb.header(reqwest::header::CONTENT_LENGTH, length);
+                        }
+                        rb.body(reqwest::Body::wrap_stream(stream))
+                    }
                     Err(error) => {
                         finish(false, None, Some(error.clone()));
                         return Err(error);
@@ -12722,6 +12748,88 @@ fn op_response_stream_close(
     let close = response_stream_close(http_stream_service(), stream_id, error);
     let id = asyncrt::enqueue(async move {
         close.await?;
+        Ok(String::new())
+    });
+    rv.set(promise_for(scope, id));
+}
+
+/// `__request_stream_create()`; open one host upload stream for a JavaScript
+/// request body and own it into the running entry, so the subrequest ops'
+/// ownership transfer accepts it as this request's body.
+///
+/// The entry mirrors a response pair: the pump the harness starts feeds
+/// chunks with `__request_stream_write` and ends the body with
+/// `__response_stream_close`, while the transferred receiver becomes the
+/// `reqwest` request body. Backpressure is the channel's: a write parks while
+/// the peer stalls, so a slow sink holds the producer instead of buffering
+/// the body. Throws while the stream service is closed.
+fn op_request_stream_create(
+    scope: &mut v8::PinScope,
+    _args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let Some(context) = reaction_or_current_context(scope) else {
+        return retired_event_throw(scope);
+    };
+    let (writer, receiver) = tokio::sync::mpsc::channel(1);
+    let (finished, _) = tokio::sync::watch::channel(false);
+    let Some(stream_id) = http_stream_service()
+        .register_response_pair(receiver, ResponseStreamWriter::new(writer, finished))
+    else {
+        let message = v8::String::new(scope, HTTP_STREAM_REGISTRATION_CLOSED).unwrap();
+        let exception = v8::Exception::type_error(scope, message);
+        scope.throw_exception(exception);
+        return;
+    };
+    context.own_body_stream(stream_id);
+    rv.set(v8::Number::new(scope, stream_id as f64).into());
+}
+
+/// `__request_stream_own(streamId)`; adopt one host-backed body stream (a
+/// fetched response's body, an R2 object body, a forwarded cell stream) into
+/// the running entry's request-owned set, so a subrequest op's ownership
+/// transfer accepts it as this request's body. Best-effort: an unknown id is
+/// already transferred or expired, and the transfer then refuses it the way
+/// it refuses any stream this request does not own.
+fn op_request_stream_own(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    let stream_id = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
+    if let Some(context) = reaction_or_current_context(scope) {
+        context.own_body_stream(stream_id);
+    }
+}
+
+/// `__request_stream_write(streamId, chunk)`; append one chunk to an upload
+/// stream `__request_stream_create` opened. The ticket trails the same
+/// request the fetch op charges: a chunk a later event's commit produced
+/// leaves only behind that commit, exactly as a response chunk does on the
+/// response channel.
+fn op_request_stream_write(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let stream_id = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
+    let bytes = args
+        .get(1)
+        .try_cast::<v8::ArrayBufferView>()
+        .ok()
+        .map(|view| {
+            let mut bytes = vec![0; view.byte_length()];
+            view.copy_contents(&mut bytes);
+            bytes
+        });
+    let Some(event) = event_context(scope) else {
+        return retired_event_throw(scope);
+    };
+    let gate = egress_gate_request(&event, cello_logic::Channel::Fetch);
+    let service = http_stream_service();
+    let id = asyncrt::enqueue(async move {
+        await_egress_gate(gate).await?;
+        response_stream_write(service, stream_id, bytes).await?;
         Ok(String::new())
     });
     rv.set(promise_for(scope, id));

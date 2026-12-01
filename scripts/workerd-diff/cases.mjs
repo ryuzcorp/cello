@@ -436,6 +436,15 @@ export const cases = [
   { name: "issue-blob-body-content-type", fixture: "fetchapi", path: "/issue/blob-body-content-type" },
   { name: "issue-header-latin1", fixture: "fetchapi", path: "/issue/header-latin1" },
   { name: "issue-null-body-zero-length", fixture: "fetchapi", path: "/issue/null-body-zero-length" },
+  // #320: outbound streaming uploads: buffered control, response-body
+  // passthrough and multipart-framed stream (booleans plus exact totals, so
+  // TCP chunking cannot flake the comparison), per-shape framing, mid-stream
+  // errors, and abort mid-upload.
+  { name: "fetch-upload-modes", fixture: "fetchapi", path: "/fetch/upload-modes" },
+  { name: "fetch-upload-framing", fixture: "fetchapi", path: "/fetch/upload-framing" },
+  { name: "fetch-upload-errors", fixture: "fetchapi", path: "/fetch/upload-errors" },
+  { name: "fetch-upload-abort", fixture: "fetchapi", path: "/fetch/upload-abort" },
+  { name: "fetch-upload-drip", fixture: "fetchapi", path: "/fetch/upload-drip" },
   // These three agreed once #140/#142's body-presence rules landed on main
   // (#174's body stream); the rest of the sweep's `issue-*` replicas stay out
   // until their own slices pass.
