@@ -291,11 +291,59 @@ pub fn is_transient_write_conflict(error: &Error) -> bool {
     matches!(error, Error::AlreadyExists { source, .. } if source.to_string().contains("<Code>OperationAborted</Code>"))
 }
 
-/// Retries for one `put_cas` call against a transient per-key conflict.
-/// Enough to ride out the holder's in-flight operation (a conditional PUT is
-/// milliseconds) without turning a wedged key into a wedged caller: the
-/// backoff caps at ~300 ms total, after which the caller reconciles.
-const PUT_CAS_CONFLICT_RETRIES: u32 = 4;
+/// Retries for one write against a transient per-key conflict. Enough to
+/// ride out the holder's in-flight operation (a PUT is milliseconds)
+/// without turning a wedged key into a wedged caller: the backoff caps at
+/// ~300 ms total, after which the caller reconciles. Shared by
+/// `put_cas_verdict` and the unconditional writes below, so both dialects
+/// ride out the same OVH-style abort (denoland/celld#283).
+const PUT_CONFLICT_RETRIES: u32 = 4;
+
+/// The backoff between transient-conflict retries: 20 ms, 40 ms, ... — one
+/// schedule for conditional and unconditional writes alike.
+fn conflict_retry_backoff(attempt: u32) -> Duration {
+    Duration::from_millis(20 * attempt as u64)
+}
+
+/// Retry an unconditional write against a transient per-key serialization
+/// conflict (denoland/celld#283: some S3-compatible stores abort a plain
+/// PUT that races another PUT to the same key with 409 `OperationAborted`
+/// instead of serializing last-writer-wins).
+///
+/// Retrying is idempotent-safe: the same key always carries the same bytes
+/// here — wake entries are keyed by their publication identity, deployment
+/// and blob keys by content — and where two nodes race different bodies the
+/// store is last-writer-wins either way, so a retried PUT is
+/// indistinguishable from one that arrived later. Anything that is not the
+/// tagged transient conflict returns immediately, so a genuine failure
+/// never spends the retry budget.
+async fn put_with_conflict_retry(
+    store: &Arc<dyn ObjectStore>,
+    location: &Path,
+    body: PutPayload,
+    options: Option<PutOptions>,
+) -> object_store::Result<()> {
+    // `PutPayload` is `Arc`-backed and `PutOptions` is `Clone`, so retrying
+    // reuses both without re-encoding.
+    let mut attempt = 0;
+    loop {
+        let outcome = match &options {
+            Some(options) => store
+                .put_opts(location, body.clone(), options.clone())
+                .await
+                .map(|_| ()),
+            None => store.put(location, body.clone()).await.map(|_| ()),
+        };
+        match outcome {
+            Ok(()) => return Ok(()),
+            Err(error) if is_transient_write_conflict(&error) && attempt < PUT_CONFLICT_RETRIES => {
+                attempt += 1;
+                crate::asyncrt::sleep(conflict_retry_backoff(attempt)).await;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
 
 /// Whether a failed conditional write proves that the store holds no new
 /// object. A caller that renews a lease uses this to skip the readback
@@ -1250,11 +1298,15 @@ impl Bucket {
         }
     }
 
+    /// Unconditional write. A same-key race against another PUT can answer
+    /// 409 `OperationAborted` on stores that serialize one key behind a
+    /// lock (denoland/celld#283); that transient conflict retries with the
+    /// same bounded backoff as the conditional path, and the write is
+    /// idempotent-safe (see [`put_with_conflict_retry`]).
     pub async fn put(&self, key: &str, body: impl Into<PutPayload>) -> anyhow::Result<()> {
         let this = self.keyed(key);
         let key = this.key(key);
-        this.store
-            .put(&Path::from(key.as_str()), body.into())
+        put_with_conflict_retry(&this.store, &Path::from(key.as_str()), body.into(), None)
             .await
             .with_context(|| format!("write {}://{}/{key}", this.scheme(), this.name))?;
         Ok(())
@@ -1341,7 +1393,9 @@ impl Bucket {
     }
 
     /// Plain write carrying user metadata (`x-amz-meta-*` / `x-goog-meta-*`
-    /// / `x-ms-meta-*`), each name spelled for the backend.
+    /// / `x-ms-meta-*`), each name spelled for the backend. Same transient
+    /// same-key retry as [`Self::put`]: deployment and bundle keys carry
+    /// content-addressed bytes, so a retried PUT rewrites identical bytes.
     pub async fn put_with_meta(
         &self,
         key: &str,
@@ -1361,10 +1415,14 @@ impl Bucket {
             attributes: attributes.write(this.backend),
             ..PutOptions::default()
         };
-        this.store
-            .put_opts(&Path::from(key.as_str()), body.into(), options)
-            .await
-            .with_context(|| format!("write {}://{}/{key}", this.scheme(), this.name))?;
+        put_with_conflict_retry(
+            &this.store,
+            &Path::from(key.as_str()),
+            body.into(),
+            Some(options),
+        )
+        .await
+        .with_context(|| format!("write {}://{}/{key}", this.scheme(), this.name))?;
         Ok(())
     }
 
@@ -1439,12 +1497,10 @@ impl Bucket {
                 // so the caller reconciles instead of acting on a loss that
                 // never happened.
                 Err(error)
-                    if is_transient_write_conflict(&error)
-                        && attempt < PUT_CAS_CONFLICT_RETRIES =>
+                    if is_transient_write_conflict(&error) && attempt < PUT_CONFLICT_RETRIES =>
                 {
                     attempt += 1;
-                    crate::asyncrt::sleep(std::time::Duration::from_millis(20 * attempt as u64))
-                        .await;
+                    crate::asyncrt::sleep(conflict_retry_backoff(attempt)).await;
                 }
                 Err(error) if is_clean_cas_rejection(&error) => {
                     // Log the kind, not just the fact: a 409 `AlreadyExists`
@@ -3404,14 +3460,15 @@ mod deploy_credential_routing_tests {
 }
 
 #[cfg(test)]
-mod cas_conflict_tests {
+pub(crate) mod cas_conflict_tests {
     use super::*;
     use object_store::memory::InMemory;
 
-    /// The OVH answer for a same-key conditional race: 409 carrying
-    /// `OperationAborted`, surfaced by `object_store` as `AlreadyExists`
-    /// (denoland/celld#283).
-    fn operation_aborted(path: &Path) -> Error {
+    /// The OVH answer for a same-key race: 409 carrying `OperationAborted`,
+    /// surfaced by `object_store` as `AlreadyExists` (denoland/celld#283).
+    /// Upstream sharpens the report to unconditional races: even two plain
+    /// PUTs to one key abort on OVH GRA.
+    pub(crate) fn operation_aborted(path: &Path) -> Error {
         Error::AlreadyExists {
             path: path.to_string(),
             source: "Server returned non-2xx status code: 409 Conflict: \
@@ -3462,14 +3519,17 @@ mod cas_conflict_tests {
         assert!(is_clean_cas_rejection(&precondition));
     }
 
-    /// A store that aborts the first `conflicts` conditional PUTs the way
-    /// OVH does, then behaves like memory. Everything else delegates, so
-    /// the test exercises `put_cas`'s retry rather than the wrapper.
+    /// A store that aborts the first `conflicts` PUTs of the selected mode
+    /// the way OVH does, then behaves like memory. Everything else
+    /// delegates, so the test exercises the caller's retry rather than the
+    /// wrapper. Unconditional mode covers plain `put` (wake publish); the
+    /// default covers `put_cas`.
     #[derive(Debug)]
-    struct FlakyConflictStore {
+    pub(crate) struct FlakyConflictStore {
         inner: InMemory,
         conflicts: std::sync::Mutex<u32>,
-        attempts: std::sync::atomic::AtomicU32,
+        pub(crate) attempts: std::sync::atomic::AtomicU32,
+        unconditional: bool,
     }
 
     impl std::fmt::Display for FlakyConflictStore {
@@ -3479,11 +3539,19 @@ mod cas_conflict_tests {
     }
 
     impl FlakyConflictStore {
-        fn new(conflicts: u32) -> Self {
+        pub(crate) fn new(conflicts: u32) -> Self {
             Self {
                 inner: InMemory::new(),
                 conflicts: std::sync::Mutex::new(conflicts),
                 attempts: std::sync::atomic::AtomicU32::new(0),
+                unconditional: false,
+            }
+        }
+
+        pub(crate) fn new_unconditional(conflicts: u32) -> Self {
+            Self {
+                unconditional: true,
+                ..Self::new(conflicts)
             }
         }
     }
@@ -3498,8 +3566,10 @@ mod cas_conflict_tests {
         ) -> object_store::Result<object_store::PutResult> {
             use std::sync::atomic::Ordering;
             self.attempts.fetch_add(1, Ordering::SeqCst);
-            let conditional = !matches!(opts.mode, PutMode::Overwrite);
-            if conditional {
+            let overwrite = matches!(opts.mode, PutMode::Overwrite);
+            // Default mode aborts conditional PUTs; unconditional mode aborts
+            // plain PUTs the way OVH answers a same-key unconditional race.
+            if overwrite == self.unconditional {
                 let mut conflicts = self.conflicts.lock().expect("conflict lock");
                 if *conflicts > 0 {
                     *conflicts -= 1;
@@ -3612,6 +3682,152 @@ mod cas_conflict_tests {
             .block_on(bucket.put_cas("OperationAborted", b"second".to_vec(), None))
             .expect("a path lookalike must not error");
         assert_eq!(loss, None, "the lookalike key loses cleanly");
+    }
+
+    /// A store that fails every unconditional PUT with a non-transient
+    /// error, so the test proves `put` does not spend retries on failures
+    /// the classifier does not recognize.
+    #[derive(Debug)]
+    struct FailingPutStore {
+        inner: InMemory,
+        attempts: std::sync::atomic::AtomicU32,
+    }
+
+    impl std::fmt::Display for FailingPutStore {
+        fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("failing-put-store")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for FailingPutStore {
+        async fn put_opts(
+            &self,
+            location: &Path,
+            payload: PutPayload,
+            opts: PutOptions,
+        ) -> object_store::Result<object_store::PutResult> {
+            use std::sync::atomic::Ordering;
+            self.attempts.fetch_add(1, Ordering::SeqCst);
+            if matches!(opts.mode, PutMode::Overwrite) {
+                return Err(Error::PermissionDenied {
+                    path: location.to_string(),
+                    source: "forbidden".to_string().into(),
+                });
+            }
+            self.inner.put_opts(location, payload, opts).await
+        }
+
+        async fn put_multipart(
+            &self,
+            location: &Path,
+        ) -> object_store::Result<Box<dyn MultipartUpload>> {
+            self.inner.put_multipart(location).await
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            location: &Path,
+            opts: PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn MultipartUpload>> {
+            self.inner.put_multipart_opts(location, opts).await
+        }
+
+        async fn get_opts(
+            &self,
+            location: &Path,
+            options: GetOptions,
+        ) -> object_store::Result<object_store::GetResult> {
+            self.inner.get_opts(location, options).await
+        }
+
+        async fn head(&self, location: &Path) -> object_store::Result<ObjectMeta> {
+            self.inner.head(location).await
+        }
+
+        async fn delete(&self, location: &Path) -> object_store::Result<()> {
+            self.inner.delete(location).await
+        }
+
+        fn list(
+            &self,
+            prefix: Option<&Path>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<ObjectMeta>> {
+            self.inner.list(prefix)
+        }
+
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&Path>,
+        ) -> object_store::Result<object_store::ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+
+        async fn copy(&self, from: &Path, to: &Path) -> object_store::Result<()> {
+            self.inner.copy(from, to).await
+        }
+
+        async fn copy_if_not_exists(&self, from: &Path, to: &Path) -> object_store::Result<()> {
+            self.inner.copy_if_not_exists(from, to).await
+        }
+    }
+
+    /// Transient same-key conflicts retry inside plain `put` — the path
+    /// `WakeFlusher::publish` takes — and the write lands; a non-retryable
+    /// failure still fails at once without spending retries
+    /// (denoland/celld#283, unconditional-PUT sharpening).
+    #[test]
+    fn put_retries_transient_conflicts_only() {
+        use std::sync::atomic::Ordering;
+        let runtime = crate::asyncrt::shared_test_runtime();
+
+        let store = Arc::new(FlakyConflictStore::new_unconditional(2));
+        let bucket = Bucket::with_store_for_test(store.clone());
+        runtime
+            .block_on(bucket.put("wake/entry/1", b"body".to_vec()))
+            .expect("transient conflicts must retry to success");
+        assert_eq!(
+            store.attempts.load(Ordering::SeqCst),
+            3,
+            "two aborts plus the applying write"
+        );
+        let entry = runtime
+            .block_on(bucket.get("wake/entry/1"))
+            .expect("readback succeeds")
+            .expect("the retried write landed");
+        assert_eq!(
+            entry.0.as_ref(),
+            b"body".as_slice(),
+            "the entry carries the published bytes"
+        );
+
+        let store = Arc::new(FlakyConflictStore::new_unconditional(u32::MAX));
+        let bucket = Bucket::with_store_for_test(store.clone());
+        assert!(
+            runtime
+                .block_on(bucket.put("wake/entry/2", b"body".to_vec()))
+                .is_err(),
+            "an endlessly contended key must fail for the caller to retry, \
+             never wedge it past the bounded budget"
+        );
+
+        // A genuine failure is not transient: no retry, immediate error.
+        let store = Arc::new(FailingPutStore {
+            inner: InMemory::new(),
+            attempts: std::sync::atomic::AtomicU32::new(0),
+        });
+        let bucket = Bucket::with_store_for_test(store.clone());
+        assert!(
+            runtime
+                .block_on(bucket.put("wake/entry/3", b"body".to_vec()))
+                .is_err(),
+            "a non-retryable failure must still fail"
+        );
+        assert_eq!(
+            store.attempts.load(Ordering::SeqCst),
+            1,
+            "no retry budget is spent on a genuine failure"
+        );
     }
 }
 

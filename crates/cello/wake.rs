@@ -747,3 +747,46 @@ mod partition_tests {
         assert_eq!(upcoming, None);
     }
 }
+
+#[cfg(test)]
+mod publish_retry_tests {
+    use super::*;
+    use cello_logic::wake::{entry_key, AlarmSource};
+
+    /// Fail-before (denoland/celld#283, unconditional-PUT sharpening):
+    /// `WakeFlusher::publish` took plain `Bucket::put`, outside the
+    /// conditional-write OperationAborted retry, so a same-key race on an
+    /// OVH-style store failed the publish. Now the transient aborts retry
+    /// inside `put` and the entry lands.
+    #[test]
+    fn publish_retries_transient_operation_aborted() {
+        use std::sync::atomic::Ordering;
+        let runtime = crate::asyncrt::shared_test_runtime();
+        let store = std::sync::Arc::new(
+            crate::bucket::cas_conflict_tests::FlakyConflictStore::new_unconditional(2),
+        );
+        let bucket = Bucket::with_store_for_test(store.clone());
+        let flusher = WakeFlusher::new();
+        let id = PublicationId {
+            epoch: 1,
+            sequence: 1,
+        };
+        let alarm = AlarmSnapshot::committed(Some(1_800_000), AlarmSource { id, position: 0 });
+        runtime
+            .block_on(flusher.publish(&bucket, "cell", alarm))
+            .expect("transient conflicts must retry to success");
+        assert_eq!(
+            store.attempts.load(Ordering::SeqCst),
+            3,
+            "two aborts plus the applying publish"
+        );
+        let key = entry_key(1_800_000, "cell", id);
+        let entry = runtime
+            .block_on(bucket.get(&key))
+            .expect("readback succeeds")
+            .expect("the published wake entry landed");
+        let body: serde_json::Value = serde_json::from_slice(&entry.0).expect("the entry is JSON");
+        assert_eq!(body["cell"], "cell");
+        assert_eq!(body["identity"], id.to_string());
+    }
+}
