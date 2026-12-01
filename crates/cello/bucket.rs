@@ -3810,6 +3810,11 @@ pub(crate) mod cas_conflict_tests {
             "an endlessly contended key must fail for the caller to retry, \
              never wedge it past the bounded budget"
         );
+        assert_eq!(
+            store.attempts.load(Ordering::SeqCst),
+            1 + PUT_CONFLICT_RETRIES,
+            "the first try plus the bounded retry budget, then stop"
+        );
 
         // A genuine failure is not transient: no retry, immediate error.
         let store = Arc::new(FailingPutStore {
