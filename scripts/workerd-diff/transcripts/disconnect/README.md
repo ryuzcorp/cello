@@ -54,8 +54,27 @@ which is why the timer row stays silent), and the awaits still resolve.
   (`laps: 20000`, `doneMarker: present`).
 - DO quirk: the object's `/events` poll interleaves fine — the timer
   resolves ~4 s after the disconnect and the post-await line runs with
-  `request.signal.aborted === false` (flag off).
-- Flag-on streaming quirk: after the destroy, ticks keep landing until
-  the runtime notices the dead socket, then the signal fires and no
-  further ticks are written — the producer's cue to stop, exactly what
-  Cello's `client_disconnect_cancels_the_stream_producer` pins.
+## Long-lived streams (`observed-long.json`, `probe-long.mjs`)
+
+A handler streams one chunk per second for up to 60 s (the Void
+`eventStream` shape Outer apps use); the harness reads tick 0, then
+destroys the socket two ways — graceful FIN (`socket.end`, full close
+200 ms later) and abrupt RST — with the flag off (2026-01-01) and on
+(2026-11-18). Per write: success or error and when; `writer.closed`;
+the signal; whether the handler ends.
+
+| case | post-disconnect writes | `writer.closed` | signal | handler ends |
+|---|---|---|---|---|
+| FIN, flag off | tick 1 ok (~+1–3 s); tick 2 pends ≥75 s | rejects ~+2 s | silent | **never** (no error, no cancel, no close in 75 s) |
+| RST, flag off | tick 1 ok; tick 2 pends ≥75 s | rejects ~+2 s | silent | **never** |
+| FIN, flag on | tick 1 ok; tick 2 pends ≥75 s | rejects ~+2 s | **fires** | **never** |
+| RST, flag on | tick 1 ok; tick 2 pends ≥75 s | rejects ~+2 s | **fires** | **never** |
+
+Precise answer to the leak question: workerd never errors or cancels the
+flag-off stream after the disconnect, and within the 75 s window the tail
+write does not settle either — the handler stays parked on it. The only
+prompt cues are `writer.closed` rejecting ~2 s after the disconnect and,
+with the flag on, the abort signal. A framework that only awaits the next
+write (or `stream.closed` without racing the abort) leaks the handler
+past the disconnect; ending it takes the signal (flag on) or the
+runtime's invocation limits.

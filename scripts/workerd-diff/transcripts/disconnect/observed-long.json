@@ -1,0 +1,97 @@
+{
+  "workerd": "workerd 2026-11-21",
+  "cases": {
+    "fin@2026-01-01": {
+      "dispatchedToDisconnectMs": 1205,
+      "afterDisconnectMs": "TIMEOUT",
+      "started": true,
+      "signalFired": false,
+      "writes": [
+        [
+          0,
+          "ok",
+          1003
+        ],
+        [
+          1,
+          "ok",
+          2004
+        ]
+      ],
+      "laps": 2,
+      "writerClosed": "rejected@2004:undefined",
+      "afterAwait": false,
+      "signalAtEnd": null,
+      "done": false
+    },
+    "rst@2026-01-01": {
+      "dispatchedToDisconnectMs": 1002,
+      "afterDisconnectMs": "TIMEOUT",
+      "started": true,
+      "signalFired": false,
+      "writes": [
+        [
+          0,
+          "ok",
+          1002
+        ],
+        [
+          1,
+          "ok",
+          2003
+        ]
+      ],
+      "laps": 2,
+      "writerClosed": "rejected@2003:undefined",
+      "afterAwait": false,
+      "signalAtEnd": null,
+      "done": false
+    },
+    "fin@2026-11-18": {
+      "dispatchedToDisconnectMs": 1204,
+      "afterDisconnectMs": "TIMEOUT",
+      "started": true,
+      "signalFired": true,
+      "writes": [
+        [
+          0,
+          "ok",
+          1002
+        ],
+        [
+          1,
+          "ok",
+          2004
+        ]
+      ],
+      "laps": 2,
+      "writerClosed": "rejected@2005:undefined",
+      "afterAwait": false,
+      "signalAtEnd": null,
+      "done": false
+    },
+    "rst@2026-11-18": {
+      "dispatchedToDisconnectMs": 1003,
+      "afterDisconnectMs": "TIMEOUT",
+      "started": true,
+      "signalFired": true,
+      "writes": [
+        [
+          0,
+          "ok",
+          1002
+        ],
+        [
+          1,
+          "ok",
+          2004
+        ]
+      ],
+      "laps": 2,
+      "writerClosed": "rejected@2004:undefined",
+      "afterAwait": false,
+      "signalAtEnd": null,
+      "done": false
+    }
+  }
+}
