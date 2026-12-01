@@ -488,6 +488,12 @@ pub fn interval_at(start_ms: u64, period: Duration) -> Interval {
 pub enum OpOut {
     Str(String),
     Bytes(Vec<u8>),
+    /// A teardown (background expiry, shutdown) settled the op without
+    /// touching JavaScript: the resolver is dropped, the promise stays
+    /// pending, and the retiring entry drops it with the isolate. Used
+    /// when rejecting would race an observable server-side effect (the
+    /// disconnect `cancelled:` write) with a spurious client-side failure.
+    Dropped,
 }
 
 impl From<String> for OpOut {

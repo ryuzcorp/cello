@@ -1961,6 +1961,11 @@ fn resolve_res(tc: &mut v8::PinScope, id: u64, res: Result<asyncrt::OpOut, Strin
                 r.reject(tc, exception);
             }
         },
+        Ok(asyncrt::OpOut::Dropped) => {
+            // A teardown settled this op: the resolver is already removed
+            // above, so the promise stays pending and no JavaScript runs.
+            // The retiring entry drops it with the isolate.
+        }
         Err(e) => {
             let s = v8::String::new(tc, &e).unwrap();
             let ex = v8::Exception::error(tc, s);
@@ -2289,6 +2294,13 @@ fn explicit_aborts() -> &'static std::sync::Mutex<std::collections::HashSet<Requ
 /// disconnect, so `cancel` still fires its signal on old dates.
 pub(crate) fn mark_explicit_abort(request_id: RequestId) {
     explicit_aborts().lock().unwrap().insert(request_id);
+}
+
+/// Whether `request_id` was aborted by its caller, without consuming the
+/// mark: an op future peeks this to tell an explicit caller abort (which
+/// keeps its rejection) from a teardown publish (which settles silently).
+pub(crate) fn is_explicit_abort(request_id: RequestId) -> bool {
+    explicit_aborts().lock().unwrap().contains(&request_id)
 }
 
 /// Take a recorded explicit caller abort, if any.
@@ -7345,21 +7357,46 @@ fn cancelled(tc: &mut v8::PinScope, entry: &mut InFlight, request_signal: bool) 
     let shutdown = take_shutdown_cancellation(entry.request_id);
     cancel(tc, entry, shutdown, request_signal);
 }
+/// Publish abort marks for an entry's recorded child calls still in flight,
+/// without firing their guard channels. The mark reaches a callee entry's
+/// driver, which keeps running on the disconnect branch; the caller-side
+/// op futures keep awaiting their replies, so a plain disconnect still
+/// runs the whole subtree detached, as workerd does. Guard fires stay on
+/// the teardown paths (expiry, shutdown, purge), where the caller-side
+/// future must settle instead of awaiting a reply that will never arrive.
+pub(crate) fn publish_child_abort_marks(ids: Vec<RequestId>) {
+    let live = do_call_cancels().lock().unwrap();
+    for id in ids {
+        if live.contains_key(&id) {
+            abort_request(id);
+        }
+    }
+}
+
 /// Publish aborts for an entry's recorded child calls still in flight. The
-/// guard channel cannot carry a purge or an expiry: its receiver lives
-/// inside the caller's own op future, which a purge drops first and an
-/// expiry never drops. The registry reaches the callee's driver directly.
+/// mark reaches the callee's driver directly; the guard-channel fire reaches
+/// the caller-side op future, which is the only end a direct fetch with no
+/// AbortSignal watches. Without the fire, an expiry publishes a mark nobody
+/// reads — the server entry has its own id, the op holds no receiver — and
+/// the adopting entry parks past its budget instead of retiring at it.
 /// Only still-registered calls publish — a completed call already disarmed
 /// its guard, so its stale id no-ops instead of aborting unrelated work.
 /// Idempotent with the guard-drop path for the same reason: whichever
-/// publishes first wins, and a second publish finds no waiter.
+/// publishes first wins, and a second publish finds no waiter. The entry
+/// stays registered behind a dummy sender, so a later `__do_call_cancel`
+/// still finds it to publish the explicit mark, and the op's own guard
+/// drop still retires it.
 pub(crate) fn publish_child_aborts(ids: Vec<RequestId>) {
-    let outstanding: Vec<RequestId> = {
-        let live = do_call_cancels().lock().unwrap();
-        ids.into_iter().filter(|id| live.contains_key(id)).collect()
-    };
-    for id in outstanding {
+    let mut live = do_call_cancels().lock().unwrap();
+    for id in ids {
+        if !live.contains_key(&id) {
+            continue;
+        }
         abort_request(id);
+        if let Some((cancel, _)) = live.get_mut(&id) {
+            let sender = std::mem::replace(cancel, tokio::sync::oneshot::channel().0);
+            let _ = sender.send(());
+        }
     }
 }
 
@@ -7447,7 +7484,20 @@ fn cancel(tc: &mut v8::PinScope, entry: &mut InFlight, shutdown: bool, request_s
         // harvested, and the driver keeps polling the entry's operations
         // until the handler settles. The answer it produces is discarded —
         // the reply receiver died with the connection — and no failure is
-        // recorded, as workerd records none.
+        // recorded, as workerd records none. The in-flight child calls are
+        // told, marks only: a loopback server behind this entry observes
+        // its client's disconnect through its own signal (and keeps
+        // running, like this entry), while a detached upstream fetch the
+        // caller still awaits is untouched — its sender never fires here,
+        // so it resolves normally instead of settling the retiring entry.
+        publish_child_abort_marks(
+            entry
+                .io_context()
+                .child_cancels()
+                .into_iter()
+                .chain(entry.io_context().adopted_child_cancels())
+                .collect(),
+        );
         return;
     }
     entry.fail_cancelled(anyhow!("The client has disconnected"));
@@ -11995,9 +12045,13 @@ fn op_fetch(
         other => return loader_throw(scope, &format!("fetch: unknown redirect mode {other}")),
     }
     if let EgressPolicy::Broker(broker) = egress {
-        // Every call registers, like a DO call: the id is the callee entry
-        // downstream (see `fetch_service`), so background expiry and
-        // shutdown reach callees no AbortSignal named.
+        // Every call registers, like a DO call: the registry id is the
+        // callee entry downstream (see `fetch_service`), so background
+        // expiry and shutdown reach callees no AbortSignal named. The op
+        // future keeps the registry receiver and hands the router a relay:
+        // when the registry fires, the future stops the routed call and
+        // settles — silently on teardown, with today's rejection on
+        // explicit abort.
         let (request_id, cancel, cancel_guard) = {
             let request_id = next_do_request_id();
             let (cancel_sender, cancel_receiver) = tokio::sync::oneshot::channel();
@@ -12010,19 +12064,16 @@ fn op_fetch(
             maybe_record_adopted_call(scope, &context, request_id);
             (
                 Some(request_id),
-                if cancellable {
-                    Some(cancel_receiver)
-                } else {
-                    None
-                },
+                cancel_receiver,
                 Some(DoCallCancelGuard::new(request_id)),
             )
         };
+        let (router_cancel_tx, router_cancel) = tokio::sync::oneshot::channel();
         let (tx, rx) = tokio::sync::oneshot::channel();
         let gate = egress_gate_request(&context, cello_logic::Channel::Fetch);
         let request = SvcCallReq {
             request_id,
-            cancel,
+            cancel: Some(router_cancel),
             generation: broker.generation,
             script: broker.script,
             entrypoint: broker.entrypoint,
@@ -12039,7 +12090,29 @@ fn op_fetch(
         let id = asyncrt::enqueue(async move {
             let mut cancel_guard = cancel_guard;
             gated_channel_send(gate, &SVC_CALL_TX, request, "no service binding channel").await?;
-            let result = match rx.await {
+            // A published teardown (background expiry, shutdown) must not
+            // settle JavaScript: the entry retired its claim, so the reply
+            // is dropped and the resolver with it. An explicit caller abort
+            // keeps today's path — the relay stops the routed call and its
+            // abort surfaces through `rx`.
+            let mut rx = rx;
+            let result = crate::asyncrt::select_biased! {
+                "a published teardown wins a tie so an expired brokered call settles silently instead of rejecting after its entry retired";
+                _ = cancel => {
+                    let _ = router_cancel_tx.send(());
+                    if request_id.is_some_and(is_explicit_abort) {
+                        None
+                    } else {
+                        return Ok(asyncrt::OpOut::Dropped);
+                    }
+                }
+                result = &mut rx => Some(result),
+            };
+            let result = match result {
+                Some(result) => result,
+                None => rx.await,
+            };
+            let result = match result {
                 Ok(Ok(response)) => encode_http_response(response, true, &stream_service),
                 Ok(Err(error)) => Err(format!("{error}")),
                 Err(error) => Err(format!("globalOutbound Fetcher dropped: {error}")),
@@ -12047,7 +12120,7 @@ fn op_fetch(
             if let Some(cancel_guard) = cancel_guard.as_mut() {
                 cancel_guard.disarm();
             }
-            result
+            result.map(asyncrt::OpOut::from)
         });
         let promise = promise_for(scope, id);
         if let Some(request_id) = request_id {
@@ -12117,8 +12190,9 @@ fn op_fetch(
     // Shares the cancel registry, the id encoding and the `__do_call_cancel`
     // op that a Durable Object call and a service binding call already use.
     // Every call registers, like a DO call, so background expiry and
-    // shutdown can name it; without a caller signal the receiver is dropped
-    // and only the registry entry (and its child records) remains.
+    // shutdown can name it: the op future always selects on the receiver,
+    // even with no caller signal. Only the id outlives a signal-less call —
+    // `attach_cancel_id` stays gated on `cancellable`, as before.
     let (request_id, cancel, cancel_guard) = {
         let request_id = next_do_request_id();
         let (cancel_sender, cancel_receiver) = tokio::sync::oneshot::channel();
@@ -12129,12 +12203,8 @@ fn op_fetch(
         context.record_child_cancel(request_id);
         maybe_record_adopted_call(scope, &context, request_id);
         (
-            Some(request_id),
-            if cancellable {
-                Some(cancel_receiver)
-            } else {
-                None
-            },
+            request_id,
+            cancel_receiver,
             Some(DoCallCancelGuard::new(request_id)),
         )
     };
@@ -12268,15 +12338,24 @@ fn op_fetch(
                 Err(_) => Err(format!("fetch: no response head within {fetch_timeout} s")),
             }
         };
-        let sent = match cancel {
-            Some(cancel) => crate::asyncrt::select_biased! {
-                "a cancel that is ready wins a tie, so an aborted request never \
-                 hands back a response and never leaves a body stream nobody reads";
-                _ = cancel => None,
-                result = send => Some(result),
-            },
-            None => Some(send.await),
+        let (sent, torn_down) = crate::asyncrt::select_biased! {
+            "a cancel that is ready wins a tie, so an aborted request never \
+             hands back a response and never leaves a body stream nobody reads";
+            _ = cancel => (None, !is_explicit_abort(request_id)),
+            result = send => (Some(result), false),
         };
+        // Swallow a teardown published for this call: the server entry has
+        // its own id, so nothing else reads this mark, and leaving it would
+        // leak one registry entry per expired fetch.
+        take_request_cancellation(Some(request_id));
+        if torn_down {
+            // Background expiry or shutdown tore this call down after the
+            // entry retired its claim: dropping `send` above closed the
+            // connection, and rejecting here would race the server-side
+            // `cancelled:` write with a spurious client-side failure. Settle
+            // silently instead: no JavaScript runs for this op.
+            return Ok(asyncrt::OpOut::Dropped);
+        }
         let Some(sent) = sent else {
             let error = "fetch: the request was aborted".to_string();
             finish(false, None, Some(error.clone()));
@@ -12311,14 +12390,16 @@ fn op_fetch(
                 if matches!(status, 101 | 204 | 205 | 304) {
                     drop(resp);
                     finish(true, Some(status), None);
-                    return Ok(serde_json::json!({
-                        "status": status,
-                        "headers": headers,
-                        "url": final_url.as_str(),
-                        "redirected": redirected,
-                        "bodyBytes": [],
-                    })
-                    .to_string());
+                    return Ok(asyncrt::OpOut::from(
+                        serde_json::json!({
+                            "status": status,
+                            "headers": headers,
+                            "url": final_url.as_str(),
+                            "redirected": redirected,
+                            "bodyBytes": [],
+                        })
+                        .to_string(),
+                    ));
                 }
                 let source = match encoding {
                     crate::http_streams::FetchBodyEncoding::Identity => {
@@ -12338,14 +12419,16 @@ fn op_fetch(
                     return Err(error);
                 };
                 finish(true, Some(status), None);
-                Ok(serde_json::json!({
-                    "status": status,
-                    "streamId": stream_id,
-                    "headers": headers,
-                    "url": final_url.as_str(),
-                    "redirected": redirected,
-                })
-                .to_string())
+                Ok(asyncrt::OpOut::from(
+                    serde_json::json!({
+                        "status": status,
+                        "streamId": stream_id,
+                        "headers": headers,
+                        "url": final_url.as_str(),
+                        "redirected": redirected,
+                    })
+                    .to_string(),
+                ))
             }
             Err(error) => {
                 finish(false, None, Some(error.clone()));
@@ -12354,7 +12437,7 @@ fn op_fetch(
         }
     });
     let p = promise_for(scope, id);
-    if let Some(request_id) = request_id {
+    if cancellable {
         attach_cancel_id(scope, p, request_id);
     }
     rv.set(p);
