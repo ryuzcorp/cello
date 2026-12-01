@@ -3806,6 +3806,20 @@ fn read_project(path: &Path, root: &Path, overrides: &VarOverrides) -> anyhow::R
         let limits = limits
             .as_object()
             .ok_or_else(|| anyhow!("config `limits` must be an object"))?;
+        // `cpu_ms` is the only limit cello enforces. Anything else is a typo
+        // or a limit the node would silently ignore, so refuse it the way
+        // unknown top-level keys are refused above.
+        let unsupported = limits
+            .keys()
+            .filter(|key| *key != "cpu_ms")
+            .cloned()
+            .collect::<Vec<_>>();
+        if !unsupported.is_empty() {
+            bail!(
+                "config `limits` sets unsupported keys: {}. cello enforces `cpu_ms` only",
+                unsupported.join(", ")
+            );
+        }
         if let Some(cpu_ms) = limits.get("cpu_ms") {
             let cpu_ms = cpu_ms.as_u64().ok_or_else(|| {
                 anyhow!("config `limits.cpu_ms` must be an integer number of milliseconds")
