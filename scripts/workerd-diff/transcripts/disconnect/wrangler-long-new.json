@@ -1,0 +1,6 @@
+{
+  "name": "disconnect-long",
+  "main": "worker-long.js",
+  "compatibility_date": "2026-11-18",
+  "no_bundle": true
+}

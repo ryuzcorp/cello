@@ -4990,52 +4990,6 @@ impl InFlight {
         self.request_id
     }
 
-    /// Reject the refed operations this event still waits on, so a promise
-    /// another event awaits settles instead of hanging to its budget.
-    ///
-    /// Reached only on the shutdown path now: a client disconnect leaves the
-    /// event alive (workerd settles every await normally), so there is
-    /// nothing to reject for. Purging the resolvers with `abandon` left those
-    /// promises pending forever: a co-awaiting stateless request
-    /// (denoland/celld#317) or a later Durable Object request awaiting a
-    /// lazily started resource (denoland/celld#294) never settled and nothing
-    /// logged why. The entry itself already failed, so its own continuations
-    /// observe the same rejection its co-awaiters do.
-    ///
-    /// Unrefed operations are dropped, not rejected: their awaiters
-    /// re-subscribe in a later event (a retained exec read re-armed under
-    /// a retired owner's captured slot), so rejecting them would settle
-    /// that record fatally and break the chain (denoland/celld#317). The
-    /// resolvers are purged instead — the pre-#309 behavior — and the next
-    /// event's refresh heals them.
-    pub(crate) fn reject_pending_ops(&mut self, tc: &mut v8::PinScope, message: &str) {
-        let unrefed = std::mem::take(&mut self.unrefed_ops);
-        let mut dropped = Vec::new();
-        for id in std::mem::take(&mut self.ops) {
-            if unrefed.contains(&id) {
-                dropped.push(id);
-            } else {
-                resolve_res(tc, id, Err(message.to_string()));
-            }
-        }
-        self.io_context_ops.clear();
-        self.adopted_ops.clear();
-        // A handed op never reached `ops`, but its resolver is in the same
-        // map. A refed one hangs its awaiters the same way pending ops do,
-        // so it rejects alike; an unrefed one dies with its subscribing
-        // event by design, so its resolver is dropped with the rest.
-        for (id, _, lifetime) in self.context.close_handed_ops() {
-            if lifetime == asyncrt::OpLifetime::Unrefed {
-                dropped.push(id);
-            } else {
-                resolve_res(tc, id, Err(message.to_string()));
-            }
-        }
-        if !dropped.is_empty() {
-            self.drop_handed_ops(&dropped);
-        }
-    }
-
     /// Reject handed-over ops a finished event can no longer drive.
     ///
     /// The driver's last mailbox take found work after the event finished
@@ -7376,8 +7330,9 @@ pub(crate) fn publish_child_aborts(ids: Vec<RequestId>) {
 /// do.
 ///
 /// Shutdown keeps its exact previous sequence: the entry fails, its
-/// background retires, pending refed ops reject unless the event keeps
-/// native work past the disconnect anyway, and the entry abandons.
+/// background retires, and the entry abandons. Nothing rejects: nothing
+/// observes the process exit, so the old silent drop stands and no
+/// internal watchdog mistakes the quiet for a timeout.
 fn cancel(tc: &mut v8::PinScope, entry: &mut InFlight, shutdown: bool, request_signal: bool) {
     let guard = CurrentGuard::enter(entry.context.clone());
     // The id that names this request to the JS side. A stateless handler is
@@ -7415,14 +7370,6 @@ fn cancel(tc: &mut v8::PinScope, entry: &mut InFlight, shutdown: bool, request_s
     // during an operation turn. Keep the background cleanup here so both
     // paths retire the same work.
     entry.retire_background_for_shutdown();
-    // Dropped ops reject first, unless the event keeps its native ops past
-    // the disconnect anyway (answered waitUntil, streams, gates): their
-    // promises may be awaited by other events, and purging the resolvers
-    // left those promises pending until the co-awaiters' own budgets
-    // (denoland/celld#317, denoland/celld#294).
-    if !entry.keeps_native_ops_after_disconnect() {
-        entry.reject_pending_ops(tc, "The client has disconnected");
-    }
     // The drive purges this entry's ops below, and the purge publishes
     // the recorded child aborts (see `abort_ops`): the caller's futures
     // stay polled until then, so their drop-guards would never fire and
