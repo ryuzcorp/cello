@@ -698,6 +698,34 @@ mod loader_fetch_cancellation_tests {
     }
 }
 
+#[cfg(test)]
+mod explicit_abort_cleanup_tests {
+    /// The direct-egress fetch op's cancel arm takes its explicit mark
+    /// instead of peeking it: a direct call has no callee entry to consume
+    /// the mark, so a peek leaves one `EXPLICIT_ABORTS` entry per aborted
+    /// fetch behind — and apps abort fetches routinely
+    /// (`AbortSignal.timeout`). This pins the arm's contract: consume on
+    /// observe, and the set ends empty.
+    #[test]
+    fn consumed_explicit_abort_leaves_the_set_empty() {
+        let id = super::next_do_request_id();
+        super::mark_explicit_abort(id);
+        assert!(
+            !super::explicit_aborts().lock().unwrap().is_empty(),
+            "the published mark must be observable",
+        );
+        // What the direct-egress fetch op's cancel arm does.
+        assert!(
+            super::take_explicit_abort(id),
+            "the op must consume its own mark",
+        );
+        assert!(
+            super::explicit_aborts().lock().unwrap().is_empty(),
+            "a consumed mark must leave nothing behind",
+        );
+    }
+}
+
 static NEXT_TIMER_ID: AtomicU64 = AtomicU64::new(1);
 static TIMER_CANCELS: OnceLock<std::sync::Mutex<HashMap<u64, tokio::sync::oneshot::Sender<()>>>> =
     OnceLock::new();
@@ -12341,7 +12369,10 @@ fn op_fetch(
         let (sent, torn_down) = crate::asyncrt::select_biased! {
             "a cancel that is ready wins a tie, so an aborted request never \
              hands back a response and never leaves a body stream nobody reads";
-            _ = cancel => (None, !is_explicit_abort(request_id)),
+            // Consume the explicit mark here, not just peek it: a direct
+            // call has no callee entry to take it, so a peek leaves one
+            // `EXPLICIT_ABORTS` entry per aborted fetch behind.
+            _ = cancel => (None, !take_explicit_abort(request_id)),
             result = send => (Some(result), false),
         };
         // Swallow a teardown published for this call: the server entry has
