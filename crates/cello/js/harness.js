@@ -1553,7 +1553,16 @@ const __streamingUpload = (req) => {
       await endBody();
     }
   })();
-  return { body: new Uint8Array(), streamId, expectedLength };
+  // Ends a dispatch that never took the receiver: a rejected dispatch
+  // leaves the pump parked on a write nobody reads, so fail the parked
+  // write by closing the host stream, then cancel the producer. Only the
+  // pump's own stream carries this: an adopted host body stays the
+  // caller's to use.
+  const cancelUpload = async () => {
+    try { await __response_stream_close(streamId, "the request body was never sent"); } catch {}
+    await cancelProducer();
+  };
+  return { body: new Uint8Array(), streamId, expectedLength, cancelUpload };
 };
 // A data: URL carries its response inline; RFC 2397 percent-decoding
 // happens byte-wise, so a payload that is deliberately invalid UTF-8
@@ -1659,7 +1668,7 @@ globalThis.fetch = async (input, init) => {
   // subrequest op takes a body. Encoding them as a JSON number array cost
   // roughly ten times the body in transient allocation, and it corrupted
   // nothing only because the host decoded the same shape back.
-  const { body, streamId, expectedLength } = await __subrequestBody(
+  const { body, streamId, expectedLength, cancelUpload } = await __subrequestBody(
     req, ["GET", "HEAD"].includes(req.method));
   // The header list, not the iterator: the iterator sorts, lower-cases and
   // combines, so `Array.from(req.headers)` would send one `X-Trace: a, b`
@@ -1689,6 +1698,11 @@ globalThis.fetch = async (input, init) => {
     // throws above and never reaches this wait.
     if (hold !== undefined) await __holdNestedSections(hold);
   } catch (error) {
+    // A dispatch that never answered leaves the pump parked on a write
+    // nobody reads (`raw` stays unset): close its stream and cancel the
+    // producer so neither waits for expiry. Past this point the upload
+    // already went out, and ending it would corrupt the send.
+    if (raw === undefined && cancelUpload !== undefined) await cancelUpload();
     // An abort is the caller's reason, not a network error, so it skips
     // every translation below -- and the hold above: the caller asked out.
     if (signal?.aborted && error === signal.reason) throw error;
@@ -4113,10 +4127,18 @@ class DurableObjectFacets {
         const req = new Request(input, init);
         if (adoptsBody) __fetchTakeBody(input, usedBefore);
         const headers = JSON.stringify(__cello.$$headerList(req.headers));
-        const { body, streamId } = await __subrequestBody(req);
-        const response = JSON.parse(await __facet_fetch(
-          loader, className, manager._state._scope, record.owner, name, id,
-          propsSc, req.url, req.method, body, headers, streamId));
+        const { body, streamId, cancelUpload } = await __subrequestBody(req);
+        let response;
+        try {
+          response = JSON.parse(await __facet_fetch(
+            loader, className, manager._state._scope, record.owner, name, id,
+            propsSc, req.url, req.method, body, headers, streamId));
+        } catch (error) {
+          // A stub that throws before the call leaves the pump parked on a
+          // write nobody reads: release the producer and the stream entry.
+          if (cancelUpload !== undefined) await cancelUpload();
+          throw error;
+        }
         const responseBody = __hostReplyBody(response.status, response, req.method);
         // The facet's socket lives in the facet's isolate. The target lets
         // the root return the upgrade, or accept the client end that the
@@ -5637,7 +5659,7 @@ __cello.__makeLoader = () => {
         // The loaded worker rebuilds a `Headers` from these pairs, so a
         // repeat and its casing survive the isolate boundary.
         const headers = JSON.stringify(__cello.$$headerList(req.headers));
-        const { body, streamId } = await __subrequestBody(req);
+        const { body, streamId, cancelUpload } = await __subrequestBody(req);
         const loaded = __loader_fetch(
           id, req.url, req.method, body, headers, streamId, entrypoint,
           propsSc === undefined ? new Uint8Array() : propsSc,
@@ -5663,7 +5685,15 @@ __cello.__makeLoader = () => {
           // its IoContext cannot retire and abort the report operation.
           __registerWaitUntil(delivery);
         }
-        const r = JSON.parse(await response);
+        let r;
+        try {
+          r = JSON.parse(await response);
+        } catch (error) {
+          // A binding that fails before the call leaves the pump parked on
+          // a write nobody reads: release the producer and the stream entry.
+          if (cancelUpload !== undefined) await cancelUpload();
+          throw error;
+        }
         const responseBody = __hostReplyBody(r.status, r, req.method);
         // A 101 from the loaded worker carries its socket as a join target;
         // `__wrapServiceResponse` binds the caller end to it, as for a
@@ -5997,16 +6027,24 @@ const __makeServiceBinding = __cello.__makeServiceBinding =
     const headers = JSON.stringify(__cello.$$headerList(req.headers));
     // Cross-isolate calls carry exact bytes. A host-backed stream transfers
     // its one source to the target, and another stream uses the byte fallback.
-    const { body, streamId } = await __subrequestBody(req);
-    const r = JSON.parse(await (signal
-      ? __awaitCancellableDoCall(
-        __svc_call_cancellable(
+    const { body, streamId, cancelUpload } = await __subrequestBody(req);
+    let r;
+    try {
+      r = JSON.parse(await (signal
+        ? __awaitCancellableDoCall(
+          __svc_call_cancellable(
+            script, req.url, req.method, body, headers, streamId, entrypoint,
+            propsSc),
+          signal)
+        : __svc_call(
           script, req.url, req.method, body, headers, streamId, entrypoint,
-          propsSc),
-        signal)
-      : __svc_call(
-        script, req.url, req.method, body, headers, streamId, entrypoint,
-        propsSc)));
+          propsSc)));
+    } catch (error) {
+      // A binding that fails before the call leaves the pump parked on a
+      // write nobody reads: release the producer and the stream entry.
+      if (cancelUpload !== undefined) await cancelUpload();
+      throw error;
+    }
     const responseBody = __hostReplyBody(r.status, r, req.method);
     return __finishServiceFetch(
       new Response(responseBody, {
@@ -9171,19 +9209,27 @@ class DurableObjectNamespace {
           headersJson = JSON.stringify(list);
         };
         frameCellBody();
-        const r = JSON.parse(await invoke(() => {
-          if (!signal) return __do_call(
-            scope, dispatchName ?? null, req.url, req.method, body_,
-            headersJson, bodyStreamId,
-          );
-          return __awaitCancellableDoCall(
-            __do_call_cancellable(
+        let r;
+        try {
+          r = JSON.parse(await invoke(() => {
+            if (!signal) return __do_call(
               scope, dispatchName ?? null, req.url, req.method, body_,
               headersJson, bodyStreamId,
-            ),
-            signal,
-          );
-        }));
+            );
+            return __awaitCancellableDoCall(
+              __do_call_cancellable(
+                scope, dispatchName ?? null, req.url, req.method, body_,
+                headersJson, bodyStreamId,
+              ),
+              signal,
+            );
+          }));
+        } catch (error) {
+          // A cell call that fails before taking the stream leaves the pump
+          // parked on a write nobody reads: release the producer and entry.
+          if (adopted.cancelUpload !== undefined) await adopted.cancelUpload();
+          throw error;
+        }
         // The host answers a handler exception with a marked body instead of
         // a failed transport, so the caller rejects with the handler's own
         // error (name and message) rather than a host-formatted string.
