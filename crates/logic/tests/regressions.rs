@@ -1,4 +1,4 @@
-// Modified by Ryuz Corp (Cello): ported from meln1k/cello: scripted core-bug reproductions (ea471ee, e46a685, 6d61462, 18d3bf9, 9d4c163, 468b456, 01522b3, 65fdb13); shared bucket-posture ownership reads (0056); round-level fence settlement (0062); bucket-posture group commit: live-lease routing pin (0063); renewal readback authority bound (upstream #264); alarm deadline waits for the running copy (upstream #256); same-guard lease conflict retry (upstream #239); storage-poison restart pump (upstream #291); failed start disarms the restored alarm (upstream #276); zero-capacity dead-owner handoff (upstream #263).
+// Modified by Ryuz Corp (Cello): ported from meln1k/cello: scripted core-bug reproductions (ea471ee, e46a685, 6d61462, 18d3bf9, 9d4c163, 468b456, 01522b3, 65fdb13); shared bucket-posture ownership reads (0056); round-level fence settlement (0062); bucket-posture group commit: live-lease routing pin (0063); renewal readback authority bound (upstream #264); alarm-deadline expiries only renew the watch on a firing (upstream #256); same-guard retry on lease conflicts (upstream #239); storage-poison restart pump (upstream #291); failed start disarms the restored alarm (upstream #276); zero-capacity dead-owner handoff (upstream #263).
 //! Scripted reproductions of core bugs the deterministic simulator
 //! (`crates/sim`) found. Each drives the core through a minimal shell that
 //! answers every effect at once, except the ones a test holds back to
@@ -676,12 +676,15 @@ fn an_alarm_deadline_waits_for_the_running_copy() {
     shell.state.validate().expect("state invariant");
 }
 
-/// The other half of upstream #256: an op that never answers is still a lost
-/// alarm, not a silent one. A second deadline expiry with the firing op
-/// still outstanding retires it exactly as a failed handler would, so the
-/// alarm re-fires. Fail-before: already re-fired at the first expiry.
+/// The other half of upstream #256: retiring the op on the second expiry
+/// re-fired the alarm while the first copy still ran (copies at 0 / 10.5 s
+/// under a 5 s deadline), and aborting the copy instead would livelock
+/// every handler past two deadlines. An expiry with the op still
+/// outstanding now only renews the watch: no second `FireAlarm` however
+/// many deadlines pass, and the late answer settles or retries with the
+/// usual backoff. Fail-before: already re-fired at the first expiry.
 #[test]
-fn a_twice_expired_alarm_still_refires() {
+fn repeated_alarm_deadline_expiries_never_retire_a_running_copy() {
     let mut shell = Shell::new(4, |effect| {
         matches!(
             effect,
@@ -703,11 +706,13 @@ fn a_twice_expired_alarm_still_refires() {
         now_ms: NOW_MS,
         now_mono_ms: MONO_MS,
     });
-    let op = shell
+    let (op, cell, epoch) = shell
         .held
         .iter()
         .find_map(|effect| match effect {
-            Effect::FireAlarm { op, .. } => Some(*op),
+            Effect::FireAlarm {
+                op, cell, epoch, ..
+            } => Some((*op, cell.clone(), *epoch)),
             _ => None,
         })
         .expect("the due alarm fires");
@@ -716,20 +721,20 @@ fn a_twice_expired_alarm_still_refires() {
         MONO_MS + 7_000,
         MONO_MS + 10_000,
         MONO_MS + 13_000,
+        MONO_MS + 19_000,
+        MONO_MS + 22_000,
+        MONO_MS + 25_000,
+        MONO_MS + 28_000,
+        MONO_MS + 34_000,
+        MONO_MS + 37_000,
+        MONO_MS + 40_000,
+        MONO_MS + 43_000,
     ] {
         renew_lease(&mut shell, at);
     }
-    for now_mono_ms in [MONO_MS + 15_000, MONO_MS + 30_000] {
-        if now_mono_ms == MONO_MS + 30_000 {
-            for at in [
-                MONO_MS + 19_000,
-                MONO_MS + 22_000,
-                MONO_MS + 25_000,
-                MONO_MS + 28_000,
-            ] {
-                renew_lease(&mut shell, at);
-            }
-        }
+    // Three expiries with the copy still outstanding: each only renews the
+    // watch, and none retires the firing into a second copy.
+    for now_mono_ms in [MONO_MS + 15_000, MONO_MS + 30_000, MONO_MS + 45_000] {
         let deadline = shell
             .timers
             .iter()
@@ -738,34 +743,98 @@ fn a_twice_expired_alarm_still_refires() {
                 |timer| matches!(timer, Timer::OperationDeadline { op: current } if current == &op),
             )
             .cloned()
-            .expect("the firing arms its deadline");
-        shell.send(Event::TimerFired {
+            .expect("the firing keeps its deadline");
+        let seen = shell.send(Event::TimerFired {
             timer: deadline,
             now_ms: NOW_MS,
             now_mono_ms,
         });
+        assert!(
+            seen.iter().any(|effect| matches!(
+                effect,
+                Effect::ScheduleTimer {
+                    timer: Timer::OperationDeadline { op: current },
+                    ..
+                } if current == &op
+            )),
+            "the expiry renews its watch"
+        );
+        assert_eq!(
+            shell
+                .held
+                .iter()
+                .filter(|effect| matches!(effect, Effect::FireAlarm { .. }))
+                .count(),
+            1,
+            "no expiry re-fires the running alarm"
+        );
     }
-    // The op never answered, so the second expiry retired it and re-armed:
-    // firing the re-armed cell timer starts the second copy.
+    // The firing is still held, so the stale cell timer is a no-op: exactly
+    // one `FireAlarm` is still outstanding.
+    if let Some(tick) = shell
+        .timers
+        .iter()
+        .rev()
+        .find(|timer| matches!(timer, Timer::CellAlarm { .. }))
+        .cloned()
+    {
+        shell.send(Event::TimerFired {
+            timer: tick,
+            now_ms: NOW_MS,
+            now_mono_ms: MONO_MS + 46_000,
+        });
+    }
+    assert_eq!(
+        shell
+            .held
+            .iter()
+            .filter(|effect| matches!(effect, Effect::FireAlarm { .. }))
+            .count(),
+        1,
+        "no expiry fires a second copy while the first is outstanding"
+    );
+    // The running copy answers late with a failure: the alarm re-arms, and
+    // firing its timer starts the retry — the second copy runs only after
+    // the first one ended.
+    let settled = shell.send(Event::AlarmFinished {
+        op,
+        cell,
+        epoch,
+        now_ms: NOW_MS,
+        now_mono_ms: MONO_MS + 47_000,
+        result: Err(Failure::Ambiguous),
+    });
+    assert!(
+        !settled
+            .iter()
+            .any(|effect| matches!(effect, Effect::FireAlarm { .. })),
+        "the failed answer re-arms rather than re-firing at once"
+    );
     let realarm = shell
         .timers
         .iter()
         .rev()
         .find(|timer| matches!(timer, Timer::CellAlarm { .. }))
         .cloned()
-        .expect("the lost op re-arms the alarm");
+        .expect("the failed answer re-arms the alarm");
     shell.send(Event::TimerFired {
         timer: realarm,
         now_ms: NOW_MS,
-        now_mono_ms: MONO_MS + 31_000,
+        now_mono_ms: MONO_MS + 48_000,
     });
     assert!(
         shell.held.iter().any(|effect| matches!(
             effect,
             Effect::FireAlarm { op: current, .. } if current != &op
         )),
-        "a lost alarm copy still re-fires"
+        "a failed alarm copy still retries, after the first one ended"
     );
+    let deadlines = shell
+        .state
+        .probes()
+        .find(|(probe, _)| *probe == Probe::AlarmDeadline)
+        .map(|(_, count)| count);
+    assert_eq!(deadlines, Some(3), "every expiry is counted");
     shell.state.validate().expect("state invariant");
 }
 

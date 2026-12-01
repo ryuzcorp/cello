@@ -1,0 +1,10 @@
+{
+  "name": "alarm-single-flight",
+  "main": "worker.js",
+  "compatibility_date": "2026-11-01",
+  "no_bundle": true,
+  "durable_objects": {
+    "bindings": [{ "name": "CELL", "class_name": "Cell" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Cell"] }]
+}

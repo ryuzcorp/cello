@@ -549,13 +549,12 @@ not-yet-due alarm minute when it lands before the next tick, so a persisted
 alarm fires on schedule after a restart instead of waiting out the 60 s scan.
 
 A firing alarm that outlives the operation deadline (`CELLO_OPERATION_DEADLINE_MS`,
-default 15000 ms) is still running, not failed: the first expiry only marks
-the firing, and the running copy settles the alarm when it answers, so the
-first expiry never dispatches a duplicate. A second expiry with the op still
-outstanding retires the op and re-fires, preserving at-least-once — but the
-retired handler's executor task is not cancelled, so the re-fired copy can
-overlap a handler that is still running. A firing alarm holds
-its cell out of worker routing until the copy settles or is retired.
+default 15000 ms) is still running, not failed: every expiry only renews the
+watch on the firing, and the running copy settles the alarm when it answers,
+so no expiry ever dispatches a duplicate — retiring the op would re-fire
+while the first copy runs, and aborting the copy would livelock every
+handler past two deadlines. A firing alarm holds
+its cell out of worker routing until the copy settles.
 
 `wake/format.json` selects format 2; `wake/waker.json` holds the advisory lease
 for the waker role. A new node initializes an empty fleet or upgrades a stopped
