@@ -1,0 +1,9 @@
+{
+  "name": "cpu-limit",
+  "main": "worker.js",
+  "compatibility_date": "2026-01-01",
+  "no_bundle": true,
+  "limits": { "cpu_ms": 1000 },
+  "durable_objects": { "bindings": [{ "name": "CPU", "class_name": "CpuObject" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["CpuObject"] }]
+}

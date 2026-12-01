@@ -1381,6 +1381,7 @@ async fn load_worker_at_pointer(
     let crons = manifest.crons.clone();
     let containers = manifest.containers.clone();
     let fence_image = manifest.fence_image.clone();
+    let cpu_ms = crate::js::deployment_cpu_limit_ms(&manifest.raw_metadata);
     Ok(LoadedDeployment {
         options: WorkerConfigOptions {
             src,
@@ -1408,6 +1409,7 @@ async fn load_worker_at_pointer(
         crons,
         containers,
         fence_image,
+        cpu_ms,
     })
 }
 
@@ -1430,6 +1432,11 @@ pub struct LoadedDeployment {
     pub containers: Vec<crate::container::ContainerSpec>,
     /// See `Manifest::fence_image`.
     pub fence_image: Option<String>,
+    /// The per-invocation CPU limit in milliseconds: wrangler `limits.cpu_ms`
+    /// resolved at load, defaulting to workerd's 30 s. Applied to the
+    /// script's isolates at generation build; the shared runtime config
+    /// keeps none.
+    pub cpu_ms: u32,
 }
 
 fn bindings<'a>(
