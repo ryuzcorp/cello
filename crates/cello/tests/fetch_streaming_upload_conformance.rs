@@ -35,7 +35,9 @@ use std::net::{TcpListener, TcpStream};
 use std::os::fd::{AsFd, AsRawFd};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 /// The reporter's shape (upstream denoland/celld#324): 32 MiB bodies, so a
@@ -86,6 +88,23 @@ fn fixture_tempdir(prefix: &str) -> tempfile::TempDir {
 struct TestNode {
     child: Child,
     public: String,
+    _origin_guard: Option<OriginGuard>,
+}
+
+/// Reaps the origin thread when the test ends (including on panic): the
+/// detached listener would otherwise stay open until the test binary exits.
+struct OriginGuard {
+    shutdown: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Drop for OriginGuard {
+    fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
 }
 
 impl TestNode {
@@ -112,6 +131,7 @@ impl TestNode {
         let mut node = Self {
             child,
             public: String::new(),
+            _origin_guard: None,
         };
         node.public = poll_until("boot", Duration::from_secs(120), || {
             if let Some(status) = node.child.try_wait().expect("poll child") {
@@ -191,6 +211,14 @@ struct OriginState {
     received: u64,
     received_before_source_done: u64,
     source_done_at_first_read: Option<bool>,
+    /// Whether the last POST /sink body's framing completed: the declared
+    /// bytes all read, or the chunked terminal chunk seen. An aborted
+    /// upload leaves this false, so it can never pass as a short body.
+    last_complete: Option<bool>,
+    /// Whether the last POST /sink sent bytes past its declared
+    /// Content-Length, caught by a bounded one-read probe after the
+    /// declared body.
+    overrun: bool,
 }
 
 fn query_param(path: &str, name: &str) -> Option<String> {
@@ -225,9 +253,9 @@ fn head_value(head: &[u8], name: &str) -> Option<String> {
 }
 
 /// Strict incremental `Transfer-Encoding: chunked` reader. Counts decoded
-/// payload bytes and refuses to finish before the terminal chunk, so a
+/// payload bytes and reports whether the terminal chunk arrived, so a
 /// truncated framing (an aborted upload) cannot pass as a short body.
-fn read_chunked(stream: &mut TcpStream, state: &Mutex<OriginState>) -> u64 {
+fn read_chunked(stream: &mut TcpStream, state: &Mutex<OriginState>) -> (u64, bool) {
     fn line(stream: &mut TcpStream) -> Option<Vec<u8>> {
         let mut out = Vec::new();
         let mut byte = [0u8; 1];
@@ -247,20 +275,20 @@ fn read_chunked(stream: &mut TcpStream, state: &Mutex<OriginState>) -> u64 {
     loop {
         let size_line = match line(stream) {
             Some(size_line) => size_line,
-            None => return total,
+            None => return (total, false),
         };
         let size_text = String::from_utf8_lossy(&size_line);
         let size = usize::from_str_radix(size_text.split(';').next().unwrap_or("").trim(), 16)
             .unwrap_or_else(|_| panic!("bad chunk size: {size_text:?}"));
         if size == 0 {
-            return total;
+            return (total, true);
         }
         let mut remaining = size;
         let mut buf = [0u8; 8192];
         while remaining > 0 {
             let n = buf.len().min(remaining);
             if stream.read_exact(&mut buf[..n]).is_err() {
-                return total;
+                return (total, false);
             }
             note_bytes(state, n as u64);
             total += n as u64;
@@ -268,7 +296,7 @@ fn read_chunked(stream: &mut TcpStream, state: &Mutex<OriginState>) -> u64 {
         }
         let mut crlf = [0u8; 2];
         if stream.read_exact(&mut crlf).is_err() {
-            return total;
+            return (total, false);
         }
     }
 }
@@ -347,7 +375,7 @@ fn serve_connection(mut stream: TcpStream, state: Arc<Mutex<OriginState>>) {
             sent += n as u64;
         }
         let _ = stream.flush();
-    } else if path.starts_with("/sink") && (is_post || is_get) {
+    } else if path.split('?').next() == Some("/sink") && (is_post || is_get) {
         // The worker always POSTs; a GET with no body still answers the
         // counters (never used by the fixture, only by hand probes).
         let pause = query_param(&path, "pause")
@@ -360,6 +388,9 @@ fn serve_connection(mut stream: TcpStream, state: Arc<Mutex<OriginState>>) {
         // streams holds its producer back, so the first byte arrives with the
         std::thread::sleep(Duration::from_millis(pause));
         if is_post {
+            // Reset per upload: the transcript reports this body's framing.
+            state.lock().expect("origin state").overrun = false;
+            let mut complete = false;
             if let Some(length) = content_length {
                 let mut remaining = length;
                 let mut buf = [0u8; 8192];
@@ -374,12 +405,30 @@ fn serve_connection(mut stream: TcpStream, state: Arc<Mutex<OriginState>>) {
                         Err(_) => break,
                     }
                 }
+                complete = remaining == 0;
+                if complete {
+                    // Bounded wire probe: a correct sender has nothing more
+                    // to say once the declared bytes are read, so any
+                    // further byte is past the advertised length. The sink
+                    // stops at Content-Length, so without this an overrun
+                    // produces the same transcript as an exact send.
+                    stream
+                        .set_read_timeout(Some(Duration::from_millis(300)))
+                        .expect("probe timeout");
+                    let mut probe = [0u8; 1024];
+                    if let Ok(n) = stream.read(&mut probe) {
+                        if n > 0 {
+                            state.lock().expect("origin state").overrun = true;
+                        }
+                    }
+                }
             } else if transfer_encoding
                 .as_deref()
                 .is_some_and(|value| value.eq_ignore_ascii_case("chunked"))
             {
-                read_chunked(&mut stream, &state);
+                (_, complete) = read_chunked(&mut stream, &state);
             }
+            state.lock().expect("origin state").last_complete = Some(complete);
         }
         let state = state.lock().expect("origin state");
         let body = serde_json::json!({
@@ -388,6 +437,8 @@ fn serve_connection(mut stream: TcpStream, state: Arc<Mutex<OriginState>>) {
             "sourceDoneAtFirstRead": state.source_done_at_first_read,
             "contentLength": head_value(&head, "content-length"),
             "transferEncoding": transfer_encoding,
+            "complete": state.last_complete,
+            "overrun": state.overrun,
         })
         .to_string();
         let _ = stream.write_all(
@@ -399,7 +450,9 @@ fn serve_connection(mut stream: TcpStream, state: Arc<Mutex<OriginState>>) {
         );
     } else if is_get && path.starts_with("/sink-state") {
         let state = state.lock().expect("origin state");
-        let body = serde_json::json!({ "received": state.received }).to_string();
+        let body =
+            serde_json::json!({ "received": state.received, "complete": state.last_complete })
+                .to_string();
         let _ = stream.write_all(
             format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -443,13 +496,28 @@ fn serve_connection(mut stream: TcpStream, state: Arc<Mutex<OriginState>>) {
 /// by every accepted socket on Linux), a thread per connection so the
 /// source response streams while the sink upload arrives, and shared
 /// source/sink state so the transcript records streaming as booleans.
-fn serve_origin(listener: TcpListener, state: Arc<Mutex<OriginState>>) {
-    for stream in listener.incoming() {
-        let Ok(stream) = stream else {
-            continue;
-        };
-        let state = Arc::clone(&state);
-        std::thread::spawn(move || serve_connection(stream, state));
+fn serve_origin(listener: TcpListener, state: Arc<Mutex<OriginState>>, shutdown: Arc<AtomicBool>) {
+    // Nonblocking accept so the guard's shutdown flag reaps the thread:
+    // a blocking `incoming()` would hold the listener until process exit.
+    listener.set_nonblocking(true).expect("nonblocking origin");
+    loop {
+        if shutdown.load(Ordering::SeqCst) {
+            return;
+        }
+        match listener.accept() {
+            Ok((stream, _)) => {
+                let state = Arc::clone(&state);
+                std::thread::spawn(move || serve_connection(stream, state));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => {
+                if shutdown.load(Ordering::SeqCst) {
+                    return;
+                }
+            }
+        }
     }
 }
 
@@ -476,13 +544,24 @@ fn boot_case(prefix: &str) -> (tempfile::TempDir, TestNode, String) {
         source_done: true,
         ..OriginState::default()
     }));
-    {
+    let (shutdown, thread) = {
         let state = Arc::clone(&state);
-        std::thread::spawn(move || serve_origin(listener, state));
-    }
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let thread = std::thread::spawn({
+            let shutdown = Arc::clone(&shutdown);
+            move || serve_origin(listener, state, shutdown)
+        });
+        (shutdown, thread)
+    };
     let project = fixture_tempdir(prefix);
     copy_dir(&fixture_dir(), project.path(), origin_port);
-    let node = TestNode::boot(project.path());
+    let mut node = TestNode::boot(project.path());
+    // Reaped with the node, so the listener is released when the test ends
+    // instead of at process exit.
+    node._origin_guard = Some(OriginGuard {
+        shutdown,
+        thread: Some(thread),
+    });
     let origin = format!("127.0.0.1:{origin_port}");
     get(&origin, "/reset").expect("reset origin");
     (project, node, origin)
@@ -586,7 +665,7 @@ fn streaming_multipart_upload() {
 
 #[test]
 fn abort_mid_upload_cancels_the_producer() {
-    let (_project, node, _origin) = boot_case("cello-fetch-streaming-abort-");
+    let (_project, node, origin) = boot_case("cello-fetch-streaming-abort-");
     let (status, body) = get(&node.public, "/upload/abort").expect("abort route");
     assert_eq!(status, 200, "abort route: {body}");
     let out = json_of(&body);
@@ -603,8 +682,15 @@ fn abort_mid_upload_cancels_the_producer() {
         &serde_json::Value::Bool(true),
         "abort cancelled the producer: {out}"
     );
+    // The torn-down upload must not report a completed framing: the sink
+    // saw the disconnect before the terminal chunk.
+    poll_until("abort framing", Duration::from_secs(30), || {
+        let (_, body) = get(&origin, "/sink-state").ok()?;
+        let state = json_of(&body);
+        matches!(state.get("complete"), Some(serde_json::Value::Bool(false)))
+            .then_some("incomplete".to_string())
+    });
 }
-
 #[test]
 fn short_fixed_length_upload_rejects() {
     // A FixedLengthStream that ends short of its advertised length closes
@@ -644,8 +730,15 @@ fn over_long_extension_stream_truncates_to_advertised_length() {
     let out = json_of(&body);
     assert_eq!(field(&out, "received").as_u64(), Some(3), "{out}");
     assert_eq!(field(&out, "contentLength").as_str(), Some("3"), "{out}");
+    // The sink stops at Content-Length, so an overrun would show this same
+    // transcript: the bounded probe after the declared body proves the
+    // sender handed off only "abc".
+    assert_eq!(
+        field(&out, "overrun"),
+        &serde_json::Value::Bool(false),
+        "{out}"
+    );
 }
-
 #[test]
 fn lying_short_source_rejects() {
     // A source whose Content-Length lies short fails the fetch instead of
@@ -689,10 +782,16 @@ fn do_stub_passthrough_upload_streams() {
         "{out}"
     );
     assert_eq!(
-        field(&out, "sourceDoneAtEntry"),
+        field(&out, "sourceDoneAtFirstByte"),
         &serde_json::Value::Bool(false),
-        "object started before the source finished: {out}"
+        "object read body bytes before the source finished: {out}"
     );
+    assert_eq!(
+        field(&out, "ended"),
+        &serde_json::Value::Bool(true),
+        "object saw clean EOF after all bytes: {out}"
+    );
+    assert_eq!(field(&out, "readError"), &serde_json::Value::Null, "{out}");
 }
 
 #[test]
@@ -710,10 +809,16 @@ fn do_stub_js_stream_upload_streams_chunked() {
         "{out}"
     );
     assert_eq!(
-        field(&out, "sourceDoneAtEntry"),
+        field(&out, "sourceDoneAtFirstByte"),
         &serde_json::Value::Bool(false),
-        "object started before the source finished: {out}"
+        "object read body bytes before the source finished: {out}"
     );
+    assert_eq!(
+        field(&out, "ended"),
+        &serde_json::Value::Bool(true),
+        "object saw clean EOF after all bytes: {out}"
+    );
+    assert_eq!(field(&out, "readError"), &serde_json::Value::Null, "{out}");
 }
 
 #[test]

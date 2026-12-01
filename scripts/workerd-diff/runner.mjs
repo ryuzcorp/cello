@@ -202,6 +202,16 @@ function startHelper() {
         sent += n;
         const writable = res.write(chunk.subarray(0, n));
         const after = () => {
+          // The final chunk completes the source as soon as it is written:
+          // a client holding all declared bytes can finish without waiting
+          // for `res.end()`, so delaying the marker another interval lets a
+          // buffered upload reach the sink first. Only space out non-final
+          // chunks.
+          if (sent >= total) {
+            uploadSource.done = true;
+            res.end();
+            return;
+          }
           if (chunkMs > 0) setTimeout(pump, chunkMs);
           else pump();
         };

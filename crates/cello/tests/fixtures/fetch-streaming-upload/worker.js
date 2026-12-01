@@ -66,7 +66,7 @@ const routes = {
     const encoder = new TextEncoder();
     const boundary = "----probeBoundary";
     const head = encoder.encode(
-        `Content-Type: video/quicktime\r\n\r\n`,
+        `--${boundary}\r\nContent-Disposition: form-data; name="upload"; filename="source.bin"\r\nContent-Type: video/quicktime\r\n\r\n`,
     );
     const tail = encoder.encode(`\r\n--${boundary}--\r\n`);
     const fixed = new FixedLengthStream(head.byteLength + SIZE + tail.byteLength);
@@ -258,7 +258,7 @@ const routes = {
 
 // Observes a stub upload the way the raw-TCP sink does for plain fetches:
 // what framing arrived, how many bytes, and whether the source response
-// was already done when the handler started.
+// was already done when the object's own read delivered its first byte.
 export class Observer {
   #seen = { received: 0, ended: false, readError: null };
   async fetch(request) {
@@ -269,7 +269,7 @@ export class Observer {
       received: 0,
       ended: false,
       readError: null,
-      sourceDoneAtEntry: null,
+      sourceDoneAtFirstByte: null,
       contentLength: null,
       transferEncoding: null,
     };
@@ -279,19 +279,25 @@ export class Observer {
     seen.contentLength = headers["content-length"] ?? null;
     seen.transferEncoding = headers["transfer-encoding"] ?? null;
     const stateUrl = url.searchParams.get("state");
-    if (stateUrl) {
-      try {
-        seen.sourceDoneAtEntry = (await (await fetch(stateUrl)).json()).sourceDone;
-      } catch {
-        seen.sourceDoneAtEntry = "state-unreachable";
-      }
-    }
     try {
       const reader = request.body.getReader();
       for (;;) {
         const { done, value } = await reader.read();
         if (done) break;
         seen.received += value.byteLength;
+        // Sample the source only once the object's own read delivers a
+        // byte: handler entry alone cannot tell a streamed body from one
+        // buffered before the call. Bounded so a buffering regression
+        // fails the test instead of hanging it.
+        if (seen.sourceDoneAtFirstByte === null && stateUrl) {
+          try {
+            seen.sourceDoneAtFirstByte = (
+              await (await fetch(stateUrl, { signal: AbortSignal.timeout(5000) })).json()
+            ).sourceDone;
+          } catch {
+            seen.sourceDoneAtFirstByte = "state-unreachable";
+          }
+        }
       }
       seen.ended = true;
     } catch (error) {
