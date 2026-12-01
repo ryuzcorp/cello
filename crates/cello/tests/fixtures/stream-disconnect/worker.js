@@ -23,10 +23,14 @@ const put = async (db, k, v) => {
     .run();
 };
 
+// One row per tick: every tick sharing the single 'tick' primary key
+// meant the second successful write violated the constraint, its error
+// record violated it again, and the loop died silently with one tick.
+const tickKey = (i) => 'tick:' + String(i).padStart(3, '0');
 const appendTick = async (db, i, outcome) => {
   await db
-    .prepare("INSERT INTO run (k, v) VALUES ('tick', ?)")
-    .bind(JSON.stringify([i, outcome]))
+    .prepare('INSERT OR REPLACE INTO run (k, v) VALUES (?, ?)')
+    .bind(tickKey(i), JSON.stringify([i, outcome]))
     .run();
 };
 
@@ -82,11 +86,11 @@ export default {
       await ensureDb(db);
       const get = async (k) =>
         await db.prepare("SELECT v FROM run WHERE k = ?").bind(k).first("v");
-      const all = async (k) =>
-        (await db.prepare("SELECT v FROM run WHERE k = ?").bind(k).all()).results.map((r) => JSON.parse(r.v));
+      const allTicks = async () =>
+        (await db.prepare("SELECT v FROM run WHERE k LIKE 'tick:%' ORDER BY k").all()).results.map((r) => JSON.parse(r.v));
       return Response.json({
         done: (await get("done")) !== null,
-        ticks: await all("tick"),
+        ticks: await allTicks(),
         signal: await get("signal"),
         writerClosed: await get("writerClosed"),
         signalAtEnd: await get("signalAtEnd"),

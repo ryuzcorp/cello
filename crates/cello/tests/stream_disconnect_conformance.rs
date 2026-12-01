@@ -251,6 +251,14 @@ fn disconnected_stream_parks_without_error_matching_workerd() {
     let state = run_state(&node.public);
     let ticks = state["ticks"].as_array().expect("ticks log");
     assert!(!ticks.is_empty(), "ticks must flow before the disconnect");
+    // Only the documented extra write may complete after the disconnect:
+    // workerd resolves the first post-disconnect write and then parks
+    // (observed-long: writes [ok, ok], writerClosed rejected, never done).
+    // A stream that keeps writing successfully past this is not parked.
+    assert!(
+        ticks.len() <= 2,
+        "at most one post-disconnect write may complete, then the stream parks: {state}"
+    );
     for tick in ticks {
         let outcome = tick[1].as_str().unwrap_or("");
         assert!(

@@ -207,7 +207,12 @@ fn subrequest_survives_client_disconnect() {
     // subrequest; only then can the disconnect land mid-fetch instead of
     // before dispatch or after the done marker.
     poll_until("fetch started", Duration::from_secs(60), || {
-        let (started, _) = run_state(&node.public)?;
+        let (started, done) = run_state(&node.public)?;
+        // Mid-flight only: a first poll that already sees done proves
+        // nothing. Fail loudly instead of recording a vacuous survival.
+        if done {
+            panic!("fetch finished before the disconnect; not mid-flight");
+        }
         started.then(|| "started".to_string())
     });
 
