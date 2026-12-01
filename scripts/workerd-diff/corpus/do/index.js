@@ -1811,6 +1811,69 @@ export class Probe {
         out.asyncTx = await attempt(() => s.transaction(() => s.put("t6", 1)));
         return report(out);
       },
+      // #321: overlapping transactions from one event serialize in call
+      // order and commit (upstream denoland/celld#325). `overlap-then-third`
+      // starts a and b together, awaits a, then starts c; `background-settle`
+      // settles one transaction from a `waitUntil` job while the handler
+      // claims the next. The old code deadlocked both: the transaction
+      // started after `await` took the input gate synchronously ahead of the
+      // still-queued earlier one, then waited for its tail while it waited
+      // for the gate, until the 30 s block limit reset the object. Each mode
+      // runs on its own object; the log carries callback runs and
+      // settlements in order (no timings: they vary run to run), plus the
+      // committed state.
+      async "/transaction-overlap"() {
+        const out = {};
+        for (const mode of ["third", "settle"]) {
+          const stub = this.env.OBJ.getByName(`transaction-overlap-${mode}`);
+          out[mode] = await attempt(async () => {
+            const response = await stub.fetch(`https://do.test/transaction-overlap-${mode}`);
+            return { status: response.status, body: await response.text() };
+          });
+        }
+        return report(out);
+      },
+      async "/transaction-overlap-third"() {
+        const s = this.state.storage;
+        await s.deleteAll();
+        const log = [];
+        const tx = (label) => s.transaction(async (t) => {
+          log.push(`${label} callback ran`);
+          await t.get(label);
+          await t.put(label, `${label}-committed`);
+        }).then(
+          () => log.push(`${label} ok`),
+          (error) => log.push(`${label} rejected: ${error?.message ?? error}`),
+        );
+        const a = tx("a");
+        const b = tx("b");
+        await a;
+        const c = tx("c");
+        await Promise.all([b, c]);
+        return report({ log, state: Object.fromEntries(await s.list()) });
+      },
+      async "/transaction-overlap-settle"() {
+        const s = this.state.storage;
+        await s.deleteAll();
+        const log = [];
+        const tx = (label) => s.transaction(async (t) => {
+          log.push(`${label} callback ran`);
+          await t.get(label);
+          await t.put(label, `${label}-committed`);
+        }).then(
+          () => log.push(`${label} ok`),
+          (error) => log.push(`${label} rejected: ${error?.message ?? error}`),
+        );
+        const job = (async () => {
+          await tx("stage");
+          await tx("settle");
+        })();
+        this.state.waitUntil(job);
+        await tx("claim-next");
+        await tx("rearm");
+        await job;
+        return report({ log, state: Object.fromEntries(await s.list()) });
+      },
       async "/ws-message-types"() {
         // workerd: sending before accept() is an error on either end of a
         // pair (web-socket.c++ send requires Accepted), and a message's type

@@ -338,6 +338,13 @@ export const cases = [
       { path: "/nested-block-after-response" },
     ],
   },
+  // #321: overlapping transactions from one event serialize in call order
+  // and commit (upstream denoland/celld#325): `overlap-then-third` starts
+  // two transactions together and a third after the first settles, while
+  // `background-settle` settles one from a `waitUntil` job as the handler
+  // claims the next. The old code deadlocked both until the block limit
+  // reset the object.
+  { name: "do/transaction-overlap", fixture: "do", path: "/transaction-overlap" },
 
   // #259: the runtime's script-scoped workflow class is aliased into the
   // classes registry, and `ctx.exports` must not expose it as a handle.
