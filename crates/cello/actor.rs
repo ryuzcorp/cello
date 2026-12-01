@@ -746,6 +746,18 @@ impl ConnectionWorkerRequests {
             cancellation.publish_abort();
         }
     }
+
+    /// Publish shutdown teardowns for this connection's in-flight requests.
+    /// The node drain calls this instead of [`abort_all`]: the entries take
+    /// the shutdown branch (fail → retire background → abandon, children
+    /// pre-marked) so the drain completes, instead of surviving detached on
+    /// the disconnect branch and pinning the drain past its deadline.
+    pub fn abort_all_for_shutdown(&self) {
+        let cancellations = std::mem::take(&mut *self.0.lock().unwrap());
+        for cancellation in cancellations {
+            cancellation.publish_shutdown_abort();
+        }
+    }
 }
 
 pub struct IngressAbortGuard {
