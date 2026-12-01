@@ -1,0 +1,235 @@
+// Client-disconnect ground truth against the pinned workerd.
+//
+// A handler is left awaiting each kind of work with no waitUntil, the
+// harness destroys the client socket mid-flight (the closest a script gets
+// to a browser going away), and /state (or /events) on a second connection
+// records what the invocation did afterwards: did the awaited promise
+// settle normally or reject, did code after it run, did request.signal
+// fire, and did the invocation stay alive until the handler finished.
+//
+// Usage: node probe.mjs   (writes observed.json)
+// The workerd binary is the platform package scripts/workerd-diff's
+// package.json pins; the run refuses to proceed on any other version.
+
+import { spawn, execFileSync } from "node:child_process";
+import { createServer } from "node:http";
+import { createConnection } from "node:net";
+import { readFile, writeFile, mkdtemp, rm, copyFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const here = dirname(fileURLToPath(import.meta.url));
+const diffDir = resolve(here, "../..");
+const platform = { linux: "linux", darwin: "darwin", win32: "windows" }[process.platform];
+const arch = process.arch === "x64" ? "64" : process.arch;
+const workerdBin = join(diffDir, `node_modules/@cloudflare/workerd-${platform}-${arch}/bin/workerd`);
+
+const pinned = JSON.parse(await readFile(join(diffDir, "package.json"), "utf8")).dependencies.workerd;
+const reported = execFileSync(workerdBin, ["--version"], { encoding: "utf8" }).trim();
+if (!reported.endsWith(pinned.slice(2, 6) + "-" + pinned.slice(6, 8) + "-" + pinned.slice(8, 10))) {
+  console.error(`pinned workerd is ${pinned}, binary reports "${reported}"`);
+  process.exit(2);
+}
+
+const boot = (dir, config) =>
+  new Promise((resolve, reject) => {
+    const child = spawn(
+      workerdBin,
+      ["serve", config, "-s", "http=127.0.0.1:0", "--control-fd", "3", "--experimental"],
+      { cwd: dir, stdio: ["ignore", "ignore", "pipe", "pipe"] },
+    );
+    let stderr = "";
+    child.stderr.setEncoding("utf8").on("data", (c) => (stderr += c));
+    let buf = "";
+    const deadline = setTimeout(() => reject(new Error(`boot timeout for ${config}:\n${stderr}`)), 120000);
+    child.stdio[3].setEncoding("utf8").on("data", (chunk) => {
+      const lines = (buf + chunk).split("\n");
+      buf = lines.pop();
+      for (const line of lines) {
+        const event = JSON.parse(line);
+        if (event.event === "listen" && event.socket === "http") {
+          clearTimeout(deadline);
+          resolve({
+            addr: `127.0.0.1:${event.port}`,
+            stop: () => {
+              child.kill("SIGKILL");
+            },
+          });
+        }
+      }
+    });
+    child.on("error", reject);
+    child.on("exit", (code) => reject(new Error(`${config} exited ${code}:\n${stderr}`)));
+  });
+
+const get = (addr, path, timeout = 30000) =>
+  new Promise((resolve, reject) => {
+    const [host, port] = [addr.split(":")[0], Number(addr.split(":")[1])];
+    const socket = createConnection({ host, port });
+    const chunks = [];
+    const timer = setTimeout(() => {
+      socket.destroy();
+      reject(new Error(`GET ${path}: no response within ${timeout} ms`));
+    }, timeout);
+    socket.on("data", (chunk) => chunks.push(chunk));
+    socket.on("error", (error) => {
+      clearTimeout(timer);
+      reject(error);
+    });
+    socket.on("end", () => {
+      clearTimeout(timer);
+      resolve(Buffer.concat(chunks).toString().split("\r\n\r\n").slice(1).join("\r\n\r\n"));
+    });
+    socket.on("connect", () =>
+      socket.write(`GET ${path} HTTP/1.1\r\nHost: ${addr}\r\nConnection: close\r\n\r\n`),
+    );
+  });
+
+// Hold a request open, destroy its socket mid-flight, and report the
+// invocation's observable state once `finished` holds (or time out).
+async function disconnectCase(addr, path, statePath, inFlight, finished, timeoutMs = 25000) {
+  const [host, port] = [addr.split(":")[0], Number(addr.split(":")[1])];
+  const socket = createConnection({ host, port });
+  await new Promise((resolve, reject) => {
+    socket.on("connect", resolve);
+    socket.on("error", reject);
+  });
+  socket.write(`GET ${path} HTTP/1.1\r\nHost: ${addr}\r\nConnection: close\r\n\r\n`);
+  socket.on("data", () => {});
+  socket.on("error", () => {});
+  const state = async () => JSON.parse(await get(addr, statePath));
+  const start = Date.now();
+  for (;;) {
+    if (inFlight(await state())) break;
+    if (Date.now() - start > 30000) throw new Error(`${path} never reached in-flight`);
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  const destroyedAt = Date.now();
+  socket.destroy();
+  const finishStart = Date.now();
+  for (;;) {
+    const current = await state();
+    if (finished(current)) return { state: current, afterDisconnectMs: Date.now() - destroyedAt };
+    if (Date.now() - finishStart > timeoutMs) {
+      return { state: current, afterDisconnectMs: "TIMEOUT", timeoutMs };
+    }
+    await new Promise((r) => setTimeout(r, 100));
+  }
+}
+
+const transcript = { workerd: reported, pinned, cases: {} };
+
+// Timer, DO RPC, and outgoing fetch share one capnp boot so the helper
+// origin (loopback) is fetchable: the instance config names the network
+// service with allow = ["private", "public"]. The generated config lives
+// in a temp dir (instance configs resolve `embed` paths beside
+// themselves), so the repo keeps no build artifacts.
+const helper = createServer((req, res) => {
+  if (req.url === "/slow") {
+    setTimeout(() => {
+      res.writeHead(200, { "content-type": "text/plain" });
+      res.end("helper-slow-body");
+    }, 2500);
+  } else {
+    res.writeHead(404);
+    res.end();
+  }
+});
+await new Promise((r) => helper.listen(0, "127.0.0.1", r));
+const helperOrigin = `http://127.0.0.1:${helper.address().port}`;
+const sandbox = await mkdtemp(join(tmpdir(), "cello-disconnect-transcript-"));
+await copyFile(join(here, "worker-core.js"), join(sandbox, "worker-core.js"));
+await writeFile(
+  join(sandbox, "workerd-core.gen.capnp"),
+  (await readFile(join(here, "workerd-core.capnp"), "utf8")).replaceAll("__HELPER__", helperOrigin),
+);
+try {
+  const node = await boot(sandbox, "workerd-core.gen.capnp");
+  try {
+    await get(node.addr, "/reset");
+    for (const [name, path] of [["timer", "/run-timer"], ["rpc", "/run-rpc"], ["fetch", "/run-fetch"]]) {
+      const { state, afterDisconnectMs } = await disconnectCase(
+        node.addr,
+        path,
+        "/state",
+        (s) => s[name].started,
+        (s) => s[name].done,
+      );
+      transcript.cases[name] = { afterDisconnectMs, ...state[name] };
+    }
+  } finally {
+    node.stop();
+  }
+
+  // D1: local `serve` serializes the /state poll behind the batch loop, so
+  // the disconnect lands by timing. The loop runs ~5.5 s; destroying the
+  // socket 1500 ms after dispatch lands provably mid-loop (lap-5000 lands
+  // at ~1.4 s, lap-10000 at ~2.8 s), and the final state shows whether
+  // every batch still committed.
+  const d1 = await boot(here, "wrangler-d1.json");
+  try {
+    const [host, port] = [d1.addr.split(":")[0], Number(d1.addr.split(":")[1])];
+    const socket = createConnection({ host, port });
+    await new Promise((resolve, reject) => {
+      socket.on("connect", resolve);
+      socket.on("error", reject);
+    });
+    const dispatchedAt = Date.now();
+    socket.write(`GET /run-d1 HTTP/1.1\r\nHost: ${d1.addr}\r\nConnection: close\r\n\r\n`);
+    socket.on("data", () => {});
+    socket.on("error", () => {});
+    await new Promise((r) => setTimeout(r, 1500));
+    socket.destroy();
+    const destroyedAt = Date.now() - dispatchedAt;
+    let final;
+    const finishStart = Date.now();
+    for (;;) {
+      final = JSON.parse(await get(d1.addr, "/state"));
+      if (final.d1.done) break;
+      if (Date.now() - finishStart > 60000) break;
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    const base = final.log.length ? final.log[0][1] : 0;
+    const lapLog = final.log.map(([name, at]) => [name, at - base]);
+    transcript.cases.d1 = { dispatchedToDisconnectMs: destroyedAt, ...final.d1, lapLog };
+  } finally {
+    d1.stop();
+  }
+
+  // Durable Object handler awaiting a timer: disconnect 1 s into a 5 s
+  // sleep, then sample the object's own event log.
+  const door = await boot(here, "wrangler-do.json");
+  try {
+    await get(door.addr, "/reset");
+    const [host, port] = [door.addr.split(":")[0], Number(door.addr.split(":")[1])];
+    const socket = createConnection({ host, port });
+    await new Promise((resolve, reject) => {
+      socket.on("connect", resolve);
+      socket.on("error", reject);
+    });
+    socket.write(`GET /timer HTTP/1.1\r\nHost: ${door.addr}\r\nConnection: close\r\n\r\n`);
+    socket.on("data", () => {});
+    socket.on("error", () => {});
+    await new Promise((r) => setTimeout(r, 1000));
+    socket.destroy();
+    const destroyedAt = Date.now();
+    let events = [];
+    const finishStart = Date.now();
+    for (;;) {
+      events = JSON.parse(await get(door.addr, "/events"));
+      if (events.some((entry) => String(entry).startsWith("do-after"))) break;
+      if (Date.now() - finishStart > 25000) break;
+      await new Promise((r) => setTimeout(r, 200));
+    }
+    transcript.cases.doTimer = { afterDisconnectMs: Date.now() - destroyedAt, events };
+  } finally {
+    door.stop();
+  }
+} finally {
+  helper.close();
+  await rm(sandbox, { recursive: true, force: true });
+}
+
+await writeFile(join(here, "observed.json"), JSON.stringify(transcript, null, 2) + "\n");
+console.log(JSON.stringify(transcript, null, 2));

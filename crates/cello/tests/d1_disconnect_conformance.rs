@@ -8,21 +8,16 @@
 
 //! A client that hangs up must not abort an in-flight D1 batch.
 //!
-//! Workerd semantics (the F10 ground truth): a client disconnect fires the
-//! request's abort signal, but ordinary work keeps running — timers and I/O
-//! complete. So a `db.batch()` in flight when the browser goes away must
-//! still commit, and the handler must run to its end.
-//!
-//! The fixture's `/run` loops single-statement D1 batches until a stop flag
-//! appears. The harness disconnects `/run` once laps are visible — the
-//! disconnect provably lands mid-loop, with a batch in flight or about to
-//! start — then sets the stop flag and requires the run to finish: every
-//! lap and the done marker must land.
-//!
-//! Fails today: the disconnect rejects the pending batch op with
-//! `D1_ERROR: The client has disconnected` (js `cancel` rejects every refed
-//! op of an entry with no `waitUntil`/stream/gate), the handler throws, and
-//! the done marker never lands.
+//! Workerd semantics (the F10 ground truth, pinned in
+//! scripts/workerd-diff/transcripts/disconnect against workerd
+//! 1.20261121.1): a client disconnect fires the request's abort signal,
+//! but ordinary work keeps running — timers, RPC calls, D1 batches, and
+//! subrequest fetches all settle normally, post-await code runs, and the
+//! invocation stays alive until the handler finishes. So a `db.batch()`
+//! in flight when the browser goes away must still commit, and the
+//! handler must run to its end. The old reject-on-disconnect
+//! (`D1_ERROR: The client has disconnected`) is gone: no failure is
+//! recorded and the discarded response never reaches the hung-up client.
 
 mod common;
 

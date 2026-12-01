@@ -5,15 +5,17 @@
 // clock/filesystem/async rules do not apply to it.
 #![allow(clippy::disallowed_methods)]
 
-//! A disconnecting request with a pending unrefed retained wait must drop
-//! the subscription, not reject it (denoland/celld#317): the record
-//! outlives each subscription, and a later event re-subscribes what its
-//! event dropped — the same rule `__retainedExecRead` follows. Rejecting
-//! the unrefed op settles the record fatally (`__settleRetainedWait`
-//! skips settled records in `__refreshRetainedWaits`), so every later
-//! request keeps the rejection. The test-only wait stands in for the
-//! container exec wait, which needs an engine this environment has not
-//! got.
+//! A disconnecting request with a pending unrefed retained wait keeps its
+//! subscription: workerd settles every await normally after the disconnect,
+//! so the record stays unsettled and a later event re-subscribes through
+//! the usual refresh — the same rule `__retainedExecRead` follows. The old
+//! rule (drop the unrefed op, denoland/celld#317) died with the old
+//! reject-on-disconnect: rejecting the unrefed op settled the record
+//! fatally (`__settleRetainedWait` skips settled records in
+//! `__refreshRetainedWaits`), so every later request kept the rejection.
+//! The late value lands on both subscriptions; the test-only wait stands
+//! in for the container exec wait, which needs an engine this environment
+//! has not got.
 
 use cello::js::{Compat, RequestBody, Worker, WorkerConfig, WorkerConfigOptions};
 use std::sync::OnceLock;
@@ -165,14 +167,15 @@ export default {
 /// lock after the var is set.
 static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// A disconnect with a pending retained read must drop the unrefed op, so
-/// a later request re-subscribes and reads the same output instead of
-/// keeping a fatal rejection (denoland/celld#317). Rejecting the unrefed
-/// subscription settles the record with "The client has disconnected";
-/// the refresh then skips the settled record and the joiner answers with
-/// the rejection instead of suspending.
+/// A disconnect with a pending retained read keeps the unrefed
+/// subscription, so a later request re-subscribes through the refresh and
+/// the late value lands on both (workerd settles every await normally
+/// after the disconnect). The old drop-the-op rule died with the old
+/// reject-on-disconnect: rejecting the subscription settled the record
+/// with "The client has disconnected", and the refresh then skipped the
+/// settled record.
 #[test]
-fn disconnect_drops_unrefed_retained_wait_so_later_request_rereads() {
+fn disconnect_keeps_unrefed_retained_wait_so_both_requests_read() {
     let _serial = SERIAL.lock().unwrap();
     std::env::set_var("CELLO_TEST_WAIT", "1");
     ensure_engine();
@@ -183,32 +186,29 @@ fn disconnect_drops_unrefed_retained_wait_so_later_request_rereads() {
     let (mut entry_a, mut reply_a, started_a) =
         begin_suspended(&mut worker, "http://test/start", 31711);
     assert_eq!(started_a.len(), 1, "A holds its unrefed subscription");
-    drop(started_a);
     assert!(reply_a.try_recv().is_err(), "A is still suspended");
 
-    // A's client disconnects with the retained read pending. The entry
-    // itself fails, but the shared record must stay unsettled.
+    // A's client disconnects with the retained read pending. The signal
+    // fires, but the entry keeps its subscription and the shared record
+    // stays unsettled.
     cello::js::abort_request(31711);
     let started = worker.turn_cancel(&mut entry_a);
     drop(started);
-    drop(entry_a);
+    assert!(reply_a.try_recv().is_err(), "A keeps its subscription");
 
     // B joins the same record from a later event: the begin refresh
-    // re-subscribes what the disconnect dropped, so B suspends on a live
-    // record instead of observing a rejection. Pre-fix the record settled
-    // at the cancel and no refresh could heal it, so B answers at once
-    // with nothing outstanding.
+    // re-subscribes alongside A's live subscription, so B suspends on a
+    // live record instead of observing a rejection.
     let (mut entry_b, mut reply_b, started_b) =
         begin_suspended(&mut worker, "http://test/join", 31712);
-    assert_eq!(started_b.len(), 1, "B re-subscribed the retained wait");
+    assert_eq!(started_b.len(), 1, "B subscribed the retained wait");
     assert!(reply_b.try_recv().is_err(), "B is still suspended");
 
-    // The output arrives late; it lands on B's subscription.
+    // The output arrives late; it lands on both subscriptions.
     let (status, _) = turn_once(&mut worker, "http://test/fire?v=late-value");
     assert_eq!(status, 200);
     // Deliver what the driver would have delivered for the fired wait,
-    // then poll B's resumed continuation to its answer.
-    let mut delivered = false;
+    // then poll each resumed continuation to its answer.
     for (id, _) in &started_b {
         let started_poll = worker.turn_deliver(
             &mut entry_b,
@@ -216,9 +216,16 @@ fn disconnect_drops_unrefed_retained_wait_so_later_request_rereads() {
             Ok(cello::asyncrt::OpOut::Str("late-value".to_string())),
         );
         drop(started_poll);
-        delivered = true;
     }
-    assert!(delivered, "B holds its subscription op");
+    for (id, _) in &started_a {
+        let started_poll = worker.turn_deliver(
+            &mut entry_a,
+            *id,
+            Ok(cello::asyncrt::OpOut::Str("late-value".to_string())),
+        );
+        drop(started_poll);
+    }
+    drop(started_a);
     drop(started_b);
     let started = worker.turn_poll(&mut entry_b);
     drop(started);
@@ -231,14 +238,16 @@ fn disconnect_drops_unrefed_retained_wait_so_later_request_rereads() {
     assert_eq!(body["outcomeB"], "resolved:late-value", "{body}");
     drop(entry_b);
 
-    // A itself still failed with the disconnect; only the shared record
-    // survived it, so its own catch observed the same early firing the
-    // fetch half pins in `retired_event_attribution`.
-    match reply_a
+    // A ran to its end on the same late value: the handler resolved, and
+    // the host discards the response its client will never read.
+    let started = worker.turn_poll(&mut entry_a);
+    drop(started);
+    let response_a = reply_a
         .try_recv()
-        .expect("A answered after its client left")
-    {
-        Ok(_) => panic!("cancelled A must fail"),
-        Err(error) => assert!(format!("{error:#}").contains("disconnected"), "{error:#}"),
-    }
+        .expect("A answered after the fire")
+        .unwrap_or_else(|error| panic!("A must succeed, not fail: {error:#}"));
+    assert_eq!(response_a.status, 200);
+    let body_a: serde_json::Value = serde_json::from_slice(&response_a.body).expect("JSON body");
+    assert_eq!(body_a["outcomeA"], "resolved:late-value", "{body_a}");
+    drop(entry_a);
 }

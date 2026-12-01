@@ -2376,12 +2376,14 @@ class Timeout {
     // afterwards holds the callback until it drains (#268). Armed outside a
     // cell event there is nothing to hold it.
     const hold = __captureNestedHold();
-    // A rejected op died with its event (client disconnect): the deadline
-    // will never arrive, but the callback still runs so promises built on it
-    // settle instead of hanging to their budget (denoland/celld#294). The
-    // value the callback computes is the same one a firing would produce;
-    // only the timing is early, and timing guarantees are already void for a
-    // dead event.
+    // A rejected op died with its event (shutdown, or a handoff to a
+    // finished event): the deadline will never arrive, but the callback
+    // still runs so promises built on it settle instead of hanging to
+    // their budget (denoland/celld#294). A client disconnect no longer
+    // rejects: workerd keeps the event alive and the timer fires normally.
+    // The value the callback computes is the same one a firing would
+    // produce; only the timing is early, and timing guarantees are
+    // already void for a dead event.
     const fire = () => {
       // Cancelling or refreshing replaces the armed op, so a round whose op
       // is no longer the armed one is dead and stops here.

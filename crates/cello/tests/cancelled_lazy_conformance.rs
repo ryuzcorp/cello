@@ -10,16 +10,17 @@
 //! Conformance for cancelled Durable Object requests (denoland/celld#294):
 //! the object lazily starts a timer shared through `this.ready`, the first
 //! request is cancelled once its init has provably started (well before
-//! the 60 s timer), and the retry must answer instead of hanging until
+//! the 3 s timer), and the retry must answer instead of hanging until
 //! its budget.
 //!
 //! Before the fix the cancelled entry's `abandon()` purged the timer op's
 //! resolver, so the shared promise never settled and every later request
-//! hung with nothing logged. Now the dropped op rejects, the harness fires
-//! the armed timer's callback early, and the retry answers with the value
-//! the callback computes. The fetch half of the same path is pinned
-//! white-box by `retired_event_attribution` (upstream #317), which shares
-//! the cancel path.
+//! hung with nothing logged. Workerd keeps the cancelled event alive (see
+//! scripts/workerd-diff/transcripts/disconnect, DO case): the timer fires
+//! at its deadline, the cancelled handler runs past the await into the
+//! void, and the retry answers with the resolved value. The fetch half of
+//! the same path is pinned white-box by `retired_event_attribution`
+//! (upstream #317), which shares the cancel path.
 //!
 //! One `cello dev` boots the fixture per test. No fixed sleeps: the abort
 //! waits on the `/started` handshake, and the server guard kills the child
@@ -200,16 +201,31 @@ fn cancelled_request_leaves_no_pending_lazy_init() {
     let node = TestNode::boot(&project);
 
     // Start the lazy timer, then give up once init has provably started,
-    // well before the 60 s timer fires.
+    // well before the 3 s timer fires.
     abort_request_after_start(&node.public);
+    let abort_at = std::time::Instant::now();
 
-    // The retry must answer. Pre-fix the shared promise never settled and
-    // this read died on its deadline; now the dropped timer fires early and
-    // the object answers with the value its callback computes. The retry
-    // deadline (15 s) is well inside the timer's natural 60 s expiry, so
-    // answering proves cancellation settled init early.
+    // The retry must answer once the surviving init fires naturally.
+    // Pre-fix the shared promise never settled and this read died on its
+    // deadline. Workerd keeps the cancelled event alive (see
+    // scripts/workerd-diff/transcripts/disconnect, DO case), so the retry
+    // waits out the timer instead of hanging: the elapsed lower bound
+    // proves the timer ran its course rather than firing early.
     let (status, body) = http_get(&node.public, "/timer", Duration::from_secs(15))
         .expect("retry answers instead of hanging");
     assert_eq!(status, 200, "{body}");
     assert_eq!(body, "timer fired", "{body}");
+    assert!(
+        abort_at.elapsed() >= Duration::from_millis(2000),
+        "the retry must wait out the surviving timer, answered after {:?}",
+        abort_at.elapsed()
+    );
+
+    // Both /timer handlers ran past the shared await: the retry accounts
+    // for one completion, so two proves the cancelled handler finished
+    // into the void instead of dying with the disconnect.
+    let (status, body) = http_get(&node.public, "/done-marker", Duration::from_secs(5))
+        .expect("done marker answers");
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body, "2", "the cancelled handler must complete");
 }

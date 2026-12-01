@@ -227,14 +227,16 @@ const SHARED_FLIGHT: &str = r#"
 const flights = new Map();
 let outcomeA = "unset";
 let outcomeB = "unset";
+let signalA = false;
 
 export default {
   async fetch(request) {
     const url = new URL(request.url);
     if (url.pathname === "/start") {
-      // Shared work: a timer this white-box driver never polls, so it stays
-      // pending like an outbound fetch whose response never arrives.
-      const flight = new Promise((resolve) => setTimeout(resolve, 60000));
+      // Shared work: a timer the driver completes by hand after the
+      // disconnect, standing in for any await the network would settle.
+      request.signal.addEventListener("abort", () => { signalA = true; });
+      const flight = new Promise((resolve) => setTimeout(() => resolve("v"), 200));
       flights.set("k", flight);
       try {
         await flight;
@@ -256,19 +258,21 @@ export default {
       return Response.json({ outcomeB });
     }
     if (url.pathname === "/outcome") {
-      return Response.json({ outcomeA, outcomeB });
+      return Response.json({ outcomeA, outcomeB, signalA });
     }
     return new Response("not found", { status: 404 });
   },
 };
 "#;
 
-/// A request whose client disconnects must settle the work it started, so a
-/// request awaiting the same promise answers instead of hanging to its
-/// budget (denoland/celld#317). Dropping the op's resolver left every
-/// co-awaiter's promise pending forever with nothing logged: the dropped
-/// timer op now fires its callback early, so the shared promise settles
-/// with the value the callback computes.
+/// A request whose client disconnects leaves its shared work alive, so a
+/// request awaiting the same promise answers when the work finishes instead
+/// of hanging to its budget (denoland/celld#317). Workerd settles every
+/// await normally after the disconnect — the timer fires at its deadline,
+/// both handlers observe the resolution — and only `request.signal` fires.
+/// The transcript in scripts/workerd-diff/transcripts/disconnect pins this
+/// against workerd 1.20261121.1: timer, RPC, D1, and fetch cases all resolve
+/// with post-await code running and the signal unfired-before-completion.
 #[test]
 fn cancelled_request_settles_shared_work_so_co_awaiters_answer() {
     ensure_engine();
@@ -279,7 +283,6 @@ fn cancelled_request_settles_shared_work_so_co_awaiters_answer() {
     let (mut entry_a, mut reply_a, started_a) =
         begin_suspended(&mut worker, "http://test/start", 31701);
     assert_eq!(started_a.len(), 1, "A waits on its timer op");
-    drop(started_a);
     let (mut entry_b, mut reply_b, started_b) =
         begin_suspended(&mut worker, "http://test/join", 31702);
     assert!(
@@ -289,52 +292,67 @@ fn cancelled_request_settles_shared_work_so_co_awaiters_answer() {
     drop(started_b);
     assert!(reply_b.try_recv().is_err(), "B is still suspended");
 
-    // A's client disconnects before the work finishes.
+    // A's client disconnects while the work runs. The signal fires, but the
+    // entry keeps its timer op: nothing rejects, nothing is abandoned.
     cello::js::abort_request(31701);
     let started = worker.turn_cancel(&mut entry_a);
     drop(started);
-    drop(entry_a);
+    assert!(reply_a.try_recv().is_err(), "A keeps awaiting its timer");
 
-    // B's handler must settle now instead of hanging: the dropped timer
-    // fired its callback early, so the shared promise resolved.
+    // The timer fires at its deadline, exactly as without the disconnect:
+    // complete its future the way the driver would and deliver it to A.
+    let (id_a, fut_a) = started_a.into_iter().next().expect("A's timer op");
+    let settle = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("settle runtime")
+        .block_on(fut_a);
+    let started = worker.turn_deliver(&mut entry_a, id_a, settle);
+    drop(started);
+
+    // A ran to its end: the handler resolved, and the host discards the
+    // response its client will never read. B answers on the same value.
+    let response_a = reply_a
+        .try_recv()
+        .expect("A settled once its timer fired")
+        .unwrap_or_else(|error| panic!("A must succeed, not fail: {error:#}"));
+    assert_eq!(response_a.status, 200);
     let started = worker.turn_poll(&mut entry_b);
     drop(started);
     let response = reply_b
         .try_recv()
-        .expect("B answered after A was cancelled")
+        .expect("B answered once the shared work finished")
         .unwrap_or_else(|error| panic!("B must answer, not fail: {error:#}"));
     assert_eq!(response.status, 200);
     let body: serde_json::Value = serde_json::from_slice(&response.body).expect("JSON body");
     assert_eq!(body["outcomeB"], "resolved", "{body}");
+    drop(entry_a);
     drop(entry_b);
 
-    // A itself still failed with the disconnect; only the shared work it
-    // started settled, so its own catch observed the early firing too.
-    match reply_a
-        .try_recv()
-        .expect("A answered after its client left")
-    {
-        Ok(_) => panic!("cancelled A must fail"),
-        Err(error) => assert!(format!("{error:#}").contains("disconnected"), "{error:#}"),
-    }
     let (status, body) = turn_once(&mut worker, "http://test/outcome");
     assert_eq!(status, 200);
     let outcome: serde_json::Value = serde_json::from_slice(&body).expect("JSON body");
     assert_eq!(outcome["outcomeA"], "resolved", "{outcome}");
+    assert_eq!(
+        outcome["signalA"], true,
+        "the disconnect fired A's signal: {outcome}"
+    );
 }
-
 const SHARED_FETCH: &str = r#"
 const flights = new Map();
 let outcomeA = "unset";
 let outcomeB = "unset";
+let signalA = false;
 
 export default {
   async fetch(request) {
     const url = new URL(request.url);
     if (url.pathname === "/start") {
-      // Unroutable: the subrequest stays in flight until the client goes
-      // away, and the future is never polled in this driver. The op is
-      // created without I/O, so this needs no network.
+      // Unroutable: the subrequest stays in flight, and the future is
+      // never polled in this driver — it stands in for a subrequest the
+      // network has not answered yet. The op is created without I/O, so
+      // this needs no network.
+      request.signal.addEventListener("abort", () => { signalA = true; });
       const flight = fetch("http://10.255.255.1/slow")
         .then((r) => r.text())
         .catch((e) => `error:${e && e.name ? e.name : e}`);
@@ -349,19 +367,24 @@ export default {
       return Response.json({ outcomeB });
     }
     if (url.pathname === "/outcome") {
-      return Response.json({ outcomeA, outcomeB });
+      return Response.json({ outcomeA, outcomeB, signalA });
     }
     return new Response("not found", { status: 404 });
   },
 };
 "#;
 
-/// The fetch half of the same fix: a dropped subrequest rejects, and the
-/// fetch wrapper carries that rejection to every co-awaiter's `.catch`
-/// (denoland/celld#317). A subrequest has no value to produce early, so
-/// unlike a timer it cannot fire — it must fail loudly.
+/// The fetch half of the same rule: a subrequest in flight when the client
+/// disconnects is not failed — workerd lets it run until the upstream
+/// answers, and both handlers observe the value
+/// (scripts/workerd-diff/transcripts/disconnect, fetch case). A subrequest
+/// has no value to produce early, so unlike a timer it cannot settle
+/// without the network: this driver never polls its future, so both
+/// requests stay suspended here instead of observing a rejection. The
+/// black-box `fetch_disconnect_conformance` suite completes the pin, with
+/// a real upstream answering after the disconnect.
 #[test]
-fn cancelled_request_rejects_shared_fetch_so_co_awaiters_fail_loudly() {
+fn cancelled_request_keeps_shared_fetch_pending_until_upstream_answers() {
     ensure_engine();
     let mut worker = load_worker(SHARED_FETCH, "cancelled-shared-fetch");
 
@@ -377,34 +400,32 @@ fn cancelled_request_rejects_shared_fetch_so_co_awaiters_fail_loudly() {
     );
     drop(started_b);
 
+    // A's client disconnects with the subrequest in flight. The signal
+    // fires, but the op is not rejected: nothing settles either handler.
     cello::js::abort_request(31711);
     let started = worker.turn_cancel(&mut entry_a);
     drop(started);
-    drop(entry_a);
-
-    // The fetch wrapper turned the dropped op into a rejection, so both
-    // requests observed the disconnect instead of hanging.
     let started = worker.turn_poll(&mut entry_b);
     drop(started);
-    let response = reply_b
-        .try_recv()
-        .expect("B answered after A was cancelled")
-        .unwrap_or_else(|error| panic!("B must answer, not fail: {error:#}"));
-    assert_eq!(response.status, 200);
-    let body: serde_json::Value = serde_json::from_slice(&response.body).expect("JSON body");
-    assert_eq!(body["outcomeB"], "error:Error", "{body}");
+    assert!(
+        reply_b.try_recv().is_err(),
+        "B stays suspended: no loud failure without an upstream answer"
+    );
+    assert!(
+        reply_a.try_recv().is_err(),
+        "A keeps awaiting its subrequest instead of failing"
+    );
+    drop(entry_a);
     drop(entry_b);
     let (status, body) = turn_once(&mut worker, "http://test/outcome");
     assert_eq!(status, 200);
     let outcome: serde_json::Value = serde_json::from_slice(&body).expect("JSON body");
-    assert_eq!(outcome["outcomeA"], "error:Error", "{outcome}");
-    match reply_a
-        .try_recv()
-        .expect("A answered after its client left")
-    {
-        Ok(_) => panic!("cancelled A must fail"),
-        Err(error) => assert!(format!("{error:#}").contains("disconnected"), "{error:#}"),
-    }
+    assert_eq!(outcome["outcomeA"], "unset", "{outcome}");
+    assert_eq!(outcome["outcomeB"], "unset", "{outcome}");
+    assert_eq!(
+        outcome["signalA"], true,
+        "the disconnect fired A's signal: {outcome}"
+    );
 }
 
 const SHARED_THEN_TIMER: &str = r#"

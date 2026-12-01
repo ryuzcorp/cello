@@ -4993,11 +4993,13 @@ impl InFlight {
     /// Reject the refed operations this event still waits on, so a promise
     /// another event awaits settles instead of hanging to its budget.
     ///
-    /// Purging the resolvers with `abandon` left those promises pending
-    /// forever: a co-awaiting stateless request (denoland/celld#317) or a
-    /// later Durable Object request awaiting a lazily started resource
-    /// (denoland/celld#294) never settled and nothing logged why. The entry
-    /// itself already failed with the disconnect, so its own continuations
+    /// Reached only on the shutdown path now: a client disconnect leaves the
+    /// event alive (workerd settles every await normally), so there is
+    /// nothing to reject for. Purging the resolvers with `abandon` left those
+    /// promises pending forever: a co-awaiting stateless request
+    /// (denoland/celld#317) or a later Durable Object request awaiting a
+    /// lazily started resource (denoland/celld#294) never settled and nothing
+    /// logged why. The entry itself already failed, so its own continuations
     /// observe the same rejection its co-awaiters do.
     ///
     /// Unrefed operations are dropped, not rejected: their awaiters
@@ -7355,11 +7357,22 @@ pub(crate) fn publish_child_aborts(ids: Vec<RequestId>) {
     }
 }
 
-/// End a request whose cancellation has already been taken.
+/// End a request whose client has hung up.
 ///
 /// Split from [`cancelled`] because a suspended request observes the
 /// cancellation *outside* the isolate — the flag is host state and costs no
 /// V8 — and only then enters to act on it.
+///
+/// Workerd keeps the event alive after the disconnect: the abort fires
+/// `request.signal`, but every other await — timers, stub and service
+/// calls, D1 batches, subrequest fetches — still settles normally, the
+/// handler runs to its end, and the response is discarded. The entry keeps
+/// its operations and the driver keeps polling them, so nothing here fails
+/// the event, rejects, or abandons. The handler budget still bounds the
+/// run, exactly as workerd's own limits do.
+///
+/// Shutdown is the one exception: nothing will run the event to its end,
+/// so the entry fails, rejects, and abandons as a disconnect used to.
 fn cancel(tc: &mut v8::PinScope, entry: &mut InFlight, shutdown: bool) {
     let guard = CurrentGuard::enter(entry.context.clone());
     // The id that names this request to the JS side. A stateless handler is
@@ -7381,45 +7394,28 @@ fn cancel(tc: &mut v8::PinScope, entry: &mut InFlight, shutdown: bool) {
         finish_retired_input_gate_context(tc, &entry.context);
     }
     drop(guard);
+    if !shutdown {
+        // The client is gone but the event is not: the signal fired above,
+        // the waitUntil claim is harvested, and the driver keeps polling
+        // the entry's operations until the handler settles. The answer it
+        // produces is discarded — the reply receiver died with the
+        // connection — and no failure is recorded, as workerd records none.
+        return;
+    }
     entry.fail_cancelled(anyhow!("The client has disconnected"));
-    if shutdown {
-        // A lifecycle cancellation can be consumed either between turns or
-        // during an operation turn. Keep the background cleanup here so both
-        // paths retire the same work.
-        entry.retire_background_for_shutdown();
-    }
-    // A cancelled handler with no waitUntil work has nothing left to drive.
-    // Drop its host ops now, so their guards cancel routed work. Explicit
-    // waitUntil work keeps its ops and continues after the client disconnects.
-    //
-    // So does a handler that holds or awaits the cell's input gate, or whose
-    // cross-entry block can still use an operation started by this event.
-    // Not at shutdown: nothing will run the block to its end, so its gate is
-    // given up instead.
-    //
-    // Dropped ops reject first: their promises may be awaited by other
-    // events, and purging the resolvers left those promises pending until
-    // the co-awaiters' own budgets (denoland/celld#317, denoland/celld#294).
-    // Not at shutdown: nothing observes the process exit, so the old silent
-    // drop stands and no internal watchdog mistakes it for a timeout.
-    if !shutdown && !entry.keeps_native_ops_after_disconnect() {
-        entry.reject_pending_ops(tc, "The client has disconnected");
-        // Let JavaScript observe the rejection before this entry retires: a
-        // catch or finally recording the abort (the adopted-fetch proof a
-        // woken continuation's test asserts) runs here, exactly as workerd
-        // delivers the abort to script before tearing the event down. Shutdown
-        // skips this branch entirely, so no script runs on the way out.
-        tc.perform_microtask_checkpoint();
-    }
-    if shutdown || !entry.keeps_native_ops_after_disconnect() {
-        // The drive purges this entry's ops below, and the purge publishes
-        // the recorded child aborts (see `abort_ops`): the caller's futures
-        // stay polled until then, so their drop-guards would never fire and
-        // the child would run detached past its caller's disconnect.
-        // Entries that keep working past the disconnect (waitUntil, gates,
-        // critical sections) skip this branch and keep their children.
-        entry.abandon();
-    }
+    // A lifecycle cancellation can be consumed either between turns or
+    // during an operation turn. Keep the background cleanup here so both
+    // paths retire the same work.
+    entry.retire_background_for_shutdown();
+    // The process is leaving, so nothing observes the teardown: dropped ops
+    // reject rather than purge silently, and no script runs on the way out,
+    // so no internal watchdog mistakes the quiet for a timeout.
+    entry.reject_pending_ops(tc, "The client has disconnected");
+    // The drive purges this entry's ops below, and the purge publishes
+    // the recorded child aborts (see `abort_ops`): the caller's futures
+    // stay polled until then, so their drop-guards would never fire and
+    // the child would run detached past the shutdown.
+    entry.abandon();
 }
 
 /// Answer a request whose handler promise has settled, and retire its
