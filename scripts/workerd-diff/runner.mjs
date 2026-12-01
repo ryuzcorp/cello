@@ -90,12 +90,13 @@ async function verifyWorkerd() {
 
 /** A second origin the Worker can fetch: the fixture itself cannot serve as one. */
 function startHelper() {
-  const server = createServer((req, res) => {
   // The source/sink pair behind the upload-streaming probes: completion of
   // the source response is visible to the sink through this shared flag, so
   // the transcript records whether the first byte arrived before the source
-  // finished.
+  // finished. It must live outside the request handler: one request's
+  // completion is observed by another request.
   let uploadSource = { done: true };
+  const server = createServer((req, res) => {
     const url = new URL(req.url, "http://helper.test");
     if (url.pathname === "/target") {
       res.writeHead(200, { "content-type": "text/plain", "x-helper": "yes" });
