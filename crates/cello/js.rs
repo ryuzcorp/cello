@@ -2256,6 +2256,13 @@ static PENDING_ABORTS: OnceLock<std::sync::Mutex<std::collections::HashSet<Reque
     OnceLock::new();
 static SHUTDOWN_ABORTS: OnceLock<std::sync::Mutex<std::collections::HashSet<RequestId>>> =
     OnceLock::new();
+/// Requests aborted by an explicit caller abort (an aborted
+/// `stub.fetch()` / service call signal, `op_do_call_cancel`), as
+/// opposed to a client disconnect. Workerd delivers an explicit abort to
+/// the target's `request.signal` on every compatibility date; only the
+/// disconnect signal is gated by `enable_request_signal`.
+static EXPLICIT_ABORTS: OnceLock<std::sync::Mutex<std::collections::HashSet<RequestId>>> =
+    OnceLock::new();
 static PENDING_ABORT_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 fn pending_aborts() -> &'static std::sync::Mutex<std::collections::HashSet<RequestId>> {
@@ -2264,6 +2271,21 @@ fn pending_aborts() -> &'static std::sync::Mutex<std::collections::HashSet<Reque
 
 fn shutdown_aborts() -> &'static std::sync::Mutex<std::collections::HashSet<RequestId>> {
     SHUTDOWN_ABORTS.get_or_init(Default::default)
+}
+
+fn explicit_aborts() -> &'static std::sync::Mutex<std::collections::HashSet<RequestId>> {
+    EXPLICIT_ABORTS.get_or_init(Default::default)
+}
+
+/// Record that `request_id` was aborted by its caller, not by a client
+/// disconnect, so `cancel` still fires its signal on old dates.
+pub(crate) fn mark_explicit_abort(request_id: RequestId) {
+    explicit_aborts().lock().unwrap().insert(request_id);
+}
+
+/// Take a recorded explicit caller abort, if any.
+fn take_explicit_abort(request_id: RequestId) -> bool {
+    explicit_aborts().lock().unwrap().remove(&request_id)
 }
 
 #[cfg(all(test, cello_internal_tests))]
@@ -7321,7 +7343,8 @@ pub(crate) fn publish_child_aborts(ids: Vec<RequestId>) {
 ///
 /// Workerd keeps the event alive after the disconnect: the abort fires
 /// `request.signal` when the worker's compat enables it (upstream
-/// `enable_request_signal`, dates >= 2026-11-17), but every other await —
+/// `enable_request_signal`, dates >= 2026-11-17) or the abort is an
+/// explicit caller abort rather than a disconnect, but every other await —
 /// timers, stub and service calls, D1 batches, subrequest fetches — still
 /// settles normally, the handler runs to its end, and the response is
 /// discarded. The entry keeps its operations and the driver keeps polling
@@ -7341,9 +7364,13 @@ fn cancel(tc: &mut v8::PinScope, entry: &mut InFlight, shutdown: bool, request_s
     // own id is the one to abort. Aborting the wrong one — or neither —
     // leaves the target's `request.signal` unfired while the caller is told
     // the client has gone. Gated on compat, as workerd gates the signal
-    // itself: older dates never see the abort.
-    if request_signal {
-        if let Some(id) = entry.active_request_id.or(entry.request_id) {
+    // itself: older dates never see a disconnect abort. An explicit caller
+    // abort and a shutdown always fire: workerd delivers those on every
+    // date, and the old shutdown always fired too.
+    let id = entry.active_request_id.or(entry.request_id);
+    let explicit = id.is_some_and(take_explicit_abort);
+    if request_signal || shutdown || explicit {
+        if let Some(id) = id {
             let _ = abort_incoming_request(tc, id);
         }
     }
@@ -10896,6 +10923,7 @@ fn op_do_call_cancel(
         // callee's driver, which samples it on its next turn (upstream
         // #281). A finished lifetime suppresses its own publish.
         if let Some(lifetime) = lifetime {
+            mark_explicit_abort(lifetime.request_id());
             lifetime.publish_abort();
         }
     }
