@@ -1057,6 +1057,7 @@ impl RuntimeManager {
     /// comes from the deployment graph the caller was built with.
     pub async fn fetch_service(&self, call: ServiceFetch) -> anyhow::Result<HttpResponse> {
         let ServiceFetch {
+            request_id,
             generation,
             script,
             entrypoint,
@@ -1070,7 +1071,13 @@ impl RuntimeManager {
         let pool = generation
             .service(&script)
             .ok_or_else(|| anyhow!("no service Worker for script {script}"))?;
-        let cancellation = RequestCancellationLifetime::stateless();
+        // The callee entry carries the caller's id when one named the
+        // call (every script subrequest now registers, like a DO call),
+        // so an abort published for the call lands on the callee;
+        // otherwise the callee mints a fresh identity no publisher names.
+        let cancellation = request_id
+            .map(RequestCancellationLifetime::from_request_id)
+            .unwrap_or_else(RequestCancellationLifetime::stateless);
         let response = pool.fetch_target(
             entrypoint,
             url,

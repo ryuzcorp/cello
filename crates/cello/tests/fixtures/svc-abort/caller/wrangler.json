@@ -1,0 +1,14 @@
+{
+  "name": "svc-abort-caller",
+  "main": "worker.js",
+  "compatibility_date": "2026-01-01",
+  "no_bundle": true,
+  "services": [{ "binding": "CALLEE", "service": "svc-abort-callee" }],
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "svc-abort",
+      "database_id": "11111111-1111-1111-1111-111111111111"
+    }
+  ]
+}

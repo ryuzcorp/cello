@@ -4,7 +4,8 @@ const fresh = () => ({
   started: false, signalFired: false, settled: null, afterAwait: false,
   signalAtEnd: null, laps: 0, done: false,
 });
-let state = { timer: fresh(), rpc: fresh(), fetch: fresh(), stream: fresh() };
+import { waitUntil as importedWaitUntil } from "cloudflare:workers";
+let state = { timer: fresh(), rpc: fresh(), fetch: fresh(), stream: fresh(), svc: fresh(), late: fresh() };
 
 export class Sleeper {
   async fetch(request) {
@@ -18,11 +19,12 @@ export class Sleeper {
 }
 
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     const url = new URL(request.url);
     if (url.pathname === "/state") return Response.json(state);
     if (url.pathname === "/reset") {
-      state = { timer: fresh(), rpc: fresh(), fetch: fresh(), stream: fresh() };
+      state = { timer: fresh(), rpc: fresh(), fetch: fresh(), stream: fresh(), svc: fresh(), late: fresh() };
+      await env.SVC.fetch("https://svc/reset");
       return Response.json({ ok: true });
     }
     if (url.pathname === "/run-timer") {
@@ -65,6 +67,35 @@ export default {
       rec.done = true;
       return new Response("fetch-done");
     }
+    if (url.pathname === "/run-latewait") {
+      // No waitUntil before the disconnect: the client goes away during
+      // the sleep, then the handler registers background work. Both the
+      // ctx method and the imported function are recorded: accepted and
+      // run, or rejected and how.
+      const rec = state.late;
+      rec.started = true;
+      try {
+        await new Promise((r) => setTimeout(r, 2000));
+        rec.settled = "resolved";
+      } catch (e) { rec.settled = "rejected: " + (e && e.message ? e.message : String(e)); }
+      rec.afterAwait = true;
+      try {
+        ctx.waitUntil((async () => {
+          await new Promise((r) => setTimeout(r, 500));
+          rec.wuCtx = true;
+        })());
+        rec.wuCtxAccepted = true;
+      } catch (e) { rec.wuCtxAccepted = "threw: " + (e && e.message ? e.message : String(e)); }
+      try {
+        importedWaitUntil((async () => {
+          await new Promise((r) => setTimeout(r, 500));
+          rec.wuImported = true;
+        })());
+        rec.wuImportedAccepted = true;
+      } catch (e) { rec.wuImportedAccepted = "threw: " + (e && e.message ? e.message : String(e)); }
+      rec.done = true;
+      return new Response("latewait-done");
+    }
     if (url.pathname === "/run-stream") {
       const rec = state.stream;
       const gap = Number(url.searchParams.get("gap") || "5000");
@@ -91,6 +122,25 @@ export default {
         rec.done = true;
       })();
       return new Response(readable, { headers: { "content-type": "text/plain" } });
+    }
+    if (url.pathname === "/run-svcabort") {
+      // No client disconnect here: the handler itself aborts its
+      // service-binding subrequest 500 ms in and records what the
+      // caller sees plus the callee-side log on a second call.
+      const rec = state.svc;
+      rec.started = true;
+      request.signal.addEventListener("abort", () => { rec.signalFired = true; });
+      const controller = new AbortController();
+      setTimeout(() => controller.abort(), 500);
+      try {
+        const res = await env.SVC.fetch("https://svc/work", { signal: controller.signal });
+        rec.settled = "resolved: " + (await res.text());
+      } catch (e) { rec.settled = "rejected: " + (e && e.message ? e.message : String(e)); }
+      rec.afterAwait = true;
+      rec.signalAtEnd = request.signal.aborted;
+      rec.done = true;
+      const svcLog = await (await env.SVC.fetch("https://svc/log")).json();
+      return Response.json({ caller: rec, callee: svcLog });
     }
     return new Response("not found", { status: 404 });
   },

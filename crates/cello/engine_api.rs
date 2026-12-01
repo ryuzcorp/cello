@@ -958,6 +958,7 @@ pub struct RuntimeOptions {
 pub struct ServiceFetch {
     /// The caller's application generation; the target is resolved in its
     /// deployment graph.
+    pub request_id: Option<RequestId>,
     pub generation: crate::generation::GenerationId,
     pub script: String,
     pub entrypoint: Option<crate::WorkerFetchEntrypoint>,

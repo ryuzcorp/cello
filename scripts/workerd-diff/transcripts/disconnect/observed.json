@@ -3,7 +3,7 @@
   "pinned": "1.20261121.1",
   "cases": {
     "timer": {
-      "afterDisconnectMs": 2042,
+      "afterDisconnectMs": 2041,
       "started": true,
       "signalFired": false,
       "settled": "resolved",
@@ -13,7 +13,7 @@
       "done": true
     },
     "rpc": {
-      "afterDisconnectMs": 2041,
+      "afterDisconnectMs": 2038,
       "started": true,
       "signalFired": false,
       "settled": "resolved: slow-done",
@@ -23,7 +23,7 @@
       "done": true
     },
     "fetch": {
-      "afterDisconnectMs": 2548,
+      "afterDisconnectMs": 2549,
       "started": true,
       "signalFired": false,
       "settled": "resolved: helper-slow-body",
@@ -32,8 +32,39 @@
       "laps": 0,
       "done": true
     },
+    "lateWait": {
+      "afterDisconnectMs": 2549,
+      "started": true,
+      "signalFired": false,
+      "settled": "resolved",
+      "afterAwait": true,
+      "signalAtEnd": null,
+      "laps": 0,
+      "done": true,
+      "wuCtxAccepted": true,
+      "wuImportedAccepted": true,
+      "wuCtx": true,
+      "wuImported": true
+    },
+    "svcAbort": {
+      "caller": {
+        "started": true,
+        "signalFired": false,
+        "settled": "rejected: The operation was aborted",
+        "afterAwait": true,
+        "signalAtEnd": false,
+        "laps": 0,
+        "done": true
+      },
+      "callee": [
+        [
+          "svc-start",
+          0
+        ]
+      ]
+    },
     "stream": {
-      "afterDisconnectMs": 3572,
+      "afterDisconnectMs": 3571,
       "started": true,
       "signalFired": false,
       "settled": null,
@@ -43,8 +74,8 @@
       "done": false
     },
     "d1": {
-      "dispatchedToDisconnectMs": 1504,
-      "handlerEntryDelayMs": 1,
+      "dispatchedToDisconnectMs": 1502,
+      "handlerEntryDelayMs": 0,
       "started": true,
       "signalFired": false,
       "settled": "resolved",
@@ -59,24 +90,24 @@
         ],
         [
           "lap-0",
-          10
+          6
         ],
         [
           "lap-5000",
-          6171
+          6241
         ],
         [
           "lap-10000",
-          12412
+          12612
         ],
         [
           "lap-15000",
-          18929
+          18956
         ]
       ]
     },
     "doTimer": {
-      "afterDisconnectMs": 4046,
+      "afterDisconnectMs": 4047,
       "events": [
         "do-start",
         "do-timer-resolved",
@@ -98,7 +129,7 @@
       "done": true
     },
     "stream": {
-      "afterDisconnectMs": 205,
+      "afterDisconnectMs": 204,
       "started": true,
       "signalFired": true,
       "settled": null,
@@ -106,6 +137,27 @@
       "signalAtEnd": null,
       "laps": 9,
       "done": false
+    },
+    "svcAbort": {
+      "caller": {
+        "started": true,
+        "signalFired": false,
+        "settled": "rejected: The operation was aborted",
+        "afterAwait": true,
+        "signalAtEnd": false,
+        "laps": 0,
+        "done": true
+      },
+      "callee": [
+        [
+          "svc-start",
+          0
+        ],
+        [
+          "svc-signal",
+          503
+        ]
+      ]
     }
   }
 }
