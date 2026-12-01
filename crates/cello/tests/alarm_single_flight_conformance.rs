@@ -60,20 +60,26 @@ struct TestNode {
 
 impl TestNode {
     fn boot(app_project: &Path) -> Self {
-        let mut child = cello_command(
-            app_project,
-            [("NO_COLOR", "1"), ("CELLO_OPERATION_DEADLINE_MS", "500")],
-        )
-        .arg("dev")
-        .arg(app_project)
-        .arg("--port")
-        .arg("0")
-        .arg("--no-watch")
-        .arg("--logs")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn cello dev");
+        Self::boot_with(app_project, [("CELLO_OPERATION_DEADLINE_MS", "500")])
+    }
+
+    fn boot_with(
+        app_project: &Path,
+        extra_env: impl IntoIterator<Item = (&'static str, &'static str)>,
+    ) -> Self {
+        let mut env: Vec<(&str, &str)> = vec![("NO_COLOR", "1")];
+        env.extend(extra_env);
+        let mut child = cello_command(app_project, env)
+            .arg("dev")
+            .arg(app_project)
+            .arg("--port")
+            .arg("0")
+            .arg("--no-watch")
+            .arg("--logs")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn cello dev");
         let mut stdout = child.stdout.take().expect("piped stdout");
         let stderr = child.stderr.take().expect("piped stderr");
         std::thread::spawn(move || {
@@ -288,4 +294,66 @@ fn failed_alarm_still_retries() {
             _ => None,
         }
     });
+}
+
+#[test]
+fn hung_alarm_fails_at_handler_budget_and_retries() {
+    let fixture = fixture_dir();
+    let project = fixture_tempdir("cello-alarm-hang-budget-");
+    copy_dir(&fixture, project.path());
+    // The default operation deadline never fires here; the 2 s handler
+    // budget is the only bound on the parked copy.
+    let node = TestNode::boot_with(project.path(), [("CELLO_HANDLER_BUDGET_S", "2")]);
+
+    let (status, _) = get(&node.public, "/arm-hang").expect("arm the hanging alarm");
+    assert_eq!(status, 200, "arming the hanging alarm must succeed");
+
+    fn log_hang(addr: &str) -> Result<serde_json::Value, String> {
+        let (status, body) = get(addr, "/log-hang")?;
+        if status != 200 {
+            return Err(format!("GET /log-hang answered {status}: {body}"));
+        }
+        serde_json::from_str(&body)
+            .map_err(|error| format!("/log-hang is not JSON: {error}: {body}"))
+    }
+
+    // The parked copy dies at the budget and the alarm re-arms with the
+    // backoff (2 s first), so a second copy starts. Wait for both.
+    poll_until(
+        "budget retry starts",
+        Duration::from_secs(30),
+        || match log_hang(&node.public) {
+            Ok(log) => {
+                let started = log
+                    .get("copies")
+                    .and_then(|copies| copies.as_array())
+                    .is_some_and(|copies| copies.len() >= 2);
+                started.then(String::new)
+            }
+            Err(_) => None,
+        },
+    );
+    let log = log_hang(&node.public).expect("read the hang log");
+    let copies = log
+        .get("copies")
+        .and_then(|copies| copies.as_array())
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        copies.len() >= 2,
+        "the budget-killed copy must be retried, got {log:?}"
+    );
+    assert_eq!(
+        max_concurrency(&log),
+        1,
+        "two alarm copies ran concurrently: {log:?}"
+    );
+    // The first copy never finished: the budget tore it down mid-park, so it
+    // stopped without writing `end`. The retry starts only after that.
+    let mut by_start: Vec<&serde_json::Value> = copies.iter().collect();
+    by_start.sort_by_key(|copy| copy.get("start").and_then(|s| s.as_i64()).unwrap_or(0));
+    assert!(
+        by_start[0].get("end").is_none_or(|end| end.is_null()),
+        "the first copy must be budget-killed, not completed: {log:?}"
+    );
 }
