@@ -1,9 +1,8 @@
 # s3bench: reproducible S3 request-cost harness
 
-Measures what one Cello run costs the bucket: every request the nodes make
-to the object store goes through `proxy.py`, which logs one JSON line per
-request, and `count.py` classifies the log into `METHOD x key-family`
-counts. `stored.py` reports the `cells/` objects and bytes left behind.
+Measures bucket requests, stored bytes, and Durable Object write latency.
+`run.sh` drives Cello alone; `compare.py` runs the same Worker on Cello,
+upstream celld, and Workerd in S3-backed cluster mode.
 
 ## Layout
 
@@ -23,6 +22,8 @@ counts. `stored.py` reports the `cells/` objects and bytes left behind.
   family via boto3. Reads `S3_ENDPOINT_REAL` (or `S3_ENDPOINT`), `AWS_*`,
   `AWS_REGION` from the environment.
 - `run.sh` — the full loop (see below).
+- `compare.py` — fixed-size workloads and JSON results across runtimes and
+  node counts.
 - `app/` — minimal Worker + Durable Object (SQLite storage) app with
   `/agent/<id>/write` and `/hot/write` routes.
 
@@ -33,7 +34,7 @@ counts. `stored.py` reports the `cells/` objects and bytes left behind.
 - `docker` (starts a `rustfs/rustfs` container, credentials via env),
 - `python3` with `boto3`.
 
-`run.sh` suspect env knobs: `CELLO_BIN`, `OFF` (port offset), `HOT=1`
+`run.sh` environment knobs: `CELLO_BIN`, `OFF` (port offset), `HOT=1`
 (hot-cell workload), `DELAY_MS` (proxy latency), `KEEP_WORK=1` (keep the
  work dir, which a successful run deletes). The driver prints `ok turns:`
  plus per-turn end-to-end latency
@@ -45,6 +46,54 @@ shifts batching, request counts and every latency figure. `run.sh` refuses
 to start while another `cello-s3bench-*` container is up, because
 concurrent runs share CPU and Docker and skew latency;
 `S3BENCH_ALLOW_PARALLEL=1` overrides it for runs that only compare counts.
+
+## Compare runtimes
+
+Run on one Linux machine with Docker, Python 3.10+ and `boto3`, and
+release binaries. Cello and celld need the native `esbuild` executable.
+The benchmark was exercised with [celld v0.6.3][celld],
+[Cello v0.3.3][cello], and [Workerd v1.20261202.1][workerd].
+
+```sh
+python3 tools/s3bench/compare.py --out /tmp/s3-comparison \
+  --celld-bin /path/to/celld --cello-bin /path/to/cello \
+  --workerd-bin /path/to/workerd
+```
+
+Supply only the binaries to compare and use a new `--out` directory. The
+default runs two rounds in reversed order on one and three nodes.
+Choose `--nodes 1` or `--nodes 3` to compare just
+one topology. Each trial starts with a fresh bucket and local state on a
+local, pinned RustFS instance; no cloud account is used. Even the one-node
+Workerd trial uses cluster mode, not standalone disk storage. Cello and
+celld use `bucket` durability, so every runtime waits for S3 before
+acknowledging a write. Peer replication, cross-machine networking, and
+failover are not measured here.
+
+| Workload | Writes per trial | Added latency per S3 request |
+| --- | --- | --- |
+| `churn` | 24 objects × 4 staggered writes, then 13 seconds idle and one return write per object | 100 ms |
+| `hot` | 8 concurrent writers × 12 writes to one primed object | 40 ms |
+
+Use `--scenario` to select a workload. `results.jsonl` and the per-trial
+S3 and process logs are left in the output directory. Setup, return writes,
+and peer routing probes are outside the timed write window. Workload
+Class A/B counts exclude shared traffic like leases; use the all-request
+counts to see that traffic. Stored bytes are a point-in-time inventory,
+not a provider bill.
+
+The churn cutoff captures Cello/celld eviction and Workerd's short-idle
+footprint. [Workerd shuts down the JavaScript actor at 10 seconds][lifecycle],
+but its storage container can stay cached for [roughly 70–140 seconds][expiry].
+Use `--workerd-retirement` for a separate, longer cutoff and a verified
+same-epoch reopen; don't compare a Workerd short-idle return with Cello's
+post-eviction return as if both retired their storage.
+
+[celld]: https://github.com/denoland/celld/releases/tag/v0.6.3
+[cello]: https://github.com/ryuzcorp/cello/releases/tag/v0.3.3
+[workerd]: https://github.com/cloudflare/workerd/releases/tag/v1.20261202.1
+[lifecycle]: https://workerd.dev/docs/#object-lifecycle
+[expiry]: https://github.com/cloudflare/workerd/blob/v1.20261202.1/src/workerd/server/server/actor.rs#L386-L425
 
 ## Agent workload
 

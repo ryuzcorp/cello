@@ -5,19 +5,54 @@ Usage: stored.py <bucket>
 
 Reads S3_ENDPOINT (the real store, not the proxy), AWS_* credentials and
 AWS_REGION from the environment, the same variables run.sh exports.
+
+Programmatic use: inventory(s3, bucket, prefix="cells/") pages through
+list_objects_v2 (never copies the whole listing) and returns total
+objects/bytes plus a per-family breakdown.
 """
 
 import os
 import sys
 from collections import Counter
 
-import boto3
-
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from count import family  # noqa: E402
 
 
+def inventory(s3, bucket, prefix="cells/"):
+    """Inventory one key prefix: totals plus per-family objects/bytes."""
+    objects = Counter()
+    size = Counter()
+    kwargs = {"Bucket": bucket}
+    if prefix:
+        kwargs["Prefix"] = prefix
+    token = None
+    while True:
+        if token:
+            kwargs["ContinuationToken"] = token
+        page = s3.list_objects_v2(**kwargs)
+        for entry in page.get("Contents", []):
+            fam = family("/" + entry["Key"])
+            objects[fam] += 1
+            size[fam] += entry["Size"]
+        if page.get("IsTruncated"):
+            token = page["NextContinuationToken"]
+        else:
+            break
+    families = {
+        fam: {"objects": objects[fam], "bytes": size[fam]}
+        for fam in sorted(objects)
+    }
+    return {
+        "objects": sum(objects.values()),
+        "bytes": sum(size.values()),
+        "families": families,
+    }
+
+
 def main():
+    import boto3  # noqa: PLC0415  (lazy so tests import inventory without it)
+
     bucket = sys.argv[1]
     endpoint = os.environ.get("S3_ENDPOINT_REAL") or os.environ.get("S3_ENDPOINT")
     if not endpoint:
@@ -34,29 +69,10 @@ def main():
         endpoint_url=endpoint,
         region_name=os.environ.get("AWS_REGION", "us-east-1"),
     )
-    objects = Counter()
-    bytes_ = Counter()
-    token = None
-    while True:
-        kwargs = {"Bucket": bucket, "Prefix": "cells/"}
-        if token:
-            kwargs["ContinuationToken"] = token
-        page = s3.list_objects_v2(**kwargs)
-        for entry in page.get("Contents", []):
-            fam = family("/" + entry["Key"])
-            objects[fam] += 1
-            bytes_[fam] += entry["Size"]
-        if page.get("IsTruncated"):
-            token = page["NextContinuationToken"]
-        else:
-            break
-    total_objects = 0
-    total_bytes = 0
-    for fam in sorted(objects):
-        print(f"{fam} objects={objects[fam]} bytes={bytes_[fam]}")
-        total_objects += objects[fam]
-        total_bytes += bytes_[fam]
-    print(f"TOTAL objects={total_objects} bytes={total_bytes}")
+    result = inventory(s3, bucket, "cells/")
+    for fam, counts in result["families"].items():
+        print(f"{fam} objects={counts['objects']} bytes={counts['bytes']}")
+    print(f"TOTAL objects={result['objects']} bytes={result['bytes']}")
 
 
 if __name__ == "__main__":

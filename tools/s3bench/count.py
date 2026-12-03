@@ -10,11 +10,17 @@ Key families (anything else prints verbatim under its raw prefix):
   nodes/               node lease records
   fleet/capacity-v1.json
                        fleet capacity record
+  wake/                wake waker/entries/retired records
+  v1/do/*/log          Workerd per-actor Durable Object logs (v1/do/<ns>/<actor>/log/...)
+  v1/do/*/snapshot     Workerd per-actor snapshots (v1/do/<ns>/<actor>/snapshot/...)
+  v1/do/*/leader.json  Workerd per-actor leader records
+  v1/alarms            Workerd alarm records
 
-A GET with ?list-type=2 (ListObjectsV2) counts as LIST: the SDK issues
-listings as GET, but R2 prices them as Class A. A bulk delete
-(POST ?delete, DeleteObjects) stays POST: R2 prices it Class A, unlike a
-single-key DELETE, which is free.
+A GET counts as LIST only when the query carries the exact parameter
+list-type=2 (ListObjectsV2): the SDK issues listings as GET, but R2
+prices them as Class A. A bulk delete (POST ?delete, DeleteObjects)
+stays POST: R2 prices it Class A, unlike a single-key DELETE, which is
+free.
 
 Summary pricing follows R2 request pricing:
   Class A = PUT, POST, LIST, COPY
@@ -22,16 +28,40 @@ Summary pricing follows R2 request pricing:
   free    = single-key DELETE only
 Authentication failures (401/403) are not billed: they stay in the raw
 counts but are excluded from the class totals and shown as AUTH_FAILED.
+
+Programmatic use: summarize(path, start=0, end=None) counts the JSONL
+byte window [start, end) as a streaming iterator (no full-file copy)
+and returns total/all/workload class totals plus per-family and
+per-status counts. A window edge that cuts a record drops that record,
+so line-boundary offsets partition exactly. A request is
+workload-scoped when its key (or, for a LIST, its listed prefix)
+starts with one of WORKLOAD_PREFIXES; shared fleet leases (nodes/),
+fleet records (fleet/), deploy objects (deploy/) and bucket-level
+listings fall outside it.
 """
 
 import json
 import sys
 from collections import Counter
-from urllib.parse import unquote
+from urllib.parse import parse_qsl, unquote
 
 CLASS_A = {"PUT", "POST", "LIST", "COPY"}
 CLASS_B = {"GET", "HEAD"}
 FREE = {"DELETE"}
+
+# Key prefixes whose traffic is workload cost. Everything else the nodes
+# touch while running (fleet leases under nodes/, fleet records, deploy
+# objects, bucket-level probes) is shared overhead, not per-write cost.
+# Only pinned prefixes are listed: the Workerd alarm scope is v1/alarms/
+# because that is what the pinned runtime emits.
+WORKLOAD_PREFIXES = (
+   "cells/",
+   "log/",
+   "wake/",
+   "v1/do/",
+   "v1/alarms/",
+   "v1/wake/",
+)
 
 
 def family(path):
@@ -48,6 +78,17 @@ def family(path):
             return "nodes/"
         if top == "fleet":
             return "fleet/" + rest[0] if rest else "fleet/"
+        if top == "v1":
+            # Workerd cluster bucket: v1/do/<ns>/<actor>/{log,snapshot,
+            # leader.json,...} plus v1/alarms. Skip the namespace and
+            # actor id the way a cell id is skipped above.
+            if rest and rest[0] == "do":
+                if len(rest) >= 4:
+                    return "v1/do/*/" + rest[3]
+                return "v1/do/"
+            if rest and rest[0] in ("alarms", "wake"):
+                return "v1/" + rest[0]
+            return "v1/" + rest[0] if rest else "v1/"
         return top + "/"
     # cells/<cell>/<...>: skip the cell id.
     rest = rest[1:]
@@ -60,58 +101,122 @@ def family(path):
     return "cells/*/" + rest[0]
 
 
-def main():
-    counts = Counter()
-    total_lines = 0
-    auth_failed = 0
-    class_a = class_b = free = 0
-    with open(sys.argv[1], encoding="utf-8") as handle:
-        for line in handle:
-            line = line.strip()
+def is_workload(key):
+    """True when a classified key (or LIST prefix) is workload cost."""
+    return key.startswith(WORKLOAD_PREFIXES)
+
+
+def classify(record):
+    """Return (billed method, key, family) for one proxy log record."""
+    method = record["method"]
+    key = record.get("path", "").lstrip("/")
+    # Strip the bucket prefix: proxy logs path-style /<bucket>/<key>.
+    # The path stays percent-encoded on the wire, so decode it here;
+    # a "+" in a path is a literal plus, hence unquote, not unquote_plus.
+    _, _, key = key.partition("/")
+    key = unquote(key)
+    if method == "GET":
+        # Exact parameter match: values that merely contain
+        # "list-type=2" (list-type=20, another parameter's value) stay
+        # GET. parse_qsl decodes the prefix exactly once, turning both
+        # %20 and "+" into a space and %2B into a plus.
+        params = dict(parse_qsl(record.get("query", ""),
+                                keep_blank_values=True))
+        if params.get("list-type") == "2":
+            method = "LIST"
+            # A listing addresses a prefix, not a key: the SDK issues
+            # GET /<bucket>/?list-type=2&prefix=<prefix>. Classify by
+            # the listed prefix so per-cell guard LISTs land in
+            # cells/*/ltx instead of bucket/.
+            key = params.get("prefix", "")
+    return method, key, family("/" + key)
+
+
+def iter_records(path, start=0, end=None):
+    """Yield parsed JSON records for the byte window [start, end).
+
+    Streams the file (never copies the whole log) so windows over a live
+    proxy log stay cheap. Offsets are byte offsets as returned by
+    st_size/tell: a start that lands mid-line drops that fragment, and a
+    finite end that lands mid-record drops that record, so windows at
+    recorded line boundaries count exactly.
+    """
+    with open(path, "rb") as handle:
+        if start:
+            handle.seek(start - 1)
+            if handle.read(1) not in (b"\n", b""):
+                # Mid-line start: skip to the next whole record.
+                handle.readline()
+        while end is None or handle.tell() < end:
+            raw = handle.readline()
+            if not raw:
+                break
+            if end is not None and handle.tell() > end:
+                # The end boundary cuts this record: it belongs to the
+                # next window, not this one.
+                break
+            line = raw.decode("utf-8").strip()
             if not line:
                 continue
-            record = json.loads(line)
-            total_lines += 1
-            method = record["method"]
-            status = record.get("status", 0)
-            query = record.get("query", "")
-            if method == "GET" and "list-type=2" in query:
-                method = "LIST"
-            key = record["path"].lstrip("/")
-            # Strip the bucket prefix: proxy logs path-style /<bucket>/<key>.
-            _, _, key = key.partition("/")
-            if method == "LIST":
-                # A listing addresses a prefix, not a key: the SDK issues
-                # GET /<bucket>/?list-type=2&prefix=<prefix>. Classify by
-                # the listed prefix so per-cell guard LISTs land in
-                # cells/*/ltx instead of bucket/.
-                prefix = ""
-                for param in query.split("&"):
-                    name, _, value = param.partition("=")
-                    if name == "prefix":
-                        prefix = unquote(value)
-                        break
-                key = prefix
-            counts[(method, family("/" + key))] += 1
-            # R2 does not charge authentication failures; every other
-            # failure (including conditional-write failures like 412)
-            # stays billable.
-            if status in (401, 403):
-                auth_failed += 1
-            elif method in CLASS_A:
-                class_a += 1
-            elif method in CLASS_B:
-                class_b += 1
-            elif method in FREE:
-                free += 1
+            yield json.loads(line)
 
-    for (method, fam), count in sorted(counts.items()):
-        print(f"{method} {fam} {count}")
-    print(f"TOTAL {total_lines}")
-    print(f"CLASS_A {class_a} (PUT/POST/LIST/COPY)")
-    print(f"CLASS_B {class_b} (GET/HEAD)")
-    print(f"FREE {free} (DELETE)")
-    print(f"AUTH_FAILED {auth_failed} (401/403, not billed)")
+
+def empty_classes():
+    return {"class_a": 0, "class_b": 0, "free": 0, "auth_failed": 0}
+
+
+def summarize(path, start=0, end=None):
+    """Count the log window [start, end) by billing class and scope."""
+    total = 0
+    billed_all = empty_classes()
+    billed_workload = empty_classes()
+    families = Counter()
+    statuses = Counter()
+    for record in iter_records(path, start, end):
+        total += 1
+        method, key, fam = classify(record)
+        status = record.get("status", 0)
+        families[f"{method} {fam}"] += 1
+        statuses[str(status)] += 1
+        scoped = is_workload(key)
+        # R2 does not charge authentication failures; every other
+        # failure (including conditional-write failures like 412)
+        # stays billable.
+        if status in (401, 403):
+            billed_all["auth_failed"] += 1
+            if scoped:
+                billed_workload["auth_failed"] += 1
+        elif method in CLASS_A:
+            billed_all["class_a"] += 1
+            if scoped:
+                billed_workload["class_a"] += 1
+        elif method in CLASS_B:
+            billed_all["class_b"] += 1
+            if scoped:
+                billed_workload["class_b"] += 1
+        elif method in FREE:
+            billed_all["free"] += 1
+            if scoped:
+                billed_workload["free"] += 1
+    return {
+        "total": total,
+        "all": billed_all,
+        "workload": billed_workload,
+        "families": dict(sorted(families.items())),
+        "statuses": dict(statuses),
+    }
+
+
+def main():
+    summary = summarize(sys.argv[1])
+    for famline, count in sorted(summary["families"].items()):
+        print(f"{famline} {count}")
+    print(f"TOTAL {summary['total']}")
+    billed = summary["all"]
+    print(f"CLASS_A {billed['class_a']} (PUT/POST/LIST/COPY)")
+    print(f"CLASS_B {billed['class_b']} (GET/HEAD)")
+    print(f"FREE {billed['free']} (DELETE)")
+    print(f"AUTH_FAILED {billed['auth_failed']} (401/403, not billed)")
 
 
 if __name__ == "__main__":
