@@ -29,6 +29,10 @@ struct FacetRoot {
     epoch: u64,
     spec: Option<cello_logic::RestoreSpec>,
     streams: BTreeSet<String>,
+    /// Whether this root epoch ever opened or deleted a facet stream (retained
+    /// across `delete()` so a failed bucket deletion still invalidates the
+    /// root's same-epoch dormant-resume certificate).
+    used_facets: bool,
     /// The root began to stop. Its facets neither open nor delete until the
     /// stop fails before any facet stopped (`resume`): a facet stopped at
     /// this epoch would otherwise restart its lineage inside an epoch its
@@ -53,6 +57,7 @@ impl FacetStreams {
                 epoch: spec.epoch,
                 spec: Some(spec.clone()),
                 streams: BTreeSet::new(),
+                used_facets: false,
                 stopping: false,
                 opening: Arc::default(),
             },
@@ -133,6 +138,7 @@ impl FacetStreams {
         {
             Some(entry) => {
                 entry.streams.insert(facet);
+                entry.used_facets = true;
             }
             // The root stopped while the stream activated.
             None => {
@@ -175,6 +181,7 @@ impl FacetStreams {
             for stream in &doomed {
                 entry.streams.remove(stream);
             }
+            entry.used_facets = true;
             doomed
         };
         match replication {
@@ -194,6 +201,17 @@ impl FacetStreams {
                 }
             }
         }
+    }
+
+    /// Whether the root ever opened or deleted any facet in this epoch.
+    pub(crate) fn used_facets(&self, root: &str, epoch: u64) -> bool {
+        self.0
+            .lock()
+            .expect("facet streams poisoned")
+            .get(root)
+            .is_some_and(|entry| {
+                entry.epoch == epoch && (entry.used_facets || !entry.streams.is_empty())
+            })
     }
 
     /// The root begins to stop: see `FacetRoot::stopping`. Answers the

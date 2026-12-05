@@ -230,9 +230,13 @@ impl Ownership {
             return Err(Failure::Definite);
         }
         let record = self.read_owner(cell).await?;
+        // Always consume any pending minted-ID proof on the first read (even
+        // when `record.is_some()`) so a proof never lingers after another node
+        // already claimed the ID.
+        let minted_fresh = crate::ownership_store::take_minted_unique_cell(cell);
         if record.is_some()
             || bucket.skip_orphan_ltx_check()
-            || crate::ownership_store::take_minted_unique_cell(cell)
+            || minted_fresh
             || !bucket
                 .ltx_exists(cell)
                 .await
@@ -670,6 +674,7 @@ enum OutputGateOutcome {
 pub struct DrainStatus {
     pub occupied: usize,
     pub parked: usize,
+    pub parking: usize,
     pub activating: usize,
     /// Resident cells reserved for shutdown handoff. New requests wait for
     /// their successor routes while admitted work finishes.
@@ -2923,6 +2928,7 @@ impl Actor {
                 let _ = reply.send(DrainStatus {
                     occupied: self.state.occupied(),
                     parked: self.state.parked(),
+                    parking: self.state.parking(),
                     activating: self.state.activating(),
                     quiescing: self.state.quiescing(),
                     evicting: self.state.evicting(),

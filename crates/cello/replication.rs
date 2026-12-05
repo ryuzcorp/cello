@@ -252,10 +252,11 @@ impl PreservedCache {
     ///
     /// Answers without touching the filesystem whenever the cache already
     /// fits, which is the steady state.
-    pub(crate) fn prune(
+    pub(crate) fn prune_collecting(
         &mut self,
         watch: &std::path::Path,
         max_bytes: u64,
+        evicted_paths: &mut Vec<std::path::PathBuf>,
     ) -> std::io::Result<(usize, usize, u64)> {
         let mut first_error = None;
         match self.since_resync {
@@ -304,22 +305,27 @@ impl PreservedCache {
                 break;
             }
             for index in plan {
-                // A pruned idle-eviction image may carry its LTX metadata for
-                // a same-epoch resume; without the image it is dead weight.
-                let metadata_dir = paths[index]
-                    .parent()
-                    .map(|dir| cello_ltx::Db::meta_path_for_path(&dir.join("db.sqlite")));
-                if let Some(dir) = metadata_dir.filter(|_| {
-                    paths[index].file_name().is_some_and(|name| name == "db.evicted")
-                }) {
-                    let _ = self.filesystem.remove_dir_all(&dir);
-                }
                 match self.filesystem.remove_file(&paths[index]) {
                     Ok(()) => {
+                        // Delete sibling LTX metadata only when this prune
+                        // actually unlinked `db.evicted`; `NotFound` means a
+                        // same-epoch reopen already renamed it away.
+                        if paths[index]
+                            .file_name()
+                            .is_some_and(|name| name == "db.evicted")
+                        {
+                            if let Some(dir) = paths[index].parent() {
+                                let _ = self.filesystem.remove_dir_all(
+                                    &cello_ltx::Db::meta_path_for_path(dir.join("db.sqlite")),
+                                );
+                            }
+                        }
+                        evicted_paths.push(paths[index].clone());
                         self.forget(&paths[index]);
                         evicted += 1;
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        evicted_paths.push(paths[index].clone());
                         self.forget(&paths[index]);
                         evicted += 1;
                     }

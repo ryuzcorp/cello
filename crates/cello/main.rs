@@ -5984,13 +5984,16 @@ async fn async_main(
                 ShutdownMode::Handoff => {
                     status.occupied == 0
                         && status.parked == 0
+                        && status.parking == 0
                         && status.activating == 0
                         && status.quiescing == 0
                         && status.evicting == 0
                         && status.releasing == 0
                         && status.adopting == 0
                 }
-                ShutdownMode::Preserve => status.activating == 0 && status.evicting == 0,
+                ShutdownMode::Preserve => {
+                    status.activating == 0 && status.evicting == 0 && status.parking == 0
+                }
             });
             let completely_drained = match shutdown_mode {
                 ShutdownMode::Handoff => core_drained,
@@ -6177,6 +6180,7 @@ async fn async_main(
                 process_deadline_fired,
                 occupied = status.occupied,
                 parked = status.parked,
+                parking = status.parking,
                 activating = status.activating,
                 quiescing = status.quiescing,
                 evicting = status.evicting,

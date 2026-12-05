@@ -886,7 +886,11 @@ pub struct State {
     node_lease_cache: BTreeMap<NodeId, CachedNodeLease>,
     /// Start/publish effects invalidated by fencing may still commit. Their
     /// late completion must trigger compensating cleanup, not be ignored.
-    retired_runtime_ops: BTreeMap<OpId, (CellId, Epoch)>,
+    /// Runtime starts/publishes retired by a fence before they finished. The
+    /// third element is `true` when the cell already held an open LTX handle
+    /// (`Parked -> Starting`), so even a definite start failure must still
+    /// emit `StopRuntime(Fence)` to close storage.
+    retired_runtime_ops: BTreeMap<OpId, (CellId, Epoch, bool)>,
     /// Runtime starts which exceeded their request deadline but still own a
     /// live executor task. A start cannot be cancelled safely, so the core
     /// keeps its phase and operation until the real completion arrives. New
@@ -1216,8 +1220,7 @@ impl State {
             .filter(|(_, cell)| {
                 matches!(
                     cell.phase,
-                    Phase::Resident { .. }
-                        | Phase::EnsuringDurability { parked: false, .. }
+                    Phase::Resident { .. } | Phase::EnsuringDurability { parked: false, .. }
                 )
             })
             .map(|(id, _)| id.clone())
@@ -1229,6 +1232,22 @@ impl State {
         self.cells
             .values()
             .filter(|cell| matches!(cell.phase, Phase::Parked { .. }))
+            .count()
+    }
+
+    /// Cells currently dropping their JS isolate into Tier-1 `Parked`.
+    pub fn parking(&self) -> usize {
+        self.cells
+            .values()
+            .filter(|cell| {
+                matches!(
+                    cell.phase,
+                    Phase::Cleaning {
+                        cause: StopCause::Park,
+                        ..
+                    }
+                )
+            })
             .count()
     }
 
@@ -1315,6 +1334,11 @@ impl State {
             .filter_map(|(id, cell)| match cell.phase {
                 Phase::Resident { epoch }
                 | Phase::Parked { epoch }
+                | Phase::Cleaning {
+                    epoch,
+                    cause: StopCause::Park,
+                    ..
+                }
                 | Phase::EnsuringDurability { epoch, .. } => Some(PresenceCell {
                     id: id.clone(),
                     epoch,
@@ -1793,8 +1817,7 @@ impl State {
             if !self.cells.get(id).is_some_and(|cell| {
                 matches!(
                     cell.phase,
-                    Phase::Resident { .. }
-                        | Phase::EnsuringDurability { parked: false, .. }
+                    Phase::Resident { .. } | Phase::EnsuringDurability { parked: false, .. }
                 )
             }) {
                 return Err(format!(
@@ -1911,8 +1934,7 @@ impl State {
                 .any(|kind| matches!(kind, WebSocketKind::Regular | WebSocketKind::Outbound))
                 && !matches!(
                     cell.phase,
-                    Phase::Resident { .. }
-                        | Phase::EnsuringDurability { parked: false, .. }
+                    Phase::Resident { .. } | Phase::EnsuringDurability { parked: false, .. }
                 )
             {
                 return Err(format!(
@@ -2489,6 +2511,14 @@ impl State {
                 return;
             }
         }
+        if let Activation::Start(epoch) = &activation {
+            if self.draining {
+                cell.waiting_for = None;
+                set_phase(&mut self.occupied, cell, Phase::Parked { epoch: *epoch });
+                self.finish_requests(id, cell, Err(RequestError::NodeUnavailable), effects);
+                return;
+            }
+        }
         // An ownership-only handoff claim lands `Dormant`: it takes no
         // residency slot, so place_unowned admits it above the cap and
         // the phase carries the exemption.
@@ -2556,6 +2586,14 @@ impl State {
     ) {
         if let Activation::Claim(claim) = &activation {
             if self.refuse_new_ownership_during_drain(id, cell, claim.prior.as_deref(), effects) {
+                return;
+            }
+        }
+        if let Activation::Start(epoch) = &activation {
+            if self.draining {
+                cell.waiting_for = None;
+                set_phase(&mut self.occupied, cell, Phase::Parked { epoch: *epoch });
+                self.finish_requests(id, cell, Err(RequestError::NodeUnavailable), effects);
                 return;
             }
         }
@@ -5340,12 +5378,22 @@ impl State {
                 // The same-epoch resume could not reopen its image (the
                 // certificate or file is gone). That says nothing about the
                 // bucket: read ownership, claim the next epoch and restore as
-                // an ordinary wake would. The activation permit this wake
-                // already holds carries over.
+                // an ordinary wake would — unless the node is draining, in
+                // which case settle dormant so `pump_release` hands it off.
                 self.probe(Probe::DormantResumeFellBack);
                 cell.dormant_resuming = false;
                 cell.local_resumable = false;
-                self.admit_or_queue_activation(&id, &mut cell, ColdStart::ReadOwner, effects);
+                if self.draining {
+                    set_phase(&mut self.occupied, &mut cell, Phase::Dormant { epoch });
+                    self.finish_requests(
+                        &id,
+                        &mut cell,
+                        Err(RequestError::NodeUnavailable),
+                        effects,
+                    );
+                } else {
+                    self.admit_or_queue_activation(&id, &mut cell, ColdStart::ReadOwner, effects);
+                }
             }
             Err(_) => {
                 self.probe(Probe::RestoreFailed);
@@ -5877,7 +5925,9 @@ impl State {
         self.eviction_permits.remove(&id);
         if parked {
             set_phase(&mut self.occupied, &mut cell, Phase::Parked { epoch });
-            if !cell.requests.is_empty() || cell.alarm_wake {
+            if self.draining {
+                self.finish_requests(&id, &mut cell, Err(RequestError::NodeUnavailable), effects);
+            } else if !cell.requests.is_empty() || cell.alarm_wake {
                 self.admit_or_queue_activation(&id, &mut cell, ColdStart::Start(epoch), effects);
             }
         } else {
@@ -5895,6 +5945,9 @@ impl State {
             });
         }
         self.cells.insert(id, cell);
+        if self.draining {
+            self.pump_release(effects);
+        }
     }
 
     /// Announce the generation the node now serves.
@@ -6448,6 +6501,33 @@ impl State {
             });
             let _ = self.begin_eviction(&id, true, effects);
         }
+        // Unqueue any Parked cells waiting for an activation/capacity slot so
+        // shutdown drain never stalls behind them or spawns a fresh isolate.
+        let queued_parked: Vec<(CellId, Epoch)> = self
+            .cells
+            .iter()
+            .filter_map(|(id, cell)| {
+                match (&cell.phase, &cell.waiting_activation, &cell.waiting_for) {
+                    (Phase::WaitingActivation, Some(ColdStart::Start(epoch)), _)
+                    | (Phase::WaitingCapacity, _, Some(Activation::Start(epoch))) => {
+                        Some((id.clone(), *epoch))
+                    }
+                    _ => None,
+                }
+            })
+            .collect();
+        for (id, epoch) in queued_parked {
+            self.activation_waiters.retain(|queued| queued != &id);
+            self.capacity_waiters.retain(|queued| queued != &id);
+            self.activation_permits.remove(&id);
+            if let Some(mut cell) = self.cells.remove(&id) {
+                cell.waiting_activation = None;
+                cell.waiting_for = None;
+                set_phase(&mut self.occupied, &mut cell, Phase::Parked { epoch });
+                self.finish_requests(&id, &mut cell, Err(RequestError::NodeUnavailable), effects);
+                self.cells.insert(id, cell);
+            }
+        }
         // Parked cells dropped their V8 isolate in Tier 1, but still hold an
         // open local database and LTX handle. Drain them through the full
         // eviction barrier before releasing ownership.
@@ -6883,7 +6963,9 @@ impl State {
             || self.is_active(id)
             || cell.quiescing
             || cell.swapping
+            || cell.restart
             || !cell.requests.is_empty()
+            || self.barriers.values().any(|barrier| barrier.cell == id)
             || (self.alarm_is_imminent(cell) && self.room_to_spare())
         {
             return false;
@@ -6910,6 +6992,33 @@ impl State {
         true
     }
 
+    /// Oldest eligible `Phase::Parked` cell matching `keep`, for Tier-2 idle
+    /// retirement and memory-pressure shedding.
+    fn parked_evict_candidate(&self, keep: impl Fn(&Cell) -> bool) -> Option<CellId> {
+        self.cells
+            .iter()
+            .filter(|(id, cell)| {
+                matches!(cell.phase, Phase::Parked { .. })
+                    && !self.is_active(id)
+                    && cell.requests.is_empty()
+                    && cell.releasing.is_none()
+                    && !cell.handoff
+                    && cell.alarm.as_ref().is_none_or(|alarm| {
+                        matches!(alarm, AlarmState::Armed { covered: true, .. })
+                    })
+                    && !(self.alarm_is_imminent(cell) && self.room_to_spare())
+                    && keep(cell)
+            })
+            .min_by_key(|(id, cell)| {
+                (
+                    cell.eviction_refused_mono_ms,
+                    cell.last_used_mono_ms,
+                    (*id).clone(),
+                )
+            })
+            .map(|(id, _)| id.clone())
+    }
+
     /// Release cells that have gone cold, with nothing asking for the room.
     ///
     /// Two tiers (Workerd-style):
@@ -6930,32 +7039,12 @@ impl State {
         if let Some(idle_ms) = self.config.idle_evict_ms {
             // Fill the permits, exactly as `shed_toward_floor` does.
             while self.eviction_permits.len() < self.config.max_evictions {
-                let parked_candidate = self
-                    .cells
-                    .iter()
-                    .filter(|(id, cell)| {
-                        matches!(cell.phase, Phase::Parked { .. })
-                            && !self.is_active(id)
-                            && cell.requests.is_empty()
-                            && cell.releasing.is_none()
-                            && !cell.handoff
-                            && cell.alarm.as_ref().is_none_or(|alarm| {
-                                matches!(alarm, AlarmState::Armed { covered: true, .. })
-                            })
-                            && !(self.alarm_is_imminent(cell) && self.room_to_spare())
-                            && now_mono_ms.saturating_sub(cell.last_used_mono_ms) >= idle_ms
-                            && cell.eviction_refused_mono_ms.is_none_or(|refused| {
-                                now_mono_ms.saturating_sub(refused) >= idle_ms
-                            })
-                    })
-                    .min_by_key(|(id, cell)| {
-                        (
-                            cell.eviction_refused_mono_ms,
-                            cell.last_used_mono_ms,
-                            (*id).clone(),
-                        )
-                    })
-                    .map(|(id, _)| id.clone());
+                let parked_candidate = self.parked_evict_candidate(|cell| {
+                    now_mono_ms.saturating_sub(cell.last_used_mono_ms) >= idle_ms
+                        && cell
+                            .eviction_refused_mono_ms
+                            .is_none_or(|refused| now_mono_ms.saturating_sub(refused) >= idle_ms)
+                });
                 let candidate = parked_candidate.or_else(|| {
                     self.shed_candidate_where(|cell| {
                         now_mono_ms.saturating_sub(cell.last_used_mono_ms) >= idle_ms
@@ -7001,9 +7090,17 @@ impl State {
                                 .config
                                 .idle_evict_ms
                                 .is_none_or(|evict_ms| age < evict_ms)
+                            && !cell.quiescing
+                            && !cell.swapping
+                            && !cell.restart
+                            && cell.requests.is_empty()
+                            && !(self.alarm_is_imminent(cell) && self.room_to_spare())
                     }) else {
                         break;
                     };
+                    if self.barriers.values().any(|b| b.cell == candidate) {
+                        break;
+                    }
                     if !self.begin_park(&candidate, effects) {
                         break;
                     }
@@ -7169,7 +7266,7 @@ impl State {
     /// than one per sampling period. Serialized like every other eviction
     /// path, so a walk down never puts the whole working set in flight.
     fn shed_toward_floor(&mut self, effects: &mut Vec<Effect>) {
-        if !self.shedding || self.occupied() <= self.shed_floor {
+        if !self.shedding {
             return;
         }
         // Fill the permits rather than starting one and waiting for it. Each
@@ -7187,6 +7284,21 @@ impl State {
             && self.occupied().saturating_sub(self.eviction_permits.len()) > self.shed_floor
         {
             let Some(victim) = self.shed_candidate() else {
+                break;
+            };
+            if self
+                .begin_eviction(&victim, self.rebalances(), effects)
+                .is_err()
+            {
+                break;
+            }
+        }
+        // Parked cells still hold SQLite connections, page caches, and LTX
+        // handles. Under memory pressure, retire parked cells once resident
+        // shedding cannot fill the eviction budget (or reached `shed_floor`
+        // while RSS remains latched above the low watermark).
+        while self.eviction_permits.len() < self.config.max_evictions {
+            let Some(victim) = self.parked_evict_candidate(|_| true) else {
                 return;
             };
             if self
@@ -7240,11 +7352,19 @@ impl State {
                 self.verify_rounds.remove(&read_op);
             }
         }
-        if !matches!(
-            self.cells.get(id).map(|cell| &cell.phase),
-            Some(Phase::Resident { epoch: current }) if *current == epoch
-        ) {
-            return;
+        let (was_parked, stale_park_op) = match self.cells.get(id).map(|cell| &cell.phase) {
+            Some(Phase::Resident { epoch: current }) if *current == epoch => (false, None),
+            Some(Phase::Parked { epoch: current }) if *current == epoch => (true, None),
+            Some(Phase::Cleaning {
+                op,
+                epoch: current,
+                cause: StopCause::Park,
+                ..
+            }) if *current == epoch => (false, Some(*op)),
+            _ => return,
+        };
+        if let Some(old_op) = stale_park_op {
+            self.cell_ops.remove(&old_op);
         }
         let cell = self.cells.get(id).expect("resident above");
         let sockets = !cell.websockets.is_empty();
@@ -7357,7 +7477,7 @@ impl State {
                     op,
                     epoch,
                     cause: StopCause::Reset,
-                    parked: false,
+                    parked: was_parked,
                 },
             );
         }
@@ -7528,13 +7648,30 @@ impl State {
         for id in ids {
             let mut cell = self.cells.remove(&id).expect("id came from map");
             match &cell.phase {
-                Phase::Starting { op, epoch } | Phase::Publishing { op, epoch } => {
+                Phase::Starting { op, epoch } => {
                     self.timed_out_runtime_starts.remove(op);
-                    self.retired_runtime_ops.insert(*op, (id.clone(), *epoch));
+                    self.retired_runtime_ops
+                        .insert(*op, (id.clone(), *epoch, cell.parked_waking));
+                }
+                Phase::Publishing { op, epoch } => {
+                    self.timed_out_runtime_starts.remove(op);
+                    self.retired_runtime_ops
+                        .insert(*op, (id.clone(), *epoch, false));
                 }
                 _ => {}
             }
-            if let Some(epoch) = runtime_epoch(&cell.phase) {
+            let open_epoch = runtime_epoch(&cell.phase).or(match &cell.phase {
+                Phase::WaitingActivation => match cell.waiting_activation {
+                    Some(ColdStart::Start(epoch)) => Some(epoch),
+                    _ => None,
+                },
+                Phase::WaitingCapacity => match cell.waiting_for {
+                    Some(Activation::Start(epoch)) => Some(epoch),
+                    _ => None,
+                },
+                _ => None,
+            });
+            if let Some(epoch) = open_epoch {
                 let op = self.op();
                 effects.push(Effect::StopRuntime {
                     op,
@@ -7592,13 +7729,14 @@ impl State {
         result: Result<(), Failure>,
         effects: &mut Vec<Effect>,
     ) {
-        let Some((cell, epoch)) = self.retired_runtime_ops.remove(&op) else {
+        let Some((cell, epoch, always_stop)) = self.retired_runtime_ops.remove(&op) else {
             return;
         };
-        // Definite failure created nothing. Success or ambiguity may have
+        // Definite failure created nothing unless the cell already held an open
+        // LTX handle (`Parked -> Starting`). Success or ambiguity may have
         // created/published a runtime after authority was revoked, so cleanup
         // is mandatory and idempotent.
-        if result != Err(Failure::Definite) {
+        if always_stop || result != Err(Failure::Definite) {
             let cleanup = self.op();
             effects.push(Effect::StopRuntime {
                 op: cleanup,

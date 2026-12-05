@@ -76,8 +76,11 @@ def _minimal_env(s3_env, home):
     env["TMPDIR"] = str(home / "tmp")
     env["LANG"] = os.environ.get("LANG", "C.UTF-8")
     # Opt-in tuning knobs: S3BENCH_PASSTHROUGH=CELLO_FOO,CELLO_BAR forwards
-    # those variables from the caller, so a trial can exercise a flag.
+    # those variables from the caller, so a trial can exercise a flag. Never
+    # override trial-directory isolation variables.
     for key in filter(None, os.environ.get("S3BENCH_PASSTHROUGH", "").split(",")):
+        if key in ("HOME", "TMPDIR"):
+            continue
         if key in os.environ:
             env[key] = os.environ[key]
     for key, value in dict(s3_env).items():
@@ -180,7 +183,7 @@ def cluster(runtime, binary, node_count, out, bucket, endpoint, s3_env, app, idl
             env["S3_ENDPOINT"] = endpoint
             env[f"{prefix}_DURABILITY"] = "bucket"
             env[f"{prefix}_DEPLOY_POLL_S"] = "1"
-            if idle_s is not None:
+            if idle_s is not None and f"{prefix}_IDLE_EVICT_S" not in env:
                 env[f"{prefix}_IDLE_EVICT_S"] = str(idle_s)
             if runtime == "cello":
                 # Upstream 0.6.3 does not recognize an operator token setting.

@@ -46,7 +46,7 @@ fn order_completed_batch(batch: &mut [CompletedEffect]) {
             (pos, std::mem::replace(&mut batch[idx], placeholder))
         })
         .collect();
-    gates.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    gates.sort_unstable_by_key(|item| std::cmp::Reverse(item.0));
     for (slot, (_, effect)) in slots.into_iter().zip(gates) {
         batch[slot] = effect;
     }
@@ -102,7 +102,10 @@ mod tests {
     #[test]
     fn order_completed_batch_delivers_bucket_proofs_highest_position_first() {
         let mut batch = vec![
-            CompletedEffect::plain(Event::OwnershipVerified { op: 99, result: Ok(()) }),
+            CompletedEffect::plain(Event::OwnershipVerified {
+                op: 99,
+                result: Ok(()),
+            }),
             CompletedEffect::plain(Event::DurableReached {
                 op: 1,
                 result: Ok(10),
