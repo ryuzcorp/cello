@@ -1,7 +1,19 @@
 ---
 title: Changelog
-description: What shipped in each Cello release, from v0.6.3-ryuzcorp.4 to v0.3.3.
+description: What shipped in each Cello release, from v0.6.3-ryuzcorp.4 to v0.3.4.
 ---
+## v0.3.4
+
+0.3.4 fixes a critical live-L0-retention data-loss bug (#337), persists pre-accept WebSocket attachments (#335), unblocks dead-owner recovery when a follower lease is absent past witness grace (upstream `denoland/celld#245`/`#273`), and cuts S3 request count and wake/write latency across dormant wakes, hot concurrent writes, cold creates, and idle memory management. No breaking changes; rolling-upgrade compatible with 0.3.3.
+
+- **Critical: live L0 compaction retention never loses uncovered rows (#337).** `sync_cell` and `bundle_loop` now start capture above `percell_coverage` (including `compacted_txid`), advance `compacted_txid` monotonically (`fetch_max`), publish `durable_txid` after `compacted_txid` before `retain_l0_through`, and fail closed if any local L0 above coverage is missing.
+- **Pre-accept `WebSocket.serializeAttachment()` persists across deploys (#335, upstream `celld#329`).** Calling `serializeAttachment()` on a server WebSocket before `acceptWebSocket()` now encodes strictly upfront and flushes the attachment right after accept. Pinned by `ws_pre_accept_attachment_conformance`.
+- **Dead-owner recovery no longer wedges on an absent follower lease (upstream `celld#245`/`#273`).** `recover_serial` treats a missing follower lease (`Ok(None)`) as inconclusive during the dead leader's 3×-TTL witness grace and counts the member gone past grace, declaring bounded loss and sealing cleanly while transient read errors remain inconclusive.
+- **Same-epoch dormant resume cuts post-eviction wake latency and S3 cost in half (`CELLO_RESUME_DORMANT_LOCAL`, default `1`).** Idle-evicted cells this node still owns keep `.db.sqlite-litestream` beside `db.evicted` only on a clean close with an empty WAL and `staged == percell_coverage`, carrying the upload journal, lazy-handoff state, and `compacted_txid` in memory. Subsequent wakes reopen the same epoch with zero `GET`/`PUT own.json` (24-cell churn wake p50 drops from 416 ms to 209 ms and wake requests from 48 A / 48 B to 24 A / 24 B on 1 and 3 nodes), verify exact-TXID remote coverage (`epoch_replicated_through`) before every re-eviction, invalidate on facet use, and fall back cleanly to `ReadOwner` + bucket restore on any miss.
+- **Two-tier idle eviction (`CELLO_IDLE_ISOLATE_S`, opt-in).** Drops an idle cell's JavaScript isolate into `Phase::Parked` with zero bucket I/O while keeping its local database and LTX handle warm for direct `StartRuntime` wakes, before `CELLO_IDLE_EVICT_S` retires storage to `Dormant`. Shutdown drains and fences flush `Parked` storage cleanly.
+- **Hot-write ownership read coalescing.** Durability waiters wake highest ticket first and bucket-proof completions deliver highest position first, cutting hot concurrent `GET own.json` calls from 48–60 down to 24–25 (1:1 with LTX PUTs) at 81 w/s.
+- **Cold-create orphan-LTX `LIST` bypass.** Fresh `newUniqueId()` cells skip the defensive `LIST cells/*/ltx/` check via a bounded one-shot registry (65,536 entries); named IDs can opt in via `CELLO_SKIP_ORPHAN_LTX_CHECK=1` (cold p50 518 → 417 ms, steady churn Class A 146 → 122).
+
 ## v0.3.3
 
 0.3.3 closes every open issue (#320–#324, #329, #330). Client disconnects now behave as in workerd: awaited work settles and the handler runs to its end, so a D1 write is no longer reported failed while it commits (#325). Deployment handlers get workerd's per-invocation CPU limit, so a synchronous infinite loop no longer wedges an isolate (#332). Overlapping transactions serialize instead of deadlocking (#327), an alarm never runs two copies at once (#328), outbound fetches stream their request bodies (#331), and plain bucket writes retry OVH's `OperationAborted` (#326). The workerd-diff gate has 311 cases, all agreeing.
