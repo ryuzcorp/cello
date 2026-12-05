@@ -75,6 +75,11 @@ def _minimal_env(s3_env, home):
     env["HOME"] = str(home)
     env["TMPDIR"] = str(home / "tmp")
     env["LANG"] = os.environ.get("LANG", "C.UTF-8")
+    # Opt-in tuning knobs: S3BENCH_PASSTHROUGH=CELLO_FOO,CELLO_BAR forwards
+    # those variables from the caller, so a trial can exercise a flag.
+    for key in filter(None, os.environ.get("S3BENCH_PASSTHROUGH", "").split(",")):
+        if key in os.environ:
+            env[key] = os.environ[key]
     for key, value in dict(s3_env).items():
         env[str(key)] = str(value)
     return env
