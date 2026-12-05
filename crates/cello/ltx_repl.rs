@@ -1036,8 +1036,9 @@ struct Cell {
     /// Node-wide: monotonic ms of the last proof any cell landed, shared by
     /// every handle. The queued-wait rule anchors on it.
     node_proof_ms: Arc<AtomicU64>,
-    /// Notified when `synced_seq` advances (or a sync fails), waking waiters.
-    ready: Notify,
+    /// Notified when `synced_seq` advances (or a sync fails), waking waiters
+    /// highest-ticket first so concurrent gates share one ownership read.
+    ready: ReadyWaiters,
     compaction: Option<CellCompaction>,
     #[cfg(all(test, cello_internal_tests))]
     sync_credit_pause: Mutex<Option<Arc<SyncCreditPauseForWorld>>>,
@@ -1059,6 +1060,40 @@ struct Cell {
     fail_bundle_capture: AtomicU64,
 }
 type CellHandle = Arc<Cell>;
+
+/// Waiter list for `Cell::ready` that wakes durability waiters in descending
+/// ticket order. Under concurrent hot writes, FIFO waking (`tokio::sync::Notify`)
+/// delivers the lowest-position gate first, causing each higher-position gate
+/// from the same upload round to miss `VerifyRound.cover >= position` and issue
+/// a redundant `GET own.json`. Waking highest-ticket first lets the widest gate
+/// open a single shared ownership read that every lower gate in the round joins.
+#[derive(Default)]
+struct ReadyWaiters {
+    waiters: Mutex<Vec<(u64, tokio::sync::oneshot::Sender<()>)>>,
+}
+
+impl ReadyWaiters {
+    fn register(&self, ticket: u64) -> tokio::sync::oneshot::Receiver<()> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let mut waiters = self.waiters.lock().unwrap();
+        if waiters.len() >= 16 {
+            waiters.retain(|(_, sender)| !sender.is_closed());
+        }
+        waiters.push((ticket, tx));
+        rx
+    }
+
+    fn notify_waiters(&self) {
+        let mut drained = {
+            let mut waiters = self.waiters.lock().unwrap();
+            std::mem::take(&mut *waiters)
+        };
+        drained.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+        for (_, tx) in drained {
+            let _ = tx.send(());
+        }
+    }
+}
 
 /// The successor still needs a per-cell fold, but epoch replacement needs
 /// only bucket coverage. Keep the ending bound and both live proofs together:
@@ -3099,7 +3134,7 @@ impl LtxRepl {
             epoch_uploads_overflowed: AtomicBool::new(false),
             handoff_ticket: AtomicU64::new(0),
             syncing: AtomicBool::new(false),
-            ready: Notify::new(),
+            ready: ReadyWaiters::default(),
             #[cfg(all(test, cello_internal_tests))]
             sync_credit_pause: Mutex::new(None),
             #[cfg(all(test, cello_internal_tests))]
@@ -3625,7 +3660,7 @@ impl LtxRepl {
             // between the check and the await is not missed. Either proof
             // releases the gate: the bucket upload, or every ensemble
             // member's fsync — whichever lands first.
-            let ready = handle.ready.notified();
+            let ready = handle.ready.register(ticket);
             // Prefer the fleet proof when both hold: it is the arbitrated
             // one, and it spares the caller an ownership read.
             let shipped = handle.shipped_seq.load(Ordering::SeqCst) >= ticket;
