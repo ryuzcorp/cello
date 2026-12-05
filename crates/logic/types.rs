@@ -150,6 +150,11 @@ pub struct Config {
     /// evicting. Inside this window the wake would cost more than the
     /// residency it saves, so the cell is held.
     pub alarm_resident_ms: u64,
+    /// How long a cell may sit unused before the node drops its JavaScript
+    /// isolate while keeping its local database and replication handle warm
+    /// (`Phase::Parked`). `None` keeps the isolate attached until
+    /// `idle_evict_ms` or pressure retires the whole cell.
+    pub idle_isolate_ms: Option<u64>,
     /// How long a cell may sit unused before the node gives it back, with no
     /// pressure involved. `None` keeps every cell resident until something
     /// needs the room.
@@ -1340,4 +1345,9 @@ pub enum StopCause {
     /// replication release. The stop reaches the shell as `Cleaning`, and the
     /// core answers the stop with `StartRuntime` instead of a terminal phase.
     Swap,
+    /// Tier-1 idle drop: release the cell's JavaScript isolate to free V8
+    /// memory while keeping its local database and LTX handle warm (`Parked`).
+    /// No durability barrier and no bucket I/O; Tier-2 eviction or drain
+    /// retires the storage later.
+    Park,
 }

@@ -1334,6 +1334,42 @@ impl RuntimeManager {
         Ok(())
     }
 
+    /// Tier-1 idle drop (`StopCause::Park`): release the cell's JavaScript
+    /// isolate to free V8 memory while keeping its local SQLite database and
+    /// LTX replication handle open and warm. Uses the priority cell turn so
+    /// parking never stalls behind stateless Worker turns.
+    pub async fn park_cell(&self, cell: &str, epoch: u64) -> anyhow::Result<()> {
+        let slots: Vec<Arc<crate::pool::Slot>> = {
+            let cells = self.cells.lock().expect("cell registry poisoned");
+            [&cells.starting, &cells.published]
+                .into_iter()
+                .filter_map(|residents| residents.get(cell))
+                .filter(|handle| handle.epoch == epoch)
+                .map(|handle| handle.residency.slot().clone())
+                .collect()
+        };
+        for slot in slots {
+            slot.turn_cell(cell, |worker| worker.own_cell(cell, None))
+                .await
+                .with_context(|| format!("release {cell} from its isolate for idle park"))?;
+            crate::js::release_root_facets(cell, epoch, crate::js::RootRelease::Swap).await;
+        }
+        let mut cells = self.cells.lock().expect("cell registry poisoned");
+        let CellRegistry {
+            starting,
+            published,
+        } = &mut *cells;
+        for residents in [starting, published] {
+            if residents
+                .get(cell)
+                .is_some_and(|handle| handle.epoch == epoch)
+            {
+                residents.remove(cell);
+            }
+        }
+        Ok(())
+    }
+
     /// Materialize an isolate and retain it as non-routable until publication.
     /// Start a cell's runtime and report which isolate took its realm and the
     /// generation it belongs to. The core groups eviction on the isolate and

@@ -35,6 +35,7 @@ fn config(max_resident: usize) -> Config {
         owner_log_recovery_backoff_ms: 1_000,
         owner_log_recovery_attempts: 240,
         alarm_resident_ms: 3_600_000,
+        idle_isolate_ms: None,
         idle_evict_ms: None,
         resume_dormant_local: false,
         pressure: pressure::PressureConfig::from_limits(None, Some(0)),
@@ -2575,4 +2576,293 @@ fn released_dormant_cell_never_resumes_same_epoch() {
         Some(&cello_logic::Phase::Resident { epoch: 2 })
     );
     assert_eq!(shell.owners["c"].epoch, 2);
+}
+
+#[test]
+fn idle_isolate_parks_without_durability_and_wakes_directly_into_start() {
+    let mut cfg = config(2);
+    cfg.ownership_on_evict = OwnershipOnEvict::Sticky;
+    cfg.idle_isolate_ms = Some(1_000);
+    cfg.idle_evict_ms = Some(5_000);
+    let mut shell = Shell {
+        state: State::new("n0", cfg),
+        owners: BTreeMap::new(),
+        next_etag: 1,
+        local_cells: Vec::new(),
+        hold: |_| false,
+        held: Vec::new(),
+        timers: Vec::new(),
+        timer_at_mono: Vec::new(),
+    };
+    shell.start();
+
+    shell.serve(1, "c");
+    assert_eq!(shell.state.occupied(), 1);
+
+    // Tier 1: isolate drop frees capacity with zero bucket I/O.
+    let effects = shell.send(Event::LoadSampled {
+        load: zero_load(1),
+        now_mono_ms: MONO_MS + 1_500,
+    });
+    assert!(
+        !effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::EnsureDurable { .. })),
+        "Tier-1 park must not issue EnsureDurable: {effects:?}"
+    );
+    assert!(
+        effects.iter().any(|effect| matches!(
+            effect,
+            Effect::StopRuntime {
+                cell,
+                epoch: 1,
+                cause: cello_logic::StopCause::Park,
+                ..
+            } if cell == "c"
+        )),
+        "Tier-1 idle must emit StopCause::Park: {effects:?}"
+    );
+    assert_eq!(
+        shell.state.phase("c"),
+        Some(&cello_logic::Phase::Parked { epoch: 1 })
+    );
+    assert_eq!(shell.state.occupied(), 0);
+    assert_eq!(shell.state.parked(), 1);
+    assert!(
+        shell
+            .state
+            .presence_snapshot()
+            .cells
+            .iter()
+            .any(|c| c.id == "c" && c.epoch == 1),
+        "parked cell keeps live DB and must stay in presence_snapshot"
+    );
+
+    // Wake from Parked starts the runtime directly with zero ReadOwner/Restore.
+    let effects = shell.send(Event::RequestAt {
+        request: 2,
+        cell: "c".into(),
+        now_mono_ms: MONO_MS + 2_000,
+    });
+    assert!(
+        !effects.iter().any(|effect| matches!(
+            effect,
+            Effect::ReadOwner { .. } | Effect::CasOwner { .. } | Effect::Restore { .. }
+        )),
+        "Parked wake must skip ReadOwner, CasOwner, and Restore: {effects:?}"
+    );
+    assert!(
+        effects.iter().any(|effect| matches!(
+            effect,
+            Effect::StartRuntime { cell, epoch: 1, .. } if cell == "c"
+        )),
+        "Parked wake must emit StartRuntime directly: {effects:?}"
+    );
+    assert_eq!(
+        shell.state.phase("c"),
+        Some(&cello_logic::Phase::Resident { epoch: 1 })
+    );
+    assert_eq!(shell.state.occupied(), 1);
+    assert_eq!(shell.state.parked(), 0);
+}
+
+#[test]
+fn parked_cell_retires_at_idle_evict_ms_into_dormant() {
+    let mut cfg = config(1);
+    cfg.ownership_on_evict = OwnershipOnEvict::Sticky;
+    cfg.idle_isolate_ms = Some(1_000);
+    cfg.idle_evict_ms = Some(4_000);
+    let mut shell = Shell {
+        state: State::new("n0", cfg),
+        owners: BTreeMap::new(),
+        next_etag: 1,
+        local_cells: Vec::new(),
+        hold: |_| false,
+        held: Vec::new(),
+        timers: Vec::new(),
+        timer_at_mono: Vec::new(),
+    };
+    shell.start();
+
+    shell.serve(1, "c");
+    shell.send(Event::LoadSampled {
+        load: zero_load(1),
+        now_mono_ms: MONO_MS + 1_500,
+    });
+    assert_eq!(
+        shell.state.phase("c"),
+        Some(&cello_logic::Phase::Parked { epoch: 1 })
+    );
+
+    // Even when another active cell fills max_resident = 1, retiring a Parked
+    // cell does not violate capacity invariants.
+    shell.send(Event::RequestAt {
+        request: 2,
+        cell: "other".into(),
+        now_mono_ms: MONO_MS + 4_000,
+    });
+    shell.send(Event::ActivityFinished { request: 2 });
+    assert_eq!(shell.state.occupied(), 1);
+
+    let effects = shell.send(Event::LoadSampled {
+        load: zero_load(1),
+        now_mono_ms: MONO_MS + 4_500,
+    });
+    assert!(
+        effects.iter().any(|effect| matches!(
+            effect,
+            Effect::EnsureDurable { cell, epoch: 1, .. } if cell == "c"
+        )),
+        "Tier-2 retirement of Parked cell must run EnsureDurable: {effects:?}"
+    );
+    assert!(
+        effects.iter().any(|effect| matches!(
+            effect,
+            Effect::StopRuntime {
+                cell,
+                epoch: 1,
+                cause: cello_logic::StopCause::Evict { rebalance: false },
+                ..
+            } if cell == "c"
+        )),
+        "Tier-2 retirement of Parked cell must stop storage: {effects:?}"
+    );
+    assert_eq!(
+        shell.state.phase("c"),
+        Some(&cello_logic::Phase::Dormant { epoch: 1 })
+    );
+    assert_eq!(shell.state.parked(), 0);
+}
+
+#[test]
+fn parked_cell_cancels_tier2_eviction_and_starts_runtime_before_serving() {
+    let mut cfg = config(2);
+    cfg.ownership_on_evict = OwnershipOnEvict::Sticky;
+    cfg.idle_isolate_ms = Some(1_000);
+    cfg.idle_evict_ms = Some(4_000);
+    let mut shell = Shell {
+        state: State::new("n0", cfg),
+        owners: BTreeMap::new(),
+        next_etag: 1,
+        local_cells: Vec::new(),
+        hold: |effect| matches!(effect, Effect::EnsureDurable { .. }),
+        held: Vec::new(),
+        timers: Vec::new(),
+        timer_at_mono: Vec::new(),
+    };
+    shell.start();
+
+    shell.serve(1, "c");
+    shell.send(Event::LoadSampled {
+        load: zero_load(1),
+        now_mono_ms: MONO_MS + 1_500,
+    });
+    assert_eq!(
+        shell.state.phase("c"),
+        Some(&cello_logic::Phase::Parked { epoch: 1 })
+    );
+
+    // Trigger Tier-2 eviction and hold EnsureDurable.
+    shell.send(Event::LoadSampled {
+        load: zero_load(0),
+        now_mono_ms: MONO_MS + 4_500,
+    });
+    assert!(matches!(
+        shell.state.phase("c"),
+        Some(cello_logic::Phase::EnsuringDurability {
+            epoch: 1,
+            parked: true,
+            ..
+        })
+    ));
+
+    // Arriving request cancels Tier-2 eviction and starts a runtime (never
+    // completes directly against a dropped isolate).
+    let effects = shell.send(Event::RequestAt {
+        request: 2,
+        cell: "c".into(),
+        now_mono_ms: MONO_MS + 4_600,
+    });
+    let start_pos = effects
+        .iter()
+        .position(|e| matches!(e, Effect::StartRuntime { cell, epoch: 1, .. } if cell == "c"))
+        .expect("must emit StartRuntime before serving");
+    let complete_pos = effects
+        .iter()
+        .position(|e| {
+            matches!(
+                e,
+                Effect::Complete {
+                    request: 2,
+                    result: Ok(cello_logic::Route::Local)
+                }
+            )
+        })
+        .expect("must complete request after Publish");
+    assert!(
+        start_pos < complete_pos,
+        "StartRuntime must precede Route::Local completion: {effects:?}"
+    );
+    assert_eq!(
+        shell.state.phase("c"),
+        Some(&cello_logic::Phase::Resident { epoch: 1 })
+    );
+}
+
+#[test]
+fn drain_flushes_parked_cells_through_full_eviction_and_release() {
+    let mut cfg = config(2);
+    cfg.ownership_on_evict = OwnershipOnEvict::Sticky;
+    cfg.idle_isolate_ms = Some(1_000);
+    cfg.idle_evict_ms = Some(60_000);
+    let mut shell = Shell {
+        state: State::new("n0", cfg),
+        owners: BTreeMap::new(),
+        next_etag: 1,
+        local_cells: Vec::new(),
+        hold: |effect| matches!(effect, Effect::AdoptReleased { .. }),
+        held: Vec::new(),
+        timers: Vec::new(),
+        timer_at_mono: Vec::new(),
+    };
+    shell.start();
+
+    shell.serve(1, "c");
+    shell.send(Event::LoadSampled {
+        load: zero_load(1),
+        now_mono_ms: MONO_MS + 1_500,
+    });
+    assert_eq!(
+        shell.state.phase("c"),
+        Some(&cello_logic::Phase::Parked { epoch: 1 })
+    );
+
+    let effects = shell.send(Event::ReleaseAll);
+    assert!(
+        effects.iter().any(|effect| matches!(
+            effect,
+            Effect::EnsureDurable { cell, epoch: 1, .. } if cell == "c"
+        )),
+        "drain must flush Parked cell durability: {effects:?}"
+    );
+    assert!(
+        effects.iter().any(|effect| matches!(
+            effect,
+            Effect::StopRuntime {
+                cell,
+                epoch: 1,
+                cause: cello_logic::StopCause::Evict { rebalance: true },
+                ..
+            } if cell == "c"
+        )),
+        "drain must retire Parked cell storage: {effects:?}"
+    );
+    assert!(
+        effects.iter().any(|effect| matches!(
+            effect,
+            Effect::ReleaseOwner { cell, epoch: 1, .. } if cell == "c"
+        )),
+        "drain must release Parked cell ownership: {effects:?}"
+    );
+    assert_eq!(shell.state.parked(), 0);
 }

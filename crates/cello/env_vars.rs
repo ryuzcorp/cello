@@ -285,6 +285,7 @@ pub fn validate() -> anyhow::Result<()> {
         "CELLO_C_TRIM_MB",
         "CELLO_DEPLOY_POLL_S",
         "CELLO_HANDLER_BUDGET_S",
+        "CELLO_IDLE_ISOLATE_S",
         "CELLO_IDLE_EVICT_S",
         "CELLO_LOG_PIPELINE",
         "CELLO_LTX_COMPACTIONS",

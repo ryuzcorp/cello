@@ -48,12 +48,16 @@ pub use types::*;
 enum Activation {
     Claim(Claim),
     Restore(RestoreSpec),
+    /// Wake a `Parked` cell whose local database and LTX handle are still
+    /// open: start a new JS isolate directly at `Epoch` without `Restore`.
+    Start(Epoch),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum ColdStart {
     ReadOwner,
     Restore(RestoreSpec),
+    Start(Epoch),
 }
 
 /// What a node does for a cell that needs a residency slot it does not have.
@@ -275,15 +279,27 @@ pub enum Phase {
         epoch: Epoch,
     },
     /// The runtime remains published and routable while replica durability is
-    /// being proved. A failed or ambiguous proof returns to `Resident`.
+    /// being proved (unless `parked`, in which case the JS isolate was already
+    /// dropped in Tier 1 and only the open LTX handle is being retired). A
+    /// failed or ambiguous proof returns to `Resident` (or `Parked` if
+    /// `parked`).
     EnsuringDurability {
         op: OpId,
         epoch: Epoch,
+        parked: bool,
     },
     Cleaning {
         op: OpId,
         epoch: Epoch,
         cause: StopCause,
+        parked: bool,
+    },
+    /// Tier-1 idle: JS isolate dropped to free V8 memory while the local
+    /// database and LTX handle stay open and warm at `epoch`. Wakes directly
+    /// via `StartRuntime` with zero bucket I/O; Tier-2 idle eviction or drain
+    /// retires storage into `Dormant`.
+    Parked {
+        epoch: Epoch,
     },
     /// Out of memory, still owned here. Hibernated when sockets survived.
     Dormant {
@@ -350,7 +366,12 @@ fn phase_name(phase: &Phase) -> &'static str {
             cause: StopCause::Swap,
             ..
         } => "swapping",
+        Phase::Cleaning {
+            cause: StopCause::Park,
+            ..
+        } => "parking",
         Phase::Cleaning { .. } => "cleaning",
+        Phase::Parked { .. } => "parked",
         Phase::Dormant { .. } => "dormant",
         Phase::Adopting { .. } => "adopting",
         Phase::Resident { .. } => "resident",
@@ -535,6 +556,10 @@ struct Cell {
     /// the cell reads ownership and restores from the bucket as before, and
     /// the failure is not reported as a failed restore.
     dormant_resuming: bool,
+    /// This cell is waking from `Phase::Parked` directly into `StartRuntime`
+    /// with its LTX handle still open. If `StartRuntime` fails, it must return
+    /// to `Phase::Parked` (not `Dormant`) so the open LTX handle stays tracked.
+    parked_waking: bool,
     /// A restarted process is reading this cell's record to confirm what it
     /// owns. Like startup demand it keeps the read queued, but it wakes
     /// nothing: the read settles the cell to dormant or inactive.
@@ -705,6 +730,7 @@ impl Default for Cell {
             restore_failed: false,
             local_resumable: false,
             dormant_resuming: false,
+            parked_waking: false,
             confirming: false,
             isolate: None,
             generation: 0,
@@ -1190,11 +1216,20 @@ impl State {
             .filter(|(_, cell)| {
                 matches!(
                     cell.phase,
-                    Phase::Resident { .. } | Phase::EnsuringDurability { .. }
+                    Phase::Resident { .. }
+                        | Phase::EnsuringDurability { parked: false, .. }
                 )
             })
             .map(|(id, _)| id.clone())
             .collect()
+    }
+
+    /// Cells parked in Tier-1 idle (JS isolate dropped, local LTX handle open).
+    pub fn parked(&self) -> usize {
+        self.cells
+            .values()
+            .filter(|cell| matches!(cell.phase, Phase::Parked { .. }))
+            .count()
     }
 
     /// Resident cells which have stopped admitting new local requests so the
@@ -1278,12 +1313,12 @@ impl State {
             .cells
             .iter()
             .filter_map(|(id, cell)| match cell.phase {
-                Phase::Resident { epoch } | Phase::EnsuringDurability { epoch, .. } => {
-                    Some(PresenceCell {
-                        id: id.clone(),
-                        epoch,
-                    })
-                }
+                Phase::Resident { epoch }
+                | Phase::Parked { epoch }
+                | Phase::EnsuringDurability { epoch, .. } => Some(PresenceCell {
+                    id: id.clone(),
+                    epoch,
+                }),
                 _ => None,
             })
             .collect();
@@ -1758,7 +1793,8 @@ impl State {
             if !self.cells.get(id).is_some_and(|cell| {
                 matches!(
                     cell.phase,
-                    Phase::Resident { .. } | Phase::EnsuringDurability { .. }
+                    Phase::Resident { .. }
+                        | Phase::EnsuringDurability { parked: false, .. }
                 )
             }) {
                 return Err(format!(
@@ -1875,7 +1911,8 @@ impl State {
                 .any(|kind| matches!(kind, WebSocketKind::Regular | WebSocketKind::Outbound))
                 && !matches!(
                     cell.phase,
-                    Phase::Resident { .. } | Phase::EnsuringDurability { .. }
+                    Phase::Resident { .. }
+                        | Phase::EnsuringDurability { parked: false, .. }
                 )
             {
                 return Err(format!(
@@ -2120,13 +2157,23 @@ impl State {
         epoch: Epoch,
         reason: EvictCancellation,
         effects: &mut Vec<Effect>,
-    ) {
+    ) -> bool {
+        let was_parked = matches!(cell.phase, Phase::EnsuringDurability { parked: true, .. });
         if let Some(op) = phase_op(&cell.phase) {
             self.cell_ops.remove(&op);
             self.finish_eviction(op, Err(EvictError::Cancelled(reason)), effects);
         }
-        set_phase(&mut self.occupied, cell, Phase::Resident { epoch });
+        set_phase(
+            &mut self.occupied,
+            cell,
+            if was_parked {
+                Phase::Parked { epoch }
+            } else {
+                Phase::Resident { epoch }
+            },
+        );
         self.eviction_permits.remove(id);
+        was_parked
     }
 
     fn worker_request(&mut self, request: RequestId, effects: &mut Vec<Effect>) {
@@ -2135,7 +2182,12 @@ impl State {
             .iter()
             .filter_map(|(id, cell)| {
                 let epoch = match cell.phase {
-                    Phase::Resident { epoch } | Phase::EnsuringDurability { epoch, .. } => epoch,
+                    Phase::Resident { epoch }
+                    | Phase::EnsuringDurability {
+                        epoch,
+                        parked: false,
+                        ..
+                    } => epoch,
                     _ => return None,
                 };
                 if cell.quiescing
@@ -2150,9 +2202,12 @@ impl State {
             .or_else(|| {
                 self.cells.iter().find_map(|(id, cell)| {
                     let epoch = match cell.phase {
-                        Phase::Resident { epoch } | Phase::EnsuringDurability { epoch, .. } => {
-                            epoch
-                        }
+                        Phase::Resident { epoch }
+                        | Phase::EnsuringDurability {
+                            epoch,
+                            parked: false,
+                            ..
+                        } => epoch,
                         _ => return None,
                     };
                     (!cell.quiescing
@@ -2224,6 +2279,13 @@ impl State {
                 WhenFull::ShedToAdmit,
                 effects,
             ),
+            ColdStart::Start(epoch) => self.activate_or_wait(
+                id,
+                cell,
+                Activation::Start(epoch),
+                WhenFull::ShedToAdmit,
+                effects,
+            ),
         }
     }
 
@@ -2280,6 +2342,7 @@ impl State {
                     match start {
                         ColdStart::ReadOwner => Phase::Inactive,
                         ColdStart::Restore(spec) => Phase::Dormant { epoch: spec.epoch },
+                        ColdStart::Start(epoch) => Phase::Parked { epoch },
                     },
                 );
             } else {
@@ -2471,6 +2534,15 @@ impl State {
                     spec,
                 });
             }
+            Activation::Start(epoch) => {
+                cell.parked_waking = true;
+                set_phase(&mut self.occupied, cell, Phase::Starting { op, epoch });
+                effects.push(Effect::StartRuntime {
+                    op,
+                    cell: id.to_string(),
+                    epoch,
+                });
+            }
         }
     }
 
@@ -2494,6 +2566,7 @@ impl State {
                 match activation {
                     Activation::Claim(_) => Phase::Inactive,
                     Activation::Restore(spec) => Phase::Dormant { epoch: spec.epoch },
+                    Activation::Start(epoch) => Phase::Parked { epoch },
                 },
             );
         } else if self.has_capacity() {
@@ -2532,6 +2605,7 @@ impl State {
                     match activation {
                         Activation::Claim(_) => Phase::Inactive,
                         Activation::Restore(spec) => Phase::Dormant { epoch: spec.epoch },
+                        Activation::Start(epoch) => Phase::Parked { epoch },
                     },
                 );
             } else {
@@ -3607,10 +3681,33 @@ impl State {
                 return;
             }
             Phase::Resident { epoch } => epoch,
-            Phase::EnsuringDurability { epoch, .. } => {
+            Phase::EnsuringDurability {
+                epoch,
+                parked: false,
+                ..
+            } => {
                 self.probe(Probe::AlarmFireCancelledEviction);
                 self.cancel_eviction(id, &mut cell, epoch, EvictCancellation::Alarm, effects);
                 epoch
+            }
+            Phase::EnsuringDurability {
+                epoch,
+                parked: true,
+                ..
+            } if !self.draining => {
+                self.probe(Probe::AlarmFireCancelledEviction);
+                self.cancel_eviction(id, &mut cell, epoch, EvictCancellation::Alarm, effects);
+                cell.alarm_wake = true;
+                self.admit_or_queue_activation(id, &mut cell, ColdStart::Start(epoch), effects);
+                effects.push(Effect::ScheduleTimer {
+                    timer: Timer::CellAlarm {
+                        cell: id.to_string(),
+                        generation,
+                    },
+                    at_mono_ms: now_mono_ms.saturating_add(100),
+                });
+                self.cells.insert(id.to_string(), cell);
+                return;
             }
             Phase::Fenced => {
                 self.probe(Probe::AlarmTimerDroppedFenced);
@@ -3624,9 +3721,23 @@ impl State {
             // fire until the process exits (seen on the fleet as a
             // drain that never settled). The successor reads the alarm
             // from the cell's storage when it activates.
-            Phase::Dormant { .. } | Phase::Inactive if self.draining => {
+            Phase::Dormant { .. } | Phase::Parked { .. } | Phase::Inactive if self.draining => {
                 self.probe(Probe::AlarmTimerDroppedDraining);
                 cell.alarm = None;
+                self.cells.insert(id.to_string(), cell);
+                return;
+            }
+            Phase::Parked { epoch } => {
+                self.probe(Probe::AlarmTimerWokeCell);
+                cell.alarm_wake = true;
+                self.admit_or_queue_activation(id, &mut cell, ColdStart::Start(epoch), effects);
+                effects.push(Effect::ScheduleTimer {
+                    timer: Timer::CellAlarm {
+                        cell: id.to_string(),
+                        generation,
+                    },
+                    at_mono_ms: now_mono_ms.saturating_add(100),
+                });
                 self.cells.insert(id.to_string(), cell);
                 return;
             }
@@ -3938,16 +4049,31 @@ impl State {
                 self.complete_request(&id, request, Ok(Route::Local), effects)
             }
             Phase::EnsuringDurability { epoch, .. } if !self.draining => {
-                // The runtime is still published, so a new request wins the
-                // race with voluntary eviction. Retiring the operation makes
-                // its eventual durability completion harmless. The permit
-                // taken at nomination comes back with the rescue: leaked, it
-                // counts against `max_evictions` forever and eventually
-                // stands every future eviction down.
+                // If the runtime is still published, a new request wins the
+                // race with voluntary eviction immediately. If the cell was
+                // `Parked`, cancel the Tier-2 eviction and start a JS isolate
+                // on the still-open LTX handle.
                 let epoch = *epoch;
-                self.cancel_eviction(&id, &mut cell, epoch, EvictCancellation::Activity, effects);
-                Self::record_local_request(&mut cell, request, self.now_mono_ms);
-                self.complete_request(&id, request, Ok(Route::Local), effects);
+                let was_parked = self.cancel_eviction(
+                    &id,
+                    &mut cell,
+                    epoch,
+                    EvictCancellation::Activity,
+                    effects,
+                );
+                if was_parked {
+                    cell.requests.insert(request);
+                    self.request_cells.insert(request, id.clone());
+                    self.admit_or_queue_activation(
+                        &id,
+                        &mut cell,
+                        ColdStart::Start(epoch),
+                        effects,
+                    );
+                } else {
+                    Self::record_local_request(&mut cell, request, self.now_mono_ms);
+                    self.complete_request(&id, request, Ok(Route::Local), effects);
+                }
             }
             Phase::Remote {
                 node,
@@ -4035,6 +4161,15 @@ impl State {
                             effects,
                         );
                     }
+                    Phase::Parked { epoch } if !self.hands_off(&cell) => {
+                        let epoch = *epoch;
+                        self.admit_or_queue_activation(
+                            &id,
+                            &mut cell,
+                            ColdStart::Start(epoch),
+                            effects,
+                        );
+                    }
                     Phase::Dormant { epoch } if !self.hands_off(&cell) => {
                         // An idle-evicted cell this node still holds resumes
                         // its own epoch from the local image; any other
@@ -4085,7 +4220,7 @@ impl State {
         if scope == WakeHintScope::Owned
             && !matches!(
                 self.cells.get(&id).map(|cell| &cell.phase),
-                Some(Phase::Dormant { .. })
+                Some(Phase::Dormant { .. } | Phase::Parked { .. })
             )
         {
             return;
@@ -4098,6 +4233,9 @@ impl State {
         let mut cell = self.cells.remove(&id).unwrap_or_default();
         cell.alarm_wake = true;
         match cell.phase {
+            Phase::Parked { epoch } => {
+                self.admit_or_queue_activation(&id, &mut cell, ColdStart::Start(epoch), effects);
+            }
             Phase::Dormant { epoch } => {
                 let start = self.dormant_wake_start(&mut cell, epoch);
                 self.admit_or_queue_activation(&id, &mut cell, start, effects);
@@ -4145,6 +4283,7 @@ impl State {
                 cell,
                 match start {
                     Some(ColdStart::Restore(spec)) => Phase::Dormant { epoch: spec.epoch },
+                    Some(ColdStart::Start(epoch)) => Phase::Parked { epoch },
                     _ => Phase::Inactive,
                 },
             );
@@ -4160,6 +4299,7 @@ impl State {
                 cell,
                 match activation {
                     Some(Activation::Restore(spec)) => Phase::Dormant { epoch: spec.epoch },
+                    Some(Activation::Start(epoch)) => Phase::Parked { epoch },
                     _ => Phase::Inactive,
                 },
             );
@@ -4186,6 +4326,7 @@ impl State {
             let fallback = match &cell.phase {
                 Phase::WaitingActivation => match cell.waiting_activation.as_ref() {
                     Some(ColdStart::Restore(spec)) => Some(Phase::Dormant { epoch: spec.epoch }),
+                    Some(ColdStart::Start(epoch)) => Some(Phase::Parked { epoch: *epoch }),
                     _ => Some(Phase::Inactive),
                 },
                 Phase::ReadingOwner { .. }
@@ -4200,6 +4341,7 @@ impl State {
                 | Phase::ReconcilingAcquire { .. } => Some(Phase::Inactive),
                 Phase::WaitingCapacity => match cell.waiting_for.as_ref() {
                     Some(Activation::Restore(spec)) => Some(Phase::Dormant { epoch: spec.epoch }),
+                    Some(Activation::Start(epoch)) => Some(Phase::Parked { epoch: *epoch }),
                     _ => Some(Phase::Inactive),
                 },
                 Phase::Restoring { spec, .. } => Some(Phase::Dormant { epoch: spec.epoch }),
@@ -5311,7 +5453,12 @@ impl State {
                         }
                     }
                 }
-                set_phase(&mut self.occupied, &mut cell, Phase::Dormant { epoch });
+                let fallback = if cell.parked_waking {
+                    Phase::Parked { epoch }
+                } else {
+                    Phase::Dormant { epoch }
+                };
+                set_phase(&mut self.occupied, &mut cell, fallback);
                 self.finish_requests(&id, &mut cell, Err(RequestError::RuntimeFailed), effects);
                 resume_failed = cell.resume_demand;
             }
@@ -5380,6 +5527,7 @@ impl State {
                         op: next,
                         epoch,
                         cause: StopCause::Cleanup,
+                        parked: false,
                     },
                 );
                 effects.push(Effect::StopRuntime {
@@ -5660,9 +5808,23 @@ impl State {
                     epoch,
                 });
             }
+            StopCause::Park if self.draining => {
+                set_phase(&mut self.occupied, &mut cell, Phase::Parked { epoch });
+                self.finish_requests(&id, &mut cell, Err(RequestError::NodeUnavailable), effects);
+            }
+            StopCause::Park if !cell.requests.is_empty() || cell.alarm_wake => {
+                set_phase(&mut self.occupied, &mut cell, Phase::Parked { epoch });
+                self.admit_or_queue_activation(&id, &mut cell, ColdStart::Start(epoch), effects);
+            }
+            StopCause::Park => {
+                set_phase(&mut self.occupied, &mut cell, Phase::Parked { epoch });
+            }
             StopCause::Fence => unreachable!("fenced cells do not wait for runtime shutdown"),
         }
         self.cells.insert(id, cell);
+        if self.draining {
+            self.pump_release(effects);
+        }
         self.pump_capacity(effects);
         self.shed_toward_floor(effects);
         // The permit this stop returned is spent here, not on the next load
@@ -5692,7 +5854,13 @@ impl State {
             return;
         };
         let mut cell = self.cells.remove(&id).expect("cell found above");
-        let Phase::Cleaning { epoch, cause, .. } = cell.phase else {
+        let Phase::Cleaning {
+            epoch,
+            cause,
+            parked,
+            ..
+        } = cell.phase
+        else {
             unreachable!()
         };
         assert!(
@@ -5707,18 +5875,25 @@ impl State {
         cell.handoff = false;
         cell.eviction_refused_mono_ms = Some(self.now_mono_ms);
         self.eviction_permits.remove(&id);
-        let next = self.cell_op(&id);
-        cell.swapping = true;
-        set_phase(
-            &mut self.occupied,
-            &mut cell,
-            Phase::Starting { op: next, epoch },
-        );
-        effects.push(Effect::StartRuntime {
-            op: next,
-            cell: id.clone(),
-            epoch,
-        });
+        if parked {
+            set_phase(&mut self.occupied, &mut cell, Phase::Parked { epoch });
+            if !cell.requests.is_empty() || cell.alarm_wake {
+                self.admit_or_queue_activation(&id, &mut cell, ColdStart::Start(epoch), effects);
+            }
+        } else {
+            let next = self.cell_op(&id);
+            cell.swapping = true;
+            set_phase(
+                &mut self.occupied,
+                &mut cell,
+                Phase::Starting { op: next, epoch },
+            );
+            effects.push(Effect::StartRuntime {
+                op: next,
+                cell: id.clone(),
+                epoch,
+            });
+        }
         self.cells.insert(id, cell);
     }
 
@@ -5877,6 +6052,7 @@ impl State {
                     op,
                     epoch,
                     cause: StopCause::Swap,
+                    parked: false,
                 },
             );
             self.quiescing_cells.remove(&id);
@@ -5918,7 +6094,7 @@ impl State {
             return;
         };
         let cell = self.cells.get_mut(&id).expect("cell found above");
-        let Phase::EnsuringDurability { epoch, .. } = cell.phase else {
+        let Phase::EnsuringDurability { epoch, parked, .. } = cell.phase else {
             unreachable!()
         };
         match result {
@@ -5939,6 +6115,7 @@ impl State {
                         op: stop,
                         epoch,
                         cause: StopCause::Evict { rebalance },
+                        parked,
                     },
                 );
                 effects.push(Effect::StopRuntime {
@@ -5950,7 +6127,15 @@ impl State {
                 });
             }
             Err(reason) => {
-                set_phase(&mut self.occupied, cell, Phase::Resident { epoch });
+                set_phase(
+                    &mut self.occupied,
+                    cell,
+                    if parked {
+                        Phase::Parked { epoch }
+                    } else {
+                        Phase::Resident { epoch }
+                    },
+                );
                 cell.eviction_refused_mono_ms = Some(now);
                 self.eviction_permits.remove(&id);
                 self.probe(Probe::EvictionRefused);
@@ -6058,7 +6243,7 @@ impl State {
                 // settled absence; only pending lifecycle work prevents it.
                 Ok(None)
             }
-            Some(Phase::Resident { .. }) => self
+            Some(Phase::Resident { .. } | Phase::Parked { .. }) => self
                 .begin_eviction(id, false, effects)
                 .map(Some)
                 .map_err(EvictError::Refused),
@@ -6263,6 +6448,33 @@ impl State {
             });
             let _ = self.begin_eviction(&id, true, effects);
         }
+        // Parked cells dropped their V8 isolate in Tier 1, but still hold an
+        // open local database and LTX handle. Drain them through the full
+        // eviction barrier before releasing ownership.
+        let parked: Vec<CellId> = self
+            .cells
+            .iter()
+            .filter(|(_, cell)| matches!(cell.phase, Phase::Parked { .. }))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in parked {
+            if self.handoffs_in_flight() >= self.config.max_releases {
+                return;
+            }
+            if let Some(cell) = self.cells.get(&id) {
+                if !cell.websockets.is_empty() {
+                    let websockets = cell.websockets.keys().copied().collect();
+                    effects.push(Effect::CancelCellActivity {
+                        cell: id.clone(),
+                        requests: Vec::new(),
+                        websockets,
+                        alarm: None,
+                        keep_hibernatable: false,
+                    });
+                }
+            }
+            let _ = self.begin_eviction(&id, true, effects);
+        }
         // A cell evicted before the drain kept its record on this node --
         // a sticky eviction, hibernation, or a release whose write failed
         // -- so a later request could resume locally. On a leaving node
@@ -6434,8 +6646,10 @@ impl State {
         if self.is_active(id) {
             return Err(EvictRefusal::CellActive);
         }
-        let Phase::Resident { epoch } = cell.phase else {
-            return Err(EvictRefusal::CellTransitioning);
+        let (epoch, parked) = match cell.phase {
+            Phase::Resident { epoch } => (epoch, false),
+            Phase::Parked { epoch } => (epoch, true),
+            _ => return Err(EvictRefusal::CellTransitioning),
         };
         if !cell
             .alarm
@@ -6465,7 +6679,7 @@ impl State {
         set_phase(
             &mut self.occupied,
             cell,
-            Phase::EnsuringDurability { op, epoch },
+            Phase::EnsuringDurability { op, epoch, parked },
         );
         // Retire the quiescing reservation with the resident phase. Demand
         // shedding can enter here before the drain pump, so caller-only
@@ -6585,20 +6799,15 @@ impl State {
         };
         let start = queued.waiting_activation.take();
         let activation = queued.waiting_for.take();
-        let dormant = match (start, activation) {
-            (Some(ColdStart::Restore(spec)), _) => Some(spec.epoch),
-            (_, Some(Activation::Restore(spec))) => Some(spec.epoch),
-            _ => None,
+        let fallback = match (start, activation) {
+            (Some(ColdStart::Restore(spec)), _) => Phase::Dormant { epoch: spec.epoch },
+            (_, Some(Activation::Restore(spec))) => Phase::Dormant { epoch: spec.epoch },
+            (Some(ColdStart::Start(epoch)), _) => Phase::Parked { epoch },
+            (_, Some(Activation::Start(epoch))) => Phase::Parked { epoch },
+            _ => Phase::Inactive,
         };
         let settles_resume = queued.resume_demand;
-        set_phase(
-            &mut self.occupied,
-            queued,
-            match dormant {
-                Some(epoch) => Phase::Dormant { epoch },
-                None => Phase::Inactive,
-            },
-        );
+        set_phase(&mut self.occupied, queued, fallback);
         // A saved restore has no caller that can retire its resume demand.
         // Leaving that demand indexed after this terminal timeout keeps the
         // complete node unready with no operation or timer that can clear it.
@@ -6661,46 +6870,145 @@ impl State {
             .map(|(id, _)| id.clone())
     }
 
-    /// Release one cell that has gone cold, with nothing asking for the room.
-    ///
-    /// Shedding answers "this node is in trouble"; this answers the ordinary
-    /// question of a cell nobody has touched in a long time. Without it a node
-    /// only ever gives a cell back under pressure or when another cell wants
-    /// the slot, so a quiet node holds every cell it ever served until it
-    /// reaches a watermark -- paying to keep runtimes alive for traffic that
-    /// stopped hours ago.
-    fn evict_idle(&mut self, now_mono_ms: u64, effects: &mut Vec<Effect>) {
-        let Some(idle_ms) = self.config.idle_evict_ms else {
-            return;
+    /// Tier-1 idle drop: release the JS isolate of an idle resident cell while
+    /// keeping its open local database and LTX handle warm (`Phase::Parked`).
+    fn begin_park(&mut self, id: &str, effects: &mut Vec<Effect>) -> bool {
+        let Some(cell) = self.cells.get(id) else {
+            return false;
         };
+        let Phase::Resident { epoch } = cell.phase else {
+            return false;
+        };
+        if self.draining
+            || self.is_active(id)
+            || cell.quiescing
+            || cell.swapping
+            || !cell.requests.is_empty()
+            || (self.alarm_is_imminent(cell) && self.room_to_spare())
+        {
+            return false;
+        }
+        let op = self.cell_op(id);
+        let cell = self.cells.get_mut(id).expect("resident cell checked above");
+        set_phase(
+            &mut self.occupied,
+            cell,
+            Phase::Cleaning {
+                op,
+                epoch,
+                cause: StopCause::Park,
+                parked: false,
+            },
+        );
+        effects.push(Effect::StopRuntime {
+            op,
+            cell: id.to_string(),
+            epoch,
+            cause: StopCause::Park,
+            bounded: false,
+        });
+        true
+    }
+
+    /// Release cells that have gone cold, with nothing asking for the room.
+    ///
+    /// Two tiers (Workerd-style):
+    /// - Tier 2 (`idle_evict_ms`): retire full storage (durability barrier +
+    ///   `StopRuntime(Evict)`) into `Dormant`, checking `Parked` cells first
+    ///   and then `Resident` cells.
+    /// - Tier 1 (`idle_isolate_ms`): drop only the JS isolate into `Parked`
+    ///   with zero bucket I/O, freeing V8 memory while keeping local SQLite
+    ///   and LTX warm for instant wakes.
+    fn evict_idle(&mut self, now_mono_ms: u64, effects: &mut Vec<Effect>) {
         // A latched node is already walking down on its own schedule, and
         // `shed_toward_floor` prefers the same cold cells. This is reached
         // from every eviction stop as well as from the sample, so the guard
         // lives here rather than at each caller.
-        if self.shedding {
+        if self.shedding || self.draining || self.fenced || !self.node_authoritative() {
             return;
         }
-        // Fill the permits, exactly as `shed_toward_floor` does. One
-        // candidate per sample drains an idle backlog at the sampling
-        // period: a few thousand parked hibernatable cells — the shape
-        // of a game or chat fleet after activity stops — then keep
-        // their isolates pinned for the better part of an hour, and an
-        // autoscaler reading occupancy never sees the node go quiet.
-        while self.eviction_permits.len() < self.config.max_evictions {
-            // A refused eviction waits out another idle period. Retrying it
-            // on every sample stops and restarts a cell whose proof cannot
-            // complete for as long as that lasts.
-            let Some(candidate) = self.shed_candidate_where(|cell| {
-                now_mono_ms.saturating_sub(cell.last_used_mono_ms) >= idle_ms
-                    && cell
-                        .eviction_refused_mono_ms
-                        .is_none_or(|refused| now_mono_ms.saturating_sub(refused) >= idle_ms)
-            }) else {
-                return;
-            };
-            // Idle eviction is a local residency decision, not a handoff.
-            if self.begin_eviction(&candidate, false, effects).is_err() {
-                return;
+        if let Some(idle_ms) = self.config.idle_evict_ms {
+            // Fill the permits, exactly as `shed_toward_floor` does.
+            while self.eviction_permits.len() < self.config.max_evictions {
+                let parked_candidate = self
+                    .cells
+                    .iter()
+                    .filter(|(id, cell)| {
+                        matches!(cell.phase, Phase::Parked { .. })
+                            && !self.is_active(id)
+                            && cell.requests.is_empty()
+                            && cell.releasing.is_none()
+                            && !cell.handoff
+                            && cell.alarm.as_ref().is_none_or(|alarm| {
+                                matches!(alarm, AlarmState::Armed { covered: true, .. })
+                            })
+                            && !(self.alarm_is_imminent(cell) && self.room_to_spare())
+                            && now_mono_ms.saturating_sub(cell.last_used_mono_ms) >= idle_ms
+                            && cell.eviction_refused_mono_ms.is_none_or(|refused| {
+                                now_mono_ms.saturating_sub(refused) >= idle_ms
+                            })
+                    })
+                    .min_by_key(|(id, cell)| {
+                        (
+                            cell.eviction_refused_mono_ms,
+                            cell.last_used_mono_ms,
+                            (*id).clone(),
+                        )
+                    })
+                    .map(|(id, _)| id.clone());
+                let candidate = parked_candidate.or_else(|| {
+                    self.shed_candidate_where(|cell| {
+                        now_mono_ms.saturating_sub(cell.last_used_mono_ms) >= idle_ms
+                            && cell.eviction_refused_mono_ms.is_none_or(|refused| {
+                                now_mono_ms.saturating_sub(refused) >= idle_ms
+                            })
+                    })
+                });
+                let Some(candidate) = candidate else {
+                    break;
+                };
+                // Idle eviction is a local residency decision, not a handoff.
+                if self.begin_eviction(&candidate, false, effects).is_err() {
+                    break;
+                }
+            }
+        }
+        if let Some(park_ms) = self.config.idle_isolate_ms {
+            if self
+                .config
+                .idle_evict_ms
+                .is_none_or(|evict_ms| park_ms < evict_ms)
+            {
+                let max_parks = self.config.max_evictions.max(1);
+                let mut parking = self
+                    .cells
+                    .values()
+                    .filter(|cell| {
+                        matches!(
+                            cell.phase,
+                            Phase::Cleaning {
+                                cause: StopCause::Park,
+                                ..
+                            }
+                        )
+                    })
+                    .count();
+                while parking < max_parks {
+                    let Some(candidate) = self.shed_candidate_where(|cell| {
+                        let age = now_mono_ms.saturating_sub(cell.last_used_mono_ms);
+                        age >= park_ms
+                            && self
+                                .config
+                                .idle_evict_ms
+                                .is_none_or(|evict_ms| age < evict_ms)
+                    }) else {
+                        break;
+                    };
+                    if !self.begin_park(&candidate, effects) {
+                        break;
+                    }
+                    parking += 1;
+                }
             }
         }
     }
@@ -7049,6 +7357,7 @@ impl State {
                     op,
                     epoch,
                     cause: StopCause::Reset,
+                    parked: false,
                 },
             );
         }
@@ -7588,8 +7897,8 @@ fn phase_occupies_capacity(phase: &Phase) -> bool {
             | Phase::Restoring { .. }
             | Phase::Starting { .. }
             | Phase::Publishing { .. }
-            | Phase::EnsuringDurability { .. }
-            | Phase::Cleaning { .. }
+            | Phase::EnsuringDurability { parked: false, .. }
+            | Phase::Cleaning { parked: false, .. }
             | Phase::Resident { .. }
     )
 }
@@ -7646,6 +7955,15 @@ fn set_phase(occupied: &mut usize, cell: &mut Cell, phase: Phase) {
         Phase::Restoring { .. } | Phase::WaitingActivation | Phase::WaitingCapacity
     ) {
         cell.dormant_resuming = false;
+    }
+    if !matches!(
+        &phase,
+        Phase::WaitingActivation
+            | Phase::WaitingCapacity
+            | Phase::Starting { .. }
+            | Phase::Publishing { .. }
+    ) {
+        cell.parked_waking = false;
     }
     // Ownership follows the confirmed phases and survives the transient
     // wake phases between them; a phase that names another owner, no owner,
@@ -7721,6 +8039,7 @@ fn phase_owned_epoch(phase: &Phase) -> Option<Epoch> {
         | Phase::Publishing { epoch, .. }
         | Phase::EnsuringDurability { epoch, .. }
         | Phase::Cleaning { epoch, .. }
+        | Phase::Parked { epoch }
         | Phase::Dormant { epoch }
         | Phase::Resident { epoch } => Some(*epoch),
         _ => None,
@@ -7732,6 +8051,7 @@ fn runtime_epoch(phase: &Phase) -> Option<Epoch> {
         Phase::Publishing { epoch, .. }
         | Phase::EnsuringDurability { epoch, .. }
         | Phase::Cleaning { epoch, .. }
+        | Phase::Parked { epoch }
         | Phase::Resident { epoch } => Some(*epoch),
         _ => None,
     }

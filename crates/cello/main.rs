@@ -5983,6 +5983,7 @@ async fn async_main(
             let core_drained = status.is_some_and(|status| match shutdown_mode {
                 ShutdownMode::Handoff => {
                     status.occupied == 0
+                        && status.parked == 0
                         && status.activating == 0
                         && status.quiescing == 0
                         && status.evicting == 0
@@ -6175,6 +6176,7 @@ async fn async_main(
                 shutdown_total_ms,
                 process_deadline_fired,
                 occupied = status.occupied,
+                parked = status.parked,
                 activating = status.activating,
                 quiescing = status.quiescing,
                 evicting = status.evicting,
