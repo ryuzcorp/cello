@@ -5257,7 +5257,17 @@ async fn sync_cell(handle: CellHandle) -> Option<bool> {
         let captured = handle_.req_seq.load(Ordering::SeqCst);
         note_capture(&handle_, captured);
         let mut replica = handle_.replica.lock().unwrap();
-        let from = replica.as_mut()?.pos().txid.0 + 1;
+        // Rows at or below `percell_coverage` (which includes `compacted_txid`)
+        // are already durable in per-cell bucket objects, and local L0
+        // retention deletes them after each compaction fold (#337). In fleet
+        // and bundle postures `replica.pos()` stays at the activation seed
+        // while folds advance, so start above both watermarks.
+        let covered = replica
+            .as_mut()?
+            .pos()
+            .txid
+            .0
+            .max(percell_coverage(&handle_));
         let db = replica.as_mut()?.db_mut()?;
         let handoff_pending = handle_.handoff_ticket.load(Ordering::SeqCst)
             > handle_.synced_seq.load(Ordering::SeqCst);
@@ -5278,11 +5288,35 @@ async fn sync_cell(handle: CellHandle) -> Option<bool> {
             }
         };
         let mut files = Vec::new();
-        for txid in from..=dpos.txid.0 {
-            match db.read_ltx_file(0, TXID(txid), TXID(txid)) {
-                Ok(bytes) => files.push((txid, bytes)),
+        let mut txid = covered.checked_add(1);
+        while let Some(t) = txid {
+            if t > dpos.txid.0 {
+                break;
+            }
+            match db.read_ltx_file(0, TXID(t), TXID(t)) {
+                Ok(bytes) => {
+                    files.push((t, bytes));
+                    txid = t.checked_add(1);
+                }
+                Err(cello_ltx::Error::Io(ref error))
+                    if error.kind() == std::io::ErrorKind::NotFound =>
+                {
+                    let now_covered = percell_coverage(&handle_);
+                    if t <= now_covered {
+                        // A concurrent compaction fold proved `..=now_covered`
+                        // durable in L1 and local L0 retention unlinked the
+                        // file after we computed `covered`. Drop any earlier
+                        // staged rows now covered by that fold so `files`
+                        // stays a contiguous uncovered tail.
+                        files.retain(|(staged_txid, _)| *staged_txid > now_covered);
+                        txid = now_covered.checked_add(1);
+                        continue;
+                    }
+                    warn!(%error, txid = t, "read staged l0 failed");
+                    return Some(Err(()));
+                }
                 Err(error) => {
-                    warn!(%error, txid, "read staged l0 failed");
+                    warn!(%error, txid = t, "read staged l0 failed");
                     return Some(Err(()));
                 }
             }
@@ -5550,9 +5584,17 @@ async fn compact_cell(
             ..
         })) => {
             let info = output.info;
+            // Publish per-cell coverage monotonically first, then bucket
+            // coverage, before local L0 retention unlinks files through
+            // `info.max_txid` (matching `credit_percell_upload`'s ordering
+            // invariant so concurrent captures and stops never see a deleted
+            // file as uncovered, #337).
             compaction
                 .compacted_txid
-                .store(info.max_txid.0, Ordering::SeqCst);
+                .fetch_max(info.max_txid.0, Ordering::SeqCst);
+            handle
+                .durable_txid
+                .fetch_max(info.max_txid.0, Ordering::SeqCst);
             // The fold consumed the tail it saw; bytes that landed during it
             // count toward the next one only approximately, which delays it
             // by at most one window.
@@ -5632,7 +5674,7 @@ async fn compact_cell(
         })) => {
             compaction
                 .compacted_txid
-                .store(covered_txid.0, Ordering::SeqCst);
+                .fetch_max(covered_txid.0, Ordering::SeqCst);
             info!(
                 event = "ltx_compaction",
                 trigger,
@@ -6156,7 +6198,10 @@ async fn bundle_loop(
                     capture_failed = true;
                     continue;
                 };
-                let from = handle.durable_txid.load(Ordering::SeqCst) + 1;
+                let covered = handle
+                    .durable_txid
+                    .load(Ordering::SeqCst)
+                    .max(percell_coverage(&handle));
                 // Stage this cell's rows aside. An incomplete capture leaves
                 // them for the per-cell retry to upload, so the bundle never
                 // carries rows that a retry would upload again: the failed
@@ -6164,16 +6209,40 @@ async fn bundle_loop(
                 // each row once (per-cell objects, or bundle rows).
                 let mut staged = Vec::new();
                 let mut complete = true;
-                for txid in from..=pos.txid.0 {
-                    match db.read_ltx_file(0, TXID(txid), TXID(txid)) {
-                        Ok(bytes) => staged.push(cello_ltx::bundle::BundleEntry {
-                            cell: cell.clone(),
-                            cell_epoch: epoch,
-                            txid,
-                            bytes,
-                        }),
+                let mut txid = covered.checked_add(1);
+                while let Some(t) = txid {
+                    if t > pos.txid.0 {
+                        break;
+                    }
+                    match db.read_ltx_file(0, TXID(t), TXID(t)) {
+                        Ok(bytes) => {
+                            staged.push(cello_ltx::bundle::BundleEntry {
+                                cell: cell.clone(),
+                                cell_epoch: epoch,
+                                txid: t,
+                                bytes,
+                            });
+                            txid = t.checked_add(1);
+                        }
+                        Err(cello_ltx::Error::Io(ref error))
+                            if error.kind() == std::io::ErrorKind::NotFound =>
+                        {
+                            let now_covered = handle
+                                .durable_txid
+                                .load(Ordering::SeqCst)
+                                .max(percell_coverage(&handle));
+                            if t <= now_covered {
+                                staged.retain(|entry| entry.txid > now_covered);
+                                txid = now_covered.checked_add(1);
+                                continue;
+                            }
+                            warn!(%error, txid = t, "read staged l0 for bundle failed");
+                            complete = false;
+                            capture_failed = true;
+                            break;
+                        }
                         Err(error) => {
-                            warn!(%error, txid, "read staged l0 for bundle failed");
+                            warn!(%error, txid = t, "read staged l0 for bundle failed");
                             complete = false;
                             capture_failed = true;
                             break;
@@ -6559,7 +6628,12 @@ async fn ship_loop(
                             // A pruned L0 the bucket already holds is not a
                             // gap the followers need filled; anything else
                             // leaves the cell uncredited for this round.
-                            Err(_) if txid <= handle.durable_txid.load(Ordering::SeqCst) => {}
+                            Err(_)
+                                if txid
+                                    <= handle
+                                        .durable_txid
+                                        .load(Ordering::SeqCst)
+                                        .max(percell_coverage(&handle)) => {}
                             Err(_) => {
                                 complete = false;
                                 break;
@@ -9247,6 +9321,324 @@ mod live_l0_trim_tests {
         assert!(!live_l0_trim_for_backend(
             &crate::bucket::StorageBackend::Azure
         ));
+    }
+
+    /// #337: after a compaction fold deletes covered local L0 files, a
+    /// `sync_cell` whose `replica.pos()` stayed at the activation seed (as in
+    /// fleet and bundle modes) must start above `percell_coverage` instead of
+    /// failing on the deleted L0s. The eviction's L0-chain fallback uploads
+    /// only the uncovered tail, and epoch 2 restores every row with zero loss.
+    #[test]
+    fn sync_cell_after_compaction_retention_hands_off_uncovered_tail() {
+        let runtime = asyncrt::shared_test_runtime();
+        runtime.block_on(async {
+            let _temp = test_watch();
+            let watch = _temp.path().to_path_buf();
+            let repl = dev_repl(
+                &watch,
+                Arc::new(crate::local_store::LocalStore::open(watch.join("fleet.sqlite")).unwrap()),
+            );
+            activate_epoch(&repl, "c", 1, true).await;
+            for i in 1..=10 {
+                sql_write(&db_path(&watch, "c", 1));
+                assert!(
+                    matches!(
+                        repl.sync_wait("c", 1, Duration::from_secs(10)).await,
+                        SyncWait::Durable
+                    ),
+                    "write {i} lands durably"
+                );
+            }
+            fold_idle(&repl, "c", 1).await;
+            // Verify local L0 retention actually deleted the covered local
+            // files below the newest TXID, so the test proves the real path.
+            let local_l0_dir = cello_ltx::ltx_level_dir(
+                &Db::meta_path_for_path(&db_path(&watch, "c", 1)).to_string_lossy(),
+                0,
+            );
+            let remaining_locals: Vec<_> = std::fs::read_dir(&local_l0_dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            assert_eq!(
+                remaining_locals.len(),
+                1,
+                "retention must leave only the newest local L0, found {remaining_locals:?}"
+            );
+
+            // Simulate fleet/bundle mode where replica.pos() stayed at its
+            // activation seed while folds advanced `compacted_txid`.
+            {
+                let handle = cell_handle(&repl, "c", 1);
+                let mut guard = handle.replica.lock().unwrap();
+                guard.as_mut().unwrap().seed_pos(Pos::new(TXID(0), 0));
+                handle.percell_txid.store(0, Ordering::SeqCst);
+            }
+
+            // Write one uncovered tail row and force the L0-chain fallback by
+            // lowering the handoff snapshot budget to 1 byte.
+            sql_write(&db_path(&watch, "c", 1));
+            repl.set_handoff_snapshot_budget_for_world(1);
+            repl.handoff_gate("c", 1, true).await.unwrap();
+            assert_eq!(
+                repl.evict("c", 1, false, None).await.unwrap(),
+                EvictionRestoreArtifact::L0Chain,
+                "over-budget eviction falls back to L0Chain"
+            );
+            activate_epoch(&repl, "c", 2, false).await;
+            assert_eq!(
+                row_count(&db_path(&watch, "c", 2)),
+                11,
+                "epoch 2 restores all 10 folded rows plus the 11th tail row"
+            );
+            shutdown(repl).await;
+        });
+    }
+
+    /// #337 (empty tail): when every row was already folded into L1 and
+    /// retention deleted the local L0s, a forced L0-chain handoff with no new
+    /// writes still succeeds and epoch 2 restores every folded row.
+    #[test]
+    fn sync_cell_after_compaction_retention_hands_off_with_empty_tail() {
+        let runtime = asyncrt::shared_test_runtime();
+        runtime.block_on(async {
+            let _temp = test_watch();
+            let watch = _temp.path().to_path_buf();
+            let repl = dev_repl(
+                &watch,
+                Arc::new(crate::local_store::LocalStore::open(watch.join("fleet.sqlite")).unwrap()),
+            );
+            activate_epoch(&repl, "c", 1, true).await;
+            for _ in 0..10 {
+                sql_write(&db_path(&watch, "c", 1));
+                assert!(matches!(
+                    repl.sync_wait("c", 1, Duration::from_secs(10)).await,
+                    SyncWait::Durable
+                ));
+            }
+            fold_idle(&repl, "c", 1).await;
+            {
+                let handle = cell_handle(&repl, "c", 1);
+                let mut guard = handle.replica.lock().unwrap();
+                guard.as_mut().unwrap().seed_pos(Pos::new(TXID(0), 0));
+                handle.percell_txid.store(0, Ordering::SeqCst);
+            }
+            repl.set_handoff_snapshot_budget_for_world(1);
+            repl.handoff_gate("c", 1, true).await.unwrap();
+            assert_eq!(
+                repl.evict("c", 1, false, None).await.unwrap(),
+                EvictionRestoreArtifact::L0Chain
+            );
+            activate_epoch(&repl, "c", 2, false).await;
+            assert_eq!(row_count(&db_path(&watch, "c", 2)), 10);
+            shutdown(repl).await;
+        });
+    }
+
+    /// #337 fail-closed guard: skipping retention-deleted files must NEVER
+    /// skip a missing local L0 file above `percell_coverage`. If an uncovered
+    /// local L0 is missing, `sync_wait` fails and `evict` refuses to hand off
+    /// so no acknowledged data can ever be silently dropped.
+    #[test]
+    fn sync_cell_fails_closed_when_uncovered_l0_is_missing() {
+        let runtime = asyncrt::shared_test_runtime();
+        runtime.block_on(async {
+            let _temp = test_watch();
+            let watch = _temp.path().to_path_buf();
+            let repl = dev_repl(
+                &watch,
+                Arc::new(crate::local_store::LocalStore::open(watch.join("fleet.sqlite")).unwrap()),
+            );
+            activate_epoch(&repl, "c", 1, true).await;
+            for _ in 0..5 {
+                sql_write(&db_path(&watch, "c", 1));
+                assert!(matches!(
+                    repl.sync_wait("c", 1, Duration::from_secs(10)).await,
+                    SyncWait::Durable
+                ));
+            }
+            fold_idle(&repl, "c", 1).await;
+            // Capture two uncovered writes locally without uploading them to
+            // the bucket, then remove the older uncovered local L0 (txid 6)
+            // while keeping the newest (txid 7) so `db.pos()` stays at 7.
+            let uncovered_txid = {
+                let handle = cell_handle(&repl, "c", 1);
+                sql_write(&db_path(&watch, "c", 1));
+                let first_uncovered = {
+                    let mut guard = handle.replica.lock().unwrap();
+                    let db = guard.as_mut().unwrap().db_mut().unwrap();
+                    db.sync().unwrap();
+                    db.pos().unwrap().txid
+                };
+                sql_write(&db_path(&watch, "c", 1));
+                {
+                    let mut guard = handle.replica.lock().unwrap();
+                    let db = guard.as_mut().unwrap().db_mut().unwrap();
+                    db.sync().unwrap();
+                }
+                first_uncovered
+            };
+            let missing_path = cello_ltx::ltx_file_path(
+                &Db::meta_path_for_path(&db_path(&watch, "c", 1)).to_string_lossy(),
+                0,
+                uncovered_txid,
+                uncovered_txid,
+            );
+            std::fs::remove_file(&missing_path).unwrap();
+
+            assert!(
+                matches!(
+                    repl.sync_wait("c", 1, Duration::from_secs(5)).await,
+                    SyncWait::Failed
+                ),
+                "missing local L0 above percell_coverage must fail closed"
+            );
+            repl.set_handoff_snapshot_budget_for_world(1);
+            assert!(
+                repl.evict("c", 1, false, None).await.is_err(),
+                "eviction must refuse when an uncovered local L0 is missing"
+            );
+            shutdown(repl).await;
+        });
+    }
+
+    /// #337 (paged cell drain): a paged activation starts at a non-zero
+    /// continuation marker (`pos = cut + 1`) and always hands off through the
+    /// L0-chain fallback (`paged_vfs.is_some()` skips the snapshot). After a
+    /// fold covers rows above the continuation marker and local L0 retention
+    /// deletes them, a fleet-mode drain with `replica.pos()` still at the
+    /// activation marker must upload only the uncovered tail above
+    /// `percell_coverage` and restore every row cleanly in the next epoch.
+    #[test]
+    fn paged_cell_after_compaction_retention_hands_off_uncovered_tail() {
+        let runtime = asyncrt::shared_test_runtime();
+        runtime.block_on(async {
+            let _temp = test_watch();
+            let watch = _temp.path().to_path_buf();
+            let store: Arc<dyn ObjectStore> = Arc::new(
+                crate::local_store::LocalStore::open(watch.join("fleet.sqlite")).unwrap(),
+            );
+            let mut config = LtxConfig::from_env();
+            config.paged_restore = true;
+            config.paged_min_bytes = 1;
+            let mut repl = LtxRepl::start_with_store_and_optional_vfs(
+                &watch,
+                store,
+                Some(CompactionConfig {
+                    min_txids: u64::MAX,
+                    min_bytes: u64::MAX,
+                    concurrency: 1,
+                }),
+                0,
+                None,
+                config,
+            );
+            repl.set_live_l0_trim_for_test(true);
+            repl.paged_fleet.store(true, Ordering::Relaxed);
+            activate_epoch(&repl, "c", 1, true).await;
+            for _ in 0..5 {
+                sql_write(&db_path(&watch, "c", 1));
+                assert!(matches!(
+                    repl.sync_wait("c", 1, Duration::from_secs(10)).await,
+                    SyncWait::Durable
+                ));
+            }
+            repl.handoff_gate("c", 1, true).await.unwrap();
+            repl.evict("c", 1, false, None).await.unwrap();
+
+            // Epoch 2: activate paged (continues at non-zero marker TXID).
+            let activated = repl
+                .activate(ActivationOptions {
+                    cell: "c",
+                    epoch: 2,
+                    fresh: false,
+                    took_over: true,
+                    resume_local: false,
+                    prior: None,
+                })
+                .await
+                .unwrap();
+            let vfs_name = activated
+                .vfs
+                .expect("epoch 2 must activate through the paged VFS");
+            let activation_marker = {
+                let handle = cell_handle(&repl, "c", 2);
+                let guard = handle.replica.lock().unwrap();
+                guard.as_ref().unwrap().pos().txid
+            };
+            assert!(
+                activation_marker.0 > 1,
+                "paged continuation must start past epoch 1's cut, got {}",
+                activation_marker.0
+            );
+
+            // Write 5 more rows through the paged VFS and fold them into L1.
+            let write_paged = |db: &Path, vfs: &str| {
+                let conn = rusqlite::Connection::open_with_flags_and_vfs(
+                    db,
+                    rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
+                        | rusqlite::OpenFlags::SQLITE_OPEN_CREATE,
+                    vfs,
+                )
+                .unwrap();
+                conn.busy_timeout(Duration::from_secs(5)).unwrap();
+                conn.execute_batch("INSERT INTO t(x) VALUES('paged');")
+                    .unwrap();
+            };
+            for _ in 0..5 {
+                write_paged(&db_path(&watch, "c", 2), &vfs_name);
+                assert!(matches!(
+                    repl.sync_wait("c", 2, Duration::from_secs(10)).await,
+                    SyncWait::Durable
+                ));
+            }
+            fold_idle(&repl, "c", 2).await;
+
+            // Simulate fleet mode: replica.pos() stayed at the activation
+            // continuation marker while compaction folded past it and deleted
+            // the covered local L0s.
+            {
+                let handle = cell_handle(&repl, "c", 2);
+                let mut guard = handle.replica.lock().unwrap();
+                guard
+                    .as_mut()
+                    .unwrap()
+                    .seed_pos(Pos::new(activation_marker, 0));
+                handle
+                    .percell_txid
+                    .store(activation_marker.0, Ordering::SeqCst);
+            }
+
+            // Write one uncovered tail row and drain/evict (paged cells always
+            // prove durability via L0Chain).
+            write_paged(&db_path(&watch, "c", 2), &vfs_name);
+            repl.handoff_gate("c", 2, false).await.unwrap();
+            assert_eq!(
+                repl.evict("c", 2, false, None).await.unwrap(),
+                EvictionRestoreArtifact::L0Chain
+            );
+
+            // Epoch 3: restore non-paged and verify all 11 rows survived.
+            repl.activate_with(
+                ActivationOptions {
+                    cell: "c",
+                    epoch: 3,
+                    fresh: false,
+                    took_over: true,
+                    resume_local: false,
+                    prior: None,
+                },
+                false,
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                row_count(&db_path(&watch, "c", 3)),
+                11,
+                "epoch 3 must restore all 5 epoch-1 rows + 5 folded rows + 1 tail row"
+            );
+            shutdown(repl).await;
+        });
     }
 }
 
