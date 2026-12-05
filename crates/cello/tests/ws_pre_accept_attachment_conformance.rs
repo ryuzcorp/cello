@@ -319,8 +319,7 @@ fn pre_accept_serialize_attachment_survives_deploy_reload() {
     }
     let mutated_after = mutated.send_and_recv_text("ping-after");
     assert_eq!(
-        mutated_after,
-        r#"{"kind":"object","value":{"order":"snapshot"}}"#,
+        mutated_after, r#"{"kind":"object","value":{"order":"snapshot"}}"#,
         "/mutated after reload: persisted attachment must reflect the serialized snapshot"
     );
 }
