@@ -71,7 +71,10 @@ Telemetry variables (`CELLO_OTEL*`, `OTEL_*`) live on the [telemetry](../guides/
 | --- | --- | --- |
 | `CELLO_ACTIVATIONS` | 8 per CPU, at least 16, at most 128 | Concurrent cold-cell activations. |
 | `CELLO_MAX_RESIDENT_CELLS` | unset | The hard limit for resident cells, enforced at admission. |
+| `CELLO_IDLE_ISOLATE_S` | unset | Seconds after which an idle cell drops its JavaScript isolate to free V8 memory while keeping its local SQLite database and LTX handle warm (`Phase::Parked`, zero bucket I/O). Unset: the isolate stays attached until `CELLO_IDLE_EVICT_S` or pressure retires the cell. |
 | `CELLO_IDLE_EVICT_S` | unset | Seconds after which an idle cell leaves memory and hibernates. Unset: only pressure or the residency cap removes an idle cell. |
+| `CELLO_RESUME_DORMANT_LOCAL` | `1` | `1` resumes an idle-evicted cell owned by this node in its same epoch from the preserved local image and upload journal (zero ownership read/claim on wake), falling back to a bucket restore on any miss. `0` disables local same-epoch resume. |
+| `CELLO_SKIP_ORPHAN_LTX_CHECK` | `0` | `1` skips the cold-create `LIST cells/*/ltx/` guard when `own.json` is absent. Minted `newUniqueId()` cells skip this check automatically; setting `1` extends it to named IDs (safe only when no lifecycle rule deletes `own.json`). |
 | `CELLO_PLACEMENT_WEIGHT` | the CPU count | The ownership share of this node, relative to the other nodes. |
 | `CELLO_REBALANCE_INTERVAL_MS` | `5000` | The fleet sample interval and maximum age. `0` disables balancing. |
 | `CELLO_MAX_RSS_MB` | 80% of the available memory | The memory threshold for pressure shedding, on the greater of the allocator-adjusted RSS and the active cgroup working set. `0` disables the threshold and the absolute cap. |
