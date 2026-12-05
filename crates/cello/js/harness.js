@@ -15706,6 +15706,7 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
   accept() {
     const state = this.#s;
     state.accepted = true;
+    state.pendingAttachment = undefined;
     // A pair used directly, without being returned through a 101 response,
     // still has to carry frames once both ends are accepted. cello only
     // linked a pair on the upgrade path, so such a pair queued forever.

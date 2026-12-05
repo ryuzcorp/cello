@@ -2398,10 +2398,9 @@ fn idle_evict_resumes_same_epoch_without_owner_read_or_claim() {
         now_mono_ms: MONO_MS + 4_000,
     });
     assert!(
-        !effects.iter().any(|effect| matches!(
-            effect,
-            Effect::ReadOwner { .. } | Effect::CasOwner { .. }
-        )),
+        !effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::ReadOwner { .. } | Effect::CasOwner { .. })),
         "same-epoch dormant resume must skip ReadOwner and CasOwner: {effects:?}"
     );
     assert!(
@@ -2863,6 +2862,142 @@ fn drain_flushes_parked_cells_through_full_eviction_and_release() {
             Effect::ReleaseOwner { cell, epoch: 1, .. } if cell == "c"
         )),
         "drain must release Parked cell ownership: {effects:?}"
+    );
+    assert_eq!(shell.state.parked(), 0);
+}
+
+#[test]
+fn fence_stops_parked_cell_queued_in_waiting_capacity() {
+    let mut cfg = config(1);
+    cfg.ownership_on_evict = OwnershipOnEvict::Sticky;
+    cfg.idle_isolate_ms = Some(1_000);
+    cfg.idle_evict_ms = Some(60_000);
+    let mut shell = Shell {
+        state: State::new("n0", cfg),
+        owners: BTreeMap::new(),
+        next_etag: 1,
+        local_cells: Vec::new(),
+        hold: |effect| matches!(effect, Effect::EnsureDurable { .. }),
+        held: Vec::new(),
+        timers: Vec::new(),
+        timer_at_mono: Vec::new(),
+    };
+    shell.start();
+
+    // Park cell c (occupied -> 0), then occupy the sole slot with `other`.
+    shell.serve(1, "c");
+    shell.send(Event::LoadSampled {
+        load: zero_load(1),
+        now_mono_ms: MONO_MS + 1_500,
+    });
+    assert_eq!(
+        shell.state.phase("c"),
+        Some(&cello_logic::Phase::Parked { epoch: 1 })
+    );
+    shell.send(Event::RequestAt {
+        request: 2,
+        cell: "other".into(),
+        now_mono_ms: MONO_MS + 1_600,
+    });
+    shell.send(Event::ActivityFinished { request: 2 });
+
+    // Waking c queues it in WaitingCapacity while `other` sheds (EnsureDurable held).
+    shell.send(Event::RequestAt {
+        request: 3,
+        cell: "c".into(),
+        now_mono_ms: MONO_MS + 1_700,
+    });
+    assert_eq!(
+        shell.state.phase("c"),
+        Some(&cello_logic::Phase::WaitingCapacity)
+    );
+
+    // Fencing the node must emit StopRuntime(Fence) for c's open LTX handle.
+    let fence_timer = shell
+        .timers
+        .iter()
+        .find(|t| matches!(t, Timer::NodeLeaseFence { .. }))
+        .cloned()
+        .expect("node lease fence timer");
+    let effects = shell.send(Event::TimerFired {
+        timer: fence_timer,
+        now_ms: NOW_MS + TTL_MS,
+        now_mono_ms: MONO_MS + TTL_MS,
+    });
+    assert!(
+        effects.iter().any(|effect| matches!(
+            effect,
+            Effect::StopRuntime {
+                cell,
+                epoch: 1,
+                cause: cello_logic::StopCause::Fence,
+                ..
+            } if cell == "c"
+        )),
+        "fencing a WaitingCapacity Parked cell must emit StopRuntime(Fence): {effects:?}"
+    );
+}
+
+#[test]
+fn memory_pressure_shedding_retires_parked_cells() {
+    let mut cfg = config(4);
+    cfg.ownership_on_evict = OwnershipOnEvict::Sticky;
+    cfg.idle_isolate_ms = Some(1_000);
+    cfg.idle_evict_ms = Some(60_000);
+    cfg.pressure = pressure::PressureConfig {
+        high_bytes: Some(100),
+        rss_hard_bytes: None,
+    };
+    let mut shell = Shell {
+        state: State::new("n0", cfg),
+        owners: BTreeMap::new(),
+        next_etag: 1,
+        local_cells: Vec::new(),
+        hold: |_| false,
+        held: Vec::new(),
+        timers: Vec::new(),
+        timer_at_mono: Vec::new(),
+    };
+    shell.start();
+
+    shell.serve(1, "c");
+    shell.send(Event::LoadSampled {
+        load: zero_load(1),
+        now_mono_ms: MONO_MS + 1_500,
+    });
+    assert_eq!(
+        shell.state.phase("c"),
+        Some(&cello_logic::Phase::Parked { epoch: 1 })
+    );
+
+    // High memory sample latches shedding with 0 resident cells: Parked cell
+    // must still be retired to free SQLite/LTX memory.
+    let effects = shell.send(Event::LoadSampled {
+        load: pressure::Load {
+            resident_cells: 0,
+            rss_bytes: 200,
+            in_use_bytes: 200,
+            cgroup_working_set_bytes: None,
+            cgroup_current_bytes: None,
+            container_reserved_bytes: 0,
+        },
+        now_mono_ms: MONO_MS + 2_000,
+    });
+    assert!(
+        effects.iter().any(|effect| matches!(
+            effect,
+            Effect::StopRuntime {
+                cell,
+                epoch: 1,
+                cause: cello_logic::StopCause::Evict { .. },
+                ..
+            } if cell == "c"
+        )),
+        "memory pressure shedding must retire Parked cells: {effects:?}"
+    );
+    assert_eq!(
+        shell.state.phase("c"),
+        Some(&cello_logic::Phase::Dormant { epoch: 1 })
     );
     assert_eq!(shell.state.parked(), 0);
 }

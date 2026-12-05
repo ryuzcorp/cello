@@ -1348,6 +1348,11 @@ impl RuntimeManager {
                 .map(|handle| handle.residency.slot().clone())
                 .collect()
         };
+        if crate::storage::sql_broken(cell) {
+            for slot in &slots {
+                slot.condemn("a parked cell had a broken SQLite transaction");
+            }
+        }
         for slot in slots {
             slot.turn_cell(cell, |worker| worker.own_cell(cell, None))
                 .await
@@ -1540,7 +1545,8 @@ impl RuntimeManager {
     ) -> anyhow::Result<()> {
         // No facet opens once the stop begins; the facet loop below stops
         // the streams this answers again, with any that opened before.
-        let had_facets = !self.facets.stopping(cell, epoch).is_empty();
+        let had_facets =
+            self.facets.used_facets(cell, epoch) || !self.facets.stopping(cell, epoch).is_empty();
         if let Some(engine) = crate::container::engine_if_ready() {
             // Only an idle eviction keeps the cell on this node, so only it
             // keeps the container: the next activation here reconnects.
