@@ -13389,11 +13389,11 @@ fn op_do_id(
         .finalize()
         .into_bytes();
     id[16..].copy_from_slice(&digest[..16]);
-    rv.set(
-        v8::String::new(scope, &durable_object_id_hex(&id))
-            .unwrap()
-            .into(),
-    );
+    let hex = durable_object_id_hex(&id);
+    if operation == "unique" {
+        crate::ownership_store::note_minted_unique_id(&hex);
+    }
+    rv.set(v8::String::new(scope, &hex).unwrap().into());
 }
 
 fn view_bytes(value: v8::Local<v8::Value>) -> Option<Vec<u8>> {

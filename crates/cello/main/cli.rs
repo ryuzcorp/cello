@@ -389,6 +389,9 @@ TUNING:
   CELLO_PLACEMENT_WEIGHT          Relative ownership share (default: the
                                   CPU count)
   CELLO_IDLE_EVICT_S              Idle-cell eviction age (disabled unless set)
+  CELLO_SKIP_ORPHAN_LTX_CHECK     `1` skips the cold-create LIST cells/*/ltx/
+                                  guard when own.json is absent (safe only when
+                                  no lifecycle rule deletes own.json)
   CELLO_RECOVERY_RETRY_MS         Dead-owner recovery retry backoff (default: 1000)
   CELLO_RECOVERY_RETRIES          Recovery retries before a request fails (default: 240)
   CELLO_LOCAL_CACHE_MAX_BYTES     Hibernated SQLite cache limit (default: 2 GiB; 0 disables)
