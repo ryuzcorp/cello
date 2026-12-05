@@ -5183,6 +5183,10 @@ class DurableObjectState {
     const acceptedTags = Array.from(tags, String);
     const wsState = __wsState(ws);
     __ws_accept(wsState.id, this._scope, JSON.stringify(acceptedTags));
+    if (wsState.pendingAttachment !== undefined) {
+      __ws_attachment_set(wsState.id, wsState.pendingAttachment);
+      wsState.pendingAttachment = undefined;
+    }
     wsState.target = { id: wsState.id, scope: this._scope };
     if (wsState.peer) __wsState(wsState.peer).target = wsState.target;
     wsState.hibernatable = true;
@@ -15519,6 +15523,7 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
       pendingClose: null,
       id: outbound ? __ws_alloc() : Number(id),
       attachment: undefined,
+      pendingAttachment: undefined,
       target: null,
       accepted: false,
       // Accepting for hibernation is a second, distinct acceptance:
@@ -15838,9 +15843,18 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
   serializeAttachment(value) {
     // Structured clone, not JSON: Cloudflare accepts anything cloneable
     // here, so a Date must come back a Date and a Map a Map.
+    const encoded = __scEncodeStrict(value);
     const state = this.#s;
     state.attachment = value;
-    __ws_attachment_set(state.id, __scEncodeStrict(value));
+    // Before `ctx.acceptWebSocket()`, the host registry entry does not exist
+    // yet so `__ws_attachment_set` is a no-op; stash the encoded bytes on
+    // private JS state so `acceptWebSocket()` persists them once the entry
+    // is created (#335, upstream #329).
+    state.pendingAttachment =
+      state.outbound || state.accepted || state.hibernatable || state.hibernationAccepted
+        ? undefined
+        : encoded;
+    __ws_attachment_set(state.id, encoded);
   }
   deserializeAttachment() { return this.#s.attachment; }
   #dispatchMessage(data) {
