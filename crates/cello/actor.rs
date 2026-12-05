@@ -669,6 +669,7 @@ enum OutputGateOutcome {
 #[derive(Clone, Copy, Default)]
 pub struct DrainStatus {
     pub occupied: usize,
+    pub parked: usize,
     pub activating: usize,
     /// Resident cells reserved for shutdown handoff. New requests wait for
     /// their successor routes while admitted work finishes.
@@ -2610,6 +2611,8 @@ impl Actor {
                         "CELLO_RECOVERY_RETRIES",
                         DEFAULT_OWNER_LOG_RECOVERY_ATTEMPTS,
                     )?,
+                    idle_isolate_ms: crate::env_vars::positive::<u64>("CELLO_IDLE_ISOLATE_S")?
+                        .map(|seconds| seconds.saturating_mul(1_000)),
                     idle_evict_ms: crate::env_vars::positive::<u64>("CELLO_IDLE_EVICT_S")?
                         .map(|seconds| seconds.saturating_mul(1_000)),
                     resume_dormant_local: crate::env_vars::flag(
@@ -2919,6 +2922,7 @@ impl Actor {
             Message::Drained { reply } => {
                 let _ = reply.send(DrainStatus {
                     occupied: self.state.occupied(),
+                    parked: self.state.parked(),
                     activating: self.state.activating(),
                     quiescing: self.state.quiescing(),
                     evicting: self.state.evicting(),
@@ -2930,7 +2934,11 @@ impl Actor {
             Message::ResidentEpoch { cell, reply } => {
                 let epoch = match self.state.phase(&cell) {
                     Some(Phase::Resident { epoch })
-                    | Some(Phase::EnsuringDurability { epoch, .. }) => Some(*epoch),
+                    | Some(Phase::EnsuringDurability {
+                        epoch,
+                        parked: false,
+                        ..
+                    }) => Some(*epoch),
                     _ => None,
                 };
                 let _ = reply.send(epoch);
@@ -4070,12 +4078,11 @@ impl Actor {
                     );
                 }
                 self.stops += 1;
-                if matches!(cause, StopCause::Swap) {
-                    // A generation swap: the cell leaves its isolate and
-                    // nothing else changes. No durability barrier, no
-                    // replica release, no local unlink -- the same epoch
-                    // starts again on the current generation as soon as the
-                    // core hears the stop.
+                if matches!(cause, StopCause::Swap | StopCause::Park) {
+                    // A generation swap or Tier-1 idle park: the cell leaves
+                    // its isolate and nothing else changes. No durability
+                    // barrier, no replica release, no local unlink.
+                    let is_park = matches!(cause, StopCause::Park);
                     self.published.remove(&cell);
                     if let Some(runtime) = self.host.clone() {
                         let released = cell.clone();
@@ -4083,12 +4090,22 @@ impl Actor {
                             op,
                             cell,
                             epoch,
-                            "generation_swap_out_retry",
+                            if is_park {
+                                "idle_park_out_retry"
+                            } else {
+                                "generation_swap_out_retry"
+                            },
                             None,
                             move || {
                                 let runtime = runtime.clone();
                                 let cell = released.clone();
-                                async move { runtime.swap_out_cell(&cell, epoch).await }
+                                async move {
+                                    if is_park {
+                                        runtime.park_cell(&cell, epoch).await
+                                    } else {
+                                        runtime.swap_out_cell(&cell, epoch).await
+                                    }
+                                }
                             },
                         ));
                     } else {
@@ -4123,7 +4140,9 @@ impl Actor {
                         StopCause::Cleanup => crate::runtime::StopMode::Rebase,
                         StopCause::Fence => crate::runtime::StopMode::CloseInPlace,
                         StopCause::Reset => crate::runtime::StopMode::Discard,
-                        StopCause::Swap => unreachable!("generation swaps return above"),
+                        StopCause::Swap | StopCause::Park => {
+                            unreachable!("isolate-only stops return above")
+                        }
                     };
                     if evicting {
                         self.live_load.shed_cells.fetch_add(1, Ordering::Relaxed);

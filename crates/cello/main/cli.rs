@@ -388,6 +388,8 @@ TUNING:
                                   (default: 5000; 0 disables)
   CELLO_PLACEMENT_WEIGHT          Relative ownership share (default: the
                                   CPU count)
+  CELLO_IDLE_ISOLATE_S            Idle JS isolate drop age while keeping local
+                                  storage warm (disabled unless set)
   CELLO_IDLE_EVICT_S              Idle-cell eviction age (disabled unless set)
   CELLO_SKIP_ORPHAN_LTX_CHECK     `1` skips the cold-create LIST cells/*/ltx/
                                   guard when own.json is absent (safe only when

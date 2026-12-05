@@ -93,6 +93,16 @@ impl CellHost {
         }
     }
 
+    /// Tier-1 idle drop: release the cell's JS isolate while leaving its local
+    /// SQLite database and LTX handle open and warm.
+    pub(crate) async fn park_cell(&self, cell: &str, epoch: u64) -> anyhow::Result<()> {
+        match self {
+            Self::Engine(runtime) => runtime.park_cell(cell, epoch).await,
+            #[cfg(all(test, cello_internal_tests))]
+            Self::Scripted(runtime) => runtime.swap_out_cell(cell, epoch).await,
+        }
+    }
+
     pub(crate) fn publish_cell(&self, cell: &str, epoch: u64) -> anyhow::Result<()> {
         match self {
             Self::Engine(runtime) => runtime.publish_cell(cell, epoch),
