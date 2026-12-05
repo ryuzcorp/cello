@@ -5991,7 +5991,7 @@ impl NodeLogManager {
                 record,
                 may_have_fleet_acks,
                 token: _,
-                wire: _,
+                wire: dead_wire,
             } = folded;
             if record.state == LogState::Sealed {
                 return Ok(());
@@ -6023,23 +6023,40 @@ impl NodeLogManager {
             // sweep (which, under the fold, judges the record's own
             // published expiry with no grace).
             let grace_ms = (self.ownership.lease_ttl_ms() * 3).max(20_000);
+            let dead_long_dead = dead_wire.expires_ms.saturating_add(grace_ms) < now;
             for member in members.into_iter().flatten() {
                 self.beat_claim(dead, &mut beat).await?;
                 let lease = self.ownership.read_node_lease(member).await;
-                let lease_live = matches!(&lease, Ok(Some(lease)) if lease.expires_ms > now);
-                let lease_long_dead = matches!(
-                    &lease,
-                    Ok(Some(lease)) if lease.expires_ms.saturating_add(grace_ms) < now
-                );
-                let addr = match lease {
-                    Ok(Some(lease)) => Some(lease.addr),
-                    _ => None,
-                };
-                let Some(addr) = addr else {
-                    if lease_live || !lease_long_dead {
-                        inconclusive += 1;
+                let (lease_live, lease_long_dead, addr) = match lease {
+                    Ok(Some(lease)) => (
+                        lease.expires_ms > now,
+                        lease.expires_ms.saturating_add(grace_ms) < now,
+                        lease.addr,
+                    ),
+                    Ok(None) => {
+                        // A member whose lease object was deleted has no
+                        // address to seal. Keep it inconclusive through the
+                        // dead leader's witness grace so a recreating lease
+                        // can still appear, then treat it as gone so recovery
+                        // declares bounded loss instead of wedging forever
+                        // (upstream #245 / #273).
+                        if dead_long_dead {
+                            warn!(
+                                member,
+                                dead,
+                                epoch = record.epoch,
+                                "ensemble member lease is absent past the witness grace; \
+                                 treating member as gone"
+                            );
+                        } else {
+                            inconclusive += 1;
+                        }
+                        continue;
                     }
-                    continue;
+                    Err(_) => {
+                        inconclusive += 1;
+                        continue;
+                    }
                 };
                 let seal = SealReq {
                     leader: dead.to_string(),
@@ -8853,6 +8870,68 @@ mod seal_absent_log_tests {
                     .is_none(),
                 "nothing orphaned, no loss record"
             );
+        });
+    }
+
+    /// Upstream #245 / #273: if an ensemble follower's lease object is absent,
+    /// recovery must still respect the dead leader's witness grace before
+    /// declaring bounded loss, and once past the grace it must declare loss
+    /// and seal instead of wedging in "refusing to seal" forever.
+    #[test]
+    fn missing_follower_lease_respects_grace_then_declares_loss_and_seals() {
+        let runtime = crate::asyncrt::shared_test_runtime();
+        let dir = tempfile::tempdir().expect("test dir");
+        let (manager, bucket) = test_manager(dir.path());
+        runtime.block_on(async {
+            let now = crate::ownership_store::now_ms();
+            let make_dead_lease = |expires_ms: u64| {
+                let mut log = open_log();
+                log.ensemble = vec!["ghost-follower".to_string()];
+                log.may_have_fleet_acks = true;
+                lease(expires_ms, Some(log))
+            };
+
+            // Within the witness grace (just expired 1s ago): must refuse to seal.
+            bucket
+                .put(
+                    &lease_key("dead"),
+                    serde_json::to_vec(&make_dead_lease(now.saturating_sub(1_000))).unwrap(),
+                )
+                .await
+                .unwrap();
+            let within_grace = manager.recover("dead").await;
+            assert!(
+                within_grace.is_err(),
+                "missing follower lease within witness grace must stay inconclusive"
+            );
+            assert!(
+                bucket.get("log/dead.e1.loss.json").await.unwrap().is_none(),
+                "no premature loss record within witness grace"
+            );
+
+            // Past the witness grace (expired 120s ago): must declare bounded
+            // loss and seal instead of wedging forever.
+            bucket
+                .put(
+                    &lease_key("dead"),
+                    serde_json::to_vec(&make_dead_lease(now.saturating_sub(120_000))).unwrap(),
+                )
+                .await
+                .unwrap();
+            manager
+                .recover("dead")
+                .await
+                .expect("missing follower lease past witness grace must seal with loss record");
+            let (loss_bytes, _) = bucket
+                .get("log/dead.e1.loss.json")
+                .await
+                .unwrap()
+                .expect("loss record must be written when sealing with absent follower");
+            let loss: serde_json::Value = serde_json::from_slice(&loss_bytes).unwrap();
+            assert_eq!(loss["leader"], "dead");
+            let (lease_bytes, _) = bucket.get(&lease_key("dead")).await.unwrap().unwrap();
+            let updated: NodeLeaseWire = serde_json::from_slice(&lease_bytes).unwrap();
+            assert_eq!(updated.log.unwrap().state, "sealed");
         });
     }
 
