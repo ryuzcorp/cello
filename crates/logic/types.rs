@@ -154,6 +154,12 @@ pub struct Config {
     /// pressure involved. `None` keeps every cell resident until something
     /// needs the room.
     pub idle_evict_ms: Option<u64>,
+    /// Wake an idle-evicted cell in its own epoch from its local image,
+    /// without reading or claiming ownership again. Only a dormant cell this
+    /// node still holds the record for qualifies; the executor fails the
+    /// restore whenever its local certificate is missing, and the core then
+    /// falls back to the ordinary ownership read and bucket restore.
+    pub resume_dormant_local: bool,
     /// Ceilings and low watermarks for load shedding.
     ///
     /// `max_resident` is a hard cap on reservations; this is the softer,

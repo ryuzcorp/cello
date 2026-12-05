@@ -113,6 +113,9 @@ probes! {
     // Activation.
     /// A restore failed: the cell parks dormant.
     RestoreFailed,
+    /// A same-epoch dormant resume could not reopen its local image and
+    /// fell back to reading ownership and restoring from the bucket.
+    DormantResumeFellBack,
     /// A runtime start failed after a restore armed a covered alarm: the
     /// start drops the in-process timer it restored with, so the overdue
     /// alarm cannot hot-loop the activation (denoland/celld#276). The alarm

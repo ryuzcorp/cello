@@ -1504,7 +1504,7 @@ impl RuntimeManager {
     ) -> anyhow::Result<()> {
         // No facet opens once the stop begins; the facet loop below stops
         // the streams this answers again, with any that opened before.
-        self.facets.stopping(cell, epoch);
+        let had_facets = !self.facets.stopping(cell, epoch).is_empty();
         if let Some(engine) = crate::container::engine_if_ready() {
             // Only an idle eviction keeps the cell on this node, so only it
             // keeps the container: the next activation here reconnects.
@@ -1628,7 +1628,8 @@ impl RuntimeManager {
                 }
             }
         };
-        self.facets
+        let result = self
+            .facets
             .stop_root(
                 cell,
                 epoch,
@@ -1636,7 +1637,16 @@ impl RuntimeManager {
                 stop_root,
                 stop_facet,
             )
-            .await
+            .await;
+        // Facets keep no local file past an eviction, so a root that opened
+        // any facet in this residency cannot resume in the same epoch: a later
+        // facet open would see the facet's own e<epoch>/ prefix already
+        // populated in the bucket. Drop the root's dormant-resume certificate
+        // so its next wake claims epoch+1 cleanly.
+        if had_facets && result.is_ok() {
+            replication.ltx().forget_dormant_resume(cell, epoch);
+        }
+        result
     }
 
     pub async fn fetch_cell(
