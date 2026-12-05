@@ -304,6 +304,16 @@ impl PreservedCache {
                 break;
             }
             for index in plan {
+                // A pruned idle-eviction image may carry its LTX metadata for
+                // a same-epoch resume; without the image it is dead weight.
+                let metadata_dir = paths[index]
+                    .parent()
+                    .map(|dir| cello_ltx::Db::meta_path_for_path(&dir.join("db.sqlite")));
+                if let Some(dir) = metadata_dir.filter(|_| {
+                    paths[index].file_name().is_some_and(|name| name == "db.evicted")
+                }) {
+                    let _ = self.filesystem.remove_dir_all(&dir);
+                }
                 match self.filesystem.remove_file(&paths[index]) {
                     Ok(()) => {
                         self.forget(&paths[index]);

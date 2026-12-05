@@ -523,6 +523,18 @@ struct Cell {
     /// release would restore from the bucket alone and lose them; one that
     /// takes it over from this node recovers this node's log first.
     restore_failed: bool,
+    /// This dormant cell's last residency ended in a plain idle eviction on
+    /// this node: the record still names this node at `Dormant { epoch }`, the
+    /// node lease has been continuously held since (a lapse halts the
+    /// process), no release was issued, and the executor kept the image
+    /// resumable. A wake may then reopen the same epoch locally instead of
+    /// reading and claiming ownership. `set_phase` clears it on every
+    /// transition, so only the exact stop that set it can vouch for it.
+    local_resumable: bool,
+    /// The restore now in flight is such a same-epoch resume. If it fails,
+    /// the cell reads ownership and restores from the bucket as before, and
+    /// the failure is not reported as a failed restore.
+    dormant_resuming: bool,
     /// A restarted process is reading this cell's record to confirm what it
     /// owns. Like startup demand it keeps the read queued, but it wakes
     /// nothing: the read settles the cell to dormant or inactive.
@@ -691,6 +703,8 @@ impl Default for Cell {
             alarm_wake: false,
             resume_demand: false,
             restore_failed: false,
+            local_resumable: false,
+            dormant_resuming: false,
             confirming: false,
             isolate: None,
             generation: 0,
@@ -2064,6 +2078,36 @@ impl State {
     /// balancing move reserved this one cell.
     fn hands_off(&self, cell: &Cell) -> bool {
         self.draining || cell.handoff
+    }
+
+    /// How a dormant cell wakes. A plain idle eviction on this node keeps the
+    /// record at the same epoch and the image resumable, so the wake can
+    /// reopen that epoch locally: no ownership read, no claim, no restore
+    /// download. Every other dormant cell (released, handed off, restored
+    /// after a failure, draining) reads ownership as before. The executor
+    /// fails the resume whenever its certificate is gone, and
+    /// `restore_completed` then takes the ordinary route.
+    fn dormant_wake_start(&self, cell: &mut Cell, epoch: Epoch) -> ColdStart {
+        if self.config.resume_dormant_local
+            && cell.local_resumable
+            && cell.held_epoch == Some(epoch)
+            && cell.releasing.is_none()
+            && !cell.handoff
+            && !cell.restore_failed
+            && !self.draining
+            && !self.fenced
+        {
+            cell.dormant_resuming = true;
+            ColdStart::Restore(RestoreSpec {
+                epoch,
+                fresh: false,
+                took_over: false,
+                resume_local: true,
+                prior: None,
+            })
+        } else {
+            ColdStart::ReadOwner
+        }
     }
 
     /// Return a voluntary eviction to service as one transition. Every
@@ -3586,15 +3630,18 @@ impl State {
                 self.cells.insert(id.to_string(), cell);
                 return;
             }
-            Phase::Dormant { .. } => {
+            Phase::Dormant { epoch } => {
                 self.probe(Probe::AlarmTimerWokeCell);
                 cell.alarm_wake = true;
-                // Every activation takes a fresh epoch. The LTX metadata does
-                // not survive an eviction, so a same-epoch wake would restart
-                // at TXID 1 inside a populated prefix and mix two writer
-                // lineages (CelloWriterGeneration.tla, #158). The CAS also
-                // settles the older resume-vs-release race deterministically.
-                self.admit_or_queue_activation(id, &mut cell, ColdStart::ReadOwner, effects);
+                // An idle-evicted cell this node still holds reopens its own
+                // epoch from the local image: the executor kept the LTX
+                // metadata and proved the image stands at exactly the
+                // closed TXID, so the writer lineage continues rather than
+                // restarting at TXID 1 (CelloWriterGeneration.tla, #158).
+                // Every other dormant cell takes a fresh epoch, which also
+                // settles the older resume-vs-release race.
+                let start = self.dormant_wake_start(&mut cell, epoch);
+                self.admit_or_queue_activation(id, &mut cell, start, effects);
                 effects.push(Effect::ScheduleTimer {
                     timer: Timer::CellAlarm {
                         cell: id.to_string(),
@@ -3988,16 +4035,15 @@ impl State {
                             effects,
                         );
                     }
-                    Phase::Dormant { .. } if !self.hands_off(&cell) => {
-                        // A wake always claims a fresh epoch. The preserved
-                        // snapshot remains reusable as the previous epoch's
-                        // baseline after the claim succeeds.
-                        self.admit_or_queue_activation(
-                            &id,
-                            &mut cell,
-                            ColdStart::ReadOwner,
-                            effects,
-                        );
+                    Phase::Dormant { epoch } if !self.hands_off(&cell) => {
+                        // An idle-evicted cell this node still holds resumes
+                        // its own epoch from the local image; any other
+                        // dormant cell claims a fresh epoch, and the
+                        // preserved snapshot is reused as the previous
+                        // epoch's baseline after the claim succeeds.
+                        let epoch = *epoch;
+                        let start = self.dormant_wake_start(&mut cell, epoch);
+                        self.admit_or_queue_activation(&id, &mut cell, start, effects);
                     }
                     _ => {}
                 }
@@ -4052,7 +4098,11 @@ impl State {
         let mut cell = self.cells.remove(&id).unwrap_or_default();
         cell.alarm_wake = true;
         match cell.phase {
-            Phase::Inactive | Phase::Remote { .. } | Phase::Dormant { .. } => {
+            Phase::Dormant { epoch } => {
+                let start = self.dormant_wake_start(&mut cell, epoch);
+                self.admit_or_queue_activation(&id, &mut cell, start, effects);
+            }
+            Phase::Inactive | Phase::Remote { .. } => {
                 self.admit_or_queue_activation(&id, &mut cell, ColdStart::ReadOwner, effects);
             }
             _ => {}
@@ -5144,6 +5194,17 @@ impl State {
                     epoch,
                 });
             }
+            Err(_) if cell.dormant_resuming => {
+                // The same-epoch resume could not reopen its image (the
+                // certificate or file is gone). That says nothing about the
+                // bucket: read ownership, claim the next epoch and restore as
+                // an ordinary wake would. The activation permit this wake
+                // already holds carries over.
+                self.probe(Probe::DormantResumeFellBack);
+                cell.dormant_resuming = false;
+                cell.local_resumable = false;
+                self.admit_or_queue_activation(&id, &mut cell, ColdStart::ReadOwner, effects);
+            }
             Err(_) => {
                 self.probe(Probe::RestoreFailed);
                 cell.restore_failed = true;
@@ -5522,6 +5583,16 @@ impl State {
             {
                 set_phase(&mut self.occupied, &mut cell, Phase::Dormant { epoch });
                 self.eviction_permits.remove(&id);
+                // A plain idle eviction keeps the record at this epoch and the
+                // executor kept the image resumable, so the next wake here may
+                // reopen the same epoch. A balancing eviction releases the
+                // record below, and a draining node hands every cell off.
+                cell.local_resumable = !rebalance
+                    && !self.draining
+                    && self.config.resume_dormant_local
+                    && !cell.restore_failed
+                    && cell.releasing.is_none()
+                    && !cell.handoff;
                 // The record still names this node, which is the whole cost of
                 // stopping here: every later request for the cell routes to a
                 // node that has already decided it has no room. Publishing it
@@ -5546,14 +5617,24 @@ impl State {
                     });
                 }
             }
-            StopCause::Evict { .. } => {
+            StopCause::Evict { rebalance } => {
                 // A request arrived mid-eviction, so the cell turns straight
                 // back around. The eviction is over either way.
                 self.probe(Probe::EvictionTurnedAround);
                 self.eviction_permits.remove(&id);
-                // The stop discarded the LTX metadata. Re-read ownership and
-                // claim epoch+1 before reusing the preserved SQLite image.
-                self.admit_or_queue_activation(&id, &mut cell, ColdStart::ReadOwner, effects);
+                // A plain idle eviction keeps the record at this epoch and
+                // the image resumable, so the turnaround reopens the same
+                // epoch locally. Otherwise the stop discarded the LTX
+                // metadata: re-read ownership and claim epoch+1 before
+                // reusing the preserved SQLite image.
+                let start = if !rebalance && self.config.resume_dormant_local {
+                    cell.local_resumable = true;
+                    cell.held_epoch = Some(epoch);
+                    self.dormant_wake_start(&mut cell, epoch)
+                } else {
+                    ColdStart::ReadOwner
+                };
+                self.admit_or_queue_activation(&id, &mut cell, start, effects);
             }
             // The node began leaving while the cell was between isolates.
             // Started again it would only be one more resident for the
@@ -6227,6 +6308,7 @@ impl State {
         let op = self.cell_op(id);
         let handoff = !self.draining;
         let cell = self.cells.get_mut(id).expect("dormant cell listed above");
+        cell.local_resumable = false;
         cell.releasing = Some(op);
         cell.handoff = handoff;
         self.releasing_cells.insert(id.to_string());
@@ -7554,6 +7636,16 @@ fn phase_requires_activation_permit(phase: &Phase, swapping: bool) -> bool {
 fn set_phase(occupied: &mut usize, cell: &mut Cell, phase: Phase) {
     if !matches!(&phase, Phase::Resident { .. }) {
         cell.quiescing = false;
+    }
+    // Local resumability is vouched for only by the stop that set it, right
+    // after this call. Any other transition (a wake, a release, a failure)
+    // ends it. The in-flight marker lives only across the wake phases.
+    cell.local_resumable = false;
+    if !matches!(
+        &phase,
+        Phase::Restoring { .. } | Phase::WaitingActivation | Phase::WaitingCapacity
+    ) {
+        cell.dormant_resuming = false;
     }
     // Ownership follows the confirmed phases and survives the transient
     // wake phases between them; a phase that names another owner, no owner,

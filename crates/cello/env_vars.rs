@@ -269,6 +269,7 @@ pub fn validate() -> anyhow::Result<()> {
         "CELLO_LTX_COMPACTION",
         "CELLO_LTX_PAGED",
         "CELLO_SKIP_ORPHAN_LTX_CHECK",
+        "CELLO_RESUME_DORMANT_LOCAL",
         "CELLO_TRUST_FORWARDED_HEADERS",
         "CELLO_UNSAFE_PUBLIC_ADVERTISE",
     ] {

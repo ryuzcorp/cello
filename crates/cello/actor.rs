@@ -2612,6 +2612,10 @@ impl Actor {
                     )?,
                     idle_evict_ms: crate::env_vars::positive::<u64>("CELLO_IDLE_EVICT_S")?
                         .map(|seconds| seconds.saturating_mul(1_000)),
+                    resume_dormant_local: crate::env_vars::flag(
+                        "CELLO_RESUME_DORMANT_LOCAL",
+                        true,
+                    )?,
                     pressure: pressure_config_from_environment()?,
                     max_outbound_websockets: crate::env_vars::positive_or(
                         "CELLO_MAX_OUTBOUND_WEBSOCKETS",

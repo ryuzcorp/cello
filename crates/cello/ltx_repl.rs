@@ -918,6 +918,22 @@ struct HandoffSnapshot {
     data: Vec<u8>,
 }
 
+/// Replication state carried across an idle eviction so a same-epoch dormant
+/// resume (P1) continues the epoch's upload journal, 0078 lazy-handoff
+/// eligibility, and compaction watermark without forcing a snapshot or losing
+/// track of prior objects.
+struct DormantMeta {
+    closed_txid: u64,
+    percell_txid: u64,
+    compacted_txid: u64,
+    base_txid: u64,
+    chain_from_txid1_journaled: bool,
+    epoch_uploads: Vec<(i32, u64, u64)>,
+    epoch_uploads_overflowed: bool,
+    uploaded_epoch_objects: bool,
+    snapshot_declined: bool,
+}
+
 /// One resident cell's replication state: the `cello_ltx::Db` shadowing its WAL
 /// (behind a `std::sync::Mutex` because the `rusqlite` handle is `!Sync` and
 /// must never cross an `.await`, so every capture+upload runs inside a
@@ -1016,6 +1032,10 @@ struct Cell {
     /// restore; a filled journal makes that count a lie, so an overflowed
     /// journal keeps the snapshot (0078).
     epoch_uploads_overflowed: AtomicBool,
+    /// First TXID authored in this epoch (`1` for a self-contained epoch,
+    /// `cut + 1` for a paged continuation). Used by exact-TXID eviction
+    /// confirmation when falling back from the upload journal to listing.
+    base_txid: u64,
     /// Set while a sync for this cell is in flight, so the loop never runs two
     /// at once for one cell (they would serialize on the mutex and waste work).
     syncing: AtomicBool,
@@ -1609,6 +1629,18 @@ pub struct LtxRepl {
     /// confirmation after the first node lease reads them once, so a crash
     /// restart still finds the cells that were resident when it died.
     pruned_at_boot: Mutex<Vec<cello_logic::LocalCell>>,
+    /// Same-epoch dormant resume (P1): idle-evicted cells whose preserved
+    /// `db.evicted` still sits beside its LTX metadata, keyed by cell and
+    /// epoch, valued by the exact TXID and journal state the closed database
+    /// stands at. Only an entry here lets `activate_with(resume_local)` reopen
+    /// the image in its own epoch; the in-memory record is the certificate
+    /// that every row through `closed_txid` is in the per-cell prefix and that
+    /// nothing sits above it, so a process restart (empty map) restores from
+    /// the bucket.
+    dormant_resume: Mutex<BTreeMap<(String, u64), DormantMeta>>,
+    /// Whether an idle eviction may keep its image resumable
+    /// (`CELLO_RESUME_DORMANT_LOCAL`).
+    resume_dormant_local: AtomicBool,
     /// Woken when a gate ticket arrives, so the ship loop group-commits
     /// without polling.
     dirty_ship: Arc<Notify>,
@@ -1966,6 +1998,10 @@ impl LtxRepl {
             hydrations: Arc::new(Semaphore::new(1)),
             preserved,
             pruned_at_boot: Mutex::new(Vec::new()),
+            dormant_resume: Mutex::new(BTreeMap::new()),
+            resume_dormant_local: AtomicBool::new(
+                crate::env_vars::flag("CELLO_RESUME_DORMANT_LOCAL", true).unwrap_or(true),
+            ),
             dirty_ship,
             dirty_bundle,
             dirty_tails: Mutex::new(BTreeMap::new()),
@@ -2652,27 +2688,98 @@ impl LtxRepl {
     /// eviction gate: never delete the last local copy of state the bucket
     /// cannot restore.
     pub async fn epoch_replicated(&self, cell: &str, epoch: u64) -> bool {
-        if self.journaled_key_replicated(cell, epoch).await {
+        if self.journaled_key_replicated(cell, epoch, 0).await {
             return true;
         }
         let client = self.client_for(cell, epoch);
         matches!(client.has_any_object().await, Ok(true))
     }
 
-    /// Whether the bucket holds the newest key this residency's upload
-    /// journal names, via a HEAD on that exact key — the same key the
+    /// Does the bucket provably hold LTX for this cell and epoch through
+    /// `required_txid`? A same-epoch dormant resume can evict the same epoch
+    /// more than once, so `has_any_object` is no longer enough: a key from an
+    /// earlier residency would satisfy it even if a new commit never landed.
+    async fn epoch_replicated_through(
+        &self,
+        cell: &str,
+        epoch: u64,
+        required_txid: u64,
+    ) -> bool {
+        if required_txid == 0 {
+            return self.epoch_replicated(cell, epoch).await;
+        }
+        if self
+            .journaled_key_replicated(cell, epoch, required_txid)
+            .await
+        {
+            return true;
+        }
+        let base_txid = self
+            .cells
+            .lock()
+            .unwrap()
+            .get(&(cell.to_string(), epoch))
+            .map_or(1, |handle| handle.base_txid);
+        let client = self.client_for(cell, epoch);
+        let mut files = Vec::new();
+        for level in [0, 1, replica::SNAPSHOT_LEVEL] {
+            let Ok(level_files) = client.ltx_files(level, TXID(0)).await else {
+                return false;
+            };
+            files.extend(level_files);
+        }
+        files.sort_unstable_by_key(|file| (file.min_txid.0, file.max_txid.0));
+        let mut covered = base_txid.saturating_sub(1);
+        for file in files {
+            if file.min_txid.0 > covered.saturating_add(1) {
+                break;
+            }
+            covered = covered.max(file.max_txid.0);
+        }
+        covered >= required_txid
+    }
+
+    /// Drop any same-epoch dormant-resume certificate and on-disk LTX metadata
+    /// for `(cell, epoch)` so the next wake claims a fresh epoch. Used when
+    /// the residency opened facets (whose local files eviction removes) or
+    /// when local state is discarded.
+    pub(crate) fn forget_dormant_resume(&self, cell: &str, epoch: u64) {
+        self.dormant_resume
+            .lock()
+            .unwrap()
+            .remove(&(cell.to_string(), epoch));
+        let db = self.db_path(cell, epoch);
+        let _ = self.ltx_host.remove_dir_all(&Db::meta_path_for_path(&db));
+    }
+
+    /// Whether the bucket holds a journaled key covering at least
+    /// `min_required_txid`, via a HEAD on that exact key — the same key the
     /// uploader wrote and the eviction trim deletes. A miss or an error, or
     /// an empty journal (an upload-free or resumed residency with no handle
     /// entry), answers false so the caller falls back to the listing, which
     /// stays the fail-closed proof. Costs one Class-B HEAD instead of one
     /// Class-A LIST when the journal names the epoch's objects.
-    async fn journaled_key_replicated(&self, cell: &str, epoch: u64) -> bool {
+    async fn journaled_key_replicated(
+        &self,
+        cell: &str,
+        epoch: u64,
+        min_required_txid: u64,
+    ) -> bool {
         let journaled = self
             .cells
             .lock()
             .unwrap()
             .get(&(cell.to_string(), epoch))
-            .and_then(|handle| handle.epoch_uploads.lock().unwrap().last().copied());
+            .and_then(|handle| {
+                handle
+                    .epoch_uploads
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .rev()
+                    .find(|(_, _, max_txid)| *max_txid >= min_required_txid)
+                    .copied()
+            });
         let Some((level, min_txid, max_txid)) = journaled else {
             return false;
         };
@@ -2781,6 +2888,9 @@ impl LtxRepl {
         // not upload, so its local position needs a remote bound.
         let dst_existed = is_file(&dst);
         let mut restored = resume_local;
+        // The certificate captured on idle eviction when this resume reopens a
+        // dormant image (P1) rather than a clean reload's live database.
+        let mut dormant_meta: Option<DormantMeta> = None;
         let mut remote_restore = None;
         let mut paged_vfs_name: Option<String> = None;
         let mut registration = PagedRegistration(None);
@@ -2788,6 +2898,48 @@ impl LtxRepl {
         // the chain, page count at the cut).
         let mut continuation: Option<(TXID, u32)> = None;
         if resume_local {
+            if !is_file(&dst) {
+                // P1: a same-epoch resume of an idle eviction. Only the
+                // in-memory certificate (the closed TXID the bucket covers
+                // exactly), an intact `.evicted` image, its LTX metadata and
+                // the absence of an undrained tail qualify. Anything else
+                // fails the activation and the core reads ownership and
+                // restores from the bucket, which is always complete.
+                let evicted = dst.with_extension("evicted");
+                let has_cert = self
+                    .dormant_resume
+                    .lock()
+                    .unwrap()
+                    .contains_key(&(cell.to_string(), epoch));
+                let meta_present = self
+                    .ltx_host
+                    .metadata(&Db::meta_path_for_path(&dst))
+                    .is_ok_and(|metadata| metadata.is_dir);
+                anyhow::ensure!(
+                    self.resume_dormant_local.load(Ordering::Relaxed)
+                        && has_cert
+                        && is_file(&evicted)
+                        && meta_present
+                        && !self.dirty_tails.lock().unwrap().contains_key(cell),
+                    "clean reload database is missing: {}",
+                    dst.display()
+                );
+                self.ltx_host.rename(&evicted, &dst)?;
+                self.preserved
+                    .lock()
+                    .expect("preserved cache poisoned")
+                    .forget(&evicted);
+                // The certificate is spent: a later eviction records its own.
+                dormant_meta = self
+                    .dormant_resume
+                    .lock()
+                    .unwrap()
+                    .remove(&(cell.to_string(), epoch));
+                anyhow::ensure!(
+                    dormant_meta.is_some(),
+                    "dormant resume certificate disappeared for {cell} epoch {epoch}"
+                );
+            }
             anyhow::ensure!(
                 is_file(&dst),
                 "clean reload database is missing: {}",
@@ -2799,6 +2951,18 @@ impl LtxRepl {
             // so the object count is unknown: not chain_from_txid1_journaled.
         } else if let Some(snapshot) = local_snapshot {
             self.ltx_host.rename(&snapshot, &dst)?;
+            // The image now starts a new writer generation at the next
+            // epoch; the previous epoch's dormant certificate and metadata
+            // describe a file that no longer exists.
+            if let Some(previous_dir) = snapshot.parent() {
+                self.dormant_resume
+                    .lock()
+                    .unwrap()
+                    .remove(&(cell.to_string(), epoch - 1));
+                let _ = self
+                    .ltx_host
+                    .remove_dir_all(&Db::meta_path_for_path(&previous_dir.join("db.sqlite")));
+            }
             self.preserved
                 .lock()
                 .expect("preserved cache poisoned")
@@ -3038,6 +3202,16 @@ impl LtxRepl {
         .await?
         .map_err(|error| anyhow!("open managed db {}: {error}", dst.display()))?;
         let client = SharedObjectStoreClient(Arc::new(self.client_for(cell, epoch)));
+        if let Some(meta) = &dormant_meta {
+            // The reopened image must stand at exactly the closed TXID: a
+            // higher one holds rows the bucket lacks, a lower one would
+            // reissue TXIDs the bucket already holds above it.
+            anyhow::ensure!(
+                seed.is_some_and(|pos| pos.txid.0 == meta.closed_txid),
+                "dormant image for {cell} epoch {epoch} is not at its closed position {}",
+                meta.closed_txid
+            );
+        }
         // The epoch marker is this residency's own upload into the epoch
         // prefix; record it with the handle below so the eviction gates can
         // skip their visibility LISTs.
@@ -3095,8 +3269,41 @@ impl LtxRepl {
                     complete: AtomicBool::new(false),
                 })
             });
+        let seed_txid = seed.map_or(0, |pos| pos.txid.0);
+        let (
+            snapshot_declined,
+            percell_seed,
+            compacted_seed,
+            base_txid,
+            uploaded_epoch_objects,
+            chain_from_txid1_journaled,
+            epoch_uploads,
+            epoch_uploads_overflowed,
+        ) = if let Some(meta) = dormant_meta {
+            (
+                meta.snapshot_declined,
+                meta.percell_txid.max(seed_txid),
+                meta.compacted_txid,
+                meta.base_txid,
+                meta.uploaded_epoch_objects,
+                meta.chain_from_txid1_journaled,
+                meta.epoch_uploads,
+                meta.epoch_uploads_overflowed,
+            )
+        } else {
+            (
+                false,
+                seed_txid,
+                0,
+                continuation.map_or(1, |(txid, _)| txid.0),
+                marker_uploaded,
+                remote_restore.is_none() && !resume_local && remote_seed.is_none(),
+                Vec::new(),
+                false,
+            )
+        };
         let handle = Arc::new(Cell {
-            snapshot_declined: AtomicBool::new(false),
+            snapshot_declined: AtomicBool::new(snapshot_declined),
             paged_vfs: paged_vfs_name.clone(),
             hydration: hydration.clone(),
             replica: Mutex::new(Some(replica)),
@@ -3107,31 +3314,31 @@ impl LtxRepl {
             submitted_seq: AtomicU64::new(0),
             // Frames at or below the seed came from the bucket (or a proven
             // snapshot); the followers only ever need what follows.
-            shipped_txid: Arc::new(AtomicU64::new(seed.map_or(0, |pos| pos.txid.0))),
-            submitted_txid: AtomicU64::new(seed.map_or(0, |pos| pos.txid.0)),
+            shipped_txid: Arc::new(AtomicU64::new(seed_txid)),
+            submitted_txid: AtomicU64::new(seed_txid),
             last_sync_ms: AtomicU64::new(asyncrt::wall_ms().max(0) as u64),
             capture_seq: AtomicU64::new(0),
             capture_started_ms: AtomicU64::new(0),
             node_proof_ms: self.node_proof_ms.clone(),
-            durable_txid: Arc::new(AtomicU64::new(seed.map_or(0, |pos| pos.txid.0))),
+            durable_txid: Arc::new(AtomicU64::new(seed_txid)),
             // The restore read the per-cell prefix, so the seed IS the
             // per-cell coverage at open.
-            percell_txid: AtomicU64::new(seed.map_or(0, |pos| pos.txid.0)),
-            uploaded_epoch_objects: AtomicBool::new(marker_uploaded),
+            percell_txid: AtomicU64::new(percell_seed),
+            uploaded_epoch_objects: AtomicBool::new(uploaded_epoch_objects),
             // 0078: this epoch's chain is restorable from this handle's journal
             // alone (so an eviction may skip its snapshot) iff no older history
             // feeds it: no remote restore or paged continuation (the seed
-            // would carry an older epoch's chain), no same-epoch resume (the
-            // previous residency's uploads are unjournaled), and no
-            // uncertified leftover rows. A reused `.evicted`/`.hibernated`
+            // would carry an older epoch's chain), no clean-reload resume (the
+            // previous process's uploads are unjournaled), and no uncertified
+            // leftover rows. A same-epoch dormant resume carries forward its
+            // journal from `DormantMeta`. A reused `.evicted`/`.hibernated`
             // image qualifies: its generation starts at TXID 1. Otherwise the
             // chain is born here: a fresh cell, or an empty bucket with no
             // local state.
-            chain_from_txid1_journaled: remote_restore.is_none()
-                && !resume_local
-                && remote_seed.is_none(),
-            epoch_uploads: Mutex::new(Vec::new()),
-            epoch_uploads_overflowed: AtomicBool::new(false),
+            chain_from_txid1_journaled,
+            epoch_uploads: Mutex::new(epoch_uploads),
+            epoch_uploads_overflowed: AtomicBool::new(epoch_uploads_overflowed),
+            base_txid,
             handoff_ticket: AtomicU64::new(0),
             syncing: AtomicBool::new(false),
             ready: ReadyWaiters::default(),
@@ -3172,12 +3379,12 @@ impl LtxRepl {
                     local_path: Db::meta_path_for_path(&dst),
                     host: self.ltx_host.clone(),
                     queue: queue.clone(),
-                    base_txid: continuation.map_or(1, |(txid, _)| txid.0),
+                    base_txid,
                     min_txids: self.compaction_min_txids,
                     min_bytes: self.compaction_min_bytes,
                     live_l0_trim: self.live_l0_trim,
                     pending_bytes: AtomicU64::new(0),
-                    compacted_txid: AtomicU64::new(0),
+                    compacted_txid: AtomicU64::new(compacted_seed),
                     retry_after_ms: AtomicU64::new(0),
                     failures: AtomicU64::new(0),
                     queued: AtomicBool::new(false),
@@ -4079,7 +4286,18 @@ impl LtxRepl {
                         return Err(anyhow!("final durability failed for {cell} epoch {epoch}"));
                     }
                 }
-                if !self.epoch_replicated(cell, epoch).await {
+                let local_txid = {
+                    let handle_ = handle.clone();
+                    asyncrt::blocking(move || {
+                        let mut replica = handle_.replica.lock().unwrap();
+                        let db = replica.as_mut()?.db_mut()?;
+                        db.pos().ok().map(|pos| pos.txid.0)
+                    })
+                    .await
+                    .unwrap_or(None)
+                    .unwrap_or(0)
+                };
+                if !self.epoch_replicated_through(cell, epoch, local_txid).await {
                     return Err(anyhow!(
                         "no replica objects for {cell} epoch {epoch}; refusing to evict state the bucket cannot restore"
                     ));
@@ -4103,14 +4321,28 @@ impl LtxRepl {
         // including after release and a successor's activation at its own new
         // epoch and prefix. Best effort: leftovers stay as restore-invisible
         // garbage for epoch GC and never fail the eviction.
-        if let Some(snapshot_max) = trim_max {
+        let snapshot_anchored = if let Some(snapshot_max) = trim_max {
             self.spawn_epoch_trim(
                 cell,
                 epoch,
                 handle.client.clone(),
                 Self::trim_candidates(&handle, snapshot_max),
             );
-        }
+            // The snapshot now anchors 1..=snapshot_max in this epoch's prefix.
+            // Record it in the journal so a same-epoch dormant resume carries a
+            // fresh 1-object chain instead of an empty journal.
+            handle
+                .epoch_uploads
+                .lock()
+                .expect("epoch upload journal poisoned")
+                .push((replica::SNAPSHOT_LEVEL, 1, snapshot_max));
+            handle
+                .epoch_uploads_overflowed
+                .store(false, Ordering::SeqCst);
+            true
+        } else {
+            false
+        };
 
         // Keep the local Db until one authoritative restore artifact is
         // remotely visible. A failed snapshot and failed L0 fallback retain
@@ -4121,7 +4353,7 @@ impl LtxRepl {
         if let Some(pause) = compaction_pause {
             pause.handed_off();
         }
-        self.remove_local(cell, epoch, preserve_local);
+        self.remove_local_with(cell, epoch, preserve_local, preserve_local, snapshot_anchored);
         Ok(artifact)
     }
 
@@ -4668,12 +4900,31 @@ impl LtxRepl {
     }
 
     fn remove_local(&self, cell: &str, epoch: u64, preserve_local: bool) {
-        let removed = self.remove_active_and_record_tail(cell, epoch);
-        self.close_removed(cell, epoch, removed, preserve_local);
+        self.remove_local_with(cell, epoch, preserve_local, false, false);
     }
 
-    /// Close a handle that has left the active map, and return the position
-    /// staged at the close.
+    /// `resumable` asks to keep the preserved image beside its LTX metadata
+    /// so the same epoch can reopen it (P1). Only an idle eviction asks, after
+    /// its durability barrier passed.
+    fn remove_local_with(
+        &self,
+        cell: &str,
+        epoch: u64,
+        preserve_local: bool,
+        resumable: bool,
+        snapshot_anchored: bool,
+    ) {
+        let removed = self.remove_active_and_record_tail(cell, epoch);
+        self.close_removed_with(
+            cell,
+            epoch,
+            removed,
+            preserve_local,
+            resumable,
+            snapshot_anchored,
+        );
+    }
+
     fn close_removed(
         &self,
         cell: &str,
@@ -4681,7 +4932,23 @@ impl LtxRepl {
         removed: Option<CellHandle>,
         preserve_local: bool,
     ) -> Option<u64> {
+        self.close_removed_with(cell, epoch, removed, preserve_local, false, false)
+    }
+
+    /// Close a handle that has left the active map, and return the position
+    /// staged at the close.
+    fn close_removed_with(
+        &self,
+        cell: &str,
+        epoch: u64,
+        removed: Option<CellHandle>,
+        preserve_local: bool,
+        resumable: bool,
+        snapshot_anchored: bool,
+    ) -> Option<u64> {
+        let mut covered_at_close = None;
         if let Some(handle) = &removed {
+            covered_at_close = Some(percell_coverage(handle));
             self.note_covered(cell, epoch, percell_coverage(handle));
         }
         // A paged activation's file is a sparse cache of the cut, never a
@@ -4696,12 +4963,65 @@ impl LtxRepl {
         {
             hydration.cancelled.store(true, Ordering::SeqCst);
         }
+        let candidate_meta = if resumable
+            && preserve_local
+            && self.resume_dormant_local.load(Ordering::Relaxed)
+        {
+            removed.as_ref().map(|handle| {
+                let compacted_txid = handle
+                    .compaction
+                    .as_ref()
+                    .map_or(0, |c| c.compacted_txid.load(Ordering::SeqCst));
+                let epoch_uploads = handle
+                    .epoch_uploads
+                    .lock()
+                    .expect("epoch upload journal poisoned")
+                    .clone();
+                DormantMeta {
+                    closed_txid: 0,
+                    percell_txid: handle.percell_txid.load(Ordering::SeqCst),
+                    compacted_txid,
+                    base_txid: handle.base_txid,
+                    chain_from_txid1_journaled: handle.chain_from_txid1_journaled
+                        || snapshot_anchored,
+                    epoch_uploads,
+                    epoch_uploads_overflowed: handle
+                        .epoch_uploads_overflowed
+                        .load(Ordering::SeqCst),
+                    uploaded_epoch_objects: handle.uploaded_epoch_objects.load(Ordering::SeqCst),
+                    snapshot_declined: handle.snapshot_declined.load(Ordering::Relaxed),
+                }
+            })
+        } else {
+            None
+        };
         let (staged, close_result) =
             removed.map_or((None, Ok(())), |handle| close_replica_staged(&handle));
         if let Some(name) = paged_vfs {
             let _ = cello_ltx::paged_vfs::unregister_paged_vfs(&name);
         }
-        self.finish_remove_local(cell, epoch, preserve_local, close_result);
+        // The image may stay resumable only when the close left it standing
+        // at exactly the position the per-cell prefix covers: a higher
+        // local position holds rows (or a content-free txid) the bucket does
+        // not, and a lower one would reuse TXIDs the bucket already holds.
+        // Rows acked outside the per-cell layout (an undrained tail) also
+        // keep the restore path, which folds them first.
+        let dormant_meta = if close_result.is_ok()
+            && !self.dirty_tails.lock().unwrap().contains_key(cell)
+        {
+            match (staged, covered_at_close, candidate_meta) {
+                (Some(staged), Some(covered), Some(mut meta))
+                    if staged > 0 && staged == covered =>
+                {
+                    meta.closed_txid = staged;
+                    Some(meta)
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        self.finish_remove_local(cell, epoch, preserve_local, close_result, dormant_meta);
         staged
     }
 
@@ -4758,6 +5078,7 @@ impl LtxRepl {
         epoch: u64,
         preserve_local: bool,
         close_result: anyhow::Result<()>,
+        dormant_meta: Option<DormantMeta>,
     ) {
         let preserve_local = match close_result {
             Ok(()) => preserve_local,
@@ -4776,11 +5097,24 @@ impl LtxRepl {
             }
         };
         let db = self.db_path(cell, epoch);
+        // The resumable image needs a WAL that holds nothing: the clean close
+        // checkpoints and removes it, and a leftover frame would be dropped
+        // below, taking a local row the position metadata says exists.
+        let wal_empty = {
+            let mut wal = db.clone().into_os_string();
+            wal.push("-wal");
+            match self.ltx_host.metadata(&PathBuf::from(wal)) {
+                Ok(metadata) => metadata.len == 0,
+                Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+            }
+        };
+        let mut keep_meta = false;
         if preserve_local {
             let preserved = db.with_extension("evicted");
             if let Err(error) = self.ltx_host.rename(&db, &preserved) {
                 warn!(cell, epoch, %error, "preserve local snapshot failed");
             } else {
+                keep_meta = wal_empty && dormant_meta.is_some();
                 if let Err(error) = self
                     .preserved
                     .lock()
@@ -4798,7 +5132,16 @@ impl LtxRepl {
             sibling.push(suffix);
             let _ = self.ltx_host.remove_file(&PathBuf::from(sibling));
         }
-        let _ = self.ltx_host.remove_dir_all(&Db::meta_path_for_path(&db));
+        let key = (cell.to_string(), epoch);
+        match (keep_meta, dormant_meta) {
+            (true, Some(meta)) => {
+                self.dormant_resume.lock().unwrap().insert(key, meta);
+            }
+            _ => {
+                self.dormant_resume.lock().unwrap().remove(&key);
+                let _ = self.ltx_host.remove_dir_all(&Db::meta_path_for_path(&db));
+            }
+        }
         if !preserve_local {
             let _ = self.ltx_host.remove_file(&db);
         }
@@ -8946,6 +9289,266 @@ mod evict_trim_tests {
                 repl.take_pruned_at_boot().is_empty(),
                 "the boot list reads back at most once"
             );
+            shutdown(repl).await;
+        });
+    }
+
+    /// P1: an idle eviction keeps `db.evicted` beside its LTX metadata and
+    /// in-memory `DormantMeta`. Reopening the same epoch with `resume_local`
+    /// costs zero bucket requests, writes advance monotonically past the
+    /// closed TXID, the second eviction skips the snapshot via the carried
+    /// upload journal with 1 HEAD and 0 LISTs, and a fresh node restoring into
+    /// epoch 2 observes every row committed before and after resume.
+    #[test]
+    fn same_epoch_dormant_resume_writes_evicts_and_restores_all_rows() {
+        let runtime = asyncrt::shared_test_runtime();
+        runtime.block_on(async {
+            let _temp = test_watch();
+            let watch = _temp.path().to_path_buf();
+            let store = Arc::new(CountingStore::new("cells/c/ltx/"));
+            let repl = LtxRepl::start_with_store_for_test(&watch, store.clone());
+            repl.activate(ActivationOptions {
+                cell: "c",
+                epoch: 1,
+                fresh: true,
+                took_over: false,
+                resume_local: false,
+                prior: None,
+            })
+            .await
+            .unwrap();
+            sql_write(&db_path(&watch, "c", 1));
+            assert!(matches!(
+                repl.sync_wait("c", 1, Duration::from_secs(10)).await,
+                SyncWait::Durable
+            ));
+            let artifact1 = repl.evict("c", 1, true, None).await.unwrap();
+            assert_eq!(artifact1, EvictionRestoreArtifact::L0Chain);
+            assert!(db_path(&watch, "c", 1).with_extension("evicted").exists());
+            assert!(Db::meta_path_for_path(&db_path(&watch, "c", 1)).is_dir());
+
+            // Same-epoch dormant resume costs zero bucket calls.
+            let before_resume = (store.counts(), store.heads(), store.deletes());
+            let resumed = repl
+                .activate(ActivationOptions {
+                    cell: "c",
+                    epoch: 1,
+                    fresh: false,
+                    took_over: false,
+                    resume_local: true,
+                    prior: None,
+                })
+                .await
+                .unwrap();
+            assert_eq!(
+                (store.counts(), store.heads(), store.deletes()),
+                before_resume,
+                "dormant resume touches no bucket"
+            );
+            assert_eq!(row_count(&resumed.path), 1);
+
+            // Second residency writes a new row and evicts cleanly without a
+            // snapshot PUT or LIST.
+            let puts_before_write = store.counts().0;
+            sql_write(&resumed.path);
+            assert!(matches!(
+                repl.sync_wait("c", 1, Duration::from_secs(10)).await,
+                SyncWait::Durable
+            ));
+            assert_eq!(
+                store.counts().0,
+                puts_before_write + 1,
+                "incremental write uploads one L0"
+            );
+
+            let (puts_before, lists_before) = store.counts();
+            let heads_before = store.heads();
+            let artifact2 = repl.evict("c", 1, true, None).await.unwrap();
+            assert_eq!(artifact2, EvictionRestoreArtifact::L0Chain);
+            assert_eq!(
+                (
+                    store.counts().0 - puts_before,
+                    store.counts().1 - lists_before,
+                    store.heads() - heads_before,
+                ),
+                (0, 0, 1),
+                "second idle eviction proves the new TXID with one HEAD and zero PUT/LIST"
+            );
+
+            // A brand-new node restoring epoch 2 from the bucket sees both rows.
+            let _peer_temp = test_watch();
+            let peer = LtxRepl::start_with_store_for_test(_peer_temp.path(), store.clone());
+            let peer_act = peer
+                .activate(ActivationOptions {
+                    cell: "c",
+                    epoch: 2,
+                    fresh: false,
+                    took_over: true,
+                    resume_local: false,
+                    prior: None,
+                })
+                .await
+                .unwrap();
+            assert_eq!(
+                row_count(&peer_act.path),
+                2,
+                "remote restore after same-epoch resume must preserve every row"
+            );
+            shutdown(peer).await;
+            shutdown(repl).await;
+        });
+    }
+
+    /// P1: after an eviction that published a handoff snapshot and trimmed old
+    /// L0s, a same-epoch dormant resume anchors its carried journal on the
+    /// snapshot so the next write + eviction stays on the lazy L0-chain path
+    /// and a peer restore observes every row.
+    #[test]
+    fn same_epoch_dormant_resume_after_snapshot_eviction_preserves_chain() {
+        let runtime = asyncrt::shared_test_runtime();
+        runtime.block_on(async {
+            let _temp = test_watch();
+            let watch = _temp.path().to_path_buf();
+            let store = Arc::new(CountingStore::new("cells/c/ltx/"));
+            let repl = LtxRepl::start_with_store_for_test(&watch, store.clone());
+            repl.activate(ActivationOptions {
+                cell: "c",
+                epoch: 1,
+                fresh: true,
+                took_over: false,
+                resume_local: false,
+                prior: None,
+            })
+            .await
+            .unwrap();
+            // Exceed the lazy-handoff 16-object cap so eviction #1 publishes an
+            // authoritative L9 snapshot and trims the 17 L0s.
+            for _ in 0..17 {
+                sql_write(&db_path(&watch, "c", 1));
+                assert!(matches!(
+                    repl.sync_wait("c", 1, Duration::from_secs(10)).await,
+                    SyncWait::Durable
+                ));
+            }
+            let artifact1 = repl.evict("c", 1, true, None).await.unwrap();
+            assert_eq!(artifact1, EvictionRestoreArtifact::Snapshot);
+            trim_idle(&repl).await;
+
+            let before_resume = (store.counts(), store.heads(), store.deletes());
+            let resumed = repl
+                .activate(ActivationOptions {
+                    cell: "c",
+                    epoch: 1,
+                    fresh: false,
+                    took_over: false,
+                    resume_local: true,
+                    prior: None,
+                })
+                .await
+                .unwrap();
+            assert_eq!(
+                (store.counts(), store.heads(), store.deletes()),
+                before_resume
+            );
+            assert_eq!(row_count(&resumed.path), 17);
+
+            sql_write(&resumed.path);
+            assert!(matches!(
+                repl.sync_wait("c", 1, Duration::from_secs(10)).await,
+                SyncWait::Durable
+            ));
+            let (puts_before, lists_before) = store.counts();
+            let heads_before = store.heads();
+            let artifact2 = repl.evict("c", 1, true, None).await.unwrap();
+            assert_eq!(
+                artifact2,
+                EvictionRestoreArtifact::L0Chain,
+                "snapshot-anchored journal stays short and skips a second snapshot"
+            );
+            assert_eq!(
+                (
+                    store.counts().0 - puts_before,
+                    store.counts().1 - lists_before,
+                    store.heads() - heads_before,
+                ),
+                (0, 0, 1)
+            );
+
+            let _peer_temp = test_watch();
+            let peer = LtxRepl::start_with_store_for_test(_peer_temp.path(), store.clone());
+            let peer_act = peer
+                .activate(ActivationOptions {
+                    cell: "c",
+                    epoch: 2,
+                    fresh: false,
+                    took_over: true,
+                    resume_local: false,
+                    prior: None,
+                })
+                .await
+                .unwrap();
+            assert_eq!(row_count(&peer_act.path), 18);
+            shutdown(peer).await;
+            shutdown(repl).await;
+        });
+    }
+
+    /// P1: once `forget_dormant_resume` or preserved-cache pruning removes the
+    /// certificate/image, a same-epoch `resume_local` activation fails closed
+    /// so the core falls back to `ReadOwner` and restores cleanly at epoch+1.
+    #[test]
+    fn same_epoch_dormant_resume_fails_closed_when_forgotten_or_pruned() {
+        let runtime = asyncrt::shared_test_runtime();
+        runtime.block_on(async {
+            let _temp = test_watch();
+            let watch = _temp.path().to_path_buf();
+            let store = Arc::new(CountingStore::new("cells/c/ltx/"));
+            let repl = LtxRepl::start_with_store_for_test(&watch, store.clone());
+            repl.activate(ActivationOptions {
+                cell: "c",
+                epoch: 1,
+                fresh: true,
+                took_over: false,
+                resume_local: false,
+                prior: None,
+            })
+            .await
+            .unwrap();
+            sql_write(&db_path(&watch, "c", 1));
+            assert!(matches!(
+                repl.sync_wait("c", 1, Duration::from_secs(10)).await,
+                SyncWait::Durable
+            ));
+            repl.evict("c", 1, true, None).await.unwrap();
+
+            // Simulate facet-root invalidation (or cache eviction).
+            repl.forget_dormant_resume("c", 1);
+            assert!(!Db::meta_path_for_path(&db_path(&watch, "c", 1)).exists());
+            let err = repl
+                .activate(ActivationOptions {
+                    cell: "c",
+                    epoch: 1,
+                    fresh: false,
+                    took_over: false,
+                    resume_local: true,
+                    prior: None,
+                })
+                .await;
+            assert!(err.is_err(), "missing certificate must refuse same-epoch resume");
+
+            // Core fallback claims epoch 2 and recovers the row cleanly.
+            let recovered = repl
+                .activate(ActivationOptions {
+                    cell: "c",
+                    epoch: 2,
+                    fresh: false,
+                    took_over: false,
+                    resume_local: false,
+                    prior: None,
+                })
+                .await
+                .unwrap();
+            assert_eq!(row_count(&recovered.path), 1);
             shutdown(repl).await;
         });
     }

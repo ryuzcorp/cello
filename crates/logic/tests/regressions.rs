@@ -36,6 +36,7 @@ fn config(max_resident: usize) -> Config {
         owner_log_recovery_attempts: 240,
         alarm_resident_ms: 3_600_000,
         idle_evict_ms: None,
+        resume_dormant_local: false,
         pressure: pressure::PressureConfig::from_limits(None, Some(0)),
     }
 }
@@ -2341,4 +2342,237 @@ fn a_failed_start_rearms_the_uncovered_restored_alarm_at_scan_pace() {
         )),
         "the latest re-armed timer must reactivate the cell: {effects:?}"
     );
+}
+
+fn zero_load(resident_cells: usize) -> pressure::Load {
+    pressure::Load {
+        resident_cells,
+        rss_bytes: 0,
+        in_use_bytes: 0,
+        cgroup_working_set_bytes: None,
+        cgroup_current_bytes: None,
+        container_reserved_bytes: 0,
+    }
+}
+
+#[test]
+fn idle_evict_resumes_same_epoch_without_owner_read_or_claim() {
+    let mut cfg = config(2);
+    cfg.ownership_on_evict = OwnershipOnEvict::Sticky;
+    cfg.idle_evict_ms = Some(2_000);
+    cfg.resume_dormant_local = true;
+    let mut shell = Shell {
+        state: State::new("n0", cfg),
+        owners: BTreeMap::new(),
+        next_etag: 1,
+        local_cells: Vec::new(),
+        hold: |_| false,
+        held: Vec::new(),
+        timers: Vec::new(),
+        timer_at_mono: Vec::new(),
+    };
+    shell.start();
+
+    // Cold-create cell c at epoch 1.
+    shell.serve(1, "c");
+    assert_eq!(
+        shell.state.phase("c"),
+        Some(&cello_logic::Phase::Resident { epoch: 1 })
+    );
+
+    // Idle evict cell c -> Dormant { epoch: 1 }.
+    shell.send(Event::LoadSampled {
+        load: zero_load(1),
+        now_mono_ms: MONO_MS + 3_000,
+    });
+    assert_eq!(
+        shell.state.phase("c"),
+        Some(&cello_logic::Phase::Dormant { epoch: 1 })
+    );
+
+    // Wake must reopen epoch 1 locally with zero ReadOwner / CasOwner.
+    let effects = shell.send(Event::RequestAt {
+        request: 2,
+        cell: "c".into(),
+        now_mono_ms: MONO_MS + 4_000,
+    });
+    assert!(
+        !effects.iter().any(|effect| matches!(
+            effect,
+            Effect::ReadOwner { .. } | Effect::CasOwner { .. }
+        )),
+        "same-epoch dormant resume must skip ReadOwner and CasOwner: {effects:?}"
+    );
+    assert!(
+        effects.iter().any(|effect| matches!(
+            effect,
+            Effect::Restore {
+                cell,
+                spec: cello_logic::RestoreSpec {
+                    epoch: 1,
+                    resume_local: true,
+                    fresh: false,
+                    took_over: false,
+                    ..
+                },
+                ..
+            } if cell == "c"
+        )),
+        "expected same-epoch resume_local restore: {effects:?}"
+    );
+    assert_eq!(
+        shell.state.phase("c"),
+        Some(&cello_logic::Phase::Resident { epoch: 1 })
+    );
+    assert_eq!(shell.owners["c"].epoch, 1);
+}
+
+#[test]
+fn dormant_resume_miss_falls_back_to_read_owner_and_next_epoch() {
+    let mut cfg = config(2);
+    cfg.ownership_on_evict = OwnershipOnEvict::Sticky;
+    cfg.idle_evict_ms = Some(2_000);
+    cfg.resume_dormant_local = true;
+    let mut shell = Shell {
+        state: State::new("n0", cfg),
+        owners: BTreeMap::new(),
+        next_etag: 1,
+        local_cells: Vec::new(),
+        hold: |effect| {
+            matches!(
+                effect,
+                Effect::Restore {
+                    spec: cello_logic::RestoreSpec {
+                        resume_local: true,
+                        ..
+                    },
+                    ..
+                }
+            )
+        },
+        held: Vec::new(),
+        timers: Vec::new(),
+        timer_at_mono: Vec::new(),
+    };
+    shell.start();
+
+    shell.serve(1, "c");
+    shell.send(Event::LoadSampled {
+        load: zero_load(1),
+        now_mono_ms: MONO_MS + 3_000,
+    });
+    assert_eq!(
+        shell.state.phase("c"),
+        Some(&cello_logic::Phase::Dormant { epoch: 1 })
+    );
+
+    // Request triggers same-epoch resume, which we hold and fail (cache miss).
+    shell.send(Event::RequestAt {
+        request: 2,
+        cell: "c".into(),
+        now_mono_ms: MONO_MS + 4_000,
+    });
+    let Some(Effect::Restore { op, .. }) = shell.held.pop() else {
+        panic!("expected held resume_local Restore: {:?}", shell.held);
+    };
+    let effects = shell.send(Event::RestoreCompleted {
+        op,
+        result: Err(cello_logic::Failure::Definite),
+    });
+    assert!(
+        !effects.iter().any(|effect| matches!(
+            effect,
+            Effect::Complete {
+                request: 2,
+                result: Err(_),
+            }
+        )),
+        "a dormant resume miss must fall back rather than fail the request: {effects:?}"
+    );
+    assert!(
+        effects.iter().any(|effect| matches!(
+            effect,
+            Effect::Complete {
+                request: 2,
+                result: Ok(cello_logic::Route::Local),
+            }
+        )),
+        "fallback must finish the request locally: {effects:?}"
+    );
+    assert_eq!(
+        shell.state.phase("c"),
+        Some(&cello_logic::Phase::Resident { epoch: 2 })
+    );
+    assert_eq!(shell.owners["c"].epoch, 2);
+}
+
+#[test]
+fn released_dormant_cell_never_resumes_same_epoch() {
+    let mut cfg = config(2);
+    cfg.ownership_on_evict = OwnershipOnEvict::Sticky;
+    cfg.idle_evict_ms = Some(2_000);
+    cfg.resume_dormant_local = true;
+    let mut shell = Shell {
+        state: State::new("n0", cfg),
+        owners: BTreeMap::new(),
+        next_etag: 1,
+        local_cells: Vec::new(),
+        hold: |effect| matches!(effect, Effect::AdoptReleased { .. }),
+        held: Vec::new(),
+        timers: Vec::new(),
+        timer_at_mono: Vec::new(),
+    };
+    shell.start();
+
+    shell.serve(1, "c");
+    shell.send(Event::LoadSampled {
+        load: zero_load(1),
+        now_mono_ms: MONO_MS + 3_000,
+    });
+    assert_eq!(
+        shell.state.phase("c"),
+        Some(&cello_logic::Phase::Dormant { epoch: 1 })
+    );
+
+    // Rebalance releases the dormant cell's ownership record; no peer adopts.
+    shell.send(Event::Rebalance { cells: 1 });
+    let Some(Effect::AdoptReleased { op, .. }) = shell.held.pop() else {
+        panic!("expected AdoptReleased: {:?}", shell.held);
+    };
+    shell.send(Event::SuccessorAdopted {
+        op,
+        result: Err(cello_logic::Failure::Definite),
+    });
+    assert_eq!(shell.owners["c"].node, None);
+
+    // Next request MUST ReadOwner and claim epoch 2, never resume_local epoch 1.
+    let effects = shell.send(Event::RequestAt {
+        request: 2,
+        cell: "c".into(),
+        now_mono_ms: MONO_MS + 4_000,
+    });
+    assert!(
+        effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::ReadOwner { .. })),
+        "a released cell must re-read ownership: {effects:?}"
+    );
+    assert!(
+        !effects.iter().any(|effect| matches!(
+            effect,
+            Effect::Restore {
+                spec: cello_logic::RestoreSpec {
+                    resume_local: true,
+                    ..
+                },
+                ..
+            }
+        )),
+        "a released cell must never resume_local: {effects:?}"
+    );
+    assert_eq!(
+        shell.state.phase("c"),
+        Some(&cello_logic::Phase::Resident { epoch: 2 })
+    );
+    assert_eq!(shell.owners["c"].epoch, 2);
 }
