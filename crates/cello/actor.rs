@@ -231,6 +231,8 @@ impl Ownership {
         }
         let record = self.read_owner(cell).await?;
         if record.is_some()
+            || bucket.skip_orphan_ltx_check()
+            || crate::ownership_store::take_minted_unique_cell(cell)
             || !bucket
                 .ltx_exists(cell)
                 .await

@@ -458,6 +458,71 @@ pub struct BucketOwnership {
     /// Each cell whose record this node found lost, with the monotonic time
     /// at which its hold ends. See [`LOST_RECORD_RECHECK_MS`].
     lost_records: std::sync::Mutex<std::collections::BTreeMap<String, u64>>,
+    /// Operator opt-in (`CELLO_SKIP_ORPHAN_LTX_CHECK=1`) to skip the defensive
+    /// `LIST cells/<cell>/ltx/` check when `own.json` is absent. Safe when no
+    /// bucket lifecycle rule deletes `cells/*/own.json`; saves 1 Class A LIST
+    /// and 1 S3 RTT on every cold `idFromName` create.
+    skip_orphan_ltx_check: bool,
+}
+
+/// Maximum number of freshly minted `newUniqueId()` hex IDs remembered for the
+/// one-shot cold-create fast path. Bounded with FIFO eviction so rapid ID
+/// minting cannot grow memory unboundedly.
+const MINTED_UNIQUE_ID_CAP: usize = 65_536;
+
+#[derive(Default)]
+struct MintedUniqueIds {
+    set: std::collections::HashSet<String>,
+    order: std::collections::VecDeque<String>,
+}
+
+impl MintedUniqueIds {
+    fn insert(&mut self, hex_id: String) {
+        if self.set.contains(&hex_id) {
+            return;
+        }
+        while self.order.len() >= MINTED_UNIQUE_ID_CAP {
+            if let Some(oldest) = self.order.pop_front() {
+                self.set.remove(&oldest);
+            }
+        }
+        self.order.push_back(hex_id.clone());
+        self.set.insert(hex_id);
+    }
+
+    fn take(&mut self, hex_id: &str) -> bool {
+        self.set.remove(hex_id)
+    }
+}
+
+fn minted_unique_ids() -> &'static Mutex<MintedUniqueIds> {
+    static MINTED: std::sync::OnceLock<Mutex<MintedUniqueIds>> = std::sync::OnceLock::new();
+    MINTED.get_or_init(|| Mutex::new(MintedUniqueIds::default()))
+}
+
+/// Record a 64-hex-char ID freshly minted by `newUniqueId()` in Rust (`op_do_id`).
+/// Because it carries fresh CSPRNG entropy, it cannot already have orphaned LTX
+/// in the bucket, so its first claim may skip the defensive `LIST cells/*/ltx/`.
+pub(crate) fn note_minted_unique_id(hex_id: &str) {
+    if hex_id.len() == 64 && hex_id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        minted_unique_ids()
+            .lock()
+            .unwrap()
+            .insert(hex_id.to_ascii_lowercase());
+    }
+}
+
+/// Consume the one-shot minted-ID proof for `cell` (`<Class>:<64-hex>`).
+/// Consumed on the first cold claim so any later deletion of `own.json` still
+/// trips the orphan-LTX guard.
+pub(crate) fn take_minted_unique_cell(cell: &str) -> bool {
+    let Some((_, suffix)) = cell.rsplit_once(':') else {
+        return false;
+    };
+    if suffix.len() != 64 {
+        return false;
+    }
+    minted_unique_ids().lock().unwrap().take(suffix)
 }
 
 /// What this node currently looks like, for peers deciding where to place a
@@ -557,7 +622,20 @@ impl BucketOwnership {
             applied: tokio::sync::watch::channel((String::new(), 0)).0,
             serving: std::sync::Mutex::new(None),
             lost_records: std::sync::Mutex::default(),
+            skip_orphan_ltx_check: crate::env_vars::flag("CELLO_SKIP_ORPHAN_LTX_CHECK", false)
+                .unwrap_or(false),
         }
+    }
+
+    /// Whether the operator opted out of the cold-create orphan-LTX listing.
+    pub(crate) fn skip_orphan_ltx_check(&self) -> bool {
+        self.skip_orphan_ltx_check
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_skip_orphan_ltx_check(mut self, skip: bool) -> Self {
+        self.skip_orphan_ltx_check = skip;
+        self
     }
 
     /// The lease lifetime this fleet renews on, used to decide which node
@@ -1518,5 +1596,93 @@ mod serving_version_tests {
             body.get("serving").is_none(),
             "no serving key before adoption"
         );
+    }
+
+    #[test]
+    fn minted_unique_id_is_one_shot_and_bounded() {
+        let hex = "a".repeat(64);
+        let cell = format!("Agent:{hex}");
+        assert!(!take_minted_unique_cell(&cell));
+        note_minted_unique_id(&hex);
+        assert!(
+            take_minted_unique_cell(&cell),
+            "first cold claim consumes the minted-ID fast path"
+        );
+        assert!(
+            !take_minted_unique_cell(&cell),
+            "second claim must re-enable the orphan-LTX guard"
+        );
+        // Malformed or non-64-hex ids are never accepted.
+        note_minted_unique_id("short");
+        assert!(!take_minted_unique_cell("Agent:short"));
+    }
+
+    #[test]
+    fn skip_orphan_ltx_check_bypasses_listing_only_when_opted_in_or_minted() {
+        let runtime = crate::asyncrt::shared_test_runtime();
+        runtime.block_on(async {
+        let bucket = crate::bucket::Bucket::for_test();
+        let hex_named = "b".repeat(64);
+        let cell_named = format!("Agent:{hex_named}");
+        bucket
+            .put(&format!("cells/{cell_named}/ltx/e1/00000001-00000001.ltx"), vec![1, 2, 3])
+            .await
+            .expect("seed orphan ltx");
+
+        // Default: refuses when own.json is missing next to existing LTX.
+        let default_owner = crate::actor::Ownership::Bucket(Arc::new(BucketOwnership::new(
+            bucket.clone(),
+            bucket.clone(),
+            "n1".to_string(),
+            "probe".to_string(),
+        )));
+        assert!(
+            default_owner.read_owner_for_claim(&cell_named).await.is_err(),
+            "default must refuse orphaned LTX"
+        );
+
+        // Opt-in flag skips the listing and returns Ok(None).
+        let opted_in = crate::actor::Ownership::Bucket(Arc::new(
+            BucketOwnership::new(
+                bucket.clone(),
+                bucket.clone(),
+                "n1".to_string(),
+                "probe".to_string(),
+            )
+            .with_skip_orphan_ltx_check(true),
+        ));
+        assert!(
+            opted_in
+                .read_owner_for_claim(&cell_named)
+                .await
+                .expect("opt-in skips orphan check")
+                .is_none()
+        );
+
+        // Minted unique ID skips the check once, then falls back to the guard.
+        let hex_minted = "c".repeat(64);
+        let cell_minted = format!("Agent:{hex_minted}");
+        note_minted_unique_id(&hex_minted);
+        assert!(
+            default_owner
+                .read_owner_for_claim(&cell_minted)
+                .await
+                .expect("fresh minted unique ID skips listing")
+                .is_none()
+        );
+        // If LTX later appears without own.json, the one-shot token is already
+        // consumed, so the orphan guard refuses cleanly.
+        bucket
+            .put(&format!("cells/{cell_minted}/ltx/e1/00000001-00000001.ltx"), vec![1, 2, 3])
+            .await
+            .expect("seed orphan ltx for minted cell");
+        assert!(
+            default_owner
+                .read_owner_for_claim(&cell_minted)
+                .await
+                .is_err(),
+            "second cold claim after token consumption must check orphan LTX"
+        );
+        });
     }
 }
