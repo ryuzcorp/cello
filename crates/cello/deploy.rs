@@ -1343,10 +1343,11 @@ fn resolve_image_cli(
     Ok(reference)
 }
 
-/// The image the node fences its bridges with: `nft` and nothing else.
+/// The image the node fences its bridges with: `nft` and the AppArmor
+/// parser that loads the `cello-default` profile, and nothing else.
 /// Pinned so the content key, and with it the tar in the bucket, is
-/// stable across deployments.
-const FENCE_DOCKERFILE: &str = "FROM alpine:3.20\nRUN apk add --no-cache nftables\n";
+#[rustfmt::skip]
+const FENCE_DOCKERFILE: &str = "FROM alpine:3.20\nRUN apk add --no-cache nftables apparmor\n";
 
 /// Build the fence image for `platform` and tag it by content, as
 /// `resolve_image` does for an application image.
@@ -5470,15 +5471,15 @@ mod deploy_contract {
 mod tests {
     use super::*;
 
-    /// The fence image stays `nft` on alpine, byte for byte: the content
-    /// key (and the tar in the bucket) must be stable across
-    /// deployments, and the Podman CI job rebuilds this exact Dockerfile
-    /// from the const to fence its test bridges.
+    /// The fence image stays `nft` plus the AppArmor parser on alpine,
+    /// byte for byte: the content key (and the tar in the bucket) must be
+    /// stable across deployments, and the Podman CI job rebuilds this
+    /// exact Dockerfile from the const to fence its test bridges.
     #[test]
     fn fence_dockerfile_is_alpine_plus_nftables() {
         assert_eq!(
             FENCE_DOCKERFILE,
-            "FROM alpine:3.20\nRUN apk add --no-cache nftables\n"
+            "FROM alpine:3.20\nRUN apk add --no-cache nftables apparmor\n"
         );
     }
 

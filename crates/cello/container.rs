@@ -228,6 +228,348 @@ table bridge cello {
 }
 "#;
 
+/// The AppArmor profile for workload containers on Podman hosts with
+/// AppArmor enabled, loaded by the fence container at fence install (see
+/// `ensure_fence`) and selected per container (see
+/// `apparmor_security_opt`). Adapted from the `docker-default` template
+/// (`github.com/moby/profiles/apparmor`): same allows and denies, peers
+/// renamed to `cello-default`, and the confined-daemon signal rule omitted
+/// (no confined daemon signals these containers; the runtimes and the host
+/// are covered by the `runc`, `crun`, and `unconfined` peers). The stock
+/// `containers-default` profile carries same-profile `signal` and `ptrace`
+/// rules too, but stacked as `containers-default-…//&crun` the peer never
+/// matches, so cross-exec signals and environ reads are denied there
+/// (which is why the kill needs this profile on Podman). The `#include`
+/// lines resolve against the host's `/etc/apparmor.d`, bind-mounted into
+/// the fence container for the load. Docker keeps `docker-default`.
+const CELLO_APPARMOR_PROFILE: &str = r#"# Adapted from the docker-default template
+abi <abi/3.0>,
+#include <tunables/global>
+
+profile cello-default flags=(attach_disconnected,mediate_deleted) {
+  #include <abstractions/base>
+
+  network,
+  # Disallow obsolete socket families removed from the Linux kernel.
+  # AF_DECnet has no AppArmor family name, so it cannot be denied here.
+  deny network ax25,
+  deny network ipx,
+  deny network appletalk,
+  deny network netrom,
+  deny network rose,
+  deny network econet,
+  deny network atmsvc,
+  deny network irda,
+  deny network wanpipe,
+  deny network isdn,
+  deny network caif,
+  # Disallow AF_ALG (Linux kernel crypto API); see https://copy.fail/
+  deny network alg,
+  # Disallow AF_VSOCK to prevent host/guest communication.
+  deny network vsock,
+  capability,
+  file,
+  umount,
+
+  deny @{PROC}/* w,   # deny write for all files directly in /proc (not in a subdir)
+  # deny write to files not in /proc/<number>/** or /proc/sys/**
+  deny @{PROC}/{[^1-9/],[^1-9/][^0-9/],[^1-9s/][^0-9y/][^0-9s/],[^1-9/][^0-9/][^0-9/][^0-9/]*}/** w,
+  deny @{PROC}/sys/[^k]** w,  # deny /proc/sys except /proc/sys/k* (effectively /proc/sys/kernel)
+  deny @{PROC}/sys/kernel/{?,??,[^s][^h][^m]**} w,  # deny everything except shm* in /proc/sys/kernel/
+  deny @{PROC}/sysrq-trigger rwklx,
+  deny @{PROC}/kcore rwklx,
+
+  deny mount,
+
+  deny /sys/[^f]*/** wklx,
+  deny /sys/f[^s]*/** wklx,
+  deny /sys/fs/[^c]*/** wklx,
+  deny /sys/fs/c[^g]*/** wklx,
+  deny /sys/fs/cg[^r]*/** wklx,
+  deny /sys/firmware/** rwklx,
+  deny /sys/devices/virtual/powercap/** rwklx,
+  deny /sys/kernel/security/** rwklx,
+
+  # Host (privileged) processes may send signals to container processes.
+  signal (receive) peer=unconfined,
+  # runc may send signals to container processes (for "podman stop").
+  signal (receive) peer=runc,
+  # crun may send signals to container processes (for "podman stop").
+  signal (receive) peer=crun,
+  # Container processes may send signals amongst themselves.
+  signal (send,receive) peer="cello-default",
+  # With kernel.apparmor_restrict_unprivileged_unconfined=1, an unprivileged
+  # profile change is converted to stacking, producing a stacked label such
+  # as "<name>//&unconfined".
+  # Allow signals to peers with this stacked label as well.
+  signal (send,receive) peer="cello-default//&unconfined",
+  # The runtimes confine their supervisors, so an exec stacks our profile
+  # with the runtime's label (podman lane: "cello-default//&crun", exact
+  # label never plain "cello-default (enforce)"): same treatment as the
+  # unconfined stack, or the same-profile peers never match.
+  signal (send,receive) peer="cello-default//&crun",
+  signal (send,receive) peer="cello-default//&runc",
+  # allow processes within the container to trace each other, provided all other LSM and yama settings allow it.
+  ptrace (trace,tracedby,read,readby) peer="cello-default",
+  # Same stacked-label peer as the signal rule above.
+  ptrace (trace,tracedby,read,readby) peer="cello-default//&unconfined",
+  # Same runtime stacks as the signal rules above.
+  ptrace (trace,tracedby,read,readby) peer="cello-default//&crun",
+  ptrace (trace,tracedby,read,readby) peer="cello-default//&runc",
+}
+"#;
+
+/// The node's hint that the daemon host enforces AppArmor: the kernel
+/// parameter is global state, visible from a node container on the same
+/// kernel, while the node's own `/etc/apparmor.d` says nothing about the
+/// daemon host (a slim node image has no such dir). The hint only decides
+/// the fence's widened privileges; the fence verifies host enforcement
+/// itself (kernel param, host securityfs, host userspace) and reports the
+/// authoritative verdict back, which decides the profile selection below.
+/// Anything missing here means the stock profile stays, exactly as
+/// before. A kernel without enforcement leaves the kill's `/proc` scan
+/// working, so there is nothing to fix there.
+fn node_kernel_enforces_apparmor() -> bool {
+    kernel_enforces_apparmor(std::path::Path::new(
+        "/sys/module/apparmor/parameters/enabled",
+    ))
+}
+
+/// The kernel-parameter half of the hint, over an injectable path so
+/// tests simulate a node that sees enforcement without any userspace dir.
+fn kernel_enforces_apparmor(param: &std::path::Path) -> bool {
+    // Host sysfs, not cell storage.
+    #[allow(clippy::disallowed_methods)]
+    let enabled = std::fs::read_to_string(param);
+    enabled.is_ok_and(|text| text.trim() == "Y")
+}
+
+/// The fence's host-side AppArmor verdict, reported by the fence shell's
+/// `CELLO_HOST_APPARMOR` marker and cached at fence install (which every
+/// container start awaits): authoritative because the fence sees the
+/// daemon host through its binds, unlike the node's own filesystem.
+/// Before the first install, the node's kernel hint (same kernel when the
+/// node shares the daemon host).
+static HOST_APPARMOR: std::sync::RwLock<Option<bool>> = std::sync::RwLock::new(None);
+
+/// The AppArmor verdict the profile selection uses: the fence's report
+/// once installed, else the node's kernel hint.
+fn host_apparmor_reported() -> bool {
+    HOST_APPARMOR
+        .read()
+        .unwrap()
+        .unwrap_or_else(node_kernel_enforces_apparmor)
+}
+
+/// The fence's `CELLO_HOST_APPARMOR` marker, from its stdout: `=1` when
+/// the fence saw host enforcement and loaded the profile, `=0` when it
+/// saw none and skipped the load. Pure so tests pin both branches and
+/// the absent-marker case without an engine.
+fn fence_host_apparmor(logs: &str) -> Option<bool> {
+    logs.lines().rev().find_map(|line| match line.trim() {
+        "CELLO_HOST_APPARMOR=1" => Some(true),
+        "CELLO_HOST_APPARMOR=0" => Some(false),
+        _ => None,
+    })
+}
+
+/// The AppArmor `SecurityOpt` for workload containers: none on Docker
+/// (which keeps `docker-default`) or without the fence's host-side
+/// verdict; on Podman with a loaded profile it names `cello-default`,
+/// whose same-profile rules let the kill reach the exec's tree.
+fn apparmor_security_opt(engine: EngineKind, apparmor: bool) -> Option<&'static str> {
+    (matches!(engine, EngineKind::Podman) && apparmor).then_some("apparmor=cello-default")
+}
+
+/// Whether the fence container widens its privileges for a profile load
+/// at fence install: only Podman containers run under `cello-default`
+/// (Docker keeps `docker-default`), and only when the node's kernel
+/// hint sees enforcement — the node's userspace dir is not consulted,
+/// since a node container has none while the daemon host may enforce.
+/// The fence then verifies the host itself and reports back; Docker
+/// hosts keep the old fence privileges exactly as before.
+fn fence_loads_apparmor_profile(engine: EngineKind, apparmor: bool) -> bool {
+    matches!(engine, EngineKind::Podman) && apparmor
+}
+
+#[cfg(test)]
+mod apparmor_tests {
+    use super::*;
+
+    /// The profile is the `docker-default` template with renamed peers: the
+    /// ABI pin and both includes (resolved from the bind-mounted host
+    /// `/etc/apparmor.d` at load), the obsolete-family and `/proc`/`/sys`
+    /// denies, same-profile signal and ptrace plus their stacked-label
+    /// variants, and no reference to the stock profile whose stacking
+    /// breaks peer matching. The confined-daemon signal rule is omitted.
+    #[test]
+    fn profile_names_cello_default_and_keeps_docker_rules() {
+        assert!(
+            CELLO_APPARMOR_PROFILE.contains("abi <abi/3.0>,\n#include <tunables/global>"),
+            "{CELLO_APPARMOR_PROFILE}"
+        );
+        assert!(
+            CELLO_APPARMOR_PROFILE
+                .contains("profile cello-default flags=(attach_disconnected,mediate_deleted) {"),
+            "{CELLO_APPARMOR_PROFILE}"
+        );
+        assert!(
+            CELLO_APPARMOR_PROFILE.contains("#include <abstractions/base>"),
+            "{CELLO_APPARMOR_PROFILE}"
+        );
+        assert!(
+            CELLO_APPARMOR_PROFILE.contains("deny network vsock,"),
+            "{CELLO_APPARMOR_PROFILE}"
+        );
+        assert!(
+            CELLO_APPARMOR_PROFILE.contains("signal (send,receive) peer=\"cello-default\","),
+            "{CELLO_APPARMOR_PROFILE}"
+        );
+        assert!(
+            CELLO_APPARMOR_PROFILE
+                .contains("signal (send,receive) peer=\"cello-default//&unconfined\","),
+            "{CELLO_APPARMOR_PROFILE}"
+        );
+        assert!(
+            CELLO_APPARMOR_PROFILE.contains("signal (send,receive) peer=\"cello-default//&crun\","),
+            "{CELLO_APPARMOR_PROFILE}"
+        );
+        assert!(
+            CELLO_APPARMOR_PROFILE
+                .contains("ptrace (trace,tracedby,read,readby) peer=\"cello-default\","),
+            "{CELLO_APPARMOR_PROFILE}"
+        );
+        assert!(
+            CELLO_APPARMOR_PROFILE.contains(
+                "ptrace (trace,tracedby,read,readby) peer=\"cello-default//&unconfined\","
+            ),
+            "{CELLO_APPARMOR_PROFILE}"
+        );
+        assert!(
+            CELLO_APPARMOR_PROFILE
+                .contains("ptrace (trace,tracedby,read,readby) peer=\"cello-default//&crun\","),
+            "{CELLO_APPARMOR_PROFILE}"
+        );
+        assert!(
+            CELLO_APPARMOR_PROFILE.contains("deny @{PROC}/* w,"),
+            "{CELLO_APPARMOR_PROFILE}"
+        );
+        assert!(
+            CELLO_APPARMOR_PROFILE.contains("deny mount,"),
+            "{CELLO_APPARMOR_PROFILE}"
+        );
+        assert!(
+            !CELLO_APPARMOR_PROFILE.contains("containers-default"),
+            "{CELLO_APPARMOR_PROFILE}"
+        );
+        assert!(
+            !CELLO_APPARMOR_PROFILE.contains("peer=docker")
+                && !CELLO_APPARMOR_PROFILE.contains("peer=\"docker"),
+            "{CELLO_APPARMOR_PROFILE}"
+        );
+    }
+
+    /// The profile opt applies to Podman-with-AppArmor only: Docker keeps
+    /// `docker-default`, and hosts without AppArmor stay exactly as before.
+    #[test]
+    fn security_opt_is_podman_with_apparmor_only() {
+        assert_eq!(
+            apparmor_security_opt(EngineKind::Podman, true),
+            Some("apparmor=cello-default")
+        );
+        assert_eq!(apparmor_security_opt(EngineKind::Podman, false), None);
+        assert_eq!(apparmor_security_opt(EngineKind::Docker, true), None);
+        assert_eq!(apparmor_security_opt(EngineKind::Docker, false), None);
+    }
+
+    /// Only a Podman fence loads the profile (and widens its privileges
+    /// for the load): a Docker fence keeps the old privileges even on an
+    /// AppArmor host, and hosts without AppArmor skip the load entirely.
+    #[test]
+    fn fence_profile_load_is_podman_with_apparmor_only() {
+        assert!(fence_loads_apparmor_profile(EngineKind::Podman, true));
+        assert!(!fence_loads_apparmor_profile(EngineKind::Podman, false));
+        assert!(!fence_loads_apparmor_profile(EngineKind::Docker, true));
+        assert!(!fence_loads_apparmor_profile(EngineKind::Docker, false));
+    }
+
+    /// The fence shell probes for the parser before loading: a stored
+    /// fence image from before the AppArmor support fails the install
+    /// with a redeploy directive (fail-closed) instead of a bare
+    /// "apparmor_parser: not found".
+    #[test]
+    fn fence_shell_directs_stale_images_to_redeploy() {
+        assert!(
+            FENCE_SH.contains("command -v apparmor_parser"),
+            "{FENCE_SH}"
+        );
+        assert!(
+            FENCE_SH.contains("redeploy to rebuild the fence image"),
+            "{FENCE_SH}"
+        );
+        assert!(
+            FENCE_SH.contains("apparmor_parser -r /tmp/cello-default"),
+            "{FENCE_SH}"
+        );
+    }
+
+    /// The node's hint needs no userspace dir: a node container that sees
+    /// the kernel parameter set (but has no `/etc/apparmor.d` of its own)
+    /// still hints enforcement, while an unset or missing parameter does
+    /// not. The daemon host's userspace is the fence's check, not this one.
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn node_hint_needs_no_userspace_dir() {
+        let dir = tempfile::tempdir().expect("scratch dir");
+        let param = dir.path().join("enabled");
+        std::fs::write(&param, "Y\n").expect("fake kernel parameter");
+        assert!(kernel_enforces_apparmor(&param));
+        std::fs::write(&param, "N\n").expect("fake kernel parameter");
+        assert!(!kernel_enforces_apparmor(&param));
+        assert!(!kernel_enforces_apparmor(&dir.path().join("missing")));
+        assert!(
+            !dir.path().join("apparmor.d").exists(),
+            "no userspace dir involved"
+        );
+    }
+
+    /// The fence's verdict marker parses in both branches, and absence
+    /// stays unknown (Docker, or a fence that skips the AppArmor branch,
+    /// prints no marker and leaves the cache alone).
+    #[test]
+    fn fence_marker_parses_verdict_and_absence() {
+        assert_eq!(
+            fence_host_apparmor("nft output\nCELLO_HOST_APPARMOR=1\n"),
+            Some(true)
+        );
+        assert_eq!(
+            fence_host_apparmor("nft output\nCELLO_HOST_APPARMOR=0\n"),
+            Some(false)
+        );
+        assert_eq!(fence_host_apparmor("nft output\n"), None);
+    }
+
+    /// The fence shell detects the daemon host itself (global kernel
+    /// parameter, host securityfs, host userspace) and reports which
+    /// branch it took; the profile load runs only in the enforcing
+    /// branch. A node container without `/etc/apparmor.d` still gets a
+    /// verdict, because the check reads the host's paths.
+    #[test]
+    fn fence_shell_detects_host_and_reports() {
+        assert!(
+            FENCE_SH.contains("/sys/module/apparmor/parameters/enabled"),
+            "{FENCE_SH}"
+        );
+        assert!(
+            FENCE_SH.contains("/sys/kernel/security/apparmor"),
+            "{FENCE_SH}"
+        );
+        assert!(FENCE_SH.contains("/etc/apparmor.d"), "{FENCE_SH}");
+        assert!(FENCE_SH.contains("CELLO_HOST_APPARMOR=1"), "{FENCE_SH}");
+        assert!(FENCE_SH.contains("CELLO_HOST_APPARMOR=0"), "{FENCE_SH}");
+    }
+}
+
 #[cfg(test)]
 mod bridge_fence_tests {
     use super::*;
@@ -1095,6 +1437,22 @@ pub async fn prewarm() {
     }
 }
 
+/// The fence container's shell: apply the nftables rules, then (when
+/// `CELLO_APPARMOR=1`) detect host enforcement and report it. The fence
+/// sees the daemon host through its binds (`/sys/kernel/security`,
+/// `/etc/apparmor.d`) plus the global kernel parameter, so unlike the
+/// node it can tell a host that enforces from one that does not — even
+/// when the node itself runs in a container without `/etc/apparmor.d`.
+/// On enforcement it prints `CELLO_HOST_APPARMOR=1` and loads the
+/// `cello-default` profile; otherwise it prints `CELLO_HOST_APPARMOR=0`
+/// and skips the load. A stored fence image from before the AppArmor
+/// support has no `apparmor_parser`, so the load probes for it and fails
+/// with a redeploy directive: an upgraded node against a pre-upgrade
+/// deployment refuses container starts (fail-closed) instead of running
+/// them under no profile. Both the verdict and any failure text ride the
+/// fence container's logs into `ensure_fence`.
+const FENCE_SH: &str = "printf '%s' \"$CELLO_NFT\" | nft -f - && if [ \"$CELLO_APPARMOR\" = 1 ]; then if [ \"$(cat /sys/module/apparmor/parameters/enabled 2>/dev/null)\" = \"Y\" ] && [ -d /sys/kernel/security/apparmor ] && [ -d /etc/apparmor.d ]; then echo 'CELLO_HOST_APPARMOR=1'; if ! command -v apparmor_parser >/dev/null 2>&1; then echo 'cello-fence image predates AppArmor support (no apparmor_parser); redeploy to rebuild the fence image' >&2; exit 3; fi; printf '%s' \"$CELLO_PROFILE\" > /tmp/cello-default && apparmor_parser -r /tmp/cello-default; else echo 'CELLO_HOST_APPARMOR=0'; fi; fi";
+
 impl ContainerEngine {
     /// Connect to the engine and reap every container a previous process
     /// of this node left behind. A restarted node cannot know which of its
@@ -1386,12 +1744,42 @@ impl ContainerEngine {
         self.ensure_image(&image).await?;
         self.networks().await?;
         let rules = fence_rules_for_install(self.engine)?;
+        // On Podman with host AppArmor the fence container also loads the
+        // `cello-default` profile the Podman containers run under: it sees
+        // host securityfs through a bind and runs unconfined itself (its
+        // job is host policy), with the MAC_ADMIN capability the load
+        // needs. The profile's `#include` lines resolve against the host's
+        // `/etc/apparmor.d`, bind-mounted read-only for the load. The node
+        // only hints at enforcement via its kernel parameter (a node
+        // container has no `/etc/apparmor.d` to consult); the fence
+        // verifies the host itself and reports back, and a failed load
+        // fails the fence install, so container starts refuse rather than
+        // run unkilled. Docker fences (and kernels without enforcement)
+        // skip all of this and keep the old privileges.
+        let apparmor = fence_loads_apparmor_profile(self.engine, node_kernel_enforces_apparmor());
+        let mut env = vec![format!("CELLO_NFT={rules}")];
+        if apparmor {
+            env.push("CELLO_APPARMOR=1".to_string());
+            env.push(format!("CELLO_PROFILE={CELLO_APPARMOR_PROFILE}"));
+        }
+        let mut host_config = json!({
+            "NetworkMode": "host",
+            "CapAdd": ["NET_ADMIN"],
+        });
+        if apparmor {
+            host_config["SecurityOpt"] = json!(["apparmor=unconfined"]);
+            host_config["CapAdd"] = json!(["NET_ADMIN", "MAC_ADMIN"]);
+            host_config["Binds"] = json!([
+                "/sys/kernel/security:/sys/kernel/security",
+                "/etc/apparmor.d:/etc/apparmor.d:ro"
+            ]);
+        }
         let body = json!({
             "Image": image,
-            "Env": [format!("CELLO_NFT={rules}")],
-            "Cmd": ["sh", "-c", "printf '%s' \"$CELLO_NFT\" | nft -f -"],
+            "Env": env,
+            "Cmd": ["sh", "-c", FENCE_SH],
             "Labels": { "cello.node": self.node, "cello.fence": "1" },
-            "HostConfig": { "NetworkMode": "host", "CapAdd": ["NET_ADMIN"] },
+            "HostConfig": host_config,
         });
         // A timed-out create may leave a stopped fence container whose
         // id this call never learned; it carries the cello.node label,
@@ -1438,12 +1826,19 @@ impl ContainerEngine {
                 .get("StatusCode")
                 .and_then(Value::as_i64)
                 .unwrap_or(-1);
+            let logs = self.logs(&id).await.unwrap_or_default();
             if code != 0 {
-                let logs = self.logs(&id).await.unwrap_or_default();
                 return Err(anyhow!(
                     "the fence container exited with {code}: {}",
                     logs.trim()
                 ));
+            }
+            // The fence reports what it saw of the daemon host: cache the
+            // verdict for workload profile selection (every container start
+            // awaits this install). No marker (Docker, or a fence that
+            // skips the AppArmor branch) leaves the cache alone.
+            if let Some(reported) = fence_host_apparmor(&logs) {
+                *HOST_APPARMOR.write().unwrap() = Some(reported);
             }
             Ok(())
         }
@@ -1467,10 +1862,10 @@ impl ContainerEngine {
         Ok(())
     }
 
-    /// Both output streams of a stopped container, for an error message.
-    /// The sole caller is the fence error path, reading bytes of nft
-    /// output; `tail` bounds the body structurally so the control bound
-    /// stays safe whatever the caller reads.
+    /// Both output streams of a stopped container: the fence error path
+    /// reads bytes of nft output, and the success path reads the fence's
+    /// `CELLO_HOST_APPARMOR` verdict. `tail` bounds the body structurally
+    /// so the control bound stays safe whatever the caller reads.
     async fn logs(&self, id: &str) -> anyhow::Result<String> {
         let reply = self
             .docker
@@ -1821,6 +2216,17 @@ impl ContainerEngine {
             // fork bomb left exactly these behind.
             "Init": true,
         });
+        // On Podman where the fence reported host AppArmor (loaded at fence
+        // install), run under the `cello-default` profile instead of the
+        // stock `containers-default`, whose stacking breaks the same-profile
+        // signal and ptrace rules the exec kill needs. Docker keeps its
+        // default; without the fence's verdict there is no opt at all.
+        if let Some(opt) = apparmor_security_opt(self.engine, host_apparmor_reported()) {
+            host_config["SecurityOpt"]
+                .as_array_mut()
+                .expect("SecurityOpt stays an array")
+                .push(json!(opt));
+        }
         // A class can name its own runtime, else the node default. A class
         // that needs isolation names `runsc`, and the node's daemon must
         // have it or the start fails, so the class runs only where its
@@ -2286,19 +2692,35 @@ fn exec_resize_path(exec_id: &str, cols: u16, rows: u16) -> String {
 }
 
 /// The env var that marks one exec's process for its kill: `exec()`
-/// sets it to `<id>;`, and the kill scan matches that exact entry. The
-/// trailing `;` keeps id 12 from matching id 123.
+/// sets it to `<id>;`, and the kill scan matches that whole NUL-delimited
+/// entry. The trailing `;` keeps id 12 from matching id 123, and whole-
+/// entry matching keeps a tenant `MY_CELLO_EXEC_ID=<id>;` (or marker text
+/// embedded in another entry) from redirecting the kill.
 const EXEC_ID_ENV: &str = "CELLO_EXEC_ID";
 
-/// The shell scan that signals one exec's process: every `/proc` entry
-/// whose environment carries the exec's marker gets the signal. `kill`
-/// is the shell builtin, so the image needs no `kill` binary; it does
-/// need `sh`, `grep`, and `/proc`. Both interpolations are numeric, so
-/// the command cannot inject.
+/// Match one NUL-delimited environ entry exactly: `tr` splits entries
+/// to lines so `grep -x` anchors at entry boundaries. A substring match
+/// would let a prefixed name select an unrelated process. `path` is the
+/// environ file (a shell word, quoted by the caller); the redirect sits
+/// on `tr`, ahead of the pipe, so no leading-redirect subtlety.
+fn kill_scan_entry_match(path: &str, id: u64) -> String {
+    format!("tr '\\0' '\\n' <{path} 2>/dev/null|grep -qx \"{EXEC_ID_ENV}={id};\"")
+}
+
+/// The shell scan that signals one exec's process tree: every `/proc`
+/// entry whose environment carries the exec's marker as a whole
+/// NUL-delimited entry gets the signal, so children die with the leader.
+/// `kill` is the shell builtin, so the image needs no `kill` binary; it
+/// does need `sh`, `tr`, `grep`, and `/proc` — plus, on Podman, the
+/// `cello-default` AppArmor profile (see `CELLO_APPARMOR_PROFILE`), since
+/// the stock `containers-default` profile denies both the environ reads
+/// and the signals. Both interpolations are numeric, so the command
+/// cannot inject. A zero match exits nonzero.
 fn kill_scan_script(id: u64, signal: u32) -> String {
     format!(
-        "for d in /proc/[0-9]*;do grep -qa \"{EXEC_ID_ENV}={id};\" \"$d/environ\" 2>/dev/null&&kill -{signal} \"${{d#/proc/}}\";done"
-    )
+          "m=0;for d in /proc/[0-9]*;do if {} 2>/dev/null;then kill -{signal} \"${{d#/proc/}}\" 2>/dev/null;m=$((m+1));fi;done;exit $((m == 0))",
+          kill_scan_entry_match("\"$d/environ\"", id)
+      )
 }
 
 /// The `POST /containers/{id}/exec` body that runs the kill scan, pure
@@ -2322,11 +2744,14 @@ fn kill_exec_body(id: u64, signal: u32, user: Option<&str>) -> Value {
 /// SIGKILL, to clean up a daemon-side process whose post-start resize
 /// failed before its handle was registered.
 ///
-/// A scan that matches nothing signals nothing: a dead exec's marker
-/// died with it, so unlike a pid the marker cannot be reused onto an
-/// innocent process. An exec that forked children signals them too,
-/// since they inherit the marker. An image without `sh`, `grep`, or
-/// `/proc` degrades to a no-op kill, as before, but never misdelivers.
+/// A scan that matches nothing signals nothing, so the kill exec exits
+/// nonzero and the kill is an error here instead of a silent no-op (and a
+/// hang waiting for a tree that never dies): a dead exec's marker died
+/// with it, so unlike a pid the marker cannot be reused onto an innocent
+/// process. An exec that forked children signals them too, since they
+/// inherit the marker. An image without `sh`, `grep`, or `/proc` — or, on
+/// Podman, without the `cello-default` profile — degrades to an error, as
+/// before, but never misdelivers.
 async fn kill_via_exec(
     docker: &Docker,
     container: &str,
@@ -2355,7 +2780,47 @@ async fn kill_via_exec(
             "start exec",
         )
         .await?;
-    Ok(())
+    // The script is fast (reads and signals), but a wedged daemon must
+    // not wedge the caller: each inspect already has its own 10 s bound,
+    // yet 100 slow-but-answering inspects would pin this poll for
+    // ~15 minutes, far past the edge's ~30 s budget. Cap the whole poll
+    // at the shared lifecycle total, as the 409 loops do; the script
+    // exits nonzero when it signaled nothing.
+    let loop_started = asyncrt::mono_us();
+    let mut code = None;
+    for _ in 0..100 {
+        // Aggregate cap: slow-but-answering inspects must not pin the
+        // caller past the shared total. Falling out without a code
+        // keeps the existing error below.
+        if aggregate_budget_spent(loop_started, asyncrt::mono_us()) {
+            break;
+        }
+        let info = docker
+            .expect_control(
+                "GET",
+                &format!("/exec/{exec}/json"),
+                None,
+                "inspect kill exec",
+            )
+            .await?
+            .json()?;
+        if !info
+            .get("Running")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            code = info.get("ExitCode").and_then(Value::as_i64);
+            break;
+        }
+        asyncrt::sleep(Duration::from_millis(50)).await;
+    }
+    match code {
+        Some(0) => Ok(()),
+        Some(code) => {
+            anyhow::bail!("exec kill matched no live process (signal {signal}, kill exit {code})")
+        }
+        None => anyhow::bail!("the kill exec did not report an exit code"),
+    }
 }
 
 type WriteHalf = tokio::io::WriteHalf<Box<dyn Stream>>;
@@ -2889,8 +3354,14 @@ mod pty_tests {
         assert_eq!(body["Cmd"][0], serde_json::json!("sh"));
         assert_eq!(body["Cmd"][1], serde_json::json!("-c"));
         let script = body["Cmd"][2].as_str().expect("scan script");
-        assert!(script.contains("CELLO_EXEC_ID=12;"), "{script}");
+        assert!(
+            script.contains("grep -qx \"CELLO_EXEC_ID=12;\""),
+            "{script}"
+        );
         assert!(script.contains("kill -9 "), "{script}");
+        // A zero match exits nonzero: the engine turns it into the
+        // kill's error instead of a silent no-op.
+        assert!(script.contains("exit $((m == 0))"), "{script}");
         assert!(body.get("User").is_none());
         assert_eq!(body["AttachStdin"], serde_json::json!(false));
         assert_eq!(body["AttachStdout"], serde_json::json!(false));
@@ -3485,6 +3956,9 @@ mod kill_tests {
         /// touch the container itself.
         destructive: Vec<String>,
         sleep_running: bool,
+        /// The kill exec's reported exit code, by exec id: 0 when the
+        /// kill's scan matched a live sleep, nonzero on a zero match.
+        kill_exits: std::collections::HashMap<String, i64>,
         sleep_closer: Option<std::sync::mpsc::Sender<()>>,
         /// Fail the exec inspect, so `exec()` errors after the daemon
         /// started the process.
@@ -3505,6 +3979,7 @@ mod kill_tests {
                 sleep_running: true,
                 sleep_closer: None,
                 fail_exec_inspect: false,
+                kill_exits: std::collections::HashMap::new(),
             }));
             let serving = state.clone();
             std::thread::spawn(move || {
@@ -3596,7 +4071,7 @@ mod kill_tests {
         else {
             return false;
         };
-        script.contains(&format!("CELLO_EXEC_ID={marker}")) && script.contains("-9")
+        script.contains(&format!("grep -qx \"CELLO_EXEC_ID={marker}\"")) && script.contains("-9")
     }
 
     fn serve(stream: UnixStream, state: Arc<Mutex<MockState>>) {
@@ -3639,8 +4114,19 @@ mod kill_tests {
             return;
         }
         if method == "POST" && path.starts_with("/exec/") && path.ends_with("/start") && !upgraded {
+            let exec_id = path
+                .strip_prefix("/exec/")
+                .and_then(|rest| rest.strip_suffix("/start"))
+                .unwrap_or_default()
+                .to_string();
             let mut state = state.lock().unwrap();
-            if kill_shape_matches(&state.exec_creates) {
+            // The kill script exits nonzero on a zero match, and the
+            // engine turns that into the kill's error. A kill that lands
+            // after the sleep already died matches nothing, like a scan
+            // for a marker that died with it.
+            let matched = kill_shape_matches(&state.exec_creates) && state.sleep_running;
+            state.kill_exits.insert(exec_id, i64::from(!matched));
+            if matched {
                 state.sleep_running = false;
                 if let Some(closer) = state.sleep_closer.take() {
                     let _ = closer.send(());
@@ -3648,6 +4134,27 @@ mod kill_tests {
             }
             drop(state);
             respond(&mut stream, "204 No Content", b"");
+            return;
+        }
+        if method == "GET" && path.starts_with("/exec/kill-exec-") && path.ends_with("/json") {
+            let exec_id = path
+                .strip_prefix("/exec/")
+                .and_then(|rest| rest.strip_suffix("/json"))
+                .unwrap_or_default();
+            let code = state
+                .lock()
+                .unwrap()
+                .kill_exits
+                .get(exec_id)
+                .copied()
+                .unwrap_or(1);
+            respond(
+                &mut stream,
+                "200 OK",
+                json!({ "Running": false, "ExitCode": code })
+                    .to_string()
+                    .as_bytes(),
+            );
             return;
         }
         if method == "GET" && path == "/exec/sleep-exec/json" {
@@ -3794,11 +4301,18 @@ mod kill_tests {
                 }
                 other => panic!("kill runs a shell scan, got {other:?}"),
             };
-            assert!(script.contains(&marker), "{script}");
+            assert!(
+                script.contains(&format!("grep -qx \"{marker}\"")),
+                "{script}"
+            );
             assert!(script.contains("-9"), "{script}");
             assert!(!script.contains("424242"), "{script}");
         }
         assert_eq!(proc.wait().await.expect("exit code"), 137);
+        // The sleep is dead, so a second kill matches nothing: an error,
+        // never a silent success.
+        let error = proc.kill(9).await.expect_err("a dead exec kill errors");
+        assert!(error.to_string().contains("no live process"), "{error:#}");
         assert!(
             mock.state.lock().unwrap().destructive.is_empty(),
             "the kill must not touch the container"
@@ -3867,7 +4381,7 @@ mod kill_tests {
             .as_str()
             .expect("kill scan script");
         assert!(
-            script.contains(&format!("CELLO_EXEC_ID={marker}")),
+            script.contains(&format!("grep -qx \"CELLO_EXEC_ID={marker}\"")),
             "{script}"
         );
         assert!(script.contains("-9"), "{script}");
@@ -3964,6 +4478,41 @@ mod kill_tests {
             .call("DELETE", &format!("/containers/{name}?force=true"), None)
             .await
             .expect("remove test container");
+    }
+
+    /// The scan's match semantics against a synthetic environ: the exact
+    /// entry matches, while a prefixed name (`MY_CELLO_EXEC_ID`), marker
+    /// text embedded in another entry, and a neighbouring id do not. Runs
+    /// the real `kill_scan_entry_match` fragment through `sh`, so the form
+    /// the script ships is the form this pins.
+    #[test]
+    #[cfg(unix)]
+    #[allow(clippy::disallowed_methods)]
+    fn kill_scan_matches_only_whole_entries() {
+        let dir = tempfile::tempdir().expect("scratch dir");
+        let file = dir.path().join("environ");
+        let matches = |entries: &[u8]| -> bool {
+            std::fs::write(&file, entries).expect("fake environ");
+            let output = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(format!(
+                    "{} && echo MATCH",
+                    kill_scan_entry_match(&format!("{}", file.display()), 1)
+                ))
+                .output()
+                .expect("sh runs the match");
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("MATCH")
+        };
+        // The exact entry matches, even beside noise and the spoof.
+        assert!(matches(
+            b"PATH=/bin\0CELLO_EXEC_ID=1;\0MY_CELLO_EXEC_ID=1;\0"
+        ));
+        // The spoof alone (prefixed name, same id and value) matches nothing.
+        assert!(!matches(b"PATH=/bin\0MY_CELLO_EXEC_ID=1;\0"));
+        // Marker text embedded in another entry matches nothing.
+        assert!(!matches(b"FOO=xCELLO_EXEC_ID=1;y\0"));
+        // A neighbouring id matches nothing: the trailing `;` disambiguates.
+        assert!(!matches(b"CELLO_EXEC_ID=12;\0"));
     }
 }
 

@@ -56,7 +56,7 @@ export default {
 - **`running` / `monitor()`** — checks engine state and awaits container exit.
 - **`destroy()` / `signal(sig)`** — stops or signals the container.
 - **`getTcpPort(port).fetch()` / `.connect()`** — sends HTTP/WebSocket (`101`) or raw TCP requests to any container port.
-- **`exec()`** — runs a command inside the container (`kill()` and abort signals locate the process via `CELLO_EXEC_ID` in `/proc`, requiring `sh`, `grep`, and `/proc`; missing tools log `container_exec_kill_failed`).
+- **`exec()`** — runs a command inside the container (`kill()` and abort signals match the whole `CELLO_EXEC_ID` environ entry via `tr`+`grep -x`, requiring `sh`, `tr`, `grep`, and `/proc`; a kill that signals nothing is an error logged as `container_exec_kill_failed`, never a silent no-op). On Podman with host AppArmor the containers run under the `cello-default` profile (loaded at fence install), because the stock `containers-default` profile denies the scan and the signals.
 - **`setInactivityTimeout(ms)`** — sets the idle window (default `10` minutes).
 
 ## Building and running images
