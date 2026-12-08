@@ -4,6 +4,9 @@ export default defineConfig({
   title: "Cello",
   description:
     "Self-hosted, distributed Durable Objects. Run a Cloudflare Workers application on your own machines.",
+  logo: {
+    image: "/cello-icon.svg",
+  },
   github: {
     owner: "ryuzcorp",
     repo: "cello",
@@ -14,6 +17,24 @@ export default defineConfig({
       { label: "GitHub", href: "https://github.com/ryuzcorp/cello" },
       { label: "Changelog", href: "/changelog" },
     ],
+  },
+  theme: {
+    // Brand hue (cello orange) via the curated preset, so links and accents
+    // keep WCAG AA contrast in both modes. The raw brand mark #F8491D is
+    // reserved for the OG card palette, not body text.
+    accent: "orange",
+  },
+  seo: {
+    og: {
+      // SVG: the card inlines the mark; a PNG would fall back to an
+      // accent-initial tile. Palette accent is the raw brand orange.
+      logo: "/cello-icon.svg",
+      palette: { accent: "#F8491D" },
+    },
+    organization: {
+      logo: "/cello-logo.png",
+      sameAs: ["https://github.com/ryuzcorp/cello"],
+    },
   },
   deployment: {
     site: "https://cello.ryuz.eu",

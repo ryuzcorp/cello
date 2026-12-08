@@ -11,7 +11,7 @@ function* markdown(dir) {
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
     const path = join(dir, entry.name);
     if (entry.isDirectory()) yield* markdown(path);
-    else if (entry.name.endsWith(".md")) yield path;
+    else if (/\.mdx?$/.test(entry.name)) yield path;
   }
 }
 
