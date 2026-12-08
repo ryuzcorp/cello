@@ -1,0 +1,133 @@
+---
+import "./shared.css";
+---
+
+<section class="cl-section cl-hero" aria-labelledby="cl-hero-title">
+  <div class="cl-hero-inner">
+    <div class="cl-hero-copy">
+      <p class="cl-eyebrow">
+        <img
+          class="cl-eyebrow-mark"
+          src="/cello-icon.svg"
+          alt=""
+          width="20"
+          height="20"
+        />
+        Self-hosted Durable Objects
+      </p>
+      <h1 class="cl-title" id="cl-hero-title">
+        Self-host Durable Objects.
+      </h1>
+      <p class="cl-lede">
+        Run the Workers application you already have on your own machines.
+        Each Durable Object becomes a cell: one named server with its own
+        SQLite database, served by exactly one of your nodes at a time.
+      </p>
+      <p class="cl-ctas">
+        <a class="cl-btn cl-btn-primary" href="quickstart">Quickstart</a>
+        <a class="cl-btn cl-btn-ghost" href="install">Read the docs</a>
+      </p>
+      <div class="cl-term">
+        <p class="cl-term-caption">
+          Install the binary, then <a class="cl-link" href="quickstart">run the counter in the quickstart</a>:
+        </p>
+        <pre
+          class="cl-pre"
+          tabindex="0"
+          aria-label="Install command, scrollable"
+        ><code>curl -fsSL https://cello.ryuz.eu/install.sh | sh</code></pre>
+      </div>
+    </div>
+    <figure class="cl-figure cl-hero-art">
+      <img
+        src="/cello-logo.png"
+        alt="The Cello mark in vermilion"
+        width="1024"
+        height="1024"
+        fetchpriority="high"
+      />
+      <figcaption>
+        The Wrangler project you already have — no Cloudflare account, no
+        control plane.
+      </figcaption>
+    </figure>
+  </div>
+</section>
+
+<style>
+  .cl-hero-inner {
+    display: grid;
+    grid-template-columns: minmax(0, 7fr) minmax(0, 5fr);
+    gap: 3rem;
+    align-items: center;
+    max-width: 72rem;
+    margin: 0 auto;
+    padding: 4.5rem 1.5rem 3.5rem;
+  }
+  .cl-eyebrow {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.5rem;
+    margin: 0 0 1rem;
+    font-size: 0.8125rem;
+    font-weight: 700;
+    letter-spacing: 0.14em;
+    text-transform: uppercase;
+    color: var(--cl-brand-deep);
+  }
+  .cl-eyebrow-mark {
+    width: 1.25rem;
+    height: 1.25rem;
+  }
+  .cl-title {
+    margin: 0 0 1.25rem;
+    font-size: clamp(2.25rem, 6vw, 4.5rem);
+    line-height: 1.02;
+    letter-spacing: -0.03em;
+    text-wrap: balance;
+  }
+  .cl-lede {
+    margin: 0 0 2rem;
+    font-size: 1.25rem;
+    line-height: 1.55;
+    color: var(--cl-muted);
+    text-wrap: pretty;
+  }
+  .cl-hero .cl-ctas {
+    margin-bottom: 2rem;
+  }
+  .cl-term-caption {
+    margin: 0 0 0.5rem;
+    font-size: 0.875rem;
+    color: var(--cl-muted);
+  }
+  .cl-hero-art {
+    text-align: center;
+  }
+  .cl-hero-art img {
+    width: 100%;
+    max-height: 24rem;
+    height: auto;
+    object-fit: contain;
+  }
+  @media (max-width: 60rem) {
+    .cl-hero-inner {
+      grid-template-columns: minmax(0, 1fr);
+      gap: 2rem;
+      padding: 2.25rem 1.25rem 2.5rem;
+    }
+    .cl-title {
+      margin-bottom: 0.75rem;
+    }
+    .cl-lede {
+      margin-bottom: 1.25rem;
+      font-size: 1.0625rem;
+    }
+    .cl-hero .cl-ctas {
+      margin-bottom: 1.5rem;
+    }
+    .cl-hero-art {
+      max-width: 28rem;
+    }
+  }
+</style>

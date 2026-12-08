@@ -9,6 +9,7 @@ on:
   pull_request:
     paths:
       - docs/**
+      - public/**
       - README.md
       - scripts/install.sh
       - blume.config.ts
@@ -20,6 +21,7 @@ on:
   push:
     branches: [main]
     paths:
+      - public/**
       - docs/**
       - README.md
       - scripts/install.sh

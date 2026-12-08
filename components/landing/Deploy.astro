@@ -1,0 +1,189 @@
+---
+import "./shared.css";
+---
+
+<section class="cl-section cl-deploy" aria-labelledby="cl-deploy-title">
+  <div class="cl-wrap">
+    <p class="cl-kicker">From laptop to fleet</p>
+    <h2 class="cl-h2" id="cl-deploy-title">
+      The same project, at every size.
+    </h2>
+    <p class="cl-standfirst">
+      Start with this counter, or bring a Wrangler project that uses the <a class="cl-link" href="reference/cloudflare-compat">supported APIs</a>.
+      Each name in the URL gets its own count.
+    </p>
+    <div class="cl-cols">
+      <div class="cl-code-col">
+        <p class="cl-file">wrangler.jsonc</p>
+        <pre
+          class="cl-pre"
+          tabindex="0"
+          aria-label="wrangler.jsonc, scrollable"
+        ><code>&#123;
+  "name": "quickstart",
+  "main": "src/index.js",
+  "compatibility_date": "2026-01-01",
+  "durable_objects": &#123;
+    "bindings": [&#123; "name": "COUNTER", "class_name": "Counter" &#125;]
+  &#125;,
+  "migrations": [&#123; "tag": "v1", "new_sqlite_classes": ["Counter"] &#125;]
+&#125;</code></pre>
+        <p class="cl-file">src/index.js</p>
+        <pre
+          class="cl-pre"
+          tabindex="0"
+          aria-label="src/index.js, scrollable"
+        ><code>export class Counter &#123;
+  constructor(state) &#123;
+    this.storage = state.storage;
+  &#125;
+  async fetch(request) &#123;
+    let n = (await this.storage.get("n")) ?? 0;
+    n += 1;
+    await this.storage.put("n", n);
+    return Response.json(&#123; n &#125;);
+  &#125;
+&#125;
+
+export default &#123;
+  async fetch(request, env) &#123;
+    const name = new URL(request.url).searchParams.get("name") ?? "room-42";
+    const id = env.COUNTER.idFromName(name);
+    return env.COUNTER.get(id).fetch(request);
+  &#125;,
+&#125;;</code></pre>
+      </div>
+      <ol class="cl-steps">
+        <li>
+          <h3 class="cl-h3">Run it locally</h3>
+          <pre
+            class="cl-pre cl-cmd"
+            tabindex="0"
+            aria-label="Run locally, scrollable"
+          ><code>cello dev --port 9876</code></pre>
+          <p>
+            No Docker or cloud bucket needed. Request <code>/?name=room-42</code>
+            twice to get <code>1</code> then <code>2</code>. Request
+            <code>/?name=room-43</code> and its separate counter starts at
+            <code>1</code>.
+          </p>
+          <p>
+            <a class="cl-link" href="guides/local-dev">Local development</a>
+          </p>
+        </li>
+        <li>
+          <h3 class="cl-h3">Deploy to your bucket</h3>
+          <pre
+            class="cl-pre cl-cmd"
+            tabindex="0"
+            aria-label="Deploy command, scrollable"
+          ><code>cello deploy . --bucket s3://ledger</code></pre>
+          <p>
+            The upload becomes the serving deployment and nodes adopt it
+            without a restart. The bucket holds the code and every cell's
+            SQLite history.
+          </p>
+          <p>
+            <a class="cl-link" href="guides/deploy">Deploying</a>
+          </p>
+        </li>
+        <li>
+          <h3 class="cl-h3">Add nodes on a private network</h3>
+          <pre
+            class="cl-pre cl-cmd"
+            tabindex="0"
+            aria-label="Start a node, scrollable"
+          ><code>cello --bucket s3://ledger \
+  --listen 0.0.0.0:8787 \
+  --internal-listen 10.0.0.12:8788 \
+  --advertise node-a.internal:8788</code></pre>
+          <p>
+            Start each node with the same bucket settings and its own
+            reachable <code>--advertise</code> address. The nodes find each
+            other through the bucket; there is no join command.
+          </p>
+          <p>
+            <a class="cl-link" href="guides/run-fleet">Run a fleet</a>
+          </p>
+        </li>
+      </ol>
+    </div>
+  </div>
+</section>
+
+<style>
+  .cl-deploy {
+    border-top: 1px solid var(--cl-line);
+  }
+  .cl-cols {
+    display: grid;
+    grid-template-columns: minmax(0, 6fr) minmax(0, 6fr);
+    gap: 2.5rem;
+    align-items: start;
+  }
+  .cl-file {
+    margin: 0 0 0.4rem;
+    font-size: 0.8125rem;
+    font-weight: 700;
+    letter-spacing: 0.06em;
+    color: var(--cl-muted);
+  }
+  .cl-file + .cl-pre {
+    margin-bottom: 1.25rem;
+  }
+  .cl-cmd {
+    border-left: 4px solid var(--cl-brand);
+  }
+  .cl-steps {
+    margin: 0;
+    padding: 0;
+    list-style: none;
+    counter-reset: cl-step;
+  }
+  .cl-steps > li {
+    position: relative;
+    padding: 0 0 2rem 3.25rem;
+    counter-increment: cl-step;
+  }
+  .cl-steps > li:last-child {
+    padding-bottom: 0;
+  }
+  .cl-steps > li::before {
+    content: counter(cl-step);
+    position: absolute;
+    left: 0;
+    top: 0;
+    width: 2.25rem;
+    height: 2.25rem;
+    border-radius: 50%;
+    background: var(--cl-brand);
+    color: #fff;
+    font-weight: 700;
+    font-size: 1rem;
+    line-height: 2.25rem;
+    text-align: center;
+  }
+  .cl-steps > li:not(:last-child)::after {
+    content: "";
+    position: absolute;
+    left: 1.1rem;
+    top: 2.5rem;
+    bottom: 0.25rem;
+    width: 2px;
+    background: var(--cl-line);
+  }
+  .cl-steps .cl-h3 {
+    margin-top: 0.25rem;
+  }
+  .cl-steps p {
+    margin: 0.75rem 0 0;
+    font-size: 1rem;
+    line-height: 1.6;
+    color: var(--cl-muted);
+  }
+  @media (max-width: 60rem) {
+    .cl-cols {
+      grid-template-columns: minmax(0, 1fr);
+    }
+  }
+</style>

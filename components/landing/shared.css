@@ -1,0 +1,237 @@
+/*
+ * Shared landing tokens and common patterns for docs/index.mdx sections.
+ * Imported from each components/landing/*.astro file. Every selector is
+ * prefixed `cl-` to avoid collisions with Blume's own styles.
+ */
+
+.cl-section {
+  --cl-paper: #faf6ef;
+  --cl-ink: #1c1917;
+  --cl-muted: #57504a;
+  --cl-line: #e4dac6;
+  --cl-card: #fffdf8;
+  --cl-brand: #f8491d;
+  --cl-brand-deep: #c2330e;
+  background: var(--cl-paper);
+  color: var(--cl-ink);
+}
+
+html[data-theme="dark"] .cl-section {
+  --cl-paper: #161310;
+  --cl-ink: #f4eee2;
+  --cl-muted: #b3a898;
+  --cl-line: #2e2822;
+  --cl-card: #1e1a16;
+  --cl-brand: #ff6a3d;
+  --cl-brand-deep: #ff6a3d;
+}
+
+.cl-wrap {
+  max-width: 72rem;
+  margin: 0 auto;
+  padding: 3.5rem 1.5rem;
+}
+
+.cl-kicker {
+  margin: 0 0 0.5rem;
+  font-size: 0.8125rem;
+  font-weight: 700;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: var(--cl-brand-deep);
+}
+
+.cl-h2 {
+  margin: 0 0 1.5rem;
+  font-size: clamp(1.75rem, 3.5vw, 2.5rem);
+  letter-spacing: -0.02em;
+  line-height: 1.15;
+  text-wrap: balance;
+}
+
+.cl-h3 {
+  margin: 0 0 0.75rem;
+  font-size: 1.25rem;
+  letter-spacing: -0.01em;
+  line-height: 1.3;
+}
+
+.cl-standfirst {
+  margin: 0 0 2rem;
+  max-width: 46rem;
+  font-size: 1.125rem;
+  line-height: 1.6;
+  color: var(--cl-muted);
+}
+
+.cl-prose p {
+  margin: 0 0 1rem;
+  font-size: 1.0625rem;
+  line-height: 1.6;
+}
+
+.cl-section code {
+  padding: 0.1em 0.35em;
+  border-radius: 0.3em;
+  background: rgba(0, 0, 0, 0.06);
+  font-size: 0.9em;
+}
+
+html[data-theme="dark"] .cl-section code {
+  background: rgba(255, 255, 255, 0.09);
+}
+
+.cl-link {
+  font-weight: 650;
+  color: var(--cl-brand-deep);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.cl-link:hover {
+  color: var(--cl-ink);
+}
+
+.cl-link:focus-visible {
+  outline: 3px solid var(--cl-brand);
+  outline-offset: 3px;
+}
+
+.cl-figure {
+  margin: 0;
+  padding: 1.25rem;
+  border: 1px solid var(--cl-line);
+  border-radius: 1rem;
+  background: var(--cl-card);
+}
+
+.cl-figure figcaption {
+  margin-top: 0.75rem;
+  font-size: 0.875rem;
+  color: var(--cl-muted);
+}
+
+.cl-ctas {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.75rem;
+  margin: 0;
+}
+
+.cl-btn {
+  display: inline-block;
+  padding: 0.8rem 1.5rem;
+  border-radius: 999px;
+  font-size: 1rem;
+  font-weight: 650;
+  line-height: 1.2;
+  text-decoration: none;
+}
+
+.cl-btn-primary {
+  background: var(--cl-ink);
+  color: var(--cl-paper);
+}
+
+.cl-btn-primary:hover {
+  background: var(--cl-brand-deep);
+  color: #fff;
+}
+
+html[data-theme="dark"] .cl-section .cl-btn-primary:hover {
+  background: var(--cl-brand);
+  color: #161310;
+}
+
+.cl-btn-ghost {
+  border: 1.5px solid var(--cl-ink);
+  color: var(--cl-ink);
+}
+
+.cl-btn-ghost:hover {
+  border-color: var(--cl-brand-deep);
+  color: var(--cl-brand-deep);
+}
+
+.cl-btn:focus-visible {
+  outline: 3px solid var(--cl-brand);
+  outline-offset: 3px;
+}
+
+.cl-pre {
+  margin: 0;
+  padding: 1rem 1.25rem;
+  overflow-x: auto;
+  border: 1px solid var(--cl-line);
+  border-radius: 0.75rem;
+  background: var(--cl-ink);
+  color: #f5efe3;
+  font-size: 0.875rem;
+  line-height: 1.65;
+}
+
+.cl-pre code {
+  padding: 0;
+  border-radius: 0;
+  background: none;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+html[data-theme="dark"] .cl-pre {
+  background: #0d0b09;
+}
+
+/* Inline SVG diagrams: shared strokes, type, and dots. */
+.cl-diagram {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+
+.cl-diagram .cl-box {
+  fill: none;
+  stroke: var(--cl-ink);
+  stroke-width: 1.5;
+}
+
+.cl-diagram .cl-t {
+  fill: var(--cl-ink);
+  font-size: 15px;
+}
+
+.cl-diagram .cl-t-title {
+  font-weight: 700;
+}
+
+.cl-diagram .cl-t-mono {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 13px;
+}
+
+.cl-diagram .cl-t-note {
+  fill: var(--cl-muted);
+  font-size: 13.5px;
+}
+
+.cl-diagram .cl-arrow {
+  stroke: var(--cl-ink);
+  stroke-width: 2;
+}
+
+.cl-diagram .cl-arrow-head {
+  fill: var(--cl-ink);
+}
+
+.cl-diagram .cl-dot {
+  fill: var(--cl-brand);
+}
+
+@media (max-width: 60rem) {
+  /* Keep small diagram type legible: scroll the figure, not the page. */
+  .cl-figure {
+    overflow-x: auto;
+  }
+  .cl-figure .cl-diagram {
+    min-width: 32rem;
+  }
+}

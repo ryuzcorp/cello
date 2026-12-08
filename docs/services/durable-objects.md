@@ -4,7 +4,7 @@ description: Keep per-name state in a cell, and reach it from any node by stub.
 ---
 <!-- Modified by Ryuz Corp (Cello): stored-stub upgrade note. -->
 
-A Durable Object is a single-threaded actor with its own SQLite database. Cello calls each running Durable Object a **cell**: exactly one node serves it at a time. Read the [Cloudflare Durable Objects documentation](https://developers.cloudflare.com/durable-objects/) for the standard API.
+A Durable Object is a single-threaded actor with its own SQLite database. Cello calls each running Durable Object a **cell**: exactly one node serves it at a time. The name in `idFromName()` hashes to the cell's id, the id routes every stub call to the cell's owner node, and the cell's SQLite file lives in the fleet bucket — memory is only a cache that eviction or a move can drop, so the constructor must rebuild state from storage on every start. Read the [Cloudflare Durable Objects documentation](https://developers.cloudflare.com/durable-objects/) for the standard API.
 
 ## Run a minimal counter
 
