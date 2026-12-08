@@ -32,7 +32,11 @@ import "./shared.css";
           </li>
         </ul>
       </div>
-      <figure class="cl-figure">
+      <figure
+        class="cl-figure"
+        tabindex="0"
+        aria-labelledby="cl-scale-figcaption"
+      >
         <svg
           class="cl-diagram"
           viewBox="0 0 620 300"
@@ -106,7 +110,7 @@ import "./shared.css";
             s3://ledger
           </text>
         </svg>
-        <figcaption>
+        <figcaption id="cl-scale-figcaption">
           The fleet is the set of nodes that share one bucket. Lose a node
           and another takes its cells over — acknowledged writes survive
           under the durability contract.
@@ -239,10 +243,6 @@ import "./shared.css";
   }
   .cl-closing .cl-ctas {
     justify-content: center;
-  }
-  .cl-closing .cl-btn-primary:hover {
-    background: var(--cl-brand);
-    color: var(--cl-ink);
   }
   .cl-closing .cl-btn-ghost:hover {
     background: var(--cl-ink);

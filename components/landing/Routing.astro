@@ -22,10 +22,10 @@ import "./shared.css";
           A different name is a different cell with a different database.
         </p>
         <p>
-          Stop the node and the cell comes back with its stored rows. What it
-          held only in memory is gone; what it wrote stays written. That is
-          the whole mental model, and the diagram holds for every cell you
-          run.
+          Stop the node and the cell comes back with its acknowledged
+          writes. In-memory state is lost, and a write interrupted before
+          acknowledgment is not promised. That is the whole mental model,
+          and the diagram holds for every cell you run.
         </p>
         <p>
           <a class="cl-link" href="services/durable-objects">
@@ -33,7 +33,11 @@ import "./shared.css";
           </a>
         </p>
       </div>
-      <figure class="cl-figure">
+      <figure
+        class="cl-figure"
+        tabindex="0"
+        aria-labelledby="cl-routing-figcaption"
+      >
         <svg
           class="cl-diagram"
           viewBox="0 0 620 336"
@@ -140,7 +144,7 @@ import "./shared.css";
             Exactly one node serves each cell at a time.
           </text>
         </svg>
-        <figcaption>
+        <figcaption id="cl-routing-figcaption">
           Names address cells; cells own their database alone.
         </figcaption>
       </figure>

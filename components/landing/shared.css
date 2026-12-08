@@ -235,3 +235,8 @@ html[data-theme="dark"] .cl-pre {
     min-width: 32rem;
   }
 }
+
+ .cl-figure:focus-visible {
+   outline: 3px solid var(--cl-brand);
+   outline-offset: 3px;
+ }
