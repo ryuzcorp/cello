@@ -154,6 +154,7 @@ export default defineConfig({
     ],
     socials: {
       discord: "https://discord.gg/WnVTMCTz74",
+      x: "https://x.com/ryuzcorp",
     },
   },
   theme: {
@@ -185,6 +186,7 @@ export default defineConfig({
       sameAs: [
         "https://github.com/ryuzcorp/cello",
         "https://discord.gg/WnVTMCTz74",
+        "https://x.com/ryuzcorp",
       ],
     },
     sitemap: true,
