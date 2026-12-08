@@ -341,7 +341,18 @@ const structuredDataJson = JSON.stringify(structuredData).replaceAll("<", "\\u00
       </div>
 
       <div class={sx(s.footerBottom)}>
-        <span>© 2026 Ryuz Corp. Apache-2.0 License.</span>
+        <span>
+          © 2026{" "}
+          <a
+            href="https://ryuzcorp.com/"
+            target="_blank"
+            rel="noopener noreferrer"
+            class={sx(s.footerLink)}
+          >
+            Ryuz Corp
+          </a>
+          . Apache-2.0 License.
+        </span>
         <span>Linux amd64 &amp; arm64 · S3, R2, Tigris, GCS, Azure</span>
       </div>
     </footer>

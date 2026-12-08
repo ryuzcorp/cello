@@ -151,6 +151,7 @@ export default defineConfig({
       { label: "Durability", href: "/concepts/durability" },
       { label: "Compatibility", href: "/reference/cloudflare-compat" },
       { label: "Changelog", href: "/changelog" },
+      { label: "Ryuz Corp", href: "https://ryuzcorp.com/" },
     ],
     socials: {
       discord: "https://discord.gg/WnVTMCTz74",
