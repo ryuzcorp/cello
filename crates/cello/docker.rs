@@ -116,6 +116,19 @@ impl Docker {
         &self.socket
     }
 
+    /// Which daemon serves this socket, from `GET /version`. A daemon
+    /// that does not answer keeps Docker behavior: every option Cello
+    /// sends is Docker's, so an unknown answer must not flip Podman
+    /// handling on.
+    pub async fn engine_kind(&self) -> EngineKind {
+        let version = self
+            .call_control("GET", "/version", None, "inspect server version")
+            .await
+            .ok()
+            .and_then(|reply| reply.json().ok());
+        version.map_or(EngineKind::Docker, |version| engine_kind_of(&version))
+    }
+
     async fn connect(&self) -> anyhow::Result<UnixStream> {
         UnixStream::connect(&self.socket).await.with_context(|| {
             format!(
@@ -388,6 +401,36 @@ impl Docker {
     }
 }
 
+/// Which daemon serves the Engine API on this socket. Podman needs
+/// different network options (its compat layer maps Docker's
+/// `enable_icc:false` to netavark `isolate:true`, which drops all
+/// external forwarded traffic) and different DNS handling (its
+/// `resolv.conf` points at the netavark gateway the fence rejects),
+/// so the container plane branches on this once per connection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EngineKind {
+    Docker,
+    Podman,
+}
+
+/// Classify a `GET /version` document: Podman when any reported
+/// component names it (Docker reports `Engine`, Podman reports
+/// `Podman Engine` beside conmon and its OCI runtime), Docker
+/// otherwise, so an unknown future daemon keeps today's behavior.
+pub fn engine_kind_of(version: &serde_json::Value) -> EngineKind {
+    let mut names = version
+        .get("Components")
+        .and_then(|components| components.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|component| component.get("Name")?.as_str());
+    if names.any(|name| name.to_lowercase().contains("podman")) {
+        EngineKind::Podman
+    } else {
+        EngineKind::Docker
+    }
+}
+
 /// Poll the connection to completion. The daemon socket is outside the
 /// execution boundary: no engine decision depends on when the daemon
 /// answers, which is why the ambient runtime drives it, as `ws_client`
@@ -405,4 +448,41 @@ fn drive(connection: hyper::client::conn::http1::Connection<TokioIo<UnixStream>,
 pub fn frame_header(header: &[u8; 8]) -> (u8, usize) {
     let length = u32::from_be_bytes([header[4], header[5], header[6], header[7]]) as usize;
     (header[0], length)
+}
+
+#[cfg(test)]
+mod engine_kind_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn podman_version_detects_by_component_name() {
+        let version = json!({
+            "Platform": { "Name": "linux/amd64/fedora-45" },
+            "Components": [
+                { "Name": "Podman Engine", "Version": "4.9.3" },
+                { "Name": "Conmon", "Version": "conmon version 2.1.10, commit: " },
+                { "Name": "OCI Runtime (crun)", "Version": "crun version 1.14" },
+            ],
+        });
+        assert_eq!(engine_kind_of(&version), EngineKind::Podman);
+    }
+
+    #[test]
+    fn docker_version_stays_docker() {
+        let version = json!({
+            "Platform": { "Name": "Docker Engine - Community" },
+            "Components": [{ "Name": "Engine", "Version": "29.1.2" }],
+        });
+        assert_eq!(engine_kind_of(&version), EngineKind::Docker);
+    }
+
+    #[test]
+    fn unknown_daemon_keeps_docker_behavior() {
+        assert_eq!(engine_kind_of(&serde_json::Value::Null), EngineKind::Docker);
+        assert_eq!(
+            engine_kind_of(&json!({ "Components": [] })),
+            EngineKind::Docker
+        );
+    }
 }

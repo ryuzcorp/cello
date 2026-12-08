@@ -2,6 +2,11 @@
 title: Changelog
 description: What shipped in each Cello release, from v0.6.3-ryuzcorp.4 to v0.3.5.
 ---
+
+## Unreleased
+
+- **Container networks drop the Docker-only ICC option on Podman.** `cello` detects the engine from `GET /version` and creates Podman bridges with the bridge name alone, never `com.docker.network.bridge.enable_icc` (which Podman warns on and maps onto netavark `isolate` version-dependently instead of isolating the bridge). Container isolation on Podman stays in the nftables fence, which the new `podman` CI lane verifies end to end: a container reaches the public Internet by address but not its neighbour. Docker behaviour is unchanged.
+
 ## v0.3.5
 
 0.3.5 fixes four Workers and Wrangler compatibility issues and adds a branded Durable Objects landing. There is no storage format change or required migration.
