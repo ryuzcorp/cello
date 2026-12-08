@@ -820,7 +820,9 @@ fn quoted_lines(value: &str, lines: &mut std::str::Lines<'_>) -> Option<String> 
 
 async fn deploy_project(config: &Path, store: &Store, logs: bool) -> anyhow::Result<()> {
     let bucket = open_local_bucket(&store.database)?;
-    let built = deploy::build(&deploy::Options {
+    // A missing `name` serves under a stable local default; wrangler
+    // requires `name` only when deploying.
+    let built = deploy::build_for_dev(&deploy::Options {
         config: Some(config.to_path_buf()),
         bucket: None,
         endpoint: None,

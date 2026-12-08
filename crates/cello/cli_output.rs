@@ -148,6 +148,17 @@ impl Output {
         self.sink.write(|data| writeln!(data, "{line}"))
     }
 
+    /// Print one JSON value as one line, streaming straight to stdout.
+    /// For a caller with many rows (a large `d1 execute --json`), this
+    /// avoids holding every row's text before the first byte prints.
+    /// Like [`Self::row`], a closed reader ends the output quietly.
+    pub(crate) fn json_row(&mut self, value: &impl serde::Serialize) -> anyhow::Result<()> {
+        self.sink.write(|data| {
+            serde_json::to_writer(&mut *data, value)?;
+            writeln!(data)
+        })
+    }
+
     /// One opaque payload, byte for byte.
     ///
     /// Takes `self`, so nothing can be appended afterwards. That is what

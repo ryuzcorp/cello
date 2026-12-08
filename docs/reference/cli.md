@@ -51,7 +51,7 @@ cello invoke SCRIPT=VERSION... --path PATH --bucket NAME [--target SCRIPT] [--me
 cello dev [PROJECT] [--host IP] [--port PORT] [--logs] [--no-watch] [--watch-ignore GLOB]... [--clean] [--state DIR]
 ```
 
-`--port` defaults to `9876` (`0` assigns an ephemeral port); `--host` defaults to `127.0.0.1`. `--logs` shows node warning and information logs. `--no-watch` disables rebuilds; `--watch-ignore GLOB` (repeatable) ignores one more project-relative glob. `--clean` deletes the local state before the start. `--state DIR` (or `CELLO_DEV_STATE`) keeps local state in `DIR` instead of `PROJECT/.cello/dev`. See [develop locally](../guides/local-dev.md).
+`--port` defaults to `9876` (`0` assigns an ephemeral port); `--host` defaults to `127.0.0.1`. `--logs` shows node warning and information logs. `--no-watch` disables rebuilds; `--watch-ignore GLOB` (repeatable) ignores one more project-relative glob. `--clean` deletes the local state before the start. `--state DIR` (or `CELLO_DEV_STATE`) keeps local state in `DIR` instead of `PROJECT/.cello/dev`. A config without a top-level `name` still serves, under a default derived from the project directory; `cello deploy` requires `name`. See [develop locally](../guides/local-dev.md).
 
 ## Cells
 
@@ -73,7 +73,7 @@ cello d1 migrations apply DATABASE [PROJECT] --bucket NAME
 cello d1 migrations list DATABASE [PROJECT] --bucket NAME
 ```
 
-`DATABASE` is a `database_name` the project declares in `d1_databases`. `execute` prints a table; `--json` prints one JSON object per row. `--batch` reads a JSON array of `{"sql", "params"}` from stdin and runs it as one transactional batch (requires `--json`). `export` writes the database as SQL read under one transaction; `--table` (repeatable) exports only those tables with their indexes and triggers. Append `--local` to target the `cello dev` node instead of the fleet; `--local` takes no `--bucket`, and takes `--state DIR` when the dev node runs with an explicit state directory.
+`DATABASE` is a `database_name` the project declares in `d1_databases`. `execute` prints a table; `--json` prints one JSON object per row, with keys in SELECT order. `--batch` reads a JSON array of `{"sql", "params"}` from stdin and runs it as one transactional batch (requires `--json`). `export` writes the database as SQL read under one transaction; `--table` (repeatable) exports only those tables with their indexes and triggers. Append `--local` to target the `cello dev` node instead of the fleet; `--local` takes no `--bucket`, needs no top-level `name`, and takes `--state DIR` when the dev node runs with an explicit state directory.
 
 ## KV
 
