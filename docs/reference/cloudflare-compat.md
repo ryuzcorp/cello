@@ -103,6 +103,9 @@ use. An unsupported feature that stays silent is a defect.
   key, which is workerd's behaviour and not the WHATWG spec's `"blob"`.
 - `new Request(url, { method: "trace" })` normalizes to `TRACE`; `CONNECT`
   and `TRACK` are refused.
+- `new Request(url, request)` takes the method, headers, and body from
+  `request` while using the new URL. Both requests share the same body
+  stream. Clone the request before reading if both callers need the body.
 - A gzip or deflate response body decodes before delivery, unless your
   request names `accept-encoding` (then the body arrives raw, as the Fetch
   standard requires). `content-encoding` and the original `content-length`

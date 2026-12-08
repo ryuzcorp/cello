@@ -262,6 +262,252 @@ const routes = {
     out.texts = [await copy.text(), await original.text()];
     return out;
   },
+  // #339: a Request used as init lends its live body. The transcript pins
+  // the adoption (a shared one-shot stream, never a copy), the
+  // disturbed/locked construction refusals, init-wins precedence, explicit
+  // null versus undefined, the GET/HEAD method-override refusal, inherited
+  // getters, and the same contract through fetch().
+  "/request/as-init": async (request, _url, env) => {
+    const CT = { "content-type": "application/x-www-form-urlencoded" };
+    const make = (body = "a=1&b=2") =>
+      new Request("https://diff.test/in", { method: "POST", headers: CT, body });
+    const keys = async (r) => [...(await r.formData()).keys()];
+    const tryIt = async (fn) => {
+      try { return await fn(); } catch (e) { return `${e.name}: ${e.message}`; }
+    };
+    const out = {};
+    out.direct = await tryIt(() => keys(make()));
+    out.requestAsInput = await tryIt(() => keys(new Request(make())));
+    out.core = {
+      keys: await tryIt(() => keys(new Request("https://diff.test/out", make()))),
+      text: await tryIt(() => new Request("https://diff.test/out", make()).text()),
+      bodyNull: new Request("https://diff.test/out", make()).body === null,
+    };
+    {
+      const src = make();
+      const derived = new Request("https://diff.test/out", src);
+      out.ownership = {
+        method: derived.method,
+        url: derived.url,
+        contentType: derived.headers.get("content-type"),
+        sameBody: derived.body === src.body,
+        srcUsedAtConstruct: src.bodyUsed,
+        srcTextFirst: await tryIt(() => src.text()),
+        derivedTextAfter: await tryIt(() => derived.text()),
+      };
+    }
+    {
+      const src = make();
+      const derived = new Request("https://diff.test/out", src);
+      out.ownershipReverse = {
+        derivedTextFirst: await tryIt(() => derived.text()),
+        srcTextAfter: await tryIt(() => src.text()),
+      };
+    }
+    {
+      const srcA = new Request("https://diff.test/a",
+        { method: "POST", headers: CT, body: "a=1" });
+      const srcB = new Request("https://diff.test/b",
+        { method: "POST", headers: CT, body: "bb=22" });
+      out.precedence = {
+        both: await tryIt(async () => {
+          const d = new Request(srcA, srcB);
+          return { url: d.url, method: d.method, text: await d.text() };
+        }),
+        srcAUsed: srcA.bodyUsed,
+        srcBUsed: srcB.bodyUsed,
+        srcATextAfter: await tryIt(() => srcA.text()),
+        srcBTextAfter: await tryIt(() => srcB.text()),
+      };
+    }
+    {
+      // An explicit null is a present empty body: the input is not adopted.
+      // (`{ body: undefined }` with a Request prior exercises the unrelated
+      // buffered input-copy path, which shares fate in workerd and copies
+      // here; that baseline divergence is out of scope, so it stays
+      // unpinned.)
+      const nullSrc = make();
+      out.explicitNull = {
+        result: await tryIt(async () => {
+          const d = new Request(nullSrc, { body: null });
+          return { method: d.method, bodyNull: d.body === null, text: await d.text() };
+        }),
+        srcUsed: nullSrc.bodyUsed,
+      };
+    }
+    {
+      const used = make();
+      await used.text();
+      out.usedInit = await tryIt(async () => {
+        const d = new Request("https://diff.test/out", used);
+        return { bodyNull: d.body === null, text: await d.text() };
+      });
+    }
+    {
+      const locked = make();
+      const reader = locked.body.getReader();
+      out.lockedInit = await tryIt(async () => {
+        const d = new Request("https://diff.test/out", locked);
+        return { bodyNull: d.body === null, text: await d.text() };
+      });
+      reader.releaseLock();
+      out.lockedSrcAfterRelease = await tryIt(() => locked.text());
+    }
+    {
+      const mkStream = () => new ReadableStream({ start(c) {
+        c.enqueue(new TextEncoder().encode("q=1"));
+        c.close();
+      } });
+      const disturbed = mkStream();
+      await disturbed.getReader().read();
+      out.plainDisturbed = await tryIt(async () => {
+        const d = new Request("https://diff.test/out",
+          { method: "POST", body: disturbed, duplex: "half" });
+        return { bodyNull: d.body === null, text: await d.text() };
+      });
+      const held = mkStream();
+      const heldReader = held.getReader();
+      out.plainLocked = await tryIt(async () => {
+        const d = new Request("https://diff.test/out",
+          { method: "POST", body: held, duplex: "half" });
+        return { bodyNull: d.body === null, text: await d.text() };
+      });
+      heldReader.releaseLock();
+      const comboReq = new Request("https://diff.test/i",
+        { method: "POST", body: mkStream(), duplex: "half" });
+      const comboReader = comboReq.body.getReader();
+      await comboReader.read();
+      out.requestCombo = await tryIt(async () => {
+        const d = new Request("https://diff.test/out", comboReq);
+        return { bodyNull: d.body === null, text: await d.text() };
+      });
+      comboReader.releaseLock();
+    }
+    {
+      const streamSrc = new Request("https://diff.test/s", {
+        method: "POST",
+        headers: CT,
+        body: new ReadableStream({ start(c) {
+          c.enqueue(new TextEncoder().encode("s=1"));
+          c.close();
+        } }),
+        duplex: "half",
+      });
+      const d = new Request("https://diff.test/out", streamSrc);
+      out.streamInit = {
+        bodyNull: d.body === null,
+        sameBody: d.body === streamSrc.body,
+        srcUsedAtConstruct: streamSrc.bodyUsed,
+        text: await tryIt(() => d.text()),
+        srcTextAfter: await tryIt(() => streamSrc.text()),
+      };
+    }
+    {
+      const getSrc = new Request("https://diff.test/g");
+      const d = new Request("https://diff.test/out", getSrc);
+      out.getInit = {
+        method: d.method,
+        bodyNull: d.body === null,
+        text: await tryIt(() => d.text()),
+      };
+    }
+    {
+      const overSrc = make();
+      out.methodOverrideGet = await tryIt(async () => {
+        const d = new Request(overSrc, { method: "GET" });
+        return { method: d.method, bodyNull: d.body === null, text: await d.text() };
+      });
+      const headSrc = make();
+      out.methodOverrideHead = await tryIt(async () => {
+        const d = new Request(headSrc, { method: "HEAD" });
+        return { method: d.method, bodyNull: d.body === null, text: await d.text() };
+      });
+      out.overrideSrcAfter = {
+        used: overSrc.bodyUsed,
+        text: await tryIt(() => overSrc.text()),
+      };
+    }
+    {
+      // An inherited getter runs exactly once too: presence and value share
+      // one [[Get]] through the prototype (#339).
+      let protoReads = 0;
+      const init = Object.create({
+        method: "POST",
+        headers: CT,
+        get body() { protoReads++; return "p=1"; },
+      });
+      out.protoInit = await tryIt(async () => {
+        const d = new Request("https://diff.test/out", init);
+        return { reads: protoReads, method: d.method, bodyNull: d.body === null, text: await d.text() };
+      });
+    }
+    {
+      // A side-effectful `body` getter runs exactly once: the presence
+      // decision and the adopted value share one [[Get]] (#339).
+      let ctorReads = 0;
+      const getterInit = {
+        method: "POST",
+        headers: CT,
+        get body() { ctorReads++; return "a=1"; },
+      };
+      out.getterCtor = await tryIt(async () => {
+        const d = new Request("https://diff.test/out", getterInit);
+        return { reads: ctorReads, text: await d.text() };
+      });
+    }
+    {
+      // The same single read through a fetch wrapper with a POST input: the
+      // init body wins, the input stays untouched.
+      const postInput = new Request(`${env.HELPER}/echo`,
+        { method: "POST", headers: CT, body: "x=0" });
+      let wrapReads = 0;
+      const wrapInit = {
+        method: "POST",
+        headers: CT,
+        get body() { wrapReads++; return "bb=22"; },
+      };
+      out.getterFetchTwo = await tryIt(async () => {
+        const echoed = await (await fetch(postInput, wrapInit)).json();
+        return {
+          reads: wrapReads,
+          method: echoed.method,
+          bodyBytes: echoed.bodyBytes,
+          inputUsed: postInput.bodyUsed,
+          inputTextAfter: await tryIt(() => postInput.text()),
+        };
+      });
+    }
+    out.fetchInit = await tryIt(async () => {
+      const echoed = await (await fetch(`${env.HELPER}/echo`, make())).json();
+      return { method: echoed.method, bodyBytes: echoed.bodyBytes };
+    });
+    {
+      const reqA = new Request(`${env.HELPER}/echo`,
+        { method: "POST", headers: CT, body: "a=1" });
+      const reqB = new Request("https://diff.test/x",
+        { method: "POST", headers: CT, body: "bb=22" });
+      out.fetchTwo = {
+        result: await tryIt(async () => {
+          const echoed = await (await fetch(reqA, reqB)).json();
+          return { method: echoed.method, bodyBytes: echoed.bodyBytes };
+        }),
+        reqAUsed: reqA.bodyUsed,
+        reqBUsed: reqB.bodyUsed,
+        reqATextAfter: await tryIt(() => reqA.text()),
+        reqBTextAfter: await tryIt(() => reqB.text()),
+      };
+    }
+    out.incomingAsInit = await tryIt(async () => {
+      const d = new Request("https://diff.test/out", request);
+      return { method: d.method, bodyNull: d.body === null, text: await d.text() };
+    });
+    out.incomingCopyAfter = await tryIt(async () => {
+      const d = new Request(request);
+      return { method: d.method, bodyNull: d.body === null, text: await d.text() };
+    });
+    out.incomingTextAfter = await tryIt(() => request.text());
+    return out;
+  },
 
   // --------------------------------------------------------------- Response
   "/response/defaults": () => {
