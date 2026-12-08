@@ -4161,8 +4161,15 @@ mod real_engine_tests {
             .expect("list the test images")
             .json()
             .expect("image list JSON");
+        // Tolerate an array (Docker shape) or an id-keyed object: the
+        // compat list shape varies by daemon.
+        let entries: Vec<&Value> = match &images {
+            Value::Array(entries) => entries.iter().collect(),
+            Value::Object(entries) => entries.values().collect(),
+            _ => Vec::new(),
+        };
         let mut held = Vec::new();
-        for entry in images.as_array().into_iter().flatten() {
+        for entry in entries {
             let id = entry.get("Id").and_then(Value::as_str).unwrap_or("?");
             let tags: Vec<&str> = entry
                 .get("RepoTags")
@@ -4172,14 +4179,16 @@ mod real_engine_tests {
             held.push(format!("{id} {tags:?}"));
             if id == reference
                 || id.strip_prefix("sha256:") == Some(reference)
-                || tags.iter().any(|tag| *tag == reference)
+                || tags.contains(&reference)
             {
                 return id.to_string();
             }
         }
+        let body = serde_json::to_string(&images).unwrap_or_default();
         panic!(
-            "test image {reference} is not in the daemon; it holds:\n{}",
-            held.join("\n")
+            "test image {reference} is not in the daemon; it holds:\n{}\nraw (500): {}",
+            held.join("\n"),
+            body.chars().take(500).collect::<String>()
         );
     }
 

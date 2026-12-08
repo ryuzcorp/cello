@@ -126,6 +126,8 @@ jobs:
           podman network ls
           podman ps -a
           podman network inspect cello || true
+          echo "--- compat /images/json (500 chars) ---"
+          curl -s --unix-socket /run/podman/podman.sock http://localhost/images/json | head -c 500; echo
           for ref in "localhost/cello-fence:ci" "localhost%2Fcello-fence%3Aci" "cello-fence:ci"; do
             code=$(curl -s -o /dev/null -w '%{http_code}' --unix-socket /run/podman/podman.sock "http://localhost/images/$ref/json" || true)
             echo "inspect $ref -> $code"
