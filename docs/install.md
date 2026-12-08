@@ -6,7 +6,7 @@ description: Install the cello binary or run it from Docker, and check the requi
 ## Binary
 
 ```sh
-curl -fsSL https://cello.ryuz.eu/install.sh | sh
+curl -fsSL https://cello.ryuzcorp.com/install.sh | sh
 ```
 
 The installer downloads the `cello` binary for Linux amd64 or arm64 from [GitHub Releases](https://github.com/ryuzcorp/cello/releases). It installs the latest stable release. Set `CELLO_INSTALL_DIR` to choose the directory; otherwise the binary goes to `/usr/local/bin`, or to `~/.local/bin` when that directory is not writable. Put the directory on your `PATH` if the installer asks you to.

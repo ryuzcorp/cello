@@ -13,30 +13,30 @@ plane or consensus service, and an inactive cell costs almost nothing. One 8 GB 
 ## Install
 
 ```sh
-curl -fsSL https://cello.ryuz.eu/install.sh | sh
+curl -fsSL https://cello.ryuzcorp.com/install.sh | sh
 ```
 
-Then run the [Quickstart](https://cello.ryuz.eu/quickstart): a Worker
+Then run the [Quickstart](https://cello.ryuzcorp.com/quickstart): a Worker
 with a Durable Object on `cello dev`, then a two-node fleet that
 shares one bucket. Takes about 15 minutes.
 
 ## Docs
 
-**https://cello.ryuz.eu** — [Install](https://cello.ryuz.eu/install) ·
-[Quickstart](https://cello.ryuz.eu/quickstart) ·
-[Run a fleet](https://cello.ryuz.eu/guides/run-fleet) ·
-[Services](https://cello.ryuz.eu/services/workers) ·
-[Changelog](https://cello.ryuz.eu/changelog)
+**https://cello.ryuzcorp.com** — [Install](https://cello.ryuzcorp.com/install) ·
+[Quickstart](https://cello.ryuzcorp.com/quickstart) ·
+[Run a fleet](https://cello.ryuzcorp.com/guides/run-fleet) ·
+[Services](https://cello.ryuzcorp.com/services/workers) ·
+[Changelog](https://cello.ryuzcorp.com/changelog)
 
 ## Based on celld
 
 Cello is a renamed continuation of [celld](https://github.com/denoland/celld)
 by Deno Land Inc. — [what Cello adds over
-upstream](https://cello.ryuz.eu/project/what-cello-adds) documents every
+upstream](https://cello.ryuzcorp.com/project/what-cello-adds) documents every
 improvement. Cello reads celld-written data; stop all celld nodes first
 (a mixed fleet is unsupported), rename `CELLD_*` variables to `CELLO_*`,
 and start Cello. See [Upgrading to
-0.2.0](https://cello.ryuz.eu/guides/upgrade).
+0.2.0](https://cello.ryuzcorp.com/guides/upgrade).
 
 ## License
 
