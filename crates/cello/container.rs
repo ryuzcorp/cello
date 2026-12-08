@@ -180,9 +180,13 @@ const BRIDGE_NAME_OPTION: &str = "com.docker.network.bridge.name";
 /// to the node itself, which is where the internal listener and the public
 /// listener bind; replies to connections the node opened still pass.
 /// Forward: nothing to the private ranges, where the fleet, the VPC, and
-/// the metadata service live. Rules on the host side of the bridge cover
-/// every runtime, gVisor included, and no process inside a container can
-/// see them, let alone remove them.
+/// the metadata service live. A second, bridge-family table drops frames
+/// switched between ports of the cello bridges, which the inet forward
+/// chain cannot see when the host disabled bridge-nf-call-iptables;
+/// frames to or from the host stack never cross that hook, so ingress,
+/// DNS, and egress are unaffected. Rules on the host side of the bridge
+/// cover every runtime, gVisor included, and no process inside a container
+/// can see them, let alone remove them.
 const FENCE_RULES: &str = r#"table inet cello
 delete table inet cello
 table inet cello {
@@ -199,17 +203,65 @@ table inet cello {
 }
 "#;
 
+/// The L2 half of the fence: drops frames the cello bridges switch
+/// between their ports, which never reaches the inet forward chain when
+/// the host disabled bridge-nf-call-iptables. Port-to-port traffic is
+/// the only thing a bridge forward hook sees that is not to or from the
+/// host stack — locally destined frames take the input path, and the
+/// host's own frames carry no input bridge — so ingress, DNS, and egress
+/// pass through untouched on every engine. Installed together with
+/// `FENCE_RULES` by the same privileged fence container, which keeps the
+/// install fail-closed whatever uid or netns cello itself runs in.
+const BRIDGE_FENCE_RULES: &str = r#"table bridge cello
+delete table bridge cello
+table bridge cello {
+  chain forward {
+    type filter hook forward priority -10; policy accept;
+    meta ibrname { "cello0", "cello1" } drop
+  }
+}
+"#;
+
+#[cfg(test)]
+mod bridge_fence_tests {
+    use super::*;
+
+    /// The bridge table drops exactly switched traffic on the cello
+    /// bridges, and nothing else: one rule, matching the input bridge
+    /// by name, in a forward hook that locally destined and
+    /// host-originated frames never cross.
+    #[test]
+    fn bridge_table_drops_only_switched_traffic_on_cello_bridges() {
+        assert!(BRIDGE_FENCE_RULES.contains("table bridge cello"));
+        assert!(BRIDGE_FENCE_RULES.contains("type filter hook forward"));
+        assert!(
+            BRIDGE_FENCE_RULES.contains(r#"meta ibrname { "cello0", "cello1" } drop"#),
+            "{BRIDGE_FENCE_RULES}"
+        );
+        assert_eq!(
+            BRIDGE_FENCE_RULES.matches("drop").count(),
+            1,
+            "exactly one verdict: {BRIDGE_FENCE_RULES}"
+        );
+        assert!(
+            !BRIDGE_FENCE_RULES
+                .lines()
+                .any(|line| line.trim_start().starts_with("accept")),
+            "no accept verdicts to audit: {BRIDGE_FENCE_RULES}"
+        );
+    }
+}
 /// Docker's bridge option that forbids traffic between two containers on
 /// the same bridge. The node still reaches every container, because it
 /// speaks from the host side of the bridge. Docker-only: Podman's compat
 /// layer consumes it into netavark state (netavark `isolate:true` on 4.9,
 /// ignored with a warning on 6.x) instead of isolating the bridge, so
-/// Podman networks are created without it. Container isolation on Podman
-/// is the fence (forwarded and host-bound traffic) plus bridge port
-/// isolation (same-bridge L2 traffic the fence's forward chain cannot
-/// see when the host disabled bridge-nf-call-iptables); the forward
-/// chain's rejects cover the subnets both engines allocate (Docker's
-/// 172.18/16-style pools and netavark's 10.88/10.89 pools).
+/// Podman networks are created without it. Container isolation is the
+/// fence's forward and input chains plus, for same-bridge L2 traffic the
+/// inet forward chain cannot see when the host disabled
+/// bridge-nf-call-iptables, the bridge-family table; the forward chain's
+/// rejects cover the subnets both engines allocate (Docker's 172.18/16
+/// pools and netavark's 10.88/10.89 pools).
 const ICC_OPTION: &str = "com.docker.network.bridge.enable_icc";
 
 /// The `POST /networks/create` body for one of the two bridges, pure so
@@ -234,133 +286,6 @@ fn network_create_body(name: &str, internal: bool, bridge: &str, engine: EngineK
         "Internal": internal,
         "Options": Value::Object(options),
     })
-}
-
-/// Set Linux bridge port isolation on every port of `bridge`, so two
-/// containers on the same bridge cannot reach each other at L2. The
-/// fence only sees traffic that crosses a netfilter hook; same-bridge
-/// L2-switched traffic bypasses its forward chain when the host
-/// disabled bridge-nf-call-iptables, and netavark's own isolation
-/// does not block it either. Isolated ports still reach non-isolated
-/// endpoints — the host stack, the gateway, the Internet — so ingress,
-/// DNS, and egress are unaffected; only port-to-port traffic drops.
-/// Podman-only: Docker isolates in the bridge via `enable_icc:false`.
-/// Best-effort: a port that vanishes mid-write, or a kernel without
-/// the flag, warns and leaves the fence as the decider rather than
-/// failing the container start.
-#[allow(clippy::disallowed_methods)]
-// Host bridge state under /sys, not node storage: synchronous sysfs
-// reads over a handful of entries, taken once per container start.
-// Needs the cello process to run as root (the brport attributes are
-// root-writable); otherwise it warns per port and the fence stays the
-// decider.
-fn isolate_bridge_ports(sysfs: &std::path::Path, bridge: &str) {
-    let ports = match bridge_ports(sysfs, bridge) {
-        Ok(ports) => ports,
-        Err(_) => return,
-    };
-    if ports.is_empty() {
-        tracing::warn!(
-            event = "container_bridge_no_ports",
-            bridge,
-            "no ports found on the container bridge right after a start; peer isolation did not apply"
-        );
-    }
-    for port in ports {
-        if std::fs::write(port.join("brport/isolated"), b"1\n").is_err() {
-            tracing::warn!(
-                event = "container_bridge_isolate_failed",
-                port = %port.display(),
-                "could not isolate a container bridge port; containers on this bridge may reach each other"
-            );
-        }
-    }
-}
-
-/// The host interfaces enslaved to `bridge`: every `/sys/class/net`
-/// entry whose `master` link names it. Pure over its `sysfs` root so
-/// tests pin it without a host.
-#[allow(clippy::disallowed_methods)]
-// Host bridge state under /sys, not node storage (see above).
-fn bridge_ports(sysfs: &std::path::Path, bridge: &str) -> std::io::Result<Vec<PathBuf>> {
-    let mut ports = Vec::new();
-    for entry in std::fs::read_dir(sysfs.join("class/net"))? {
-        let entry = entry?;
-        let master = entry.path().join("master");
-        let target = match std::fs::read_link(&master) {
-            Ok(target) => target,
-            Err(_) => continue,
-        };
-        if target.file_name().and_then(|name| name.to_str()) == Some(bridge) {
-            ports.push(entry.path());
-        }
-    }
-    Ok(ports)
-}
-
-/// The bridge interface whose ports a starting container joins: the
-/// internal bridge when offline, the open one otherwise. Takes interface
-/// names (`cello0`/`cello1`), never the network names — `bridge_ports`
-/// matches sysfs masters.
-fn start_bridge_ifname<'a>(open: &'a str, internal: &'a str, offline: bool) -> &'a str {
-    if offline {
-        internal
-    } else {
-        open
-    }
-}
-
-#[cfg(test)]
-#[allow(clippy::disallowed_methods)]
-// Test fixture under a tempdir, not node storage.
-mod bridge_isolation_tests {
-    use super::*;
-
-    fn fake_port(root: &std::path::Path, name: &str, master: Option<&str>) -> PathBuf {
-        let dir = root.join("class/net").join(name);
-        std::fs::create_dir_all(dir.join("brport")).unwrap();
-        std::fs::write(dir.join("brport/isolated"), b"0\n").unwrap();
-        if let Some(bridge) = master {
-            std::os::unix::fs::symlink(format!("../../{bridge}"), dir.join("master")).unwrap();
-        }
-        dir
-    }
-
-    #[test]
-    fn isolation_marks_only_the_bridges_ports() {
-        let root = tempfile::tempdir().unwrap();
-        let sysfs = root.path();
-        let member = fake_port(sysfs, "vethAAA", Some("cello0"));
-        let other = fake_port(sysfs, "vethBBB", Some("cello1"));
-        let free = fake_port(sysfs, "eth0", None);
-        isolate_bridge_ports(sysfs, "cello0");
-        assert_eq!(
-            std::fs::read(member.join("brport/isolated")).unwrap(),
-            b"1\n",
-            "the bridge's own port is isolated"
-        );
-        assert_eq!(
-            std::fs::read(other.join("brport/isolated")).unwrap(),
-            b"0\n",
-            "another bridge's port is untouched"
-        );
-        assert_eq!(
-            std::fs::read(free.join("brport/isolated")).unwrap(),
-            b"0\n",
-            "an unenslaved interface is untouched"
-        );
-    }
-
-    #[test]
-    fn isolation_on_a_missing_sysfs_is_a_quiet_no_op() {
-        isolate_bridge_ports(std::path::Path::new("/nonexistent-cello-sysfs"), "cello0");
-    }
-
-    #[test]
-    fn starting_containers_join_the_right_bridge() {
-        assert_eq!(start_bridge_ifname("cello0", "cello1", false), "cello0");
-        assert_eq!(start_bridge_ifname("cello0", "cello1", true), "cello1");
-    }
 }
 
 #[cfg(test)]
@@ -701,14 +626,15 @@ fn fence_ruleset(node_addrs: &[IpAddr]) -> String {
     rules
 }
 
-/// The ruleset `ensure_fence` installs: `FENCE_RULES` unless
-/// `CELLO_FENCE_NODE_NETNS=auto` cuts the node-netns exception. Every
+/// The ruleset `ensure_fence` installs: the inet table (`FENCE_RULES`
+/// unless `CELLO_FENCE_NODE_NETNS=auto` cuts the node-netns exception)
+/// plus the bridge table (`BRIDGE_FENCE_RULES`, unconditional). Every
 /// misconfiguration fails here, before any container starts: an unknown
 /// mode, an unreadable address list, or an unparseable entry all refuse the
 /// fence rather than install a surprising one.
 fn fence_rules_for_install() -> anyhow::Result<String> {
     if FenceNodeNetns::from_env()? == FenceNodeNetns::Off {
-        return Ok(FENCE_RULES.to_string());
+        return Ok(format!("{FENCE_RULES}{BRIDGE_FENCE_RULES}"));
     }
     let addrs = fence_node_addrs(std::env::var(FENCE_NODE_ADDRS_ENV))?;
     if addrs.is_empty() {
@@ -727,7 +653,7 @@ fn fence_rules_for_install() -> anyhow::Result<String> {
             "the fence admits replies to the node's own addresses"
         );
     }
-    Ok(fence_ruleset(&addrs))
+    Ok(format!("{}{BRIDGE_FENCE_RULES}", fence_ruleset(&addrs)))
 }
 
 /// The node addresses `auto` admits replies to, from the read of
@@ -1930,14 +1856,6 @@ impl ContainerEngine {
                 )
                 .await?
                 .json()?;
-            // Podman-only L2 peer isolation (see `isolate_bridge_ports`):
-            // Docker isolates in the bridge via `enable_icc:false`.
-            if cfg!(target_os = "linux") && self.engine == EngineKind::Podman {
-                isolate_bridge_ports(
-                    std::path::Path::new("/sys"),
-                    start_bridge_ifname(OPEN_BRIDGE, INTERNAL_BRIDGE, offline),
-                );
-            }
             Ok::<_, anyhow::Error>(address_of(&info))
         }
         .await;
@@ -4454,15 +4372,40 @@ mod real_engine_tests {
         ]
     }
 
+    /// Dump the installed bridge table through nftables and pin its
+    /// shape: the `meta ibrname` drop over both cello bridges. Runs
+    /// `sudo -n nft` (the lane has passwordless sudo); a missing table
+    /// or binary fails loudly instead of silently skipping, so the
+    /// neighbour leg below cannot pass on an unfenced host.
+    fn assert_bridge_table() {
+        let output = std::process::Command::new("sudo")
+            .args(["-n", "nft", "list", "table", "bridge", "cello"])
+            .output()
+            .expect("nft must run to prove the bridge table");
+        assert!(
+            output.status.success(),
+            "the bridge fence table is installed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let table = String::from_utf8_lossy(&output.stdout);
+        for want in [
+            "type filter hook forward",
+            r#"meta ibrname { "cello0", "cello1" } drop"#,
+        ] {
+            assert!(table.contains(want), "bridge table lacks {want}: {table}");
+        }
+    }
+
     /// Podman networks skip Docker's ICC option (Podman warns on it on
     /// every version probed and maps it onto netavark `isolate`
     /// version-dependently), keep the fence's bridge names, and still
     /// pass traffic: a container reaches the public Internet by address,
-    /// but not its neighbour — the neighbour block holds through bridge
-    /// port isolation even where the host bypasses the fence's forward
-    /// chain for L2-switched traffic. On Docker the same test pins the
-    /// ICC option and the bridge's own isolation. Fails on origin/main
-    /// under Podman: the scratch create warns and the neighbour stays
+    /// but not its neighbour. The neighbour block holds on every host
+    /// through the bridge-family fence table (asserted below), which the
+    /// inet forward chain cannot replace where the host bypasses it for
+    /// L2-switched traffic. On Docker the same test pins the ICC option
+    /// and the bridge's own isolation. Fails on origin/main under
+    /// Podman: the scratch create warns and the neighbour stays
     /// reachable; passes with the fix.
     #[tokio::test]
     async fn real_engine_networks_egress_and_isolation() {
@@ -4487,6 +4430,7 @@ mod real_engine_tests {
         }
         let kind = engine.docker.engine_kind().await;
         engine.ensure_fence().await.expect("the fence installs");
+        assert_bridge_table();
 
         // The create shape, read back from the daemon. Docker keeps the
         // ICC and bridge-name options; on Podman the compat inspect hides
