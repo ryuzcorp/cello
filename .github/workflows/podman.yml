@@ -72,6 +72,8 @@ jobs:
             echo "expected podman 4.x (ubuntu-24.04), got $(podman --version)" >&2
             exit 1
           fi
+          # The test asserts the installed bridge table through nftables.
+          command -v nft >/dev/null || sudo apt-get install -y nftables
           sudo systemctl stop podman.socket podman.service 2>/dev/null || true
           sudo mkdir -p /run/podman
           sudo chmod 755 /run/podman
@@ -124,11 +126,8 @@ jobs:
           env -u CONTAINER_HOST podman build -t cello-fence:ci -f /tmp/fence.Dockerfile /tmp
           env -u CONTAINER_HOST podman save localhost/cello-fence:ci | podman load
           podman image exists "$CELLO_TEST_FENCE_IMAGE"
-      # The test writes bridge port-isolation flags under /sys, which is
-      # root-writable, so it runs as root (ephemeral runner: root-owned
-      # files under ./target do not leak anywhere).
       - name: Engine conformance
-        run: sudo -E env "PATH=$HOME/.cargo/bin:$PATH" cargo test --profile ci -p cello --lib -- real_engine_
+        run: cargo test --profile ci -p cello --lib -- real_engine_
       # Forensics on failure: images, networks, and what the compat
       # image endpoint says (the raw reference beside the encoded one,
       # to pin down name routing).
@@ -142,11 +141,10 @@ jobs:
           podman network ls
           podman ps -a
           podman network inspect cello || true
-          echo "--- bridge netfilter sysctls (0 means L2 bypasses the fence forward chain) ---"
+          echo "--- bridge netfilter sysctls (0 means the inet forward chain misses L2-switched traffic) ---"
           cat /proc/sys/net/bridge/bridge-nf-call-iptables /proc/sys/net/bridge/bridge-nf-call-ip6tables 2>/dev/null || echo "no bridge-nf sysctls"
-          echo "--- bridge ports, masters, and isolation flags ---"
-          for m in /sys/class/net/*/master; do echo "$m -> $(readlink "$m" 2>/dev/null)"; done 2>/dev/null || true
-          grep -H . /sys/class/net/*/brport/isolated 2>/dev/null || echo "no brport flags readable"
+          echo "--- installed fence tables ---"
+          sudo -n nft list tables || echo "nft list failed"
           curl -s --unix-socket /run/podman/podman.sock http://localhost/images/json | head -c 500; echo
           for ref in "localhost/cello-fence:ci" "localhost%2Fcello-fence%3Aci" "cello-fence:ci"; do
             code=$(curl -s -o /dev/null -w '%{http_code}' --unix-socket /run/podman/podman.sock "http://localhost/images/$ref/json" || true)
