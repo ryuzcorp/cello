@@ -39,6 +39,11 @@ jobs:
       CELLO_TEST_IMAGE: docker.io/library/node:26-trixie-slim
       CELLO_TEST_FENCE_IMAGE: localhost/cello-fence:ci
       CELLO_TEST_ENGINE_SOCK: /run/podman/podman.sock
+      # Every `podman` CLI call in this lane must hit the rootful service
+      # above. Without this the runner user's CLI works rootless against
+      # its own store (pull/build/images all succeed there), while the
+      # test dials the rootful socket whose store stays empty.
+      CONTAINER_HOST: unix:///run/podman/podman.sock
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
