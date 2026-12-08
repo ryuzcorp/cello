@@ -37,15 +37,11 @@ import "./shared.css";
         <p>
           One cell owns one task or agent. Alarms wake it on a schedule,
           SQLite holds its scratchpad across restarts, and single-writer
-          ownership keeps two agents from doing the same job twice.
+          ownership means one writer at a time — keep retried work
+          idempotent.
         </p>
       </li>
     </ul>
-    <p class="cl-more">
-      <a class="cl-link" href="services/durable-objects">
-        See the runnable counter and the WebSocket story
-      </a>
-    </p>
   </div>
 </section>
 
@@ -81,9 +77,6 @@ import "./shared.css";
     font-size: 1rem;
     line-height: 1.6;
     color: var(--cl-muted);
-  }
-  .cl-more {
-    margin: 1.75rem 0 0;
   }
   @media (max-width: 60rem) {
     .cl-cards {
