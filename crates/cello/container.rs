@@ -204,10 +204,12 @@ table inet cello {
 /// speaks from the host side of the bridge. Docker-only: Podman's compat
 /// layer consumes it into netavark state (netavark `isolate:true` on 4.9,
 /// ignored with a warning on 6.x) instead of isolating the bridge, so
-/// Podman networks are created without it and keep container isolation
-/// in the fence instead: the forward chain rejects every private-range
-/// destination, which covers the subnets both engines allocate
-/// (Docker's 172.18/16-style pools and netavark's 10.88/10.89 pools).
+/// Podman networks are created without it. Container isolation on Podman
+/// is the fence (forwarded and host-bound traffic) plus bridge port
+/// isolation (same-bridge L2 traffic the fence's forward chain cannot
+/// see when the host disabled bridge-nf-call-iptables); the forward
+/// chain's rejects cover the subnets both engines allocate (Docker's
+/// 172.18/16-style pools and netavark's 10.88/10.89 pools).
 const ICC_OPTION: &str = "com.docker.network.bridge.enable_icc";
 
 /// The `POST /networks/create` body for one of the two bridges, pure so
@@ -232,6 +234,105 @@ fn network_create_body(name: &str, internal: bool, bridge: &str, engine: EngineK
         "Internal": internal,
         "Options": Value::Object(options),
     })
+}
+
+/// Set Linux bridge port isolation on every port of `bridge`, so two
+/// containers on the same bridge cannot reach each other at L2. The
+/// fence only sees traffic that crosses a netfilter hook; same-bridge
+/// L2-switched traffic bypasses its forward chain when the host
+/// disabled bridge-nf-call-iptables, and netavark's own isolation
+/// does not block it either. Isolated ports still reach non-isolated
+/// endpoints — the host stack, the gateway, the Internet — so ingress,
+/// DNS, and egress are unaffected; only port-to-port traffic drops.
+/// Podman-only: Docker isolates in the bridge via `enable_icc:false`.
+/// Best-effort: a port that vanishes mid-write, or a kernel without
+/// the flag, warns and leaves the fence as the decider rather than
+/// failing the container start.
+#[allow(clippy::disallowed_methods)]
+// Host bridge state under /sys, not node storage: synchronous sysfs
+// reads over a handful of entries, taken once per container start.
+fn isolate_bridge_ports(sysfs: &std::path::Path, bridge: &str) {
+    let ports = match bridge_ports(sysfs, bridge) {
+        Ok(ports) => ports,
+        Err(_) => return,
+    };
+    for port in ports {
+        if std::fs::write(port.join("brport/isolated"), b"1\n").is_err() {
+            tracing::warn!(
+                event = "container_bridge_isolate_failed",
+                port = %port.display(),
+                "could not isolate a container bridge port; containers on this bridge may reach each other"
+            );
+        }
+    }
+}
+
+/// The host interfaces enslaved to `bridge`: every `/sys/class/net`
+/// entry whose `master` link names it. Pure over its `sysfs` root so
+/// tests pin it without a host.
+#[allow(clippy::disallowed_methods)]
+// Host bridge state under /sys, not node storage (see above).
+fn bridge_ports(sysfs: &std::path::Path, bridge: &str) -> std::io::Result<Vec<PathBuf>> {
+    let mut ports = Vec::new();
+    for entry in std::fs::read_dir(sysfs.join("class/net"))? {
+        let entry = entry?;
+        let master = entry.path().join("master");
+        let target = match std::fs::read_link(&master) {
+            Ok(target) => target,
+            Err(_) => continue,
+        };
+        if target.file_name().and_then(|name| name.to_str()) == Some(bridge) {
+            ports.push(entry.path());
+        }
+    }
+    Ok(ports)
+}
+
+#[cfg(test)]
+#[allow(clippy::disallowed_methods)]
+// Test fixture under a tempdir, not node storage.
+mod bridge_isolation_tests {
+    use super::*;
+
+    fn fake_port(root: &std::path::Path, name: &str, master: Option<&str>) -> PathBuf {
+        let dir = root.join("class/net").join(name);
+        std::fs::create_dir_all(dir.join("brport")).unwrap();
+        std::fs::write(dir.join("brport/isolated"), b"0\n").unwrap();
+        if let Some(bridge) = master {
+            std::os::unix::fs::symlink(format!("../../{bridge}"), dir.join("master")).unwrap();
+        }
+        dir
+    }
+
+    #[test]
+    fn isolation_marks_only_the_bridges_ports() {
+        let root = tempfile::tempdir().unwrap();
+        let sysfs = root.path();
+        let member = fake_port(sysfs, "vethAAA", Some("cello0"));
+        let other = fake_port(sysfs, "vethBBB", Some("cello1"));
+        let free = fake_port(sysfs, "eth0", None);
+        isolate_bridge_ports(sysfs, "cello0");
+        assert_eq!(
+            std::fs::read(member.join("brport/isolated")).unwrap(),
+            b"1\n",
+            "the bridge's own port is isolated"
+        );
+        assert_eq!(
+            std::fs::read(other.join("brport/isolated")).unwrap(),
+            b"0\n",
+            "another bridge's port is untouched"
+        );
+        assert_eq!(
+            std::fs::read(free.join("brport/isolated")).unwrap(),
+            b"0\n",
+            "an unenslaved interface is untouched"
+        );
+    }
+
+    #[test]
+    fn isolation_on_a_missing_sysfs_is_a_quiet_no_op() {
+        isolate_bridge_ports(std::path::Path::new("/nonexistent-cello-sysfs"), "cello0");
+    }
 }
 
 #[cfg(test)]
@@ -1801,6 +1902,15 @@ impl ContainerEngine {
                 )
                 .await?
                 .json()?;
+            // Podman-only L2 peer isolation (see `isolate_bridge_ports`):
+            // Docker isolates in the bridge via `enable_icc:false`. The
+            // container joined `internal` when offline, `open` otherwise.
+            if cfg!(target_os = "linux") && self.engine == EngineKind::Podman {
+                isolate_bridge_ports(
+                    std::path::Path::new("/sys"),
+                    if offline { &internal } else { &open },
+                );
+            }
             Ok::<_, anyhow::Error>(address_of(&info))
         }
         .await;
@@ -4317,13 +4427,16 @@ mod real_engine_tests {
         ]
     }
 
-    /// Podman networks skip Docker's ICC option (older Podman maps it to
-    /// netavark `isolate:true`, killing all egress), keep the fence's
-    /// bridge names, and still pass traffic: a container reaches the
-    /// public Internet by address, but not its neighbour. On Docker the
-    /// same test pins the ICC option and the bridge's own isolation.
-    /// Fails on origin/main under Podman 4.9 (egress dead through the
-    /// isolated network); passes with the fix.
+    /// Podman networks skip Docker's ICC option (Podman warns on it on
+    /// every version probed and maps it onto netavark `isolate`
+    /// version-dependently), keep the fence's bridge names, and still
+    /// pass traffic: a container reaches the public Internet by address,
+    /// but not its neighbour — the neighbour block holds through bridge
+    /// port isolation even where the host bypasses the fence's forward
+    /// chain for L2-switched traffic. On Docker the same test pins the
+    /// ICC option and the bridge's own isolation. Fails on origin/main
+    /// under Podman: the scratch create warns and the neighbour stays
+    /// reachable; passes with the fix.
     #[tokio::test]
     async fn real_engine_networks_egress_and_isolation() {
         let Some(_) = engine_socket() else { return };
