@@ -104,6 +104,10 @@ jobs:
       # fence install needs. The fence Dockerfile is the
       # `FENCE_DOCKERFILE` const in `crates/cello/deploy.rs` (pinned by
       # its unit test); the job extracts it rather than duplicating it.
+      # The pull goes to the rootful store through CONTAINER_HOST; the
+      # fence image builds rootless (a service-side build trips over the
+      # uploaded context's temp dir) and is then saved into the rootful
+      # store the test dials.
       - name: Pull and build test images
         run: |
           set -euo pipefail
@@ -117,7 +121,8 @@ jobs:
               m.group(1).encode().decode('unicode_escape'))
           EOF
           cat /tmp/fence.Dockerfile
-          podman build -t cello-fence:ci -f /tmp/fence.Dockerfile /tmp
+          env -u CONTAINER_HOST podman build -t cello-fence:ci -f /tmp/fence.Dockerfile /tmp
+          env -u CONTAINER_HOST podman save localhost/cello-fence:ci | podman load
           podman image exists "$CELLO_TEST_FENCE_IMAGE"
       - name: Engine conformance
         run: cargo test --profile ci -p cello --lib -- real_engine_
