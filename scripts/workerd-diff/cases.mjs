@@ -382,6 +382,16 @@ export const cases = [
   { name: "request-options", fixture: "fetchapi", path: "/request/options" },
   { name: "request-signal-abort", fixture: "fetchapi", path: "/request/signal-abort" },
   { name: "request-clone", fixture: "fetchapi", path: "/request/clone" },
+  // #339: a Request used as init lends its live body. Two requests so the
+  // incoming-GET shape is pinned both with a wire body and bodyless.
+  {
+    name: "request-as-init",
+    fixture: "fetchapi",
+    requests: [
+      { method: "GET", path: "/request/as-init", body: ["g=1"] },
+      { method: "GET", path: "/request/as-init" },
+    ],
+  },
   { name: "response-status", fixture: "fetchapi", path: "/response/status" },
   { name: "body-invalid-json", fixture: "fetchapi", path: "/body/invalid-json" },
   { name: "body-formdata-urlencoded", fixture: "fetchapi", path: "/body/formdata-urlencoded" },

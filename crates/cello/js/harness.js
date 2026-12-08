@@ -199,6 +199,11 @@ const __BODY_NOT_BYTES = "This ReadableStream did not return bytes.";
 const __BODY_USED =
   "Body has already been used. It can only be used once. " +
   "Use tee() first if you need to read it twice.";
+// Workerd's refusal for a GET or HEAD request that carries a body: the check
+// runs on the init-supplied body and on an input whose method init overrides
+// to GET or HEAD, but never on a copy that keeps the prior's method (#339).
+const __GET_HEAD_BODY =
+  "Request with a GET or HEAD method cannot have a body.";
 // A chunk's window is read from internal slots only: a guest can define own
 // `buffer`, `byteOffset` and `byteLength` properties on a view, and reading
 // them off the chunk pads the body, reads the wrong window, or throws from
@@ -665,7 +670,14 @@ const __bodyConsume = async (receiver) => {
       throw new TypeError(__BODY_USED);
     __markBodyUsed(receiver);
   }
-  if (state.bytes !== null) return state.bytes;
+  if (state.bytes !== null) {
+    // The bytes cross without touching the body stream, so an alias sharing
+    // that stream would replay them: disturb the shared stream as the bytes
+    // are consumed (#339). A null body has no stream to disturb.
+    if (state.body !== null)
+      __cello.$$readableState(state.body).disturbed = true;
+    return state.bytes;
+  }
   return __drainBody(receiver);
 };
 const __bodyText = async (receiver) => {
@@ -1030,25 +1042,48 @@ globalThis.Request = class Request {
         throw new TypeError(`Invalid HTTP method string: ${raw}`);
       method = upper;
     }
-    const hasBody =
-      Object.prototype.hasOwnProperty.call(init, "body");
-    let body = hasBody ? init.body : null;
+    // WebIDL reads dictionary members with [[Get]], so a Request used as
+    // init exposes `body` through Body.prototype's getter, not an own
+    // property (#339). Presence is a non-undefined value: an explicit null
+    // is a present empty body, as workerd's is. A single [[Get]]: a
+    // side-effectful getter runs once, so the presence decision and the
+    // adopted value cannot disagree.
+    const initBody = init.body;
+    const hasBody = initBody !== undefined;
+    let body = hasBody ? initBody : null;
     // The refusal is for a body a script *supplies* with a GET/HEAD. A
-    // Request used as the init dict carries its own `body` as an own
-    // property, and `new Request(url, request)` is the standard proxy shape
-    // -- workerd accepts it for an incoming GET, whose body presence comes
-    // from the wire, not from the init. A clone's tee'd branch
-    // (`__PRIOR_BODY`) is the same case.
+    // Request used as the init dict lends its live body, and
+    // `new Request(url, request)` is the standard proxy shape -- workerd
+    // accepts it for an incoming GET, whose body presence comes from the
+    // wire, not from the init. A clone's tee'd branch (`__PRIOR_BODY`) is
+    // the same case.
     if (hasBody && body != null && !(init instanceof Request) &&
         init[__PRIOR_BODY] !== true &&
         (method === "GET" || method === "HEAD") && !incoming)
-      throw new TypeError(
-        "Request with a GET or HEAD method cannot have a body.");
+      throw new TypeError(__GET_HEAD_BODY);
     let stream = null;
     let typed = null;
     if (hasBody && body !== null && typeof body === "object") {
-      if (body instanceof ReadableStream) stream = body;
-      else if ((typed = __typedBody(body)) !== null) { /* bytes and type */ }
+      if (body instanceof ReadableStream) {
+        // A stream body is one-shot: workerd refuses a disturbed or locked
+        // stream at construction, before the input is touched. Disturbance
+        // wins over a held reader in both shapes; a Request used as init is
+        // then checked as a Request, with its own message for a held
+        // reader, while any other stream reports the extraction messages.
+        // All three are workerd's, verbatim.
+        if (__cello.$$readableState(body).disturbed)
+          throw new TypeError(
+            "This ReadableStream is disturbed (has already been read from), " +
+            "and cannot be used as a body.");
+        if (init instanceof Request && body.locked)
+          throw new TypeError(
+            "This ReadableStream is currently locked to a reader.");
+        if (body.locked)
+          throw new TypeError(
+            "This ReadableStream is locked to a reader, " +
+            "and cannot be used as a body.");
+        stream = body;
+      } else if ((typed = __typedBody(body)) !== null) { /* bytes and type */ }
       else stream = __iterableBody(body);
     }
     // Workerd's copy steals the input's body, so a Request whose buffered
@@ -1063,6 +1098,12 @@ globalThis.Request = class Request {
       // steal it, with workerd's own message.
       if (priorState.body != null && priorState.body.locked)
         throw new TypeError(__BODY_LOCKED_REQUEST);
+      // Overriding the input's method to GET or HEAD while it still carries
+      // a body is refused, as workerd's is. A copy that keeps the prior's
+      // method is not, so an incoming GET still copies (#339).
+      if ((method === "GET" || method === "HEAD") &&
+          init.method !== undefined && priorState.hasBody)
+        throw new TypeError(__GET_HEAD_BODY);
     }
     if (!hasBody && prior && priorState.bytes === null) {
       // Adopt the prior request's stream; per spec the prior body
@@ -1134,6 +1175,12 @@ globalThis.Request = class Request {
       // rewrites it must be told, not silently ignored (#169).
       immutableHeaders: incoming,
       hasBody: hasBodyFlag,
+      // Whether a fetch wrapper must take the input's body once this
+      // construction succeeds: the input carried a body and the init lent
+      // none, read from the same snapshot the constructor used, so a
+      // side-effectful `body` getter cannot split the decision from the
+      // adopted value (#339).
+      takeInputBody: !hasBody && prior !== null && priorState.hasBody === true,
       redirect,
       callCache,
       signal,
@@ -1612,30 +1659,55 @@ const __EGRESS_REFUSAL_MARKER = "CELLO_EGRESS_REFUSED:";
 // `fetch(request)` consumes the request's body: workerd's Request copy steals
 // it, so the input reports `bodyUsed` afterwards and a second fetch is
 // refused with Request's reconstruction error. The Request constructor itself
-// stays non-marking -- `clone()` and `new Request(r)` rebuild an unused body
-// from the bytes -- so every fetch surface that forwards the body takes it
-// here (#127). A request with no body (a GET) is not consumed, and an `init`
-// with its own `body` leaves the input alone, both as workerd behaves.
+// stays non-marking for the input it copies -- `clone()` and `new Request(r)`
+// rebuild an unused body from the bytes -- so every fetch surface that
+// forwards the body takes it here (#127). A request with no body (a GET) is
+// not consumed, and an `init` that carries its own `body` leaves the input
+// alone, both as workerd behaves. Presence is a [[Get]] for a non-undefined
+// value, so a Request init counts, exactly as in the constructor (#339).
 const __FETCH_USED = "Cannot reconstruct a Request with a used body.";
 const __fetchAdoptsBody = (input, init) =>
   input instanceof Request && __requestState(input).hasBody === true &&
-  !(init !== null && typeof init === "object" &&
-    Object.prototype.hasOwnProperty.call(init, "body"));
+  !(init !== null && typeof init === "object" && init.body !== undefined);
 // `usedBefore` is snapshotted before the Request copy: constructing it marks a
 // streaming prior as it adopts its stream, and a copy that throws on an
 // invalid init must leave the input untouched, as workerd's does.
 const __fetchTakeBody = (input, usedBefore) => {
   if (usedBefore) throw new TypeError(__FETCH_USED);
   __markBodyUsed(input);
+  // A buffered prior's bytes cross without touching its stream, so a
+  // Request-as-init alias sharing that stream would replay them: disturb
+  // the shared stream at take time (#339). A streaming prior's send reads
+  // (and disturbs) the stream itself, so only the buffered path needs this.
+  // `__markBodyUsed` itself is untouched: it still marks only the wrapper.
+  const state = __requestState(input);
+  if (state.bytes !== null && state.body !== null)
+    __cello.$$readableState(state.body).disturbed = true;
+};
+// Single-snapshot fetch construction: the constructor reads `init.body`
+// exactly once, and the take decision comes from the snapshot it used, so a
+// side-effectful getter cannot split the two (#339). Returns the built
+// request with a `take` that forwards the input's body exactly where the old
+// inline sequence took it: a failed construction never reaches it, leaving
+// the input untouched, as workerd's does.
+const __fetchRequest = (input, init) => {
+  const prior = input instanceof Request ? input : null;
+  const usedBefore = prior === null ? false : prior.bodyUsed;
+  const req = new Request(input, init);
+  return { req, take: () => {
+    if (__requestState(req).takeInputBody) __fetchTakeBody(input, usedBefore);
+  } };
 };
 globalThis.fetch = async (input, init) => {
   // Whose section this call belongs to: a nested section that is still open
   // when the response arrives holds the response until it drains (#268).
   const hold = __captureNestedHold();
   const rawUrl = typeof input === "string" ? input : input?.url;
-  const adoptsBody = __fetchAdoptsBody(input, init);
-  const usedBefore = adoptsBody && input.bodyUsed;
+  // A data: URL never builds a Request: adoption stays a standalone single
+  // [[Get]] with no constructor to disagree with (#339).
   if (typeof rawUrl === "string" && rawUrl.startsWith("data:")) {
+    const adoptsBody = __fetchAdoptsBody(input, init);
+    const usedBefore = adoptsBody && input.bodyUsed;
     if (adoptsBody) __fetchTakeBody(input, usedBefore);
     // Even a data: URL waits: workerd holds every subrequest completion
     // while a deeper section is open, not just network ones (#268). With
@@ -1645,8 +1717,8 @@ globalThis.fetch = async (input, init) => {
     await __holdNestedSections(hold);
     return response;
   }
-  const req = new Request(input, init);
-  if (adoptsBody) __fetchTakeBody(input, usedBefore);
+  const { req, take } = __fetchRequest(input, init);
+  take();
   // `fetch(url, { headers: { Upgrade: "websocket" } })` is the other way
   // Cloudflare opens an outbound socket, and the one most examples use.
   if ((req.headers.get("upgrade") ?? "").toLowerCase() === "websocket") {
@@ -4122,10 +4194,8 @@ class DurableObjectFacets {
     const manager = this;
     target.fetch = async function(input, init) {
       return invoke(async ([loader, className, id, propsSc]) => {
-        const adoptsBody = __fetchAdoptsBody(input, init);
-        const usedBefore = adoptsBody && input.bodyUsed;
-        const req = new Request(input, init);
-        if (adoptsBody) __fetchTakeBody(input, usedBefore);
+        const { req, take } = __fetchRequest(input, init);
+        take();
         const headers = JSON.stringify(__cello.$$headerList(req.headers));
         const { body, streamId, cancelUpload } = await __subrequestBody(req);
         let response;
@@ -4358,9 +4428,7 @@ class ContainerPort {
     this._port = port;
   }
   async fetch(input, init) {
-    const adoptsBody = __fetchAdoptsBody(input, init);
-    const usedBefore = adoptsBody && input.bodyUsed;
-    const request = new Request(input, init);
+    const { req: request, take } = __fetchRequest(input, init);
     const url = new URL(request.url);
     if (url.protocol === "https:")
       throw new Error(
@@ -4370,7 +4438,7 @@ class ContainerPort {
     if (url.protocol !== "http:") throw new TypeError(`Fetch API cannot load: ${url}`);
     // The body is taken only once the request is actually sent: the protocol
     // refusals above leave the input untouched.
-    if (adoptsBody) __fetchTakeBody(input, usedBefore);
+    take();
     const authority = url.host;
     url.host = __container_address(this._scope, this._port);
     const forwarded = new Request(url.toString(), request);
@@ -5651,10 +5719,8 @@ __cello.__makeLoader = () => {
     const target = {
       async fetch(input, init) {
         const { id, tails } = await loadPromise;
-        const adoptsBody = __fetchAdoptsBody(input, init);
-        const usedBefore = adoptsBody && input.bodyUsed;
-        const req = new Request(input, init);
-        if (adoptsBody) __fetchTakeBody(input, usedBefore);
+        const { req, take } = __fetchRequest(input, init);
+        take();
         // The caller's signal, never the incoming request's own, as for a
         // service binding.
         const signal = __requestState(req).signalForSubrequests;
@@ -5955,10 +6021,8 @@ const __makeServiceBinding = __cello.__makeServiceBinding =
   (script, entrypoint = null, propsSc = undefined) => {
   const target = {
   async fetch(input, init) {
-    const adoptsBody = __fetchAdoptsBody(input, init);
-    const usedBefore = adoptsBody && input.bodyUsed;
-    const req = new Request(input, init);
-    if (adoptsBody) __fetchTakeBody(input, usedBefore);
+    const { req, take } = __fetchRequest(input, init);
+    take();
     const signal = __requestState(req).signalForSubrequests;
     if (signal?.aborted) throw signal.reason;
     // A stream body advertises its length the way the HTTP layer
@@ -9158,10 +9222,8 @@ class DurableObjectNamespace {
       }
     };
     const doFetch = async (input, init) => {
-        const adoptsBody = __fetchAdoptsBody(input, init);
-        const usedBefore = adoptsBody && input.bodyUsed;
-        const req = new Request(input, init);
-        if (adoptsBody) __fetchTakeBody(input, usedBefore);
+        const { req, take } = __fetchRequest(input, init);
+        take();
         const signal = __requestState(req).signalForSubrequests;
         if (signal?.aborted) throw signal.reason;
         // A body already backed by a host stream is adopted into this
