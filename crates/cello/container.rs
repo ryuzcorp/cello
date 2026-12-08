@@ -4149,62 +4149,55 @@ mod real_engine_tests {
         }
     }
 
-    /// Resolve an image reference to its daemon ID. Tries the libpod
-    /// endpoint first, then the compat one, matching `Names`/`RepoTags`
-    /// or an ID. Podman 4.9's compat image API is blind (empty list and
-    /// 404 inspects for images the daemon holds), while its libpod
-    /// endpoint reports them; Docker has no libpod endpoint, so the
-    /// compat shape stays the fallback. Production only ever inspects
-    /// slash-free references (`cello-image:<key>`), while the test
-    /// pulls registry names; resolving here keeps the test off the
-    /// compat router's name handling either way.
+    /// Resolve an image reference to its daemon ID through the compat
+    /// `/images/json` list, matching `Names`/`RepoTags` or an ID. The
+    /// lane pulls and builds through `CONTAINER_HOST` (the rootful
+    /// socket), so the CLI and this client share the root store; a
+    /// rootless CLI would fill its own store and this list would come
+    /// back empty. The match tolerates an array or an id-keyed object,
+    /// and the panic carries the raw body.
     async fn resolve_image_id(docker: &Docker, reference: &str) -> String {
-        for path in ["/v4.0.0/libpod/images/json", "/images/json"] {
-            // No `expect`: Docker has no libpod endpoint, so its 404
-            // just falls through to the compat shape.
-            let Ok(reply) = docker
-                .call_control("GET", path, None, "list test images")
-                .await
-            else {
-                continue;
-            };
-            if !reply.status.is_success() {
-                continue;
-            }
-            let Ok(images) = reply.json() else { continue };
-            // Tolerate an array (Docker shape) or an id-keyed object:
-            // the list shape varies by daemon.
-            let entries: Vec<&Value> = match &images {
-                Value::Array(entries) => entries.iter().collect(),
-                Value::Object(entries) => entries.values().collect(),
-                _ => Vec::new(),
-            };
-            let mut held = Vec::new();
-            for entry in entries {
-                let id = entry.get("Id").and_then(Value::as_str).unwrap_or("?");
-                let mut tags: Vec<&str> = entry
-                    .get("RepoTags")
+        let images = docker
+            .expect_control("GET", "/images/json", None, "list test images")
+            .await
+            .expect("list the test images")
+            .json()
+            .expect("image list JSON");
+        let entries: Vec<&Value> = match &images {
+            Value::Array(entries) => entries.iter().collect(),
+            Value::Object(entries) => entries.values().collect(),
+            _ => Vec::new(),
+        };
+        let mut held = Vec::new();
+        for entry in entries {
+            let id = entry.get("Id").and_then(Value::as_str).unwrap_or("?");
+            let mut tags: Vec<&str> = entry
+                .get("RepoTags")
+                .and_then(Value::as_array)
+                .map(|tags| tags.iter().filter_map(Value::as_str).collect())
+                .unwrap_or_default();
+            tags.extend(
+                entry
+                    .get("Names")
                     .and_then(Value::as_array)
-                    .map(|tags| tags.iter().filter_map(Value::as_str).collect())
-                    .unwrap_or_default();
-                tags.extend(
-                    entry
-                        .get("Names")
-                        .and_then(Value::as_array)
-                        .map(|tags| tags.iter().filter_map(Value::as_str))
-                        .into_iter()
-                        .flatten(),
-                );
-                held.push(format!("{id} {tags:?}"));
-                if id == reference
-                    || id.strip_prefix("sha256:") == Some(reference)
-                    || tags.contains(&reference)
-                {
-                    return id.to_string();
-                }
+                    .map(|tags| tags.iter().filter_map(Value::as_str))
+                    .into_iter()
+                    .flatten(),
+            );
+            held.push(format!("{id} {tags:?}"));
+            if id == reference
+                || id.strip_prefix("sha256:") == Some(reference)
+                || tags.contains(&reference)
+            {
+                return id.to_string();
             }
         }
-        panic!("test image {reference} is not visible to the test client");
+        let body = serde_json::to_string(&images).unwrap_or_default();
+        panic!(
+            "test image {reference} is not in the daemon; it holds:\n{}\nraw (500): {}",
+            held.join("\n"),
+            body.chars().take(500).collect::<String>()
+        );
     }
 
     /// Start one workload container running `entrypoint`, returning its
