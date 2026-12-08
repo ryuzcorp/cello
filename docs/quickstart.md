@@ -8,7 +8,7 @@ You install Cello, run a counter Worker with one Durable Object locally, then de
 ## Install Cello
 
 ```sh
-curl -fsSL https://cello.ryuz.eu/install.sh | sh
+curl -fsSL https://cello.ryuzcorp.com/install.sh | sh
 cello --version
 ```
 

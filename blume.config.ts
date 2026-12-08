@@ -37,7 +37,7 @@ export default defineConfig({
     },
   },
   deployment: {
-    site: "https://cello.ryuz.eu",
+    site: "https://cello.ryuzcorp.com",
   },
   redirects: [
     { from: "/operations", to: "/guides/run-fleet", status: 301 },
