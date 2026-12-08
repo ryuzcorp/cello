@@ -3,7 +3,7 @@
 # The normal `ci.yml` suite never sees a container engine (and the
 # Docker lane has no daemon either); these are the only tests that drive
 # a real one. They run against the rootful Podman on an ubuntu-24.04
-# runner (Podman 4.9+, the version the sandbox plane targets), where the
+# runner (Podman 4.9.x, the version the sandbox plane targets), where the
 # test process and the daemon share the host, and they stay skipped
 # everywhere else (`CELLO_TEST_ENGINE_SOCK` unset).
 #
@@ -27,7 +27,11 @@ concurrency:
 jobs:
   podman-engine:
     name: Engine conformance (Podman)
-    runs-on: ubuntu-latest
+    # Pinned to 24.04: it ships Podman 4.9.x, the version the ICC bug and
+    # Noite prod target. `ubuntu-latest` drifts (it served 5.7.0), which
+    # would silently stop reproducing the 4.9-only behaviour; the version
+    # assertion below fails loudly instead.
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     permissions:
       contents: read
@@ -46,35 +50,50 @@ jobs:
         with:
           key: podman
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      # Rootful Podman: the ubuntu image ships podman but leaves the
-      # socket unstarted. The tests speak to the daemon over its unix
-      # socket as the runner user, so the socket is world-accessible
-      # for the job's duration (an ephemeral runner, no secrets).
+      # Rootful Podman over its unix socket as the runner user (the socket
+      # is world-accessible for the job's duration: an ephemeral runner,
+      # no secrets). No error is swallowed: a missing socket at the end
+      # dumps the service log and the unit status before failing.
       - name: Start rootful Podman
         run: |
           set -euo pipefail
           command -v podman >/dev/null || sudo apt-get install -y podman
           podman --version
           podman info 2>/dev/null | grep -iE 'version|backend' | head -5 || true
-          if [ ! -S /run/podman/podman.sock ]; then
-            if command -v systemctl >/dev/null; then
-              sudo systemctl start podman.socket || true
-            fi
+          major=$(podman --version | sed -E 's/^podman version ([0-9]+).*/\1/')
+          if [ "$major" != "4" ]; then
+            echo "expected podman 4.x (ubuntu-24.04), got $(podman --version)" >&2
+            exit 1
+          fi
+          sudo mkdir -p /run/podman
+          started=""
+          if sudo systemctl enable --now podman.socket; then
+            started="systemd"
+          else
+            echo "systemd socket activation failed; falling back to podman system service" >&2
           fi
           for i in $(seq 1 30); do
             [ -S /run/podman/podman.sock ] && break
             sleep 1
           done
           if [ ! -S /run/podman/podman.sock ]; then
-            sudo nohup podman system service --time=0 unix:///run/podman/podman.sock \
-              >/tmp/podman-service.log 2>&1 &
-            for i in $(seq 1 30); do
-              [ -S /run/podman/podman.sock ] && break
-              sleep 1
-            done
+            if [ -z "$started" ]; then
+              sudo nohup podman system service --time=0 unix:///run/podman/podman.sock \
+                >/tmp/podman-service.log 2>&1 &
+              for i in $(seq 1 30); do
+                [ -S /run/podman/podman.sock ] && break
+                sleep 1
+              done
+            fi
           fi
-          test -S /run/podman/podman.sock
+          if [ ! -S /run/podman/podman.sock ]; then
+            echo "podman socket never appeared (via ${started:-service fallback})" >&2
+            sudo systemctl status podman.socket --no-pager || true
+            cat /tmp/podman-service.log 2>/dev/null || true
+            exit 1
+          fi
           sudo chmod 666 /run/podman/podman.sock
+          echo "podman socket ready via ${started:-service fallback}"
       # Workload image the engine tests start, plus the fence image the
       # fence install needs. The fence Dockerfile is the
       # `FENCE_DOCKERFILE` const in `crates/cello/deploy.rs` (pinned by
