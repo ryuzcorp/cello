@@ -123,6 +123,9 @@ jobs:
         if: failure()
         run: |
           podman images --format '{{.Repository}}:{{.Tag}} {{.Id}}' || true
+          echo "--- service processes and listeners ---"
+          pgrep -af "podman system service|podman.socket" || true
+          ss -lxp 2>/dev/null | grep -i podman || echo "no podman listeners seen by ss"
           podman network ls
           podman ps -a
           podman network inspect cello || true
