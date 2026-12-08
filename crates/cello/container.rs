@@ -25,7 +25,7 @@
 //! never talks to a registry.
 
 use crate::asyncrt;
-use crate::docker::{frame_header, Docker, Stream, LIFECYCLE_TIMEOUT};
+use crate::docker::{frame_header, Docker, EngineKind, Stream, LIFECYCLE_TIMEOUT};
 use anyhow::{anyhow, Context};
 use bytes::Bytes;
 use serde_json::{json, Value};
@@ -201,8 +201,127 @@ table inet cello {
 
 /// Docker's bridge option that forbids traffic between two containers on
 /// the same bridge. The node still reaches every container, because it
-/// speaks from the host side of the bridge.
+/// speaks from the host side of the bridge. Docker-only: Podman's compat
+/// layer consumes it into netavark state (netavark `isolate:true` on 4.9,
+/// ignored with a warning on 6.x) instead of isolating the bridge, so
+/// Podman networks are created without it and keep container isolation
+/// in the fence instead: the forward chain rejects every private-range
+/// destination, which covers the subnets both engines allocate
+/// (Docker's 172.18/16-style pools and netavark's 10.88/10.89 pools).
 const ICC_OPTION: &str = "com.docker.network.bridge.enable_icc";
+
+/// The `POST /networks/create` body for one of the two bridges, pure so
+/// tests pin the per-engine shape without a daemon. Docker gets the ICC
+/// and bridge-name options; Podman gets the bridge name alone (which its
+/// compat layer honors for the fence's `iifname` match), never the ICC
+/// option: sending it warns on every Podman probed and maps onto
+/// netavark `isolate` version-dependently, while a clean create warns
+/// about nothing on any version.
+fn network_create_body(name: &str, internal: bool, bridge: &str, engine: EngineKind) -> Value {
+    let mut options = serde_json::Map::new();
+    if engine == EngineKind::Docker {
+        options.insert(ICC_OPTION.to_string(), Value::String("false".to_string()));
+    }
+    options.insert(
+        BRIDGE_NAME_OPTION.to_string(),
+        Value::String(bridge.to_string()),
+    );
+    json!({
+        "Name": name,
+        "Driver": "bridge",
+        "Internal": internal,
+        "Options": Value::Object(options),
+    })
+}
+
+#[cfg(test)]
+mod network_body_tests {
+    use super::*;
+
+    #[test]
+    fn docker_networks_carry_icc_and_bridge_name() {
+        let body = network_create_body("cello", false, OPEN_BRIDGE, EngineKind::Docker);
+        assert_eq!(body["Name"], serde_json::json!("cello"));
+        assert_eq!(body["Driver"], serde_json::json!("bridge"));
+        assert_eq!(body["Internal"], serde_json::json!(false));
+        let options = body["Options"].as_object().expect("options object");
+        assert_eq!(
+            options.get(ICC_OPTION).and_then(Value::as_str),
+            Some("false"),
+            "{body}"
+        );
+        assert_eq!(
+            options.get(BRIDGE_NAME_OPTION).and_then(Value::as_str),
+            Some(OPEN_BRIDGE),
+            "{body}"
+        );
+        let internal =
+            network_create_body("cello-internal", true, INTERNAL_BRIDGE, EngineKind::Docker);
+        assert_eq!(internal["Internal"], serde_json::json!(true));
+        assert_eq!(
+            internal["Options"][BRIDGE_NAME_OPTION],
+            serde_json::json!(INTERNAL_BRIDGE)
+        );
+    }
+
+    /// Podman networks carry the bridge name alone: sending Docker's ICC
+    /// option maps it to netavark `isolate:true` on older Podman, which
+    /// drops all external forwarded traffic (newer Podman ignores it with
+    /// a warning). The fence keeps container isolation instead.
+    #[test]
+    fn podman_networks_skip_icc_but_keep_the_bridge_name() {
+        for (name, internal, bridge) in [
+            ("cello", false, OPEN_BRIDGE),
+            ("cello-internal", true, INTERNAL_BRIDGE),
+        ] {
+            let body = network_create_body(name, internal, bridge, EngineKind::Podman);
+            assert_eq!(body["Name"], serde_json::json!(name));
+            assert_eq!(body["Internal"], serde_json::json!(internal));
+            let options = body["Options"].as_object().expect("options object");
+            assert!(
+                !options.contains_key(ICC_OPTION),
+                "Podman must not get the ICC option: {body}"
+            );
+            assert_eq!(
+                options.get(BRIDGE_NAME_OPTION).and_then(Value::as_str),
+                Some(bridge),
+                "{body}"
+            );
+        }
+    }
+
+    /// The fence's forward rejects cover the subnets both engines
+    /// allocate: Docker's 172.18/16-style pools and netavark's default
+    /// 10.88/10.89 pools, plus the link-local gateway address Podman
+    /// serves DNS from. Container-to-container traffic crossing the
+    /// forward chain is rejected on Podman exactly as ICC rejects it on
+    /// Docker.
+    #[test]
+    fn fence_rejects_both_engines_container_subnets() {
+        fn masked(addr: Ipv4Addr, prefix: u32) -> u32 {
+            u32::from(addr) & (!0u32 << (32 - prefix))
+        }
+        fn covered(subnet: Ipv4Addr, prefix: u32) -> bool {
+            FENCE_REJECT_V4.iter().any(|(net, net_prefix)| {
+                net_prefix <= &prefix && masked(subnet, *net_prefix) == masked(*net, *net_prefix)
+            })
+        }
+        for (subnet, prefix) in [
+            // Netavark defaults (podman network create with no subnet).
+            (Ipv4Addr::new(10, 88, 0, 0), 16),
+            (Ipv4Addr::new(10, 89, 0, 0), 24),
+            (Ipv4Addr::new(10, 89, 1, 0), 24),
+            // Docker defaults.
+            (Ipv4Addr::new(172, 18, 0, 0), 16),
+            (Ipv4Addr::new(192, 168, 0, 0), 20),
+        ] {
+            assert!(
+                covered(subnet, prefix),
+                "{subnet}/{prefix} escapes the fence"
+            );
+        }
+    }
+}
 
 /// The forward chain's private-range reject lines, as anchors for the
 /// node-netns exception. They must match `FENCE_RULES` verbatim, exactly
@@ -666,6 +785,12 @@ impl Drop for StartGuard {
 }
 
 pub struct ContainerEngine {
+    /// Which daemon serves `docker`: Docker keeps container isolation in
+    /// the bridge (`enable_icc:false`), Podman in the fence (its compat
+    /// layer maps that bridge option to netavark `isolate:true`, which
+    /// drops all external forwarded traffic). Detected once in
+    /// `connect`.
+    engine: EngineKind,
     /// See `Config::runtime`.
     runtime: Option<String>,
     /// See `Config::dns`.
@@ -878,7 +1003,16 @@ impl ContainerEngine {
                 }
             }
         };
+        let engine_kind = docker.engine_kind().await;
+        if engine_kind == EngineKind::Podman {
+            tracing::info!(
+                event = "container_engine_podman",
+                socket = %docker.socket().display(),
+                "Podman serves the container engine: networks skip Docker's ICC option (the fence keeps isolation), DNS and exec kill take the Podman paths",
+            );
+        }
         let engine = Self {
+            engine: engine_kind,
             docker,
             node,
             bucket,
@@ -995,31 +1129,53 @@ impl ContainerEngine {
             return Ok(names.clone());
         }
         for (name, internal) in [("cello", false), ("cello-internal", true)] {
+            let bridge = if internal {
+                INTERNAL_BRIDGE
+            } else {
+                OPEN_BRIDGE
+            };
             // A bridge keeps the options it was created with, so one from
             // before containers were isolated from each other is replaced.
             // The replacement fails while a container is attached, which a
             // node start after its reap never has; a failure keeps the old
             // bridge and says so rather than refusing every container.
+            //
+            // On Podman the freshness check is the bridge name alone.
+            // Podman's compat layer consumes Docker's ICC option into
+            // netavark state (a warning on every version probed) instead
+            // of reporting it back, so the compat inspect cannot tell an
+            // ICC-created bridge from a clean one — and it does not need
+            // to: netavark's isolation chains accept container egress
+            // either way (`-s subnet ACCEPT`), and the fence below stays
+            // the decider for peer, host, and private-range traffic on
+            // every engine. The bridge name is what the fence's `iifname`
+            // match needs, so it is what is checked.
             let current = self
                 .docker
                 .call_control("GET", &format!("/networks/{name}"), None, "inspect network")
                 .await?;
-            if current.status.is_success() {
-                let bridge = if internal {
-                    INTERNAL_BRIDGE
-                } else {
-                    OPEN_BRIDGE
-                };
-                let current_options = current
+            let options = || {
+                current
                     .json()
                     .ok()
                     .and_then(|network| network.get("Options").cloned())
-                    .unwrap_or(Value::Null);
-                let option = |key: &str| current_options.get(key).and_then(Value::as_str);
-                if option(ICC_OPTION) == Some("false") && option(BRIDGE_NAME_OPTION) == Some(bridge)
-                {
-                    continue;
+                    .unwrap_or(Value::Null)
+            };
+            let named = options().get(BRIDGE_NAME_OPTION).and_then(Value::as_str) == Some(bridge);
+            // Docker keeps its bridge only when ICC isolation is on too;
+            // Podman keeps any bridge with the right name (its isolation
+            // knob is netavark's, not the daemon's, and the fence covers
+            // container isolation there).
+            let fresh = match self.engine {
+                EngineKind::Docker => {
+                    named && options().get(ICC_OPTION).and_then(Value::as_str) == Some("false")
                 }
+                EngineKind::Podman => named,
+            };
+            if current.status.is_success() && fresh {
+                continue;
+            }
+            if current.status.is_success() {
                 let removed = self
                     .docker
                     .call_control(
@@ -1044,15 +1200,7 @@ impl ContainerEngine {
                 .call_control(
                     "POST",
                     "/networks/create",
-                    Some(json!({
-                        "Name": name,
-                        "Driver": "bridge",
-                        "Internal": internal,
-                        "Options": {
-                            ICC_OPTION: "false",
-                            BRIDGE_NAME_OPTION: if internal { INTERNAL_BRIDGE } else { OPEN_BRIDGE },
-                        },
-                    })),
+                    Some(network_create_body(name, internal, bridge, self.engine)),
                     "create network",
                 )
                 .await?;
@@ -2623,6 +2771,7 @@ mod pty_tests {
 
     fn test_engine() -> ContainerEngine {
         ContainerEngine {
+            engine: EngineKind::Docker,
             runtime: None,
             dns: Vec::new(),
             resolv_conf: None,
@@ -3322,6 +3471,7 @@ mod kill_tests {
         ensure_domain();
         let mock = MockDaemon::start();
         let engine = ContainerEngine {
+            engine: EngineKind::Docker,
             runtime: None,
             dns: Vec::new(),
             resolv_conf: None,
@@ -3410,6 +3560,7 @@ mod kill_tests {
         let mock = MockDaemon::start();
         mock.state.lock().unwrap().fail_exec_inspect = true;
         let engine = ContainerEngine {
+            engine: EngineKind::Docker,
             runtime: None,
             dns: Vec::new(),
             resolv_conf: None,
@@ -3511,6 +3662,7 @@ mod kill_tests {
             .await
             .expect("start test container");
         let engine = ContainerEngine {
+            engine: EngineKind::Docker,
             runtime: None,
             dns: Vec::new(),
             resolv_conf: None,
@@ -3881,6 +4033,7 @@ mod lifecycle_tests {
             Arc::new(tokio::sync::Mutex::new(true)),
         );
         let engine = ContainerEngine {
+            engine: EngineKind::Docker,
             runtime: None,
             dns: Vec::new(),
             resolv_conf: None,
@@ -3941,5 +4094,381 @@ mod lifecycle_tests {
             container_logs_path("abc"),
             "/containers/abc/logs?stdout=true&stderr=true&tail=50"
         );
+    }
+}
+
+/// Real-daemon engine conformance: black-box tests against a live
+/// container engine, skipped unless `CELLO_TEST_ENGINE_SOCK` names its
+/// socket. The normal gate (and the Docker lane) never sets it, so these
+/// never run there; the Podman CI job sets it to the rootful Podman
+/// socket on an ubuntu-24.04 runner, where cello and the daemon share
+/// the host. Each test serializes on `SERIAL`: `install_specs` and the
+/// fence image are process-global.
+#[cfg(test)]
+mod real_engine_tests {
+    use super::kill_tests::ensure_domain;
+    use super::*;
+
+    static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn engine_socket() -> Option<PathBuf> {
+        std::env::var("CELLO_TEST_ENGINE_SOCK")
+            .ok()
+            .map(PathBuf::from)
+    }
+
+    fn workload_image() -> String {
+        std::env::var("CELLO_TEST_IMAGE").unwrap_or_else(|_| "node:26-trixie-slim".to_string())
+    }
+
+    /// Connect a fresh engine to the test daemon, bypassing the
+    /// process-global `engine()`: these tests must not inherit (or
+    /// publish) the ambient node's engine.
+    async fn connect_test_engine(node: &str) -> Arc<ContainerEngine> {
+        let socket = engine_socket().expect("CELLO_TEST_ENGINE_SOCK names a live engine");
+        let data_dir = tempfile::Builder::new()
+            .prefix("cello-engine-test-")
+            .tempdir()
+            .expect("engine test data dir")
+            .keep();
+        let docker = Docker::new(&socket);
+        Arc::new(
+            ContainerEngine::connect(docker, node.to_string(), None, None, Vec::new(), data_dir)
+                .await
+                .expect("connect the test engine"),
+        )
+    }
+
+    fn test_spec(image: &str) -> ContainerSpec {
+        ContainerSpec {
+            class_name: "test".to_string(),
+            image: image.to_string(),
+            instance_type: None,
+            max_instances: None,
+            runtime: None,
+        }
+    }
+
+    /// Start one workload container running `entrypoint`, returning its
+    /// cell. The entrypoint must keep the container alive.
+    async fn start_workload(
+        engine: &Arc<ContainerEngine>,
+        scope: &str,
+        entrypoint: Vec<String>,
+        enable_internet: bool,
+    ) -> Arc<CellContainer> {
+        let cell = engine
+            .attach(scope, "test")
+            .await
+            .expect("attach the test cell");
+        let run = cell.begin_run();
+        engine
+            .start(
+                &cell,
+                run,
+                StartParams {
+                    entrypoint: Some(entrypoint),
+                    env: Vec::new(),
+                    enable_internet,
+                    labels: Vec::new(),
+                },
+            )
+            .await
+            .expect("start the test container");
+        cell
+    }
+
+    /// The container's bridge address, from the daemon's inspect (the
+    /// same document `address_of` reads on Linux).
+    async fn container_ip(engine: &ContainerEngine, cell: &CellContainer) -> String {
+        let info = engine
+            .docker
+            .expect_control(
+                "GET",
+                &format!("/containers/{}/json", cell.name),
+                None,
+                "inspect test container",
+            )
+            .await
+            .expect("inspect the test container")
+            .json()
+            .expect("inspect JSON");
+        info.pointer("/NetworkSettings/Networks")
+            .and_then(Value::as_object)
+            .and_then(|networks| networks.values().next())
+            .and_then(|network| network.get("IPAddress"))
+            .and_then(Value::as_str)
+            .filter(|ip| !ip.is_empty())
+            .expect("the test container has a bridge address")
+            .to_string()
+    }
+
+    /// Run `cmd` in `cell` and wait for its exit, polling the daemon
+    /// past `ExecProcess::wait`'s short budget: negative probes (a
+    /// connection the fence must refuse) outlive it by design.
+    async fn exec_exit(
+        engine: &Arc<ContainerEngine>,
+        cell: &Arc<CellContainer>,
+        cmd: Vec<String>,
+        deadline: Duration,
+    ) -> i64 {
+        let proc = engine
+            .exec(
+                cell,
+                ExecParams {
+                    cmd,
+                    env: Vec::new(),
+                    cwd: None,
+                    user: None,
+                    combined: false,
+                    pty: false,
+                    cols: None,
+                    rows: None,
+                },
+            )
+            .await
+            .expect("exec the test probe");
+        let started = asyncrt::mono_us();
+        loop {
+            let info = proc
+                .docker
+                .expect_control(
+                    "GET",
+                    &format!("/exec/{}/json", proc.exec_id),
+                    None,
+                    "inspect test exec",
+                )
+                .await
+                .expect("inspect the test exec")
+                .json()
+                .expect("exec inspect JSON");
+            if !info.get("Running").and_then(Value::as_bool).unwrap_or(true) {
+                return info
+                    .get("ExitCode")
+                    .and_then(Value::as_i64)
+                    .expect("a finished exec reports its exit code");
+            }
+            if asyncrt::mono_us() - started > deadline.as_micros() as u64 {
+                panic!("test probe did not exit within {deadline:?}");
+            }
+            asyncrt::sleep(Duration::from_millis(200)).await;
+        }
+    }
+
+    fn node_probe(url: &str) -> Vec<String> {
+        vec![
+            "node".to_string(),
+            "-e".to_string(),
+            format!(
+                "fetch({url:?},{{redirect:\"manual\",signal:AbortSignal.timeout(4000)}})\
+                 .then(()=>process.exit(0),()=>process.exit(7))"
+            ),
+        ]
+    }
+
+    /// Podman networks skip Docker's ICC option (older Podman maps it to
+    /// netavark `isolate:true`, killing all egress), keep the fence's
+    /// bridge names, and still pass traffic: a container reaches the
+    /// public Internet by address, but not its neighbour. On Docker the
+    /// same test pins the ICC option and the bridge's own isolation.
+    /// Fails on origin/main under Podman 4.9 (egress dead through the
+    /// isolated network); passes with the fix.
+    #[tokio::test]
+    async fn real_engine_networks_egress_and_isolation() {
+        let Some(_) = engine_socket() else { return };
+        // The fence image and specs are process-global: serialize only
+        // their install, then release before any await.
+        {
+            let _serial = SERIAL.lock().unwrap();
+            ensure_domain();
+            let image = workload_image();
+            let fence_image = std::env::var("CELLO_TEST_FENCE_IMAGE")
+                .expect("CELLO_TEST_FENCE_IMAGE names the prebuilt fence image");
+            install_specs(vec![test_spec(&image)], Some(fence_image));
+        }
+        let engine = connect_test_engine("cello-engine-test-net").await;
+        let kind = engine.docker.engine_kind().await;
+        engine.ensure_fence().await.expect("the fence installs");
+
+        // The create shape, read back from the daemon. Docker keeps the
+        // ICC and bridge-name options; on Podman the compat inspect hides
+        // everything the daemon consumed, so the shape is pinned two ways:
+        // the compat inspect still shows Docker's ICC, and a scratch
+        // create with the production body must come back warning-free —
+        // Podman warns on the ICC option on every version probed (4.9
+        // maps it onto netavark `isolate`, 6.x ignores it), so a warning
+        // here means the Docker-only option leaked to Podman. Fails on
+        // origin/main under Podman; passes with the fix.
+        for (name, bridge) in [("cello", OPEN_BRIDGE), ("cello-internal", INTERNAL_BRIDGE)] {
+            let network = engine
+                .docker
+                .expect_control(
+                    "GET",
+                    &format!("/networks/{name}"),
+                    None,
+                    "inspect test network",
+                )
+                .await
+                .expect("inspect the test network")
+                .json()
+                .expect("network JSON");
+            let options = network
+                .get("Options")
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            if kind == EngineKind::Docker {
+                assert_eq!(
+                    options.get(ICC_OPTION).and_then(Value::as_str),
+                    Some("false"),
+                    "Docker keeps ICC isolation: {name}"
+                );
+                assert_eq!(
+                    options.get(BRIDGE_NAME_OPTION).and_then(Value::as_str),
+                    Some(bridge),
+                    "{name}"
+                );
+            }
+        }
+        {
+            let probe = "cello-probe";
+            let _ = engine
+                .docker
+                .call_control(
+                    "DELETE",
+                    &format!("/networks/{probe}"),
+                    None,
+                    "remove stale probe network",
+                )
+                .await;
+            let created = engine
+                .docker
+                .expect_control(
+                    "POST",
+                    "/networks/create",
+                    Some(network_create_body(probe, false, "cello-probe-0", kind)),
+                    "create probe network",
+                )
+                .await
+                .expect("create the probe network")
+                .json()
+                .expect("network JSON");
+            assert!(
+                created
+                    .get("Warning")
+                    .and_then(Value::as_str)
+                    .is_none_or(|warning| warning.is_empty()),
+                "the production create body warns on this engine: {}",
+                created.get("Warning").unwrap_or(&Value::Null)
+            );
+            engine
+                .docker
+                .call_control(
+                    "DELETE",
+                    &format!("/networks/{probe}"),
+                    None,
+                    "remove probe network",
+                )
+                .await
+                .ok();
+        }
+        // Podman names the host bridge out of compat's sight: the libpod
+        // endpoint reports it. The fence's `iifname` match needs exactly
+        // these names; a Podman that stops honoring the bridge-name
+        // option must fail loudly here instead of running unfenced.
+        if kind == EngineKind::Podman {
+            for (name, bridge) in [("cello", OPEN_BRIDGE), ("cello-internal", INTERNAL_BRIDGE)] {
+                let network = engine
+                    .docker
+                    .expect_control(
+                        "GET",
+                        &format!("/v4.0.0/libpod/networks/{name}/json"),
+                        None,
+                        "inspect test network",
+                    )
+                    .await
+                    .expect("libpod inspect the test network")
+                    .json()
+                    .expect("network JSON");
+                assert_eq!(
+                    network.get("network_interface").and_then(Value::as_str),
+                    Some(bridge),
+                    "the fence matches on this interface name: {name}"
+                );
+            }
+        }
+
+        let server = start_workload(
+            &engine,
+            "net-server",
+            vec![
+                "node".to_string(),
+                "-e".to_string(),
+                "require(\"http\").createServer((q,r)=>{r.end(\"ok\")}).listen(8080,\"0.0.0.0\")"
+                    .to_string(),
+            ],
+            true,
+        )
+        .await;
+        let client = start_workload(
+            &engine,
+            "net-client",
+            vec!["sleep".to_string(), "300".to_string()],
+            true,
+        )
+        .await;
+        let server_ip = container_ip(&engine, &server).await;
+        // The server is up: probe it from inside itself (loopback), since
+        // the test host may not route the bridge (a remote daemon) while
+        // the client's later failure must prove isolation, not a slow
+        // start.
+        let serving = asyncrt::mono_us();
+        loop {
+            let up = exec_exit(
+                &engine,
+                &server,
+                node_probe("http://127.0.0.1:8080/"),
+                Duration::from_secs(30),
+            )
+            .await;
+            if up == 0 {
+                break;
+            }
+            if asyncrt::mono_us() - serving > Duration::from_secs(60).as_micros() as u64 {
+                panic!("the test server never answered on loopback :8080");
+            }
+            asyncrt::sleep(Duration::from_millis(500)).await;
+        }
+        let egress = exec_exit(
+            &engine,
+            &client,
+            node_probe("http://1.1.1.1/"),
+            Duration::from_secs(60),
+        )
+        .await;
+        assert_eq!(
+            egress, 0,
+            "the client reaches the public Internet by address"
+        );
+        // Isolation: the neighbour's listener is unreachable.
+        let isolated = exec_exit(
+            &engine,
+            &client,
+            node_probe(&format!("http://{server_ip}:8080/")),
+            Duration::from_secs(60),
+        )
+        .await;
+        assert_eq!(
+            isolated, 7,
+            "a container cannot reach its neighbour ({server_ip}:8080)"
+        );
+        engine
+            .destroy(&server)
+            .await
+            .expect("remove the test server");
+        engine
+            .destroy(&client)
+            .await
+            .expect("remove the test client");
     }
 }

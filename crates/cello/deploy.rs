@@ -5470,6 +5470,18 @@ mod deploy_contract {
 mod tests {
     use super::*;
 
+    /// The fence image stays `nft` on alpine, byte for byte: the content
+    /// key (and the tar in the bucket) must be stable across
+    /// deployments, and the Podman CI job rebuilds this exact Dockerfile
+    /// from the const to fence its test bridges.
+    #[test]
+    fn fence_dockerfile_is_alpine_plus_nftables() {
+        assert_eq!(
+            FENCE_DOCKERFILE,
+            "FROM alpine:3.20\nRUN apk add --no-cache nftables\n"
+        );
+    }
+
     /// `CELLO_NODE` names the node the Worker runs on, injected by the host
     /// into every isolate's `env` (denoland/celld#219). A deployment binding
     /// of the same name would be shadowed by it, so `read_project` refuses

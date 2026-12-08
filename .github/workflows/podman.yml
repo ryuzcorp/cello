@@ -1,0 +1,105 @@
+# Cello on Podman: the container-engine conformance lane.
+#
+# The normal `ci.yml` suite never sees a container engine (and the
+# Docker lane has no daemon either); these are the only tests that drive
+# a real one. They run against the rootful Podman on an ubuntu-24.04
+# runner (Podman 4.9+, the version the sandbox plane targets), where the
+# test process and the daemon share the host, and they stay skipped
+# everywhere else (`CELLO_TEST_ENGINE_SOCK` unset).
+#
+# The filter runs every `real_engine_*` lib test; later slices extend
+# the lane by adding tests under that prefix, no workflow change needed.
+name: podman
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: podman-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  podman-engine:
+    name: Engine conformance (Podman)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    env:
+      CELLO_TEST_IMAGE: docker.io/library/node:26-trixie-slim
+      CELLO_TEST_FENCE_IMAGE: localhost/cello-fence:ci
+      CELLO_TEST_ENGINE_SOCK: /run/podman/podman.sock
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: 1.98.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: podman
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      # Rootful Podman: the ubuntu image ships podman but leaves the
+      # socket unstarted. The tests speak to the daemon over its unix
+      # socket as the runner user, so the socket is world-accessible
+      # for the job's duration (an ephemeral runner, no secrets).
+      - name: Start rootful Podman
+        run: |
+          set -euo pipefail
+          command -v podman >/dev/null || sudo apt-get install -y podman
+          podman --version
+          podman info 2>/dev/null | grep -iE 'version|backend' | head -5 || true
+          if [ ! -S /run/podman/podman.sock ]; then
+            if command -v systemctl >/dev/null; then
+              sudo systemctl start podman.socket || true
+            fi
+          fi
+          for i in $(seq 1 30); do
+            [ -S /run/podman/podman.sock ] && break
+            sleep 1
+          done
+          if [ ! -S /run/podman/podman.sock ]; then
+            sudo nohup podman system service --time=0 unix:///run/podman/podman.sock \
+              >/tmp/podman-service.log 2>&1 &
+            for i in $(seq 1 30); do
+              [ -S /run/podman/podman.sock ] && break
+              sleep 1
+            done
+          fi
+          test -S /run/podman/podman.sock
+          sudo chmod 666 /run/podman/podman.sock
+      # Workload image the engine tests start, plus the fence image the
+      # fence install needs. The fence Dockerfile is the
+      # `FENCE_DOCKERFILE` const in `crates/cello/deploy.rs` (pinned by
+      # its unit test); the job extracts it rather than duplicating it.
+      - name: Pull and build test images
+        run: |
+          set -euo pipefail
+          podman pull "$CELLO_TEST_IMAGE"
+          python3 - <<'EOF' > /tmp/fence.Dockerfile
+          import re
+          src = open('crates/cello/deploy.rs').read()
+          m = re.search(r'const FENCE_DOCKERFILE: &str = "(.*?)";', src)
+          assert m, "FENCE_DOCKERFILE const not found"
+          open('/tmp/fence.Dockerfile', 'w').write(
+              m.group(1).encode().decode('unicode_escape'))
+          EOF
+          cat /tmp/fence.Dockerfile
+          podman build -t cello-fence:ci -f /tmp/fence.Dockerfile /tmp
+          podman image exists "$CELLO_TEST_FENCE_IMAGE"
+      - name: Engine conformance
+        run: cargo test --profile ci -p cello --lib -- real_engine_
+      # Forensics on failure: what the test left behind.
+      - name: Dump engine state
+        if: failure()
+        run: |
+          podman network ls
+          podman ps -a
+          podman network inspect cello || true
