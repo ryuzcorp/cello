@@ -105,7 +105,8 @@ use. An unsupported feature that stays silent is a defect.
   and `TRACK` are refused.
 - `new Request(url, request)` takes the method, headers, and body from
   `request` while using the new URL. Both requests share the same body
-  stream. Clone the request before reading if both callers need the body.
+  stream. Use `new Request(url, request.clone())` if you also need to read
+  the original body.
 - A gzip or deflate response body decodes before delivery, unless your
   request names `accept-encoding` (then the body arrives raw, as the Fetch
   standard requires). `content-encoding` and the original `content-length`

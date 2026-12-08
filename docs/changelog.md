@@ -1,7 +1,17 @@
 ---
 title: Changelog
-description: What shipped in each Cello release, from v0.6.3-ryuzcorp.4 to v0.3.4.
+description: What shipped in each Cello release, from v0.6.3-ryuzcorp.4 to v0.3.5.
 ---
+## v0.3.5
+
+0.3.5 fixes four Workers and Wrangler compatibility issues and adds a branded Durable Objects landing. There is no storage format change or required migration.
+
+- **D1 JSON keeps SELECT column order (#340).** `cello d1 execute --json` and `cello d1 execute --batch --json` now print row keys in SELECT order instead of alphabetically. The output shapes and runtime D1 binding are unchanged.
+- **Local config name is optional (#341).** `cello d1 execute --local` and `cello dev` no longer require a top-level config name; remote and deploy flows still require it.
+- **Asset-only projects ignore unused vars/dotenv (#342).** They accept string-valued `vars` and dotenv entries without creating Worker bindings. Non-string `vars` values are still refused.
+- **Rewriting a request URL preserves its body (#339).** `new Request(url, request)` and `fetch(url, request)` now use the initializer's one-shot body instead of dropping it. If you also need to read the original body, pass `request.clone()` as the initializer.
+- **New Durable Objects landing (#343).** The site explains named objects, SQLite persistence, and self-hosting from one node to a fleet, with updated Cello branding.
+
 ## v0.3.4
 
 0.3.4 fixes a critical live-L0-retention data-loss bug (#337), persists pre-accept WebSocket attachments (#335), unblocks dead-owner recovery when a follower lease is absent past witness grace (upstream `denoland/celld#245`/`#273`), and cuts S3 request count and wake/write latency across dormant wakes, hot concurrent writes, cold creates, and idle memory management. No breaking changes; rolling-upgrade compatible with 0.3.3.
