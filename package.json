@@ -9,7 +9,14 @@
     "preview": "blume preview",
     "validate": "node scripts/check-docs.mjs && blume validate"
   },
+  "dependencies": {
+    "@stylexjs/stylex": "^0.19.2",
+    "coatx": "^0.1.0-beta.2"
+  },
   "devDependencies": {
+    "@babel/core": "^7.29.17",
+    "@babel/plugin-syntax-typescript": "^7.27.1",
+    "@stylexjs/babel-plugin": "^0.19.2",
     "blume": "2.2.7"
   },
   "engines": {

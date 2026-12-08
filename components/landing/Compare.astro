@@ -1,0 +1,102 @@
+---
+import { card } from "coatx/card";
+import {
+  table,
+  tableBody,
+  tableCell,
+  tableHead,
+  tableHeader,
+  tableRow,
+} from "coatx/table";
+import { COMPARE_ROWS, VERIFICATION_PILLARS } from "./copy";
+import { join, s, sx } from "./styles";
+---
+
+<section class={sx(s.sectionSurface)} aria-labelledby="cl-compare-title">
+  <div class={sx(s.wrap)}>
+    <div class={sx(s.splitIntro)}>
+      <div>
+        <p class={sx(s.kicker)}>Why Cello</p>
+        <h2 id="cl-compare-title" class={sx(s.h2)}>
+          The Durable Objects model, without the lock-in or consensus tax.
+        </h2>
+      </div>
+      <p class={sx(s.lede)}>
+        Keep Cloudflare's actor + SQLite ergonomics on your own hardware and
+        object storage — tested continuously against Cloudflare's own{" "}
+        <code class={sx(s.inlineCode)}>workerd</code> runtime and fault-injected
+        fleets.
+      </p>
+    </div>
+
+    <div class={sx(s.compareWrap)}>
+      <table class={join(table(), sx(s.compareTable))}>
+        <thead class={tableHeader()}>
+          <tr class={tableRow()}>
+            <th scope="col" class={join(tableHead(), sx(s.compareHeadCell))}>
+              Dimension
+            </th>
+            <th
+              scope="col"
+              class={join(
+                tableHead(),
+                sx(s.compareHeadCell),
+                sx(s.compareCelloHead),
+              )}
+            >
+              Cello (Self-hosted)
+            </th>
+            <th scope="col" class={join(tableHead(), sx(s.compareHeadCell))}>
+              Cloudflare Durable Objects
+            </th>
+            <th scope="col" class={join(tableHead(), sx(s.compareHeadCell))}>
+              DIY Redis + Postgres + etcd
+            </th>
+          </tr>
+        </thead>
+        <tbody class={tableBody()}>
+          {
+            COMPARE_ROWS.map((row) => (
+              <tr class={tableRow()}>
+                <th scope="row" class={join(tableCell(), sx(s.compareRowHead))}>
+                  {row.dimension}
+                </th>
+                <td
+                  class={join(
+                    tableCell(),
+                    sx(s.compareCell),
+                    sx(s.compareCelloCol),
+                  )}
+                >
+                  {row.cello}
+                </td>
+                <td class={join(tableCell(), sx(s.compareCell))}>
+                  {row.cloudflare}
+                </td>
+                <td class={join(tableCell(), sx(s.compareCell))}>
+                  {row.diy}
+                </td>
+              </tr>
+            ))
+          }
+        </tbody>
+      </table>
+    </div>
+
+    <ul class={sx(s.pillarsGrid)} aria-label="Verification pillars">
+      {
+        VERIFICATION_PILLARS.map((pillar) => (
+          <li class={join(card(), sx(s.pillarCard))}>
+            <h3 class={sx(s.pillarTitle)}>{pillar.title}</h3>
+            <p class={sx(s.pillarText)}>{pillar.text}</p>
+            <p class={sx(s.pillarText)}>
+              <a href={pillar.href} class={sx(s.link)}>
+                {pillar.linkLabel}
+              </a>
+            </p>
+          </li>
+        ))
+      }
+    </ul>
+  </div>
+</section>

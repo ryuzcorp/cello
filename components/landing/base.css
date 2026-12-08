@@ -1,0 +1,9 @@
+/* CoatX pre-compiled atomic CSS nested in its own layer so Cello's top-level
+ * StyleX `priority*` layers (from `virtual:cello-stylex.css`, imported right
+ * after this file) always win cleanly without `!important`. */
+@layer coatx;
+@import "coatx/styles.css" layer(coatx);
+
+.cl-root [hidden] {
+  display: none !important;
+}

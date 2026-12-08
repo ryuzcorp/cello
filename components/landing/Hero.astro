@@ -1,133 +1,502 @@
 ---
-import "./shared.css";
+import { badge } from "coatx/badge";
+import { button } from "coatx/button";
+import { tabsList, tabsTab } from "coatx/tabs";
+import { join, s, sx } from "./styles";
+
+const INSTALL_BINARY = "curl -fsSL https://cello.ryuzcorp.com/install.sh | sh";
+const INSTALL_DOCKER = "docker run --rm ghcr.io/ryuzcorp/cello:latest --version";
+
+const SIM_STEPS = [
+  {
+    title: 'GET /room-42 → node-a (local SQLite)',
+    time: "1.1 ms",
+    fault: false,
+  },
+  {
+    title: "POST /room-42 → follower fsync (RPO=0)",
+    time: "25 ms",
+    fault: false,
+  },
+  {
+    title: "SIGKILL node-a (local disk lost)",
+    time: "fault",
+    fault: true,
+  },
+  {
+    title: "node-b claims own.json via CAS (e1 → e2)",
+    time: "fenced",
+    fault: false,
+  },
+  {
+    title: "GET /room-42 → every acked write intact",
+    time: "0 lost",
+    fault: false,
+  },
+];
 ---
 
-<section class="cl-section cl-hero" aria-labelledby="cl-hero-title">
-  <div class="cl-hero-inner">
-    <div class="cl-hero-copy">
-      <p class="cl-eyebrow">
-        <img
-          class="cl-eyebrow-mark"
-          src="/cello-icon.svg"
-          alt=""
-          width="20"
-          height="20"
-        />
-        Self-hosted Durable Objects
-      </p>
-      <h1 class="cl-title" id="cl-hero-title">
-        Self-host Durable Objects.
-      </h1>
-      <p class="cl-lede">
-        Run the Workers application you already have on your own machines.
-        Each Durable Object becomes a cell: one named server with its own
-        SQLite database, served by exactly one of your nodes at a time.
-      </p>
-      <p class="cl-ctas">
-        <a class="cl-btn cl-btn-primary" href="quickstart">Quickstart</a>
-        <a class="cl-btn cl-btn-ghost" href="install">Read the docs</a>
-      </p>
-      <div class="cl-term">
-        <p class="cl-term-caption">
-          Install the binary, then <a class="cl-link" href="quickstart">run the counter in the quickstart</a>:
+<section class={sx(s.sectionHero)} aria-labelledby="cl-hero-title">
+  <div class={sx(s.wrap)}>
+    <div class={sx(s.heroGrid)}>
+      <div>
+        <div class={sx(s.eyebrowRow)}>
+          <span class={join(badge({ variant: "outline" }), sx(s.eyebrowBadge))}>
+            Apache-2.0 · v0.3.5
+          </span>
+          <span class={sx(s.eyebrowMeta)}>
+            Zero control plane · Zero Raft/etcd
+          </span>
+        </div>
+
+        <h1 id="cl-hero-title" class={sx(s.h1)}>
+          <span class={sx(s.h1Line)}>Durable Objects.</span>
+          <span class={sx(s.h1Accent)}>On your own machines.</span>
+        </h1>
+
+        <p class={sx(s.heroLede)}>
+          Run the Cloudflare Workers application you already have on any Linux
+          fleet. Each Durable Object becomes a single-writer cell backed by
+          SQLite and your own S3, GCS, or Azure bucket — no Cloudflare account,
+          no consensus cluster.
         </p>
-        <pre
-          class="cl-pre"
-          tabindex="0"
-          aria-label="Install command, scrollable"
-        ><code>curl -fsSL https://cello.ryuzcorp.com/install.sh | sh</code></pre>
+
+        <div class={sx(s.heroActions)}>
+          <a
+            href="/quickstart"
+            class={join(button({ variant: "default", size: "lg" }), sx(s.ctaPrimary))}
+          >
+            Start 15-min quickstart
+          </a>
+          <a
+            href="/install"
+            class={join(button({ variant: "outline", size: "lg" }), sx(s.ctaGhost))}
+          >
+            Read the docs
+          </a>
+        </div>
+
+        <div class={sx(s.installBox)} data-cl-install>
+          <div class={sx(s.installTop)}>
+            <div
+              role="tablist"
+              aria-label="Install method"
+              class={join(tabsList(), sx(s.installTabs))}
+            >
+              <button
+                type="button"
+                role="tab"
+                aria-selected="true"
+                data-install-tab="binary"
+                data-install-cmd={INSTALL_BINARY}
+                class={join(tabsTab(), sx(s.installTab))}
+              >
+                Binary
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected="false"
+                data-install-tab="docker"
+                data-install-cmd={INSTALL_DOCKER}
+                class={join(tabsTab(), sx(s.installTab))}
+              >
+                Docker
+              </button>
+            </div>
+            <span class={sx(s.installLabel)}>Linux amd64 / arm64</span>
+          </div>
+          <div class={sx(s.installRow)}>
+            <pre class={sx(s.installCmd)} tabindex="0" aria-label="Install command"><span class={sx(s.installPrompt)}>$</span><code data-install-code>{INSTALL_BINARY}</code></pre>
+            <button
+              type="button"
+              data-install-copy
+              class={join(button({ variant: "ghost", size: "sm" }), sx(s.installCopyBtn))}
+            >
+              Copy
+            </button>
+          </div>
+        </div>
+
+        <p class={sx(s.heroNote)}>
+          Signed SLSA provenance on every release · Works with S3, R2, Tigris,
+          GCS &amp; Azure Blob ·{" "}
+          <a href="/reference/cloudflare-compat" class={sx(s.link)}>
+            311/311 workerd-diff tests
+          </a>
+        </p>
+      </div>
+
+      <div class={sx(s.simWrap)}>
+        <div
+          class={sx(s.simPanel)}
+          data-cl-sim
+          data-cls-owner={sx(s.simNodeOwner)}
+          data-cls-dead={sx(s.simNodeDead)}
+          data-cls-tag-active={sx(s.simNodeTagActive)}
+          data-cls-tag-dead={sx(s.simNodeTagDead)}
+          data-cls-step-done={sx(s.simStepDone)}
+          data-cls-step-active={sx(s.simStepActive)}
+          data-cls-step-fault={sx(s.simStepFault)}
+          data-cls-dot-done={sx(s.simStepDotDone)}
+          data-cls-dot-active={sx(s.simStepDotActive)}
+          data-cls-dot-fault={sx(s.simStepDotFault)}
+          data-cls-status-warn={sx(s.simStatusWarn)}
+          data-cls-dot-danger={sx(s.simDotDanger)}
+          data-cls-log-ok={sx(s.simLogHighlight)}
+          data-cls-log-err={sx(s.simLogError)}
+          aria-label="Interactive fleet failover simulation"
+        >
+          <div class={sx(s.simBar)}>
+            <span>fleet · s3://ledger · room-42</span>
+            <span class={sx(s.simStatus)} data-sim-status>
+              <span class={sx(s.simDot)} data-sim-dot aria-hidden="true" />
+              <span data-sim-status-text>Recovered · RPO=0</span>
+            </span>
+          </div>
+
+          <div class={sx(s.simTopology)}>
+            <div class={join(sx(s.simNode), sx(s.simNodeDead))} data-sim-node="a">
+              <div class={sx(s.simNodeHead)}>
+                <span>node-a</span>
+                <span class={join(sx(s.simNodeTag), sx(s.simNodeTagDead))} data-sim-tag="a">
+                  FENCED
+                </span>
+              </div>
+              <p class={sx(s.simNodeDetail)} data-sim-detail="a">
+                SIGKILL · epoch e1 retired
+              </p>
+            </div>
+            <div class={join(sx(s.simNode), sx(s.simNodeOwner))} data-sim-node="b">
+              <div class={sx(s.simNodeHead)}>
+                <span>node-b</span>
+                <span class={join(sx(s.simNodeTag), sx(s.simNodeTagActive))} data-sim-tag="b">
+                  OWNER · e2
+                </span>
+              </div>
+              <p class={sx(s.simNodeDetail)} data-sim-detail="b">
+                SQLite warm · 42 rows intact
+              </p>
+            </div>
+          </div>
+
+          <div class={sx(s.simBucket)}>
+            <span class={sx(s.simBucketKey)}>cells/room-42/own.json</span>
+            <span class={sx(s.simBucketMeta)} data-sim-bucket>
+              owner: node-b · epoch: 2
+            </span>
+          </div>
+
+          <ol class={sx(s.simSteps)} aria-label="Failover sequence">
+            {
+              SIM_STEPS.map((step, i) => (
+                <li
+                  class={join(
+                    sx(s.simStep),
+                    step.fault ? sx(s.simStepFault) : sx(s.simStepDone),
+                  )}
+                  data-sim-step={String(i)}
+                  data-fault={step.fault ? "true" : "false"}
+                >
+                  <span
+                    class={join(
+                      sx(s.simStepDot),
+                      step.fault ? sx(s.simStepDotFault) : sx(s.simStepDotDone),
+                    )}
+                    data-sim-step-dot={String(i)}
+                    aria-hidden="true"
+                  />
+                  <span class={sx(s.simStepTitle)}>{step.title}</span>
+                  <span class={sx(s.simStepTime)}>{step.time}</span>
+                </li>
+              ))
+            }
+          </ol>
+
+          <div class={sx(s.simLogBox)} aria-live="polite" data-sim-log>
+            <p class={sx(s.simLogLine)}>
+              [e2] CAS PUT cells/room-42/own.json → 200 (fenced node-a)
+            </p>
+            <p class={sx(s.simLogLine)}>
+              [e2] restored SQLite from follower log + LTX segments
+            </p>
+            <p class={join(sx(s.simLogLine), sx(s.simLogHighlight))}>
+              [e2] GET /room-42 → 200 OK · {"{ n: 42 }"} · 0 acknowledged writes lost
+            </p>
+          </div>
+
+          <div class={sx(s.simFoot)}>
+            <span>Interactive RPO=0 failover</span>
+            <div class={sx(s.simControls)}>
+              <button type="button" class={sx(s.simBtn)} data-sim-replay>
+                Replay failover
+              </button>
+            </div>
+          </div>
+        </div>
       </div>
     </div>
-    <figure class="cl-figure cl-hero-art">
-      <img
-        src="/cello-logo.png"
-        alt="The Cello mark in vermilion"
-        width="1024"
-        height="1024"
-        fetchpriority="high"
-      />
-      <figcaption>
-        The Wrangler project you already have — no Cloudflare account, no
-        control plane.
-      </figcaption>
-    </figure>
   </div>
 </section>
 
-<style>
-  .cl-hero-inner {
-    display: grid;
-    grid-template-columns: minmax(0, 7fr) minmax(0, 5fr);
-    gap: 3rem;
-    align-items: center;
-    max-width: 72rem;
-    margin: 0 auto;
-    padding: 4.5rem 1.5rem 3.5rem;
-  }
-  .cl-eyebrow {
-    display: inline-flex;
-    align-items: center;
-    gap: 0.5rem;
-    margin: 0 0 1rem;
-    font-size: 0.8125rem;
-    font-weight: 700;
-    letter-spacing: 0.14em;
-    text-transform: uppercase;
-    color: var(--cl-brand-deep);
-  }
-  .cl-eyebrow-mark {
-    width: 1.25rem;
-    height: 1.25rem;
-  }
-  .cl-title {
-    margin: 0 0 1.25rem;
-    font-size: clamp(2.25rem, 6vw, 4.5rem);
-    line-height: 1.02;
-    letter-spacing: -0.03em;
-    text-wrap: balance;
-  }
-  .cl-lede {
-    margin: 0 0 2rem;
-    font-size: 1.25rem;
-    line-height: 1.55;
-    color: var(--cl-muted);
-    text-wrap: pretty;
-  }
-  .cl-hero .cl-ctas {
-    margin-bottom: 2rem;
-  }
-  .cl-term-caption {
-    margin: 0 0 0.5rem;
-    font-size: 0.875rem;
-    color: var(--cl-muted);
-  }
-  .cl-hero-art {
-    text-align: center;
-  }
-  .cl-hero-art img {
-    width: 100%;
-    max-height: 24rem;
-    height: auto;
-    object-fit: contain;
-  }
-  @media (max-width: 60rem) {
-    .cl-hero-inner {
-      grid-template-columns: minmax(0, 1fr);
-      gap: 2rem;
-      padding: 2.25rem 1.25rem 2.5rem;
+<script is:inline>
+  (() => {
+    const initHero = () => {
+      const installBox = document.querySelector("[data-cl-install]");
+      if (installBox && !installBox.hasAttribute("data-cl-bound")) {
+        installBox.setAttribute("data-cl-bound", "true");
+      const tabs = Array.from(installBox.querySelectorAll("[data-install-tab]"));
+      const codeEl = installBox.querySelector("[data-install-code]");
+      const copyBtn = installBox.querySelector("[data-install-copy]");
+      let activeCmd = codeEl ? codeEl.textContent || "" : "";
+      let copyTimer = 0;
+
+      for (const tab of tabs) {
+        tab.addEventListener("click", () => {
+          for (const t of tabs) {
+            t.setAttribute("aria-selected", t === tab ? "true" : "false");
+          }
+          activeCmd = tab.getAttribute("data-install-cmd") || "";
+          if (codeEl) codeEl.textContent = activeCmd;
+        });
+      }
+
+      if (copyBtn) {
+        copyBtn.addEventListener("click", async () => {
+          try {
+            await navigator.clipboard.writeText(activeCmd);
+            copyBtn.textContent = "Copied";
+          } catch {
+            copyBtn.textContent = "Select";
+          }
+          window.clearTimeout(copyTimer);
+          copyTimer = window.setTimeout(() => {
+            copyBtn.textContent = "Copy";
+          }, 1800);
+        });
+      }
     }
-    .cl-title {
-      margin-bottom: 0.75rem;
+
+      const sim = document.querySelector("[data-cl-sim]");
+      if (!sim || sim.hasAttribute("data-cl-bound")) return;
+      sim.setAttribute("data-cl-bound", "true");
+
+    const cls = (name) => (sim.getAttribute(`data-cls-${name}`) || "").split(/\s+/).filter(Boolean);
+    const toggle = (el, classes, on) => {
+      if (!el) return;
+      for (const c of classes) el.classList.toggle(c, on);
+    };
+
+    const nodeA = sim.querySelector('[data-sim-node="a"]');
+    const nodeB = sim.querySelector('[data-sim-node="b"]');
+    const tagA = sim.querySelector('[data-sim-tag="a"]');
+    const tagB = sim.querySelector('[data-sim-tag="b"]');
+    const detailA = sim.querySelector('[data-sim-detail="a"]');
+    const detailB = sim.querySelector('[data-sim-detail="b"]');
+    const bucketEl = sim.querySelector("[data-sim-bucket]");
+    const statusWrap = sim.querySelector("[data-sim-status]");
+    const statusDot = sim.querySelector("[data-sim-dot]");
+    const statusText = sim.querySelector("[data-sim-status-text]");
+    const logBox = sim.querySelector("[data-sim-log]");
+    const replayBtn = sim.querySelector("[data-sim-replay]");
+    const steps = Array.from(sim.querySelectorAll("[data-sim-step]"));
+
+    const FRAMES = [
+      {
+        status: "Serving · e1",
+        warn: false,
+        dangerDot: false,
+        aOwner: true,
+        aDead: false,
+        aTag: "OWNER · e1",
+        aDetail: "SQLite resident · 41 rows",
+        bOwner: false,
+        bDead: false,
+        bTag: "FOLLOWER",
+        bDetail: "standby · peer fsync ready",
+        bucket: "owner: node-a · epoch: 1",
+        logs: [
+          "[e1] GET /room-42 → routed to node-a (resident)",
+          "[e1] SQLite read local (0 bucket calls) · 1.1 ms",
+          "[e1] HTTP 200 OK · { n: 41 }",
+        ],
+      },
+      {
+        status: "Replicating · e1",
+        warn: false,
+        dangerDot: false,
+        aOwner: true,
+        aDead: false,
+        aTag: "OWNER · e1",
+        aDetail: "committed row #42 · gate held",
+        bOwner: false,
+        bDead: false,
+        bTag: "FSYNC OK",
+        bDetail: "held tx #42 on disk (25 ms)",
+        bucket: "owner: node-a · LTX racing",
+        logs: [
+          "[e1] POST /room-42 → SQLite write tx #42",
+          "[e1] output gate waits for follower fsync on node-b",
+          "[e1] durability proof OK (25 ms) → HTTP 200 { n: 42 }",
+        ],
+      },
+      {
+        status: "Fault · node-a lost",
+        warn: true,
+        dangerDot: true,
+        aOwner: false,
+        aDead: true,
+        aTag: "SIGKILL",
+        aDetail: "process killed · disk wiped",
+        bOwner: false,
+        bDead: false,
+        bTag: "DETECTING",
+        bDetail: "waiting lease expiry + seal",
+        bucket: "owner: node-a (lease expired)",
+        logs: [
+          "[fault] SIGKILL node-a mid-stream; local storage deleted",
+          "[fault] node-a lease expires; self-fence rule active",
+          "[recovery] node-b seals prior log session before restore",
+        ],
+        errorLast: false,
+        errorFirst: true,
+      },
+      {
+        status: "Takeover · e1 → e2",
+        warn: true,
+        dangerDot: false,
+        aOwner: false,
+        aDead: true,
+        aTag: "FENCED",
+        aDetail: "stale writes rejected on e1",
+        bOwner: true,
+        bDead: false,
+        bTag: "CLAIMING · e2",
+        bDetail: "replaying follower log + LTX",
+        bucket: "CAS PUT own.json → epoch: 2",
+        logs: [
+          "[e2] CAS PUT cells/room-42/own.json (If-Match) → 200",
+          "[e2] folded follower tail + LTX into e2 prefix",
+          "[e2] cell room-42 resident on node-b",
+        ],
+      },
+      {
+        status: "Recovered · RPO=0",
+        warn: false,
+        dangerDot: false,
+        aOwner: false,
+        aDead: true,
+        aTag: "FENCED",
+        aDetail: "SIGKILL · epoch e1 retired",
+        bOwner: true,
+        bDead: false,
+        bTag: "OWNER · e2",
+        bDetail: "SQLite warm · 42 rows intact",
+        bucket: "owner: node-b · epoch: 2",
+        logs: [
+          "[e2] CAS PUT cells/room-42/own.json → 200 (fenced node-a)",
+          "[e2] restored SQLite from follower log + LTX segments",
+          "[e2] GET /room-42 → 200 OK · { n: 42 } · 0 acknowledged writes lost",
+        ],
+        highlightLast: true,
+      },
+    ];
+
+    const ownerCls = cls("owner");
+    const deadCls = cls("dead");
+    const tagActiveCls = cls("tag-active");
+    const tagDeadCls = cls("tag-dead");
+    const stepDoneCls = cls("step-done");
+    const stepActiveCls = cls("step-active");
+    const stepFaultCls = cls("step-fault");
+    const dotDoneCls = cls("dot-done");
+    const dotActiveCls = cls("dot-active");
+    const dotFaultCls = cls("dot-fault");
+    const statusWarnCls = cls("status-warn");
+    const dotDangerCls = cls("dot-danger");
+    const logOkCls = cls("log-ok");
+    const logErrCls = cls("log-err");
+
+    const renderFrame = (idx) => {
+      const f = FRAMES[idx];
+      if (!f) return;
+      if (statusText) statusText.textContent = f.status;
+      toggle(statusWrap, statusWarnCls, f.warn);
+      toggle(statusDot, dotDangerCls, f.dangerDot);
+
+      toggle(nodeA, ownerCls, f.aOwner);
+      toggle(nodeA, deadCls, f.aDead);
+      toggle(tagA, tagActiveCls, f.aOwner);
+      toggle(tagA, tagDeadCls, f.aDead);
+      if (tagA) tagA.textContent = f.aTag;
+      if (detailA) detailA.textContent = f.aDetail;
+
+      toggle(nodeB, ownerCls, f.bOwner);
+      toggle(nodeB, deadCls, f.bDead);
+      toggle(tagB, tagActiveCls, f.bOwner);
+      toggle(tagB, tagDeadCls, f.bDead);
+      if (tagB) tagB.textContent = f.bTag;
+      if (detailB) detailB.textContent = f.bDetail;
+
+      if (bucketEl) bucketEl.textContent = f.bucket;
+
+      steps.forEach((li, i) => {
+        const dot = li.querySelector("[data-sim-step-dot]");
+        const isFault = li.getAttribute("data-fault") === "true";
+        const done = i < idx || (idx === FRAMES.length - 1 && i === idx);
+        const active = i === idx && idx < FRAMES.length - 1;
+        toggle(li, stepDoneCls, done && !isFault);
+        toggle(li, stepActiveCls, active && !isFault);
+        toggle(li, stepFaultCls, (done || active) && isFault);
+        toggle(dot, dotDoneCls, done && !isFault);
+        toggle(dot, dotActiveCls, active && !isFault);
+        toggle(dot, dotFaultCls, (done || active) && isFault);
+      });
+
+      if (logBox) {
+        const lines = Array.from(logBox.children);
+        f.logs.forEach((text, i) => {
+          const p = lines[i];
+          if (!p) return;
+          p.textContent = text;
+          toggle(p, logOkCls, Boolean(f.highlightLast && i === f.logs.length - 1));
+          toggle(p, logErrCls, Boolean(f.errorFirst && i === 0));
+        });
+      }
+    };
+
+    let timer = 0;
+    let runId = 0;
+
+    const play = () => {
+      window.clearTimeout(timer);
+      const mine = ++runId;
+      let idx = 0;
+      const tick = () => {
+        if (mine !== runId) return;
+        renderFrame(idx);
+        if (idx < FRAMES.length - 1) {
+          idx += 1;
+          timer = window.setTimeout(tick, idx === 3 ? 1350 : 1050);
+        }
+      };
+      tick();
+    };
+
+    if (replayBtn) {
+      replayBtn.addEventListener("click", play);
     }
-    .cl-lede {
-      margin-bottom: 1.25rem;
-      font-size: 1.0625rem;
-    }
-    .cl-hero .cl-ctas {
-      margin-bottom: 1.5rem;
-    }
-    .cl-hero-art {
-      max-width: 28rem;
-    }
-  }
-</style>
+
+    const reduced =
+      typeof window.matchMedia === "function" &&
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      if (reduced) {
+        renderFrame(FRAMES.length - 1);
+      } else {
+        play();
+      }
+    };
+    initHero();
+    document.addEventListener("astro:page-load", initHero);
+  })();
+</script>

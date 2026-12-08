@@ -1,0 +1,42 @@
+---
+import "./base.css";
+import "virtual:cello-stylex.css";
+import { darkThemeClasses, lightThemeClasses } from "./theme.stylex";
+import { join, s, sx } from "./styles";
+---
+
+<div
+  class={join("cl-root", lightThemeClasses, sx(s.root))}
+  data-cl-root
+  data-cl-light={lightThemeClasses}
+  data-cl-dark={darkThemeClasses}
+>
+  <slot />
+</div>
+
+<script is:inline>
+  (() => {
+    const initTheme = () => {
+      const el = document.querySelector("[data-cl-root]");
+      if (!el || el.hasAttribute("data-cl-theme-bound")) return;
+      el.setAttribute("data-cl-theme-bound", "true");
+      const light = (el.getAttribute("data-cl-light") || "").split(/\s+/).filter(Boolean);
+      const dark = (el.getAttribute("data-cl-dark") || "").split(/\s+/).filter(Boolean);
+      const sync = () => {
+        const isDark = document.documentElement.getAttribute("data-theme") === "dark";
+        const remove = isDark ? light : dark;
+        const add = isDark ? dark : light;
+        for (const cls of remove) el.classList.remove(cls);
+        for (const cls of add) el.classList.add(cls);
+      };
+      sync();
+      const observer = new MutationObserver(sync);
+      observer.observe(document.documentElement, {
+        attributes: true,
+        attributeFilter: ["data-theme"],
+      });
+    };
+    initTheme();
+    document.addEventListener("astro:page-load", initTheme);
+  })();
+</script>

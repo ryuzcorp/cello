@@ -1,0 +1,150 @@
+---
+import { badge } from "coatx/badge";
+import { card } from "coatx/card";
+import { tabsList, tabsTab } from "coatx/tabs";
+import { USE_CASES } from "./copy";
+import { join, s, sx } from "./styles";
+---
+
+<section class={sx(s.section)} aria-labelledby="cl-usecases-title">
+  <div class={sx(s.wrap)}>
+    <div class={sx(s.splitIntro)}>
+      <div>
+        <p class={sx(s.kicker)}>What cells are for</p>
+        <h2 id="cl-usecases-title" class={sx(s.h2)}>
+          One unit for agents, rooms, and tenants.
+        </h2>
+      </div>
+      <p class={sx(s.lede)}>
+        Every Durable Object gets a stable name via{" "}
+        <code class={sx(s.inlineCode)}>idFromName()</code>, one writer at a
+        time, and a private SQLite database. Pick a workload to see the exact
+        Workers code that runs unmodified on Cello.
+      </p>
+    </div>
+
+    <div data-cl-usecases>
+      <div
+        role="tablist"
+        aria-label="Workload examples"
+        class={join(tabsList(), sx(s.tabsListWrap))}
+      >
+        {
+          USE_CASES.map((item, idx) => (
+            <button
+              type="button"
+              role="tab"
+              id={`cl-tab-${item.id}`}
+              aria-selected={idx === 0 ? "true" : "false"}
+              aria-controls={`cl-panel-${item.id}`}
+              data-uc-tab={item.id}
+              class={tabsTab()}
+            >
+              {item.tabLabel}
+            </button>
+          ))
+        }
+      </div>
+
+      {
+        USE_CASES.map((item, idx) => (
+          <div
+            role="tabpanel"
+            id={`cl-panel-${item.id}`}
+            aria-labelledby={`cl-tab-${item.id}`}
+            data-uc-panel={item.id}
+            hidden={idx !== 0}
+          >
+            <div class={sx(s.useCaseGrid)}>
+              <div class={join(card(), sx(s.useCaseCard))}>
+                <span class={join(badge({ variant: "outline" }), sx(s.eyebrowBadge))}>
+                  {item.tag}
+                </span>
+                <h3 class={sx(s.h3)}>{item.title}</h3>
+                <p class={sx(s.pillarText)}>{item.summary}</p>
+                <ul class={sx(s.useCaseBullets)}>
+                  {
+                    item.bullets.map((bullet) => (
+                      <li class={sx(s.useCaseBullet)}>
+                        <span class={sx(s.bulletMark)} aria-hidden="true">→</span>
+                        <span>{bullet}</span>
+                      </li>
+                    ))
+                  }
+                </ul>
+                <p class={sx(s.pillarText)}>
+                  <a href={item.href} class={sx(s.link)}>
+                    {item.linkLabel}
+                  </a>
+                </p>
+              </div>
+
+              <div class={sx(s.codeCard)}>
+                <div class={sx(s.codeBar)}>
+                  <span>{item.filename}</span>
+                  <button
+                    type="button"
+                    class={sx(s.simBtn)}
+                    data-uc-copy={item.id}
+                  >
+                    Copy
+                  </button>
+                </div>
+                <pre
+                  class={sx(s.codePre)}
+                  tabindex="0"
+                  aria-label={`${item.filename}, scrollable`}
+                ><code data-uc-code={item.id}>{item.code}</code></pre>
+              </div>
+            </div>
+          </div>
+        ))
+      }
+    </div>
+  </div>
+</section>
+
+<script is:inline>
+  (() => {
+    const initUseCases = () => {
+      const root = document.querySelector("[data-cl-usecases]");
+      if (!root || root.hasAttribute("data-cl-bound")) return;
+      root.setAttribute("data-cl-bound", "true");
+      const tabs = Array.from(root.querySelectorAll("[data-uc-tab]"));
+      const panels = Array.from(root.querySelectorAll("[data-uc-panel]"));
+
+      for (const tab of tabs) {
+        tab.addEventListener("click", () => {
+          const id = tab.getAttribute("data-uc-tab");
+          for (const t of tabs) {
+            t.setAttribute("aria-selected", t === tab ? "true" : "false");
+          }
+          for (const p of panels) {
+            p.hidden = p.getAttribute("data-uc-panel") !== id;
+          }
+        });
+      }
+
+      for (const btn of Array.from(root.querySelectorAll("[data-uc-copy]"))) {
+        let timer = 0;
+        btn.addEventListener("click", async () => {
+          const id = btn.getAttribute("data-uc-copy");
+          const codeEl = root.querySelector(`[data-uc-code="${id}"]`);
+          const text = codeEl ? codeEl.textContent || "" : "";
+          try {
+            await navigator.clipboard.writeText(text);
+            btn.textContent = "Copied";
+          } catch {
+            btn.textContent = "Select";
+          }
+          window.clearTimeout(timer);
+          timer = window.setTimeout(() => {
+            btn.textContent = "Copy";
+          }, 1800);
+        });
+      }
+    };
+    initUseCases();
+    document.addEventListener("astro:page-load", initUseCases);
+  })();
+</script>

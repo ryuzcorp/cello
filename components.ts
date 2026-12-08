@@ -7,10 +7,14 @@ export default defineComponents({
   },
   mdx: {
     // Landing-only sections for the home page (docs/index.mdx).
+    LandingShell: "./components/landing/LandingShell.astro",
     LandingHero: "./components/landing/Hero.astro",
-    LandingRouting: "./components/landing/Routing.astro",
-    LandingExamples: "./components/landing/Examples.astro",
+    LandingProof: "./components/landing/Proof.astro",
+    LandingUseCases: "./components/landing/UseCases.astro",
     LandingDeploy: "./components/landing/Deploy.astro",
-    LandingScale: "./components/landing/Scale.astro",
+    LandingPlatform: "./components/landing/Platform.astro",
+    LandingCompare: "./components/landing/Compare.astro",
+    LandingFaq: "./components/landing/Faq.astro",
+    LandingClosing: "./components/landing/Closing.astro",
   },
 });

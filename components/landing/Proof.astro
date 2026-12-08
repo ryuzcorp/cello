@@ -1,0 +1,25 @@
+---
+import { PROOF_METRICS } from "./copy";
+import { s, sx } from "./styles";
+---
+
+<section class={sx(s.proofSection)} aria-label="Measured performance and verification">
+  <div class={sx(s.wrap)}>
+    <ul class={sx(s.proofGrid)}>
+      {
+        PROOF_METRICS.map((item) => (
+          <li class={sx(s.proofItem)}>
+            <p class={sx(s.proofValue)}>{item.value}</p>
+            <p class={sx(s.proofLabel)}>{item.label}</p>
+            <p class={sx(s.proofDesc)}>
+              {item.desc}{" "}
+              <a href={item.href} class={sx(s.link)}>
+                {item.linkLabel}
+              </a>
+            </p>
+          </li>
+        ))
+      }
+    </ul>
+  </div>
+</section>

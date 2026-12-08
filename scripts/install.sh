@@ -1,7 +1,7 @@
 #!/bin/sh
 # Install the Cello binary from GitHub Releases.
 #
-#   curl -fsSL https://cello.ryuz.eu/install.sh | sh
+#   curl -fsSL https://cello.ryuzcorp.com/install.sh | sh
 #
 # Options:
 #   --beta              install the newest prerelease instead of latest stable

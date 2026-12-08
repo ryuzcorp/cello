@@ -1,0 +1,40 @@
+---
+import { FAQ_ITEMS } from "./copy";
+import { s, sx } from "./styles";
+---
+
+<section class={sx(s.section)} aria-labelledby="cl-faq-title">
+  <div class={sx(s.wrap)}>
+    <div class={sx(s.specLayout)}>
+      <div>
+        <p class={sx(s.kicker)}>Questions &amp; boundaries</p>
+        <h2 id="cl-faq-title" class={sx(s.h2)}>
+          Read the edges before you commit.
+        </h2>
+        <p class={sx(s.lede)}>
+          Cello documents its durability guarantees and operational limits in
+          plain language. Check{" "}
+          <a href="/reference/limits" class={sx(s.link)}>
+            Known limits
+          </a>{" "}
+          and{" "}
+          <a href="/concepts/durability" class={sx(s.link)}>
+            Durability
+          </a>{" "}
+          for the full contract.
+        </p>
+      </div>
+
+      <dl class={sx(s.specListSingle)}>
+        {
+          FAQ_ITEMS.map(([question, answer]) => (
+            <div class={sx(s.specRow)}>
+              <dt class={sx(s.specTerm)}>{question}</dt>
+              <dd class={sx(s.specDesc)}>{answer}</dd>
+            </div>
+          ))
+        }
+      </dl>
+    </div>
+  </div>
+</section>
