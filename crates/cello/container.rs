@@ -259,6 +259,13 @@ fn isolate_bridge_ports(sysfs: &std::path::Path, bridge: &str) {
         Ok(ports) => ports,
         Err(_) => return,
     };
+    if ports.is_empty() {
+        tracing::warn!(
+            event = "container_bridge_no_ports",
+            bridge,
+            "no ports found on the container bridge right after a start; peer isolation did not apply"
+        );
+    }
     for port in ports {
         if std::fs::write(port.join("brport/isolated"), b"1\n").is_err() {
             tracing::warn!(
@@ -289,6 +296,18 @@ fn bridge_ports(sysfs: &std::path::Path, bridge: &str) -> std::io::Result<Vec<Pa
         }
     }
     Ok(ports)
+}
+
+/// The bridge interface whose ports a starting container joins: the
+/// internal bridge when offline, the open one otherwise. Takes interface
+/// names (`cello0`/`cello1`), never the network names — `bridge_ports`
+/// matches sysfs masters.
+fn start_bridge_ifname<'a>(open: &'a str, internal: &'a str, offline: bool) -> &'a str {
+    if offline {
+        internal
+    } else {
+        open
+    }
 }
 
 #[cfg(test)]
@@ -335,6 +354,12 @@ mod bridge_isolation_tests {
     #[test]
     fn isolation_on_a_missing_sysfs_is_a_quiet_no_op() {
         isolate_bridge_ports(std::path::Path::new("/nonexistent-cello-sysfs"), "cello0");
+    }
+
+    #[test]
+    fn starting_containers_join_the_right_bridge() {
+        assert_eq!(start_bridge_ifname("cello0", "cello1", false), "cello0");
+        assert_eq!(start_bridge_ifname("cello0", "cello1", true), "cello1");
     }
 }
 
@@ -1906,12 +1931,11 @@ impl ContainerEngine {
                 .await?
                 .json()?;
             // Podman-only L2 peer isolation (see `isolate_bridge_ports`):
-            // Docker isolates in the bridge via `enable_icc:false`. The
-            // container joined `internal` when offline, `open` otherwise.
+            // Docker isolates in the bridge via `enable_icc:false`.
             if cfg!(target_os = "linux") && self.engine == EngineKind::Podman {
                 isolate_bridge_ports(
                     std::path::Path::new("/sys"),
-                    if offline { &internal } else { &open },
+                    start_bridge_ifname(OPEN_BRIDGE, INTERNAL_BRIDGE, offline),
                 );
             }
             Ok::<_, anyhow::Error>(address_of(&info))
