@@ -4367,6 +4367,20 @@ mod real_engine_tests {
 
     static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+    static TREE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+    /// A unique per-test tag for the tree's pidfiles: the files live in
+    /// the container, so a retried test must not read a previous run's
+    /// pids. No `std::process::id`: the lib bans it outside the
+    /// execution boundary.
+    fn tree_tag(prefix: &str) -> String {
+        format!(
+            "{prefix}-{}-{}",
+            TREE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            asyncrt::mono_us()
+        )
+    }
+
     fn engine_socket() -> Option<PathBuf> {
         std::env::var("CELLO_TEST_ENGINE_SOCK")
             .ok()
@@ -4955,5 +4969,183 @@ mod real_engine_tests {
             .destroy(&client)
             .await
             .expect("remove the test client");
+    }
+
+    /// One workload container running `sleep`, with a caller-chosen scope
+    /// so parallel lanes never share a container name.
+    async fn start_sleeper(engine: &Arc<ContainerEngine>, scope: &str) -> Arc<CellContainer> {
+        start_workload(
+            engine,
+            scope,
+            vec!["sleep".to_string(), "300".to_string()],
+            true,
+        )
+        .await
+    }
+
+    /// Start a process tree (a shell, a child shell, and its `sleep`),
+    /// each recording its pid under `tag`, and poll the alive probe
+    /// until every pid answers: the wait below is only meaningful once
+    /// the tree exists, and the alive reading proves the dead reading
+    /// afterwards is not vacuous.
+    async fn start_tree(
+        engine: &Arc<ContainerEngine>,
+        cell: &Arc<CellContainer>,
+        tag: &str,
+    ) -> Arc<ExecProcess> {
+        // `wait $!` (not bare `wait`, which returns 0 once the children
+        // are gone): the leader propagates the child's signal death, so
+        // a fully signaled tree reports 137/143 instead of racing to 0
+        // when a leaves-first kill reaches the leader last.
+        let tree = format!(
+            "echo $$ >/tmp/{tag}.main; sh -c 'echo $$ >/tmp/{tag}.child; exec sleep 300' & wait $!"
+        );
+        let proc = engine
+            .exec(
+                cell,
+                ExecParams {
+                    cmd: vec!["sh".to_string(), "-c".to_string(), tree],
+                    env: Vec::new(),
+                    cwd: None,
+                    user: None,
+                    combined: false,
+                    pty: false,
+                    cols: None,
+                    rows: None,
+                },
+            )
+            .await
+            .expect("exec the test tree");
+        let alive = format!(
+            "for f in /tmp/{tag}.main /tmp/{tag}.child; do kill -0 $(cat $f) 2>/dev/null || exit 0; done; exit 1"
+        );
+        let started = asyncrt::mono_us();
+        loop {
+            // `kill -0` needs no ptrace read, so an AppArmor profile that
+            // blinds `/proc` cannot fake this: exit 1 means every pid in
+            // the tree is really alive.
+            if exec_exit(
+                engine,
+                cell,
+                vec!["sh".to_string(), "-c".to_string(), alive.clone()],
+                Duration::from_secs(15),
+            )
+            .await
+                == 1
+            {
+                return proc;
+            }
+            if asyncrt::mono_us() - started > Duration::from_secs(15).as_micros() as u64 {
+                panic!("the test tree never came alive");
+            }
+            asyncrt::sleep(Duration::from_millis(200)).await;
+        }
+    }
+
+    /// Poll the dead probe until no recorded pid answers, and fail past
+    /// the deadline: a kill that leaves descendants is the hang this
+    /// replaces, so the bound is the assertion.
+    async fn await_tree_dead(engine: &Arc<ContainerEngine>, cell: &Arc<CellContainer>, tag: &str) {
+        let dead = format!(
+            "for f in /tmp/{tag}.main /tmp/{tag}.child; do kill -0 $(cat $f) 2>/dev/null && exit 1; done; exit 0"
+        );
+        let started = asyncrt::mono_us();
+        loop {
+            if exec_exit(
+                engine,
+                cell,
+                vec!["sh".to_string(), "-c".to_string(), dead.clone()],
+                Duration::from_secs(15),
+            )
+            .await
+                == 0
+            {
+                return;
+            }
+            if asyncrt::mono_us() - started > Duration::from_secs(15).as_micros() as u64 {
+                panic!("the test tree survived its kill");
+            }
+            asyncrt::sleep(Duration::from_millis(200)).await;
+        }
+    }
+
+    /// Kill the tree and check the container itself is untouched.
+    async fn await_tree_exit_and_spare_container(
+        engine: &Arc<ContainerEngine>,
+        cell: &Arc<CellContainer>,
+        proc: &Arc<ExecProcess>,
+        signal: u32,
+        exit: i64,
+    ) {
+        proc.kill(signal).await.expect("kill the test tree");
+        assert_eq!(
+            proc.wait().await.expect("the tree reports its exit"),
+            exit,
+            "the whole tree dies to signal {signal}"
+        );
+        let info = engine
+            .docker
+            .expect_control(
+                "GET",
+                &format!("/containers/{}/json", cell.name),
+                None,
+                "inspect test container",
+            )
+            .await
+            .expect("inspect the test container")
+            .json()
+            .expect("container JSON");
+        assert_eq!(
+            info["State"]["Running"],
+            json!(true),
+            "the kill must not touch the container"
+        );
+    }
+
+    /// SIGKILL settles a process tree within seconds with no surviving
+    /// descendants, on an engine whose AppArmor profile blinds the old
+    /// `/proc` environ scan. Fails on the scan: the kill matches nothing,
+    /// `wait` never settles, and the descendants stay alive.
+    #[tokio::test]
+    async fn real_engine_kill_settles_a_process_tree() {
+        let Some(_) = engine_socket() else { return };
+        {
+            let _serial = SERIAL.lock().unwrap();
+            ensure_domain();
+            let image = workload_image();
+            let fence_image = std::env::var("CELLO_TEST_FENCE_IMAGE")
+                .expect("CELLO_TEST_FENCE_IMAGE names the prebuilt fence image");
+            install_specs(vec![test_spec(&image)], Some(fence_image));
+        }
+        let engine = connect_test_engine("cello-engine-test-kill").await;
+        let tag = tree_tag("cello-kill");
+        let cell = start_sleeper(&engine, &format!("kill-tree-{tag}")).await;
+        let proc = start_tree(&engine, &cell, &tag).await;
+        await_tree_exit_and_spare_container(&engine, &cell, &proc, 9, 137).await;
+        await_tree_dead(&engine, &cell, &tag).await;
+        engine.destroy(&cell).await.expect("remove the test cell");
+    }
+
+    /// The same tree through the abort signal: SIGTERM settles it with no
+    /// surviving descendants. The abort dispatch lands the same kill, so
+    /// the scan-blind engine hangs it the same way.
+    #[tokio::test]
+    async fn real_engine_abort_settles_a_process_tree() {
+        let Some(_) = engine_socket() else { return };
+        {
+            let _serial = SERIAL.lock().unwrap();
+            ensure_domain();
+            let image = workload_image();
+            let fence_image = std::env::var("CELLO_TEST_FENCE_IMAGE")
+                .expect("CELLO_TEST_FENCE_IMAGE names the prebuilt fence image");
+            install_specs(vec![test_spec(&image)], Some(fence_image));
+        }
+        let engine = connect_test_engine("cello-engine-test-abort").await;
+        let tag = tree_tag("cello-abort");
+        let cell = start_sleeper(&engine, &format!("abort-tree-{tag}")).await;
+        let proc = start_tree(&engine, &cell, &tag).await;
+        await_tree_exit_and_spare_container(&engine, &cell, &proc, 15, 143).await;
+        await_tree_dead(&engine, &cell, &tag).await;
+        engine.destroy(&cell).await.expect("remove the test cell");
     }
 }
