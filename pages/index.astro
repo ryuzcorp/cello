@@ -1,5 +1,7 @@
 ---
 // Standalone landing page for https://cello.ryuzcorp.com/
+import geistLatin from "@fontsource-variable/geist/files/geist-latin-wght-normal.woff2?url";
+import geistMonoLatin from "@fontsource-variable/geist-mono/files/geist-mono-latin-wght-normal.woff2?url";
 import "../components/landing/base.css";
 import "virtual:cello-stylex.css";
 import { button } from "coatx/button";
@@ -8,34 +10,98 @@ import Hero from "../components/landing/Hero.astro";
 import StackDirectory from "../components/landing/StackDirectory.astro";
 import TailLedger from "../components/landing/TailLedger.astro";
 import Workbench from "../components/landing/Workbench.astro";
+import { FAQ_ITEMS } from "../components/landing/copy";
 import { join, s, sx } from "../components/landing/styles";
 import { darkThemeClasses, lightThemeClasses } from "../components/landing/theme.stylex";
 
-const title = "Cello — Self-hosted Durable Objects on your own Linux fleet";
+const siteUrl = "https://cello.ryuzcorp.com";
+const canonical = `${siteUrl}/`;
+const title = "Cello — Self-Hosted Cloudflare Durable Objects on Linux";
 const description =
-  "Run Cloudflare Workers and Durable Objects on your own Linux machines. Single-writer SQLite cells backed by S3, R2, GCS, or Azure — no control plane, no Raft, Apache-2.0.";
-const canonical = "https://cello.ryuzcorp.com/";
+  "Run Cloudflare Workers and Durable Objects on your own Linux fleet. Single-writer SQLite cells backed by S3, R2, GCS, or Azure — no etcd, no Raft, Apache-2.0.";
+const ogImage = `${siteUrl}/og-image.png`;
+const ogImageAlt =
+  "Cello — Durable Objects on your own Linux fleet. ~7 ms p99 read, ~25 ms RPO=0 write, 311/311 workerd-diff, Apache-2.0.";
 
 const structuredData = {
   "@context": "https://schema.org",
   "@graph": [
     {
       "@type": "Organization",
-      "@id": "https://cello.ryuzcorp.com/#org",
-      name: "Ryuz Corp",
+      "@id": `${siteUrl}#organization`,
+      name: "Cello",
+      legalName: "Ryuz Corp",
       url: canonical,
-      logo: "https://cello.ryuzcorp.com/cello-logo.png",
-      sameAs: ["https://github.com/ryuzcorp/cello"],
+      logo: {
+        "@type": "ImageObject",
+        url: `${siteUrl}/cello-logo.png`,
+        width: 1024,
+        height: 1024,
+      },
+      sameAs: [
+        "https://github.com/ryuzcorp/cello",
+        "https://discord.gg/WnVTMCTz74",
+      ],
     },
     {
-      "@type": "SoftwareApplication",
+      "@type": "WebSite",
+      "@id": `${siteUrl}#website`,
+      name: "Cello",
+      url: canonical,
+      inLanguage: "en",
+      description,
+      publisher: { "@id": `${siteUrl}#organization` },
+    },
+    {
+      "@type": "WebPage",
+      "@id": `${canonical}#webpage`,
+      url: canonical,
+      name: title,
+      description,
+      inLanguage: "en",
+      isPartOf: { "@id": `${siteUrl}#website` },
+      about: { "@id": `${siteUrl}#software` },
+      primaryImageOfPage: {
+        "@type": "ImageObject",
+        url: ogImage,
+        width: 1200,
+        height: 630,
+      },
+    },
+    {
+      "@type": ["SoftwareApplication", "SoftwareSourceCode"],
+      "@id": `${siteUrl}#software`,
       name: "Cello",
       url: canonical,
       description,
+      softwareVersion: "0.3.5",
       applicationCategory: "DeveloperApplication",
-      operatingSystem: "Linux",
+      applicationSubCategory: "Serverless Runtime",
+      operatingSystem: "Linux (amd64, arm64)",
+      codeRepository: "https://github.com/ryuzcorp/cello",
+      programmingLanguage: ["Rust", "JavaScript", "TypeScript"],
       license: "https://www.apache.org/licenses/LICENSE-2.0",
-      publisher: { "@id": "https://cello.ryuzcorp.com/#org" },
+      isAccessibleForFree: true,
+      image: ogImage,
+      publisher: { "@id": `${siteUrl}#organization` },
+      offers: {
+        "@type": "Offer",
+        price: "0",
+        priceCurrency: "USD",
+      },
+    },
+    {
+      "@type": "FAQPage",
+      "@id": `${canonical}#faq`,
+      inLanguage: "en",
+      mainEntity: FAQ_ITEMS.map(([question, answer]) => ({
+        "@type": "Question",
+        name: question,
+        acceptedAnswer: {
+          "@type": "Answer",
+          text: answer,
+        },
+      })),
     },
   ],
 };
@@ -49,16 +115,36 @@ const structuredDataJson = JSON.stringify(structuredData).replaceAll("<", "\\u00
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>{title}</title>
     <meta name="description" content={description} />
+    <meta name="author" content="Ryuz Corp" />
+    <meta name="robots" content="index, follow, max-image-preview:large, max-snippet:-1, max-video-preview:-1" />
+    <meta name="theme-color" content="#fafaf8" media="(prefers-color-scheme: light)" />
+    <meta name="theme-color" content="#0b0b0c" media="(prefers-color-scheme: dark)" />
     <link rel="canonical" href={canonical} />
+    <link rel="preload" href={geistLatin} as="font" type="font/woff2" crossorigin />
+    <link rel="preload" href={geistMonoLatin} as="font" type="font/woff2" crossorigin />
     <link rel="icon" href="/icon.svg" type="image/svg+xml" />
     <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+    <link rel="sitemap" href="/sitemap.xml" type="application/xml" />
+    <link rel="describedby" href="/llms.txt" type="text/plain" />
+    <link rel="describedby" href="/agent-readability.json" type="application/json" />
+    <link rel="ai-catalog" href="/.well-known/ai-catalog.json" type="application/ai-catalog+json" />
+    <link rel="ard" href="/.well-known/ard.json" type="application/json" />
     <meta property="og:type" content="website" />
     <meta property="og:site_name" content="Cello" />
+    <meta property="og:locale" content="en_US" />
+    <meta property="og:url" content={canonical} />
     <meta property="og:title" content={title} />
     <meta property="og:description" content={description} />
-    <meta property="og:url" content={canonical} />
-    <meta property="og:image" content="https://cello.ryuzcorp.com/og/index.png" />
+    <meta property="og:image" content={ogImage} />
+    <meta property="og:image:type" content="image/png" />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta property="og:image:alt" content={ogImageAlt} />
     <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content={title} />
+    <meta name="twitter:description" content={description} />
+    <meta name="twitter:image" content={ogImage} />
+    <meta name="twitter:image:alt" content={ogImageAlt} />
     <script type="application/ld+json" set:html={structuredDataJson} />
     <script is:inline>
       (() => {

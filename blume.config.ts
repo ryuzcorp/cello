@@ -130,7 +130,7 @@ function celloStylex() {
 export default defineConfig({
   title: "Cello",
   description:
-    "Self-hosted Cloudflare Durable Objects and Workers on your own machines. Single-writer SQLite cells backed by S3, GCS, or Azure — no control plane, no Raft, Apache-2.0.",
+    "Self-hosted Cloudflare Durable Objects and Workers on Linux. Single-writer SQLite cells backed by S3, R2, GCS, or Azure — Apache-2.0.",
   logo: {
     image: "/cello-icon.svg",
     text: "Cello",
@@ -182,8 +182,14 @@ export default defineConfig({
     },
     organization: {
       logo: "/cello-logo.png",
-      sameAs: ["https://github.com/ryuzcorp/cello"],
+      sameAs: [
+        "https://github.com/ryuzcorp/cello",
+        "https://discord.gg/WnVTMCTz74",
+      ],
     },
+    sitemap: true,
+    robots: true,
+    structuredData: true,
   },
   deployment: {
     site: "https://cello.ryuzcorp.com",
