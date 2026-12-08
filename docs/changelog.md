@@ -2,6 +2,10 @@
 title: Changelog
 description: What shipped in each Cello release, from v0.6.3-ryuzcorp.4 to v0.3.5.
 ---
+## Unreleased
+
+- **Omitted `enableInternet` means egress.** `start()` without the flag now attaches the container to the open bridge, as on Cloudflare (whose docs only name `false` to block Internet access). Previously the flag defaulted to `false`, so callers that never set it — like `@cloudflare/sandbox`, which does not reference the flag — silently landed on the internal no-egress bridge and every external fetch failed. Pass `enableInternet: false` explicitly to keep the old behavior. Pinned by `js::container::start_args_tests::omitted_enable_internet_defaults_to_true` (fails on the old default) and the Noite sandbox egress e2e (`E2E_SANDBOX_EGRESS=1`).
+
 ## v0.3.5
 
 0.3.5 fixes four Workers and Wrangler compatibility issues and adds a branded Durable Objects landing. There is no storage format change or required migration.

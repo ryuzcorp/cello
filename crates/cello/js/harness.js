@@ -4489,7 +4489,14 @@ class Container {
     const o = options ?? {};
     if (o.image !== undefined && o.image !== CONTAINER_IMAGES.default)
       throw new TypeError(`start(): unknown image ${JSON.stringify(String(o.image))}; this class has only ctx.container.images.default`);
-    const params = { enableInternet: !!o.enableInternet, labels: [] };
+    // Omitted `enableInternet` stays omitted (undefined/null): the host
+    // defaults an absent flag to `true` (egress), as on Cloudflare. An
+    // explicit value keeps its truthiness. Coercing here would pin every
+    // caller that never sets the flag - like `@cloudflare/sandbox` - to
+    // the internal bridge.
+    const params = { labels: [] };
+    if (o.enableInternet !== undefined && o.enableInternet !== null)
+      params.enableInternet = !!o.enableInternet;
     if (o.entrypoint !== undefined) params.entrypoint = Array.from(o.entrypoint, String);
     params.env = __containerEnvList(o.env);
     if (o.labels !== undefined) {

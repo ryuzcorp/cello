@@ -68,7 +68,7 @@ export default {
 
 By default, containers share the host kernel with all Linux capabilities dropped, `no-new-privileges`, default seccomp, a 1,024-process limit, an orphan-reaping PID 1 init, and no container-to-container networking.
 
-- **Network fence (`cello-fence`):** Before starting any container, Cello installs nftables rules blocking access to the host node, peers, RFC 1918 private networks, CGNAT (`100.64/10`), and IPv4/IPv6 link-local & ULA ranges. `enableInternet: false` attaches to an internal no-egress bridge.
+- **Network fence (`cello-fence`):** Before starting any container, Cello installs nftables rules blocking access to the host node, peers, RFC 1918 private networks, CGNAT (`100.64/10`), and IPv4/IPv6 link-local & ULA ranges. `enableInternet` defaults to `true` (egress), as on Cloudflare — pass `enableInternet: false` to attach to an internal no-egress bridge instead.
 - **Node-in-container setups:** If `cello` itself runs in a container on a private bridge sharing the host daemon, set `CELLO_FENCE_NODE_NETNS=auto` (plus `CELLO_FENCE_NODE_ADDRS` if IPs are not auto-discovered) to allow `established,related` reply packets back to the node.
 - **Stronger kernel isolation:** Set `CELLO_CONTAINER_RUNTIME` (or per-class `runtime` in `wrangler.jsonc`) to `runsc` (gVisor) or `kata`. Named runtimes write `/etc/resolv.conf` with `1.1.1.1`/`1.0.0.1` (override via `CELLO_CONTAINER_DNS`).
 

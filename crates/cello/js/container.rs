@@ -95,13 +95,21 @@ pub(super) fn op_container_address(
     }
 }
 
+/// Omitted `enableInternet` means egress, as on Cloudflare (their docs
+/// only name `false` to block public Internet access): a caller that
+/// never sets the flag — like `@cloudflare/sandbox`, which does not
+/// reference it — gets the open bridge, not the internal one.
+fn default_enable_internet() -> bool {
+    true
+}
+
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct StartArgs {
     entrypoint: Option<Vec<String>>,
     #[serde(default)]
     env: Vec<(String, String)>,
-    #[serde(default)]
+    #[serde(default = "default_enable_internet")]
     enable_internet: bool,
     #[serde(default)]
     labels: Vec<(String, String)>,
@@ -1028,4 +1036,26 @@ pub(super) fn op_testproc_eof(
         return loader_throw(scope, "test proc pipe must be 1 (stdout) or 2 (stderr)");
     }
     container::test_proc_eof(id, which);
+}
+
+#[cfg(test)]
+mod start_args_tests {
+    use super::*;
+
+    fn parse(json: &str) -> StartArgs {
+        serde_json::from_str(json).expect("start args parse")
+    }
+
+    /// Omitted `enableInternet` means egress, as on Cloudflare: a caller
+    /// that never sets the flag lands on the open bridge. The harness
+    /// (`Container.start`) omits the key for undefined/null and emits a
+    /// real boolean otherwise, so these three shapes are the whole
+    /// contract. Fails while the serde default is `false` (the container
+    /// then starts on the internal network and external fetch dies).
+    #[test]
+    fn omitted_enable_internet_defaults_to_true() {
+        assert!(parse(r#"{"entrypoint":["sleep","300"]}"#).enable_internet);
+        assert!(parse(r#"{"entrypoint":[],"enableInternet":true}"#).enable_internet);
+        assert!(!parse(r#"{"entrypoint":[],"enableInternet":false}"#).enable_internet);
+    }
 }
