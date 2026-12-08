@@ -288,6 +288,44 @@ fn network_create_body(name: &str, internal: bool, bridge: &str, engine: EngineK
     })
 }
 
+/// Whether a libpod network inspect describes a fresh Cello bridge: its
+/// `network_interface` is the bridge name the fence's `iifname` match
+/// needs. Podman's compat inspect hides everything the daemon consumed
+/// (`Options` comes back empty even for the bridge name it honored —
+/// probed on 4.9.3), so Podman freshness must read the native inspect.
+/// Pure so tests pin it without a daemon.
+fn podman_bridge_fresh(inspect: &Value, bridge: &str) -> bool {
+    inspect.get("network_interface").and_then(Value::as_str) == Some(bridge)
+}
+
+#[cfg(test)]
+mod podman_freshness_tests {
+    use super::*;
+
+    fn inspect(interface: Option<&str>) -> Value {
+        match interface {
+            Some(name) => serde_json::json!({ "network_interface": name }),
+            None => serde_json::json!({}),
+        }
+    }
+
+    /// The libpod inspect names the fence's bridge: fresh.
+    #[test]
+    fn matching_interface_is_fresh() {
+        assert!(podman_bridge_fresh(&inspect(Some("cello0")), "cello0"));
+        assert!(podman_bridge_fresh(&inspect(Some("cello1")), "cello1"));
+    }
+
+    /// A Podman that stops honoring the bridge-name option (or any
+    /// other interface) is stale: recreate rather than run unfenced.
+    #[test]
+    fn other_or_missing_interface_is_stale() {
+        assert!(!podman_bridge_fresh(&inspect(Some("podman0")), "cello0"));
+        assert!(!podman_bridge_fresh(&inspect(None), "cello0"));
+        assert!(!podman_bridge_fresh(&Value::Null, "cello0"));
+    }
+}
+
 #[cfg(test)]
 mod network_body_tests {
     use super::*;
@@ -1195,42 +1233,54 @@ impl ContainerEngine {
             // node start after its reap never has; a failure keeps the old
             // bridge and says so rather than refusing every container.
             //
-            // On Podman the freshness check is the bridge name alone.
-            // Podman's compat layer consumes Docker's ICC option into
-            // netavark state (a warning on every version probed) instead
-            // of reporting it back, so the compat inspect cannot tell an
-            // ICC-created bridge from a clean one — and it does not need
-            // to: netavark's isolation chains accept container egress
-            // either way (`-s subnet ACCEPT`), and the fence below stays
-            // the decider for peer, host, and private-range traffic on
-            // every engine. The bridge name is what the fence's `iifname`
-            // match needs, so it is what is checked.
-            let current = self
-                .docker
-                .call_control("GET", &format!("/networks/{name}"), None, "inspect network")
-                .await?;
-            let options = || {
-                current
-                    .json()
-                    .ok()
-                    .and_then(|network| network.get("Options").cloned())
-                    .unwrap_or(Value::Null)
-            };
-            let named = options().get(BRIDGE_NAME_OPTION).and_then(Value::as_str) == Some(bridge);
-            // Docker keeps its bridge only when ICC isolation is on too;
-            // Podman keeps any bridge with the right name (its isolation
-            // knob is netavark's, not the daemon's, and the fence covers
-            // container isolation there).
-            let fresh = match self.engine {
+            // Freshness is per engine. Docker's compat inspect reports the
+            // options, so a bridge is fresh when the name and ICC options
+            // match. Podman's compat inspect hides everything the daemon
+            // consumed (`Options` comes back empty even for the bridge
+            // name it honored), so Podman freshness reads the libpod
+            // inspect instead: a bridge is fresh when its
+            // `network_interface` is the name the fence's `iifname` match
+            // needs. A libpod endpoint that answers nothing (older than
+            // anything probed) degrades to recreate-or-409, never to a
+            // refusal.
+            let (exists, fresh) = match self.engine {
                 EngineKind::Docker => {
-                    named && options().get(ICC_OPTION).and_then(Value::as_str) == Some("false")
+                    let current = self
+                        .docker
+                        .call_control("GET", &format!("/networks/{name}"), None, "inspect network")
+                        .await?;
+                    let options = || {
+                        current
+                            .json()
+                            .ok()
+                            .and_then(|network| network.get("Options").cloned())
+                            .unwrap_or(Value::Null)
+                    };
+                    let named =
+                        options().get(BRIDGE_NAME_OPTION).and_then(Value::as_str) == Some(bridge);
+                    let isolated =
+                        options().get(ICC_OPTION).and_then(Value::as_str) == Some("false");
+                    (current.status.is_success(), named && isolated)
                 }
-                EngineKind::Podman => named,
+                EngineKind::Podman => {
+                    let inspected = self
+                        .docker
+                        .call_control(
+                            "GET",
+                            &format!("/v4.0.0/libpod/networks/{name}/json"),
+                            None,
+                            "inspect network",
+                        )
+                        .await?;
+                    let fresh = inspected.status.is_success()
+                        && podman_bridge_fresh(&inspected.json().unwrap_or(Value::Null), bridge);
+                    (inspected.status.is_success(), fresh)
+                }
             };
-            if current.status.is_success() && fresh {
+            if exists && fresh {
                 continue;
             }
-            if current.status.is_success() {
+            if exists {
                 let removed = self
                     .docker
                     .call_control(
@@ -4400,13 +4450,16 @@ mod real_engine_tests {
     /// every version probed and maps it onto netavark `isolate`
     /// version-dependently), keep the fence's bridge names, and still
     /// pass traffic: a container reaches the public Internet by address,
-    /// but not its neighbour. The neighbour block holds on every host
-    /// through the bridge-family fence table (asserted below), which the
-    /// inet forward chain cannot replace where the host bypasses it for
-    /// L2-switched traffic. On Docker the same test pins the ICC option
-    /// and the bridge's own isolation. Fails on origin/main under
-    /// Podman: the scratch create warns and the neighbour stays
-    /// reachable; passes with the fix.
+    /// but not its neighbour. Fresh bridges are kept across connects
+    /// (the daemon's network ID is stable), not recreated — the compat
+    /// inspect hides the bridge name on Podman, so freshness reads the
+    /// native inspect. The neighbour block holds on every host through
+    /// the bridge-family fence table (asserted below), which the inet
+    /// forward chain cannot replace for L2-switched traffic. On Docker
+    /// the same test pins the ICC option and the bridge's own isolation.
+    /// Fails on origin/main under Podman: the scratch create warns, the
+    /// neighbour stays reachable, and the bridge is recreated; passes
+    /// with the fix.
     #[tokio::test]
     async fn real_engine_networks_egress_and_isolation() {
         let Some(_) = engine_socket() else { return };
@@ -4539,6 +4592,38 @@ mod real_engine_tests {
                 );
             }
         }
+
+        // Fresh bridges are kept, not recreated: record the daemon's
+        // network ID, drop the cached names, and re-run. A recreate
+        // mints a new ID — on Podman 4.9.3 the compat inspect hides the
+        // bridge-name option, so a compat-only freshness check recreates
+        // every connect.
+        let network_id = async |name: &str| {
+            engine
+                .docker
+                .expect_control(
+                    "GET",
+                    &format!("/networks/{name}"),
+                    None,
+                    "inspect test network",
+                )
+                .await
+                .expect("inspect the test network")
+                .json()
+                .expect("network JSON")
+                .get("Id")
+                .and_then(Value::as_str)
+                .expect("network ID")
+                .to_string()
+        };
+        let cello_before = network_id("cello").await;
+        *engine.networks.lock().await = None;
+        engine.networks().await.expect("networks stay");
+        assert_eq!(
+            network_id("cello").await,
+            cello_before,
+            "a fresh bridge is kept, not recreated"
+        );
 
         let server = start_workload(
             &engine,
