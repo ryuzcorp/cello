@@ -9,6 +9,7 @@ on:
   pull_request:
     paths:
       - docs/**
+      - pages/**
       - public/**
       - README.md
       - scripts/install.sh
@@ -22,6 +23,7 @@ on:
     branches: [main]
     paths:
       - public/**
+      - pages/**
       - docs/**
       - README.md
       - scripts/install.sh

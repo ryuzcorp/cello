@@ -14,7 +14,7 @@ Every Durable Object becomes a **cell**: a single-writer actor with its own SQLi
 
 | Property | Number / Guarantee |
 | --- | --- |
-| **Warm local reads** | `~1.1 ms` p50 (`~7 ms` p99), zero bucket requests on resident cells |
+| **Warm local reads** | `~7 ms` p99, zero bucket requests on resident cells |
 | **Fleet durable writes** | `~25 ms` (replicated to follower disks with RPO=0 output gate; bucket upload races behind) |
 | **Cell density & cost** | `~1,000` resident cells per 8 GB node (`~$0.05/cell/month`); inactive cells sit in object storage |
 | **Scale & failover** | 10 small nodes (4 vCPU, 8 GB) held 10,000 cells + 20,000 WebSockets; 2-node loss recovered in `~11 s` tail |

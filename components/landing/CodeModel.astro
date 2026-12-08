@@ -1,0 +1,152 @@
+---
+import { button } from "coatx/button";
+import { join, s, sx } from "./styles";
+
+const WRANGLER_RAW = `{
+  "name": "room-counter",
+  "main": "src/index.js",
+  "compatibility_date": "2026-11-24",
+  "durable_objects": {
+    "bindings": [{ "name": "COUNTER", "class_name": "Counter" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Counter"] }]
+}`;
+
+const INDEX_RAW = `export class Counter {
+  constructor(ctx) {
+    this.sql = ctx.storage.sql;
+    this.sql.exec("CREATE TABLE IF NOT EXISTS hits (n INTEGER)");
+  }
+
+  async fetch() {
+    const row = this.sql.exec("SELECT n FROM hits").toArray()[0];
+    const next = (row?.n ?? 0) + 1;
+    this.sql.exec("DELETE FROM hits; INSERT INTO hits VALUES (?)", next);
+    return Response.json({ n: next });
+  }
+}
+
+export default {
+  fetch(request, env) {
+    const room = new URL(request.url).searchParams.get("name") ?? "room-42";
+    return env.COUNTER.getByName(room).fetch(request);
+  },
+};`;
+---
+
+<section class={sx(s.band)} aria-labelledby="cl-cell-title">
+  <div class={sx(s.split50)}>
+    <div class={sx(s.codePaneCol)}>
+      <div class={sx(s.codeFileHead)}>
+        <span>wrangler.jsonc</span>
+        <button
+          type="button"
+          class={sx(s.codeCopyBtn)}
+          data-copy-text={WRANGLER_RAW}
+        >
+          Copy
+        </button>
+      </div>
+      <pre class={sx(s.codePre)} tabindex="0"><code>&#123;
+  <span class={sx(s.synKey)}>"name"</span>: <span class={sx(s.synStr)}>"room-counter"</span>,
+  <span class={sx(s.synKey)}>"main"</span>: <span class={sx(s.synStr)}>"src/index.js"</span>,
+  <span class={sx(s.synKey)}>"compatibility_date"</span>: <span class={sx(s.synStr)}>"2026-11-24"</span>,
+  <span class={sx(s.synKey)}>"durable_objects"</span>: &#123;
+    <span class={sx(s.synKey)}>"bindings"</span>: [&#123; <span class={sx(s.synKey)}>"name"</span>: <span class={sx(s.synStr)}>"COUNTER"</span>, <span class={sx(s.synKey)}>"class_name"</span>: <span class={sx(s.synStr)}>"Counter"</span> &#125;]
+  &#125;,
+  <span class={sx(s.synKey)}>"migrations"</span>: [&#123; <span class={sx(s.synKey)}>"tag"</span>: <span class={sx(s.synStr)}>"v1"</span>, <span class={sx(s.synKey)}>"new_sqlite_classes"</span>: [<span class={sx(s.synStr)}>"Counter"</span>] &#125;]
+&#125;</code></pre>
+
+      <div class={join(sx(s.codeFileHead), sx(s.codeFileHeadMid))}>
+        <span>src/index.js</span>
+        <button
+          type="button"
+          class={sx(s.codeCopyBtn)}
+          data-copy-text={INDEX_RAW}
+        >
+          Copy
+        </button>
+      </div>
+      <pre class={sx(s.codePre)} tabindex="0"><code><span class={sx(s.synKw)}>export class</span> Counter &#123;
+  <span class={sx(s.synKw)}>constructor</span>(ctx) &#123;
+    this.sql = ctx.storage.sql;
+    this.sql.exec(<span class={sx(s.synStr)}>"CREATE TABLE IF NOT EXISTS hits (n INTEGER)"</span>);
+  &#125;
+
+  <span class={sx(s.synKw)}>async</span> fetch() &#123;
+    <span class={sx(s.synKw)}>const</span> row = this.sql.exec(<span class={sx(s.synStr)}>"SELECT n FROM hits"</span>).toArray()[<span class={sx(s.synNum)}>0</span>];
+    <span class={sx(s.synKw)}>const</span> next = (row?.n ?? <span class={sx(s.synNum)}>0</span>) + <span class={sx(s.synNum)}>1</span>;
+    this.sql.exec(<span class={sx(s.synStr)}>"DELETE FROM hits; INSERT INTO hits VALUES (?)"</span>, next);
+    <span class={sx(s.synKw)}>return</span> Response.json(&#123; n: next &#125;);
+  &#125;
+&#125;
+
+<span class={sx(s.synKw)}>export default</span> &#123;
+  fetch(request, env) &#123;
+    <span class={sx(s.synKw)}>const</span> room = <span class={sx(s.synKw)}>new</span> URL(request.url).searchParams.get(<span class={sx(s.synStr)}>"name"</span>) ?? <span class={sx(s.synStr)}>"room-42"</span>;
+    <span class={sx(s.synKw)}>return</span> env.COUNTER.getByName(room).fetch(request);
+  &#125;,
+&#125;;</code></pre>
+
+      <div class={sx(s.codeFoot)}>
+        Run <strong>cello dev --port 9876</strong>, then{" "}
+        <strong>curl "http://127.0.0.1:9876/?name=room-42"</strong>
+      </div>
+    </div>
+
+    <div class={sx(s.proseCol)}>
+      <p class={sx(s.kicker)}>The mental model</p>
+      <h2 id="cl-cell-title" class={sx(s.h2)}>What is a Durable Object cell?</h2>
+      <p class={sx(s.lede)}>
+        A small named server that owns one piece of state: an AI agent session,
+        a chat room, a tenant workspace, or a rate limiter.
+      </p>
+
+      <ul class={sx(s.defList)}>
+        <li class={sx(s.defItem)}>
+          <strong class={sx(s.defLead)}>Unique.</strong> Exactly one active
+          cell exists per name across your entire fleet. Every{" "}
+          <code class={sx(s.inlineCode)}>getByName()</code> call routes to its
+          owner node.
+        </li>
+        <li class={sx(s.defItem)}>
+          <strong class={sx(s.defLead)}>Durable (RPO=0).</strong> Each cell
+          owns a private SQLite database. An output gate holds every response
+          until peer disks or your bucket prove the write durable.
+        </li>
+        <li class={sx(s.defItem)}>
+          <strong class={sx(s.defLead)}>Single-threaded.</strong> One writer
+          per database with synchronous{" "}
+          <code class={sx(s.inlineCode)}>ctx.storage.sql</code> and{" "}
+          <code class={sx(s.inlineCode)}>blockConcurrencyWhile()</code> — no
+          external locks.
+        </li>
+        <li class={sx(s.defItem)}>
+          <strong class={sx(s.defLead)}>Holds WebSockets.</strong> Thousands of
+          clients connect to one cell and hibernate when idle without dropping a
+          socket.
+        </li>
+        <li class={sx(s.defItem)}>
+          <strong class={sx(s.defLead)}>Sleeps when idle.</strong> Inactive
+          cells evict to object storage and wake on any node on the next
+          request. One 8 GB node holds ~1,000 resident cells (~$0.05/mo each).
+        </li>
+      </ul>
+
+      <div class={sx(s.heroActions)}>
+        <a
+          href="/services/durable-objects"
+          class={join(button({ variant: "secondary" }), sx(s.btnNeutral))}
+        >
+          Durable Objects guide
+        </a>
+        <a
+          href="https://github.com/ryuzcorp/cello"
+          class={join(button({ variant: "outline" }), sx(s.btnNeutral))}
+        >
+          View source on GitHub
+        </a>
+      </div>
+    </div>
+  </div>
+</section>

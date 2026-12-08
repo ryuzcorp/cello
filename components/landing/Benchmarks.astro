@@ -1,0 +1,83 @@
+---
+import { TAIL_KPIS, VERIFY_PILLARS } from "./copy";
+import { s, sx } from "./styles";
+---
+
+<section id="benchmarks" class={sx(s.band)} aria-labelledby="cl-bench-title">
+  <div class={sx(s.bandPad)}>
+    <div class={sx(s.sectionHeaderRow)}>
+      <div>
+        <p class={sx(s.kicker)}>Measured &amp; verified</p>
+        <h2 id="cl-bench-title" class={sx(s.h2)}>
+          Measured at the tail. Verified under faults.
+        </h2>
+        <p class={sx(s.lede)}>
+          Real lab fleet numbers and differential conformance against
+          Cloudflare's own <code class={sx(s.inlineCode)}>workerd</code> — no
+          synthetic best-case numbers.
+        </p>
+      </div>
+      <a href="/concepts/testing" class={sx(s.link)}>
+        All measurements &amp; methodology →
+      </a>
+    </div>
+
+    <div class={sx(s.kpiGrid)}>
+      {
+        TAIL_KPIS.map((item) => (
+          <div class={sx(s.kpiCard)}>
+            <p class={sx(s.kpiVal)}>{item.value}</p>
+            <p class={sx(s.kpiLbl)}>{item.label}</p>
+            <p class={sx(s.kpiSub)}>{item.sub}</p>
+          </div>
+        ))
+      }
+    </div>
+
+    <div class={sx(s.barCard)}>
+      <div class={sx(s.barCardHead)}>
+        <p class={sx(s.barTitle)}>Durable write acknowledgement (RPO=0 output gate)</p>
+        <p class={sx(s.barCaption)}>Lower is faster · Lab fleet against real object storage</p>
+      </div>
+      <div class={sx(s.barRows)}>
+        <div class={sx(s.barRow)}>
+          <span class={sx(s.barName)}>Fleet posture (2+ nodes, peer fsync)</span>
+          <div class={sx(s.barTrack)} aria-hidden="true">
+            <div class={sx(s.barFillBrand)} />
+          </div>
+          <span class={sx(s.barValue)}>~25 ms</span>
+        </div>
+        <div class={sx(s.barRow)}>
+          <span class={sx(s.barName)}>Single node (bucket PUT round trip)</span>
+          <div class={sx(s.barTrack)} aria-hidden="true">
+            <div class={sx(s.barFillMuted)} />
+          </div>
+          <span class={sx(s.barValue)}>~600 ms</span>
+        </div>
+      </div>
+      <p class={sx(s.barNote)}>
+        In fleet posture (<code class={sx(s.inlineCode)}>CELLO_DURABILITY=fleet</code>,
+        the default), each write waits for one or two follower nodes to fsync on
+        disk while the object-store upload races behind — a slow follower never
+        makes a write slower than a bucket proof. Concurrent writes to one cell
+        share one upload.
+      </p>
+    </div>
+
+    <div class={sx(s.verifyGrid)}>
+      {
+        VERIFY_PILLARS.map((item) => (
+          <div class={sx(s.verifyCard)}>
+            <h3 class={sx(s.h3)}>{item.title}</h3>
+            <p class={sx(s.patternDesc)}>
+              {item.desc}{" "}
+              <a href={item.href} class={sx(s.link)}>
+                {item.link}
+              </a>
+            </p>
+          </div>
+        ))
+      }
+    </div>
+  </div>
+</section>

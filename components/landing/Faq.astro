@@ -1,40 +1,43 @@
 ---
 import { FAQ_ITEMS } from "./copy";
-import { s, sx } from "./styles";
+import { join, s, sx } from "./styles";
 ---
 
-<section class={sx(s.section)} aria-labelledby="cl-faq-title">
-  <div class={sx(s.wrap)}>
-    <div class={sx(s.specLayout)}>
+<section id="faq" class={sx(s.band)} aria-labelledby="cl-faq-title">
+  <div class={sx(s.bandPad)}>
+    <div class={sx(s.sectionHeaderRow)}>
       <div>
-        <p class={sx(s.kicker)}>Questions &amp; boundaries</p>
-        <h2 id="cl-faq-title" class={sx(s.h2)}>
-          Read the edges before you commit.
-        </h2>
+        <p class={sx(s.kicker)}>Questions &amp; limits</p>
+        <h2 id="cl-faq-title" class={sx(s.h2)}>Questions, answered plainly.</h2>
         <p class={sx(s.lede)}>
-          Cello documents its durability guarantees and operational limits in
-          plain language. Check{" "}
-          <a href="/reference/limits" class={sx(s.link)}>
-            Known limits
-          </a>{" "}
-          and{" "}
+          Every guarantee and operational edge is written down up front in{" "}
           <a href="/concepts/durability" class={sx(s.link)}>
             Durability
           </a>{" "}
-          for the full contract.
+          and{" "}
+          <a href="/reference/limits" class={sx(s.link)}>
+            Known limits
+          </a>
+          .
         </p>
       </div>
+    </div>
 
-      <dl class={sx(s.specListSingle)}>
-        {
-          FAQ_ITEMS.map(([question, answer]) => (
-            <div class={sx(s.specRow)}>
-              <dt class={sx(s.specTerm)}>{question}</dt>
-              <dd class={sx(s.specDesc)}>{answer}</dd>
-            </div>
-          ))
-        }
-      </dl>
+    <div class={sx(s.faqList)}>
+      {
+        FAQ_ITEMS.map(([question, answer], idx) => (
+          <details
+            class={join("cl-faq-item", sx(s.faqItem))}
+            open={idx === 0}
+          >
+            <summary class={sx(s.faqSummary)}>
+              <span>{question}</span>
+              <span class={sx(s.faqPlus)} data-faq-plus aria-hidden="true">+</span>
+            </summary>
+            <p class={sx(s.faqAnswer)}>{answer}</p>
+          </details>
+        ))
+      }
     </div>
   </div>
 </section>

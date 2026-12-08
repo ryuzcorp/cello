@@ -1,0 +1,240 @@
+---
+import { join, s, sx } from "./styles";
+
+const DORMANT_ROWS = Array.from({ length: 12 }, (_, r) => r);
+const DORMANT_COLS = Array.from({ length: 10 }, (_, c) => c);
+const RESIDENT_SLOTS = Array.from({ length: 10 }, (_, i) => i);
+---
+
+<section id="architecture" class={sx(s.band)} aria-labelledby="cl-fleet-title">
+  <div class={sx(s.split50)}>
+    <div class={join("cl-dot-grid", sx(s.fleetDiagramCol))}>
+      <svg
+        viewBox="0 0 500 350"
+        width="500"
+        height="350"
+        role="img"
+        aria-label="Shared object storage bucket holding tens of thousands of dormant SQLite cells connected to three Cello Linux nodes serving active cells"
+      >
+        <text
+          x="16"
+          y="22"
+          fill="var(--cl-svg-muted)"
+          font-family="'Geist Mono Variable', ui-monospace, monospace"
+          font-size="11"
+        >
+          Your infrastructure
+        </text>
+
+        <!-- Left: Object store bucket -->
+        <rect
+          x="16"
+          y="38"
+          width="174"
+          height="294"
+          rx="6"
+          fill="var(--cl-svg-surface)"
+          stroke="var(--cl-svg-ink)"
+          stroke-width="1.25"
+        />
+        <text
+          x="103"
+          y="60"
+          text-anchor="middle"
+          fill="var(--cl-svg-ink)"
+          font-family="'Geist Mono Variable', ui-monospace, monospace"
+          font-size="11"
+          font-weight="600"
+        >
+          Object store bucket
+        </text>
+        <text
+          x="103"
+          y="75"
+          text-anchor="middle"
+          fill="var(--cl-svg-muted)"
+          font-family="'Geist Mono Variable', ui-monospace, monospace"
+          font-size="9.5"
+        >
+          s3://ledger (own.json + LTX)
+        </text>
+
+        <!-- Dense dormant cell grid inside bucket -->
+        <g>
+          {
+            DORMANT_ROWS.map((r) =>
+              DORMANT_COLS.map((c) => (
+                <rect
+                  x={32 + c * 14.5}
+                  y={90 + r * 15}
+                  width="10"
+                  height="10"
+                  rx="1.5"
+                  fill={(r + c) % 11 === 0 ? "var(--cl-svg-brand)" : "var(--cl-svg-subtle)"}
+                  stroke="var(--cl-svg-stroke)"
+                  stroke-width="0.75"
+                />
+              )),
+            )
+          }
+        </g>
+
+        <text
+          x="103"
+          y="296"
+          text-anchor="middle"
+          fill="var(--cl-svg-muted)"
+          font-family="'Geist Mono Variable', ui-monospace, monospace"
+          font-size="9.5"
+        >
+          SQLite LTX WALs &amp; snapshots
+        </text>
+        <text
+          x="103"
+          y="312"
+          text-anchor="middle"
+          fill="var(--cl-svg-muted)"
+          font-family="'Geist Mono Variable', ui-monospace, monospace"
+          font-size="9.5"
+        >
+          10,000s of inactive cells
+        </text>
+
+        <!-- Connecting arrows bucket <-> 3 nodes -->
+        <g stroke="var(--cl-svg-ink)" stroke-width="1.15">
+          <line x1="190" y1="88" x2="236" y2="88" />
+          <line x1="190" y1="184" x2="236" y2="184" />
+          <line x1="190" y1="280" x2="236" y2="280" />
+        </g>
+
+        <!-- Right: 3 Cello VM nodes -->
+        {
+          [
+            { y: 46, label: "node-a · 8 GB Linux VM", active: 7 },
+            { y: 142, label: "node-b · 8 GB Linux VM", active: 6 },
+            { y: 238, label: "node-c · 8 GB Linux VM", active: 5 },
+          ].map((node) => (
+            <g>
+              <rect
+                x="236"
+                y={node.y}
+                width="174"
+                height="84"
+                rx="6"
+                fill="var(--cl-svg-surface)"
+                stroke="var(--cl-svg-ink)"
+                stroke-width="1.25"
+              />
+              <text
+                x="248"
+                y={node.y + 22}
+                fill="var(--cl-svg-ink)"
+                font-family="'Geist Mono Variable', ui-monospace, monospace"
+                font-size="10"
+                font-weight="600"
+              >
+                {node.label}
+              </text>
+              {
+                RESIDENT_SLOTS.map((i) => (
+                  <rect
+                    x={248 + i * 15}
+                    y={node.y + 34}
+                    width="11"
+                    height="16"
+                    rx="2"
+                    fill={i < node.active ? "var(--cl-svg-brand)" : "var(--cl-svg-subtle)"}
+                    stroke="var(--cl-svg-ink)"
+                    stroke-width="0.75"
+                  />
+                ))
+              }
+              <text
+                x="248"
+                y={node.y + 68}
+                fill="var(--cl-svg-muted)"
+                font-family="'Geist Mono Variable', ui-monospace, monospace"
+                font-size="9"
+              >
+                ~1,000 resident cells / node
+              </text>
+            </g>
+          ))
+        }
+
+        <!-- Traffic arrows on far right -->
+        <g stroke="var(--cl-svg-muted)" stroke-width="1.15">
+          <line x1="410" y1="78" x2="482" y2="78" />
+          <line x1="410" y1="98" x2="482" y2="98" />
+          <line x1="410" y1="184" x2="482" y2="184" />
+          <line x1="410" y1="280" x2="482" y2="280" />
+        </g>
+        <text
+          x="482"
+          y="70"
+          text-anchor="end"
+          fill="var(--cl-svg-muted)"
+          font-family="'Geist Mono Variable', ui-monospace, monospace"
+          font-size="9.5"
+        >
+          Requests
+        </text>
+        <text
+          x="482"
+          y="114"
+          text-anchor="end"
+          fill="var(--cl-svg-muted)"
+          font-family="'Geist Mono Variable', ui-monospace, monospace"
+          font-size="9.5"
+        >
+          Responses
+        </text>
+      </svg>
+    </div>
+
+    <div class={sx(s.proseCol)}>
+      <p class={sx(s.kicker)}>Zero control plane</p>
+      <h2 id="cl-fleet-title" class={sx(s.h2)}>One bucket is the coordinator.</h2>
+      <p class={sx(s.lede)}>
+        Point multiple <code class={sx(s.inlineCode)}>cello</code> processes at
+        the same bucket and they form a fleet automatically. Conditional writes
+        to the bucket decide cell ownership — no join command, no leader
+        election, and no etcd or Raft cluster to babysit.
+      </p>
+
+      <ol class={sx(s.stepList)}>
+        <li class={sx(s.stepRow)}>
+          <p class={sx(s.stepMeta)}>
+            <span class={sx(s.stepNumTag)}>01</span>Develop locally (no Docker or bucket)
+          </p>
+          <pre class={sx(s.stepCmd)} tabindex="0"><code>cello dev --port 9876</code></pre>
+        </li>
+        <li class={sx(s.stepRow)}>
+          <p class={sx(s.stepMeta)}>
+            <span class={sx(s.stepNumTag)}>02</span>Deploy atomically to your bucket
+          </p>
+          <pre class={sx(s.stepCmd)} tabindex="0"><code>cello deploy . --bucket s3://ledger</code></pre>
+        </li>
+        <li class={sx(s.stepRow)}>
+          <p class={sx(s.stepMeta)}>
+            <span class={sx(s.stepNumTag)}>03</span>Add nodes on your private network
+          </p>
+          <pre class={sx(s.stepCmd)} tabindex="0"><code>cello --bucket s3://ledger \
+  --listen 0.0.0.0:8787 \
+  --internal-listen 10.0.0.12:8788 \
+  --advertise node-a.internal:8788</code></pre>
+        </li>
+      </ol>
+
+      <p class={sx(s.patternDesc)}>
+        Continuation of <code class={sx(s.inlineCode)}>denoland/celld</code> with{" "}
+        <strong>136 patches</strong>: Cache API, fail-closed binding isolation,
+        Landlock-confined deploys, staged activation with{" "}
+        <code class={sx(s.inlineCode)}>cello invoke</code>, and S3 cost cuts.{" "}
+        <a href="/project/what-cello-adds" class={sx(s.link)}>
+          Read what Cello adds →
+        </a>
+      </p>
+    </div>
+  </div>
+</section>
