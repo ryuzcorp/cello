@@ -40,7 +40,7 @@ The `assets` block configures the directory and the routing:
 - `run_worker_first` sends a matching request to the Worker first.
 - A `_headers` file and a `_redirects` file in the directory set headers and redirects.
 
-The `assets` block accepts `directory`, `binding`, `html_handling`, `not_found_handling`, and `run_worker_first`. Any other key stops the deployment. A project with `assets` and no `main` cannot set `run_worker_first` or declare a binding.
+The `assets` block accepts `directory`, `binding`, `html_handling`, `not_found_handling`, and `run_worker_first`. Any other key stops the deployment. A project with `assets` and no `main` cannot set `run_worker_first` or declare a binding — except `vars` (and dotenv files beside the config), which are accepted and ignored, since no Worker receives them.
 
 `cello deploy` stores each file body once under its SHA-256 digest, and a redeploy uploads only the changed bodies. A file with an unknown extension gets no `Content-Type` header, as with Wrangler.
 

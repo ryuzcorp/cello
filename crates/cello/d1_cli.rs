@@ -20,9 +20,12 @@
 //! rather than a secret, so the unauthenticated `/do/` route
 //! refuses a D1 scope and sends the caller here.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 use anyhow::{anyhow, bail, Context};
+use serde::ser::{SerializeMap, Serializer};
+use serde::Serialize;
 use serde_json::Value;
 
 use crate::cli_options::FleetFlags;
@@ -32,17 +35,63 @@ use crate::note;
 use crate::operator_cell::{Fleet, Reachable, Subject};
 use std::borrow::Cow;
 
-/// One row of a `d1 execute` result set.
-///
-/// The text is rendered when the set is laid out, because a column's width
-/// depends on every row in it. The JSON keeps the column names as keys, so
-/// `--json` output is self-describing without the header line.
-struct Row {
+/// One result row with its keys in SELECT order: the columns as they
+/// arrived, not sorted. `serde_json` without `preserve_order` sorts
+/// `Value::Object` keys, which loses the order a caller needs to turn
+/// the rows back into positional values, so rows serialize through this
+/// wrapper instead of an object. Everything borrows the database reply:
+/// no row is cloned to print it.
+struct OrderedRow<'a> {
+    pairs: Vec<(&'a str, &'a Value)>,
+}
+
+impl Serialize for OrderedRow<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(Some(self.pairs.len()))?;
+        for (name, value) in &self.pairs {
+            map.serialize_entry(name, value)?;
+        }
+        map.end()
+    }
+}
+
+/// Deduplicate a row's columns into SELECT order: a repeated column keeps
+/// its first position and its last value, as `Object.fromEntries` shapes
+/// it for the runtime; a shorter side of the zip is dropped, as an
+/// object collect drops it.
+fn ordered_row<'a>(columns: &[&'a str], cells: &'a [Value]) -> OrderedRow<'a> {
+    let mut positions: HashMap<&str, usize> = HashMap::new();
+    let mut pairs: Vec<(&'a str, &'a Value)> = Vec::new();
+    for (name, value) in columns.iter().copied().zip(cells.iter()) {
+        if let Some(&index) = positions.get(name) {
+            pairs[index].1 = value;
+        } else {
+            positions.insert(name, pairs.len());
+            pairs.push((name, value));
+        }
+    }
+    OrderedRow { pairs }
+}
+
+/// One batch result, shaped as the Worker's `batch()` shapes it. The
+/// field order is the payload order (`meta`, `results`, `success`); the
+/// rows keep SELECT order through [`OrderedRow`].
+#[derive(Serialize)]
+struct ShapedStatement<'a> {
+    meta: Option<&'a Value>,
+    results: Vec<OrderedRow<'a>>,
+    success: bool,
+}
+
+/// One row of an `execute` text table. The object rides along only so
+/// the table prints through [`Record`]; the text path runs solely when
+/// `--json` is off, so its JSON shape is never printed.
+struct TextRow {
     object: Value,
     text: String,
 }
 
-impl Record for Row {
+impl Record for TextRow {
     fn json(&self) -> Value {
         self.object.clone()
     }
@@ -153,8 +202,12 @@ fn parse_batch_input(input: &str) -> anyhow::Result<Vec<BatchStatement>> {
 
 /// One result per statement, shaped as the Worker's `batch()` shapes them,
 /// so a consumer parses one document one way. Returns the shaped results
-/// and the summed per-statement durations for the summary line.
-fn shape_batch_results(answers: &[Value]) -> (Vec<Value>, f64) {
+/// as one JSON array and the summed per-statement durations for the
+/// summary line. The rows keep SELECT order through [`OrderedRow`]; the
+/// envelope keeps its keys (`meta`, `results`, `success`) through
+/// [`ShapedStatement`], so the payload shape is unchanged. Everything
+/// borrows the database reply: no row is cloned to shape it.
+fn shape_batch_results(answers: &[Value]) -> anyhow::Result<(String, f64)> {
     let mut shaped = Vec::with_capacity(answers.len());
     let mut milliseconds = 0.0;
     for answer in answers {
@@ -165,37 +218,26 @@ fn shape_batch_results(answers: &[Value]) -> (Vec<Value>, f64) {
             .flatten()
             .filter_map(Value::as_str)
             .collect();
-        let rows = answer
-            .get("rows")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        let results: Vec<Value> = rows
-            .into_iter()
-            .map(|row| {
-                let cells = row.as_array().cloned().unwrap_or_default();
-                Value::Object(
-                    columns
-                        .iter()
-                        .cloned()
-                        .zip(cells)
-                        .map(|(name, value)| (name.to_string(), value))
-                        .collect(),
-                )
-            })
-            .collect();
+        let mut results = Vec::new();
+        if let Some(rows) = answer.get("rows").and_then(Value::as_array) {
+            results.reserve(rows.len());
+            for row in rows {
+                let cells = row.as_array().map(Vec::as_slice).unwrap_or(&[]);
+                results.push(ordered_row(&columns, cells));
+            }
+        }
         milliseconds += answer
             .get("meta")
             .and_then(|meta| meta.get("duration"))
             .and_then(Value::as_f64)
             .unwrap_or_default();
-        shaped.push(serde_json::json!({
-            "success": true,
-            "meta": answer.get("meta").cloned().unwrap_or(Value::Null),
-            "results": results,
-        }));
+        shaped.push(ShapedStatement {
+            meta: answer.get("meta"),
+            results,
+            success: true,
+        });
     }
-    (shaped, milliseconds)
+    Ok((serde_json::to_string(&shaped)?, milliseconds))
 }
 
 pub async fn run(arguments: Vec<String>) -> anyhow::Result<()> {
@@ -214,7 +256,14 @@ async fn run_with(
         print_help();
         return Ok(());
     };
-    let project = crate::deploy::read_d1_project(command.project.clone())?;
+    // The fleet path requires `name`, as wrangler requires it when
+    // deploying; `--local` targets the `cello dev` node, which needs no
+    // app identity beyond the database name or id.
+    let project = if command.local {
+        crate::deploy::read_d1_project_local(command.project.clone())?
+    } else {
+        crate::deploy::read_d1_project(command.project.clone())?
+    };
     // The declaration, not just the name: `migrations_dir` belongs to the
     // binding, so the directory has to come from the database the command
     // names or one database's migrations reach another.
@@ -285,15 +334,49 @@ async fn run_with(
                 (None, None) => unreachable!("parse refuses neither --command nor --file"),
             };
             let result = database.exec(&source).await?;
+            // stderr, not stdout. This line used to follow the rows on the
+            // same stream, so `cello d1 execute | jq` parsed prose.
+            let count = result
+                .get("count")
+                .and_then(Value::as_u64)
+                .unwrap_or_default();
+            let milliseconds = result
+                .get("duration")
+                .and_then(Value::as_f64)
+                .unwrap_or_default();
             // The rows, not only the count: an operator running a SELECT is
             // asking for its result, and `wrangler d1 execute` prints it.
-            for (index, set) in result
+            let sets = result
                 .get("results")
                 .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .enumerate()
-            {
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            if command.json {
+                // One JSON object per row, with keys in SELECT order.
+                // Rows stream straight out of the reply: nothing is
+                // cloned or collected to print them. A row that is not
+                // an array is skipped, as the table path skips it.
+                'sets: for set in sets {
+                    let columns: Vec<&str> = set
+                        .get("columns")
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str)
+                        .collect();
+                    if let Some(rows) = set.get("rows").and_then(Value::as_array) {
+                        for row in rows.iter().filter_map(Value::as_array) {
+                            if out.closed() {
+                                break 'sets;
+                            }
+                            out.json_row(&ordered_row(&columns, row))?;
+                        }
+                    }
+                }
+                note!("Executed {count} statement(s) in {}", took(milliseconds));
+                return out.finish();
+            }
+            for (index, set) in sets.iter().enumerate() {
                 let columns: Vec<String> = set
                     .get("columns")
                     .and_then(Value::as_array)
@@ -323,21 +406,14 @@ async fn run_with(
                 out.header(&header)?;
                 out.header(&rule)?;
                 for (row, text) in values.iter().zip(lines) {
-                    let object =
-                        Value::Object(columns.iter().cloned().zip(row.iter().cloned()).collect());
-                    out.row(&Row { object, text })?;
+                    out.row(&TextRow {
+                        object: Value::Object(
+                            columns.iter().cloned().zip(row.iter().cloned()).collect(),
+                        ),
+                        text,
+                    })?;
                 }
             }
-            // stderr, not stdout. This line used to follow the rows on the
-            // same stream, so `cello d1 execute | jq` parsed prose.
-            let count = result
-                .get("count")
-                .and_then(Value::as_u64)
-                .unwrap_or_default();
-            let milliseconds = result
-                .get("duration")
-                .and_then(Value::as_f64)
-                .unwrap_or_default();
             note!("Executed {count} statement(s) in {}", took(milliseconds));
         }
         Action::Batch => {
@@ -346,13 +422,13 @@ async fn run_with(
             let answers = answers
                 .as_array()
                 .ok_or_else(|| anyhow!("the database reply carried no batch results"))?;
-            let (shaped, milliseconds) = shape_batch_results(answers);
+            let (shaped, milliseconds) = shape_batch_results(answers)?;
             note!(
                 "Ran {} statement(s) in {}",
-                shaped.len(),
+                answers.len(),
                 took(milliseconds)
             );
-            return out.line(format_args!("{}", Value::Array(shaped)));
+            return out.line(format_args!("{shaped}"));
         }
         Action::Export {
             output,
@@ -1366,11 +1442,13 @@ mod d1_batch_cli_tests {
         // One statement returning rows, one returning none: every shaped
         // result reports success and carries its statement's meta through,
         // positional rows become column-keyed objects, and the summary
-        // duration is the per-statement sum.
+        // duration is the per-statement sum. The rows keep SELECT order
+        // (`b` before `a`), and the envelope keeps its keys, so the
+        // payload parses back to the same document.
         let answers = [
             serde_json::json!({
-                "columns": ["id", "name"],
-                "rows": [[1, "ada"], [2, "bob"]],
+                "columns": ["b", "a"],
+                "rows": [[2, 1], [4, 3]],
                 "meta": {"duration": 12.5, "changes": 0, "rows_read": 2},
             }),
             serde_json::json!({
@@ -1379,18 +1457,48 @@ mod d1_batch_cli_tests {
                 "meta": {"duration": 7.5, "changes": 1, "rows_read": 0},
             }),
         ];
-        let (shaped, milliseconds) = shape_batch_results(&answers);
-        assert_eq!(shaped.len(), 2);
-        assert_eq!(shaped[0]["success"], true);
-        assert_eq!(shaped[0]["meta"], answers[0]["meta"]);
+        let (shaped, milliseconds) = shape_batch_results(&answers).expect("shape");
         assert_eq!(
-            shaped[0]["results"],
-            serde_json::json!([{"id": 1, "name": "ada"}, {"id": 2, "name": "bob"}])
+            shaped,
+            concat!(
+                r#"[{"meta":{"changes":0,"duration":12.5,"rows_read":2},"results":[{"b":2,"a":1},{"b":4,"a":3}],"success":true},"#,
+                r#"{"meta":{"changes":1,"duration":7.5,"rows_read":0},"results":[],"success":true}]"#,
+            )
         );
-        assert_eq!(shaped[1]["success"], true);
-        assert_eq!(shaped[1]["meta"], answers[1]["meta"]);
-        assert_eq!(shaped[1]["results"], serde_json::json!([]));
+        let parsed: Value = serde_json::from_str(&shaped).expect("shaped JSON parses");
+        assert_eq!(parsed[0]["success"], true);
+        assert_eq!(parsed[0]["meta"], answers[0]["meta"]);
+        assert_eq!(
+            parsed[0]["results"],
+            serde_json::json!([{"b": 2, "a": 1}, {"b": 4, "a": 3}])
+        );
+        assert_eq!(parsed[1]["success"], true);
+        assert_eq!(parsed[1]["meta"], answers[1]["meta"]);
+        assert_eq!(parsed[1]["results"], serde_json::json!([]));
         assert_eq!(milliseconds, 20.0);
+    }
+
+    #[test]
+    fn execute_row_json_keeps_select_order_and_duplicate_semantics() {
+        // `SELECT 2 AS b, 1 AS a` must print `{"b":2,"a":1}`, not the
+        // sorted `{"a":1,"b":2}` a `Value::Object` gives. A repeated
+        // column keeps its first position and its last value, as
+        // `Object.fromEntries` shapes it for the runtime; a shorter side
+        // of the zip is dropped, as the object form drops it.
+        let row = |columns: &[&str], cells: Value| {
+            let cells = cells.as_array().expect("cells");
+            serde_json::to_string(&ordered_row(columns, cells)).expect("row JSON")
+        };
+        assert_eq!(
+            row(&["b", "a"], serde_json::json!([2, 1])),
+            r#"{"b":2,"a":1}"#
+        );
+        assert_eq!(row(&["a", "a"], serde_json::json!([1, 2])), r#"{"a":2}"#);
+        assert_eq!(row(&["b", "a"], serde_json::json!([2])), r#"{"b":2}"#);
+        assert_eq!(
+            row(&["quote"], serde_json::json!(["a\"b\\c"])),
+            r#"{"quote":"a\"b\\c"}"#
+        );
     }
 
     #[test]

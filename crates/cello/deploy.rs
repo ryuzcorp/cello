@@ -918,9 +918,21 @@ fn gzipped(modules: &[(String, Vec<u8>)]) -> usize {
 }
 
 pub fn build(options: &Options) -> anyhow::Result<Built> {
+    build_inner(options, false)
+}
+
+/// The `cello dev` build: like [`build`], but a config without `name`
+/// serves under a stable local default instead of failing. Only `dev`
+/// calls this, so a nameless project can never reach a fleet through an
+/// `Options` literal another path constructs.
+pub(crate) fn build_for_dev(options: &Options) -> anyhow::Result<Built> {
+    build_inner(options, true)
+}
+
+fn build_inner(options: &Options, allow_missing_name: bool) -> anyhow::Result<Built> {
     let (config_path, root) = resolve_project_config(options.config.clone())?;
     let bounds = ReadBounds::new(&root, &options.read_roots)?;
-    let mut project = read_project(&config_path, &root, &options.vars)?;
+    let mut project = read_project(&config_path, &root, &options.vars, allow_missing_name)?;
     // Resolve every image before the version is computed: the id is part of
     // the deployment's identity, so a rebuilt image is a new deployment.
     // A fleet deploy builds for the platform the nodes run, which Wrangler
@@ -2876,7 +2888,20 @@ pub struct D1Declaration {
 /// Read a project's D1 declarations. This reads the same config `build` reads,
 /// but it does not bundle: `cello d1` acts on a database that is already
 /// deployed, and a project that fails to build must still be migratable.
+/// The fleet path requires `name`, as wrangler requires it when deploying.
 pub fn read_d1_project(given: Option<PathBuf>) -> anyhow::Result<D1Project> {
+    read_d1_project_inner(given, true)
+}
+
+/// The `d1 --local` half of [`read_d1_project`]: the same declarations for
+/// the `cello dev` node, without the `name` wrangler only requires when
+/// deploying. The local identity is the database name or id, never the
+/// app name, so nothing falls back here — the check is just skipped.
+pub fn read_d1_project_local(given: Option<PathBuf>) -> anyhow::Result<D1Project> {
+    read_d1_project_inner(given, false)
+}
+
+fn read_d1_project_inner(given: Option<PathBuf>, require_name: bool) -> anyhow::Result<D1Project> {
     let (path, root) = resolve_project_config(given)?;
     let source =
         std::fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
@@ -2885,10 +2910,19 @@ pub fn read_d1_project(given: Option<PathBuf>) -> anyhow::Result<D1Project> {
     let object = config
         .as_object()
         .ok_or_else(|| anyhow!("{} is not a JSON object", path.display()))?;
-    object
-        .get("name")
-        .and_then(Value::as_str)
-        .ok_or_else(|| anyhow!("{} has no `name`", path.display()))?;
+    if require_name {
+        object
+            .get("name")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow!("{} has no `name`", path.display()))?;
+    } else if let Some(name) = object.get("name") {
+        // `--local` skips the `name` a deploy requires, but a present
+        // `name` of the wrong type is still refused: only a missing key
+        // is the local default.
+        if !name.is_string() {
+            bail!("{} `name` must be a string", path.display());
+        }
+    }
     let mut databases = Vec::new();
     if let Some(Value::Array(entries)) = object.get("d1_databases") {
         for entry in entries {
@@ -3025,7 +3059,12 @@ pub(crate) fn resolve_config(given: Option<PathBuf>) -> anyhow::Result<PathBuf> 
     )
 }
 
-fn read_project(path: &Path, root: &Path, overrides: &VarOverrides) -> anyhow::Result<Project> {
+fn read_project(
+    path: &Path,
+    root: &Path,
+    overrides: &VarOverrides,
+    allow_missing_name: bool,
+) -> anyhow::Result<Project> {
     let source =
         std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
     let config: Value = serde_json::from_str(&strip_jsonc(&source))
@@ -3047,11 +3086,18 @@ fn read_project(path: &Path, root: &Path, overrides: &VarOverrides) -> anyhow::R
         );
     }
 
-    let script_name = object
-        .get("name")
-        .and_then(Value::as_str)
-        .ok_or_else(|| anyhow!("config has no `name`"))?
-        .to_string();
+    let script_name = match object.get("name") {
+        // `cello dev` serves a nameless project under a stable local
+        // default; every other path still requires `name`, so a nameless
+        // project cannot reach a fleet. Only a missing key falls back: a
+        // present `name` of the wrong type is refused on every path, with
+        // the deploy wording unchanged.
+        None if allow_missing_name => local_default_name(root),
+        None => bail!("config has no `name`"),
+        Some(Value::String(name)) => name.clone(),
+        Some(_) if allow_missing_name => bail!("config `name` must be a string"),
+        Some(_) => bail!("config has no `name`"),
+    };
     if !valid_script_name(&script_name) {
         bail!(
             "config `name` must contain 1 to {MAX_SCRIPT_NAME_BYTES} bytes of lowercase \
@@ -3674,10 +3720,11 @@ fn read_project(path: &Path, root: &Path, overrides: &VarOverrides) -> anyhow::R
         }
         Some(_) => bail!("config `vars` must be an object"),
     }
-    // An asset-only project has no Worker to hand a variable to, so a
-    // `.dev.vars` or `.env` beside it is residue, not a binding the guard below
-    // should refuse in the config's name.
-    let declared_vars = !vars.is_empty();
+    // An asset-only project has no Worker to hand a variable to, so `vars`
+    // and dotenv files beside it are accepted and ignored — as wrangler
+    // serves them — and never become bindings: pushing them below would
+    // leak their values into the generated deployment. Every other
+    // binding kind stays refused by the guard below.
     if main.is_some() {
         match overrides {
             VarOverrides::None => {}
@@ -3715,22 +3762,21 @@ fn read_project(path: &Path, root: &Path, overrides: &VarOverrides) -> anyhow::R
                 }
             }
         }
-    }
-    for (name, value) in &vars {
-        if !valid_binding(name) {
-            bail!("invalid var binding name: {name:?}");
+        for (name, value) in &vars {
+            if !valid_binding(name) {
+                bail!("invalid var binding name: {name:?}");
+            }
+            bindings.push(json!({
+                "type": "plain_text",
+                "name": name,
+                "text": value,
+            }));
         }
-        bindings.push(json!({
-            "type": "plain_text",
-            "name": name,
-            "text": value,
-        }));
     }
     if main.is_none()
         && (!do_classes.is_empty()
             || !sqlite_classes.is_empty()
             || service_count > 0
-            || declared_vars
             || !r2_binding_names.is_empty()
             || !worker_loaders.is_empty())
     {
@@ -4177,6 +4223,45 @@ pub(crate) fn valid_script_name(name: &str) -> bool {
         && name
             .bytes()
             .all(|value| value.is_ascii_lowercase() || value.is_ascii_digit() || value == b'-')
+}
+
+/// The local identity for a project whose config has no `name`, used only
+/// when the caller allows it (`cello dev`). The directory stem keeps the
+/// name readable; the hash of the canonical root keeps it stable for one
+/// project and distinct for two projects that share an explicit `--state`
+/// directory, so two nameless apps never alias one local deployment.
+/// Always a valid script name, so the fallback never slips an invalid
+/// name past validation.
+fn local_default_name(root: &Path) -> String {
+    let stem = root
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("app")
+        .to_lowercase();
+    let mut stem: String = stem
+        .chars()
+        .map(|cell| {
+            if cell.is_ascii_lowercase() || cell.is_ascii_digit() {
+                cell
+            } else {
+                '-'
+            }
+        })
+        .collect::<String>()
+        .trim_matches('-')
+        .to_string();
+    if stem.is_empty() {
+        stem = "app".to_string();
+    }
+    if stem.len() > 50 {
+        stem.truncate(50);
+        stem = stem.trim_end_matches('-').to_string();
+        if stem.is_empty() {
+            stem = "app".to_string();
+        }
+    }
+    let hash = format!("{:x}", Sha256::digest(root.as_os_str().as_encoded_bytes()));
+    format!("{stem}-{}", &hash[..12])
 }
 
 /// `triggers.crons`, validated here so a malformed expression stops the deploy
@@ -5410,9 +5495,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         project_with_vars(dir.path(), "\"REGION\": \"us-east-1\"");
         let config = dir.path().join("wrangler.json");
-        read_project(&config, dir.path(), &VarOverrides::None).expect("an ordinary var must parse");
+        read_project(&config, dir.path(), &VarOverrides::None, false)
+            .expect("an ordinary var must parse");
         project_with_vars(dir.path(), "\"CELLO_NODE\": \"spoofed\"");
-        match read_project(&config, dir.path(), &VarOverrides::None) {
+        match read_project(&config, dir.path(), &VarOverrides::None, false) {
             Ok(_) => panic!("a CELLO_NODE var must be refused, not shadowed"),
             Err(error) => assert!(
                 format!("{error:?}").contains("reserved for the node's own identity"),
@@ -5422,7 +5508,7 @@ mod tests {
         project_with_vars(dir.path(), "");
         let mut dev_vars = BTreeMap::new();
         dev_vars.insert("CELLO_NODE".to_string(), "spoofed".to_string());
-        match read_project(&config, dir.path(), &VarOverrides::DevVars(dev_vars)) {
+        match read_project(&config, dir.path(), &VarOverrides::DevVars(dev_vars), false) {
             Ok(_) => panic!("a CELLO_NODE .dev.vars entry must be refused too"),
             Err(error) => assert!(
                 format!("{error:?}").contains("reserved for the node's own identity"),
@@ -5454,7 +5540,7 @@ mod tests {
         let mut entries = BTreeMap::new();
         entries.insert("CELLO_NODE".to_string(), "spoofed".to_string());
         entries.insert("REGION".to_string(), "us-east-1".to_string());
-        let project = read_project(&config, dir.path(), &VarOverrides::DotEnv(entries))
+        let project = read_project(&config, dir.path(), &VarOverrides::DotEnv(entries), false)
             .expect("a dotenv CELLO_NODE entry must be skipped, not refused");
         let names: Vec<&str> = project.metadata["bindings"]
             .as_array()
@@ -5470,6 +5556,209 @@ mod tests {
             names.contains(&"REGION"),
             "an ordinary dotenv entry still lands: {names:?}"
         );
+    }
+
+    /// A config without `name` serves locally under a stable default but
+    /// never deploys: `cello dev` allows the missing name, every other
+    /// path still requires it, and a present-but-malformed name is
+    /// refused either way — the fallback never launders one.
+    #[test]
+    fn nameless_project_serves_locally_but_never_deploys() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("index.js"),
+            "export default { fetch() { return new Response('ok'); } }",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("wrangler.json"),
+            "{\"main\": \"index.js\", \"compatibility_date\": \"2026-01-01\"}",
+        )
+        .unwrap();
+        let config = dir.path().join("wrangler.json");
+        match read_project(&config, dir.path(), &VarOverrides::None, false) {
+            Ok(_) => panic!("a nameless project must not deploy"),
+            Err(error) => assert!(
+                format!("{error:?}").contains("has no `name`"),
+                "the refusal must name the missing key: {error:?}"
+            ),
+        }
+        let project = read_project(&config, dir.path(), &VarOverrides::None, true)
+            .expect("a nameless project must serve locally");
+        assert_eq!(project.script_name, local_default_name(dir.path()));
+        assert!(
+            valid_script_name(&project.script_name),
+            "the fallback must pass the same check a config name passes: {:?}",
+            project.script_name
+        );
+        // Only a missing key falls back: an invalid string is refused by
+        // the charset rule, and a `name` of the wrong type is refused as
+        // one — on the deploy path with the wording it always had.
+        for (name, allow, fragment) in [
+            ("\"Bad Name\"", true, "must contain"),
+            ("\"Bad Name\"", false, "must contain"),
+            ("null", true, "must be a string"),
+            ("5", true, "must be a string"),
+            ("null", false, "has no `name`"),
+            ("5", false, "has no `name`"),
+        ] {
+            std::fs::write(
+                dir.path().join("wrangler.json"),
+                format!(
+                    "{{\"name\": {name}, \"main\": \"index.js\", \
+                      \"compatibility_date\": \"2026-01-01\"}}"
+                ),
+            )
+            .unwrap();
+            match read_project(&config, dir.path(), &VarOverrides::None, allow) {
+                Ok(_) => panic!("a malformed name {name} must be refused"),
+                Err(error) => assert!(
+                    format!("{error:?}").contains(fragment),
+                    "a malformed name {name} must report {fragment}: {error:?}"
+                ),
+            }
+        }
+    }
+
+    /// The local fallback is stable for one project, distinct for two,
+    /// and always a valid script name — even when two nameless projects
+    /// share one explicit `--state` directory, their deployments cannot
+    /// alias.
+    #[test]
+    fn local_default_name_is_stable_unique_and_valid() {
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        std::fs::create_dir(first.path().join("proj")).unwrap();
+        std::fs::create_dir(second.path().join("proj")).unwrap();
+        let one = local_default_name(&first.path().join("proj"));
+        assert_eq!(one, local_default_name(&first.path().join("proj")));
+        assert!(
+            valid_script_name(&one),
+            "the fallback must be servable: {one:?}"
+        );
+        let two = local_default_name(&second.path().join("proj"));
+        assert_ne!(
+            one, two,
+            "same stem, different projects: {one:?} vs {two:?}"
+        );
+        let long = "a".repeat(100);
+        std::fs::create_dir(first.path().join(&long)).unwrap();
+        let trimmed = local_default_name(&first.path().join(&long));
+        assert!(
+            valid_script_name(&trimmed),
+            "a long stem still fits: {trimmed:?}"
+        );
+    }
+
+    /// An asset-only project accepts `vars` and dotenv files and ignores
+    /// them, as wrangler serves them: with no Worker to hand a variable
+    /// to, they never become bindings, so their values cannot leak into
+    /// the generated deployment.
+    #[test]
+    fn asset_only_project_accepts_unused_vars() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("public")).unwrap();
+        std::fs::write(dir.path().join("public/index.html"), "<h1>hi</h1>").unwrap();
+        std::fs::write(
+            dir.path().join("wrangler.json"),
+            "{\"name\": \"static-vars\", \"compatibility_date\": \"2026-01-01\", \
+              \"assets\": {\"directory\": \"public\"}, \"vars\": {\"GREETING\": \"hello\"}}",
+        )
+        .unwrap();
+        let config = dir.path().join("wrangler.json");
+        for overrides in [
+            VarOverrides::None,
+            VarOverrides::DevVars(BTreeMap::from([("LOCAL".to_string(), "one".to_string())])),
+            VarOverrides::DotEnv(BTreeMap::from([("EXTRA".to_string(), "two".to_string())])),
+        ] {
+            let project = read_project(&config, dir.path(), &overrides, false)
+                .expect("unused vars must not stop an asset-only project");
+            let bindings = project.metadata["bindings"]
+                .as_array()
+                .expect("bindings metadata");
+            assert!(
+                bindings.iter().all(|binding| {
+                    binding.get("type").and_then(Value::as_str) != Some("plain_text")
+                }),
+                "no var may reach the deployment: {bindings:?}"
+            );
+        }
+    }
+
+    /// The asset-only carve-out covers `vars` and dotenv values only: a
+    /// real Worker binding beside `assets` without `main` is still
+    /// refused.
+    #[test]
+    fn asset_only_project_still_refuses_worker_bindings() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("public")).unwrap();
+        std::fs::write(dir.path().join("public/index.html"), "<h1>hi</h1>").unwrap();
+        std::fs::write(
+            dir.path().join("wrangler.json"),
+            "{\"name\": \"static-bound\", \"compatibility_date\": \"2026-01-01\", \
+              \"assets\": {\"directory\": \"public\"}, \
+              \"services\": [{\"binding\": \"SVC\", \"service\": \"other\"}]}",
+        )
+        .unwrap();
+        let config = dir.path().join("wrangler.json");
+        match read_project(&config, dir.path(), &VarOverrides::None, false) {
+            Ok(_) => panic!("a Worker binding on an asset-only project must be refused"),
+            Err(error) => assert!(
+                format!("{error:?}").contains("cannot declare Worker bindings"),
+                "the refusal must name the restriction: {error:?}"
+            ),
+        }
+    }
+
+    /// `d1 --local` reads the same declarations as the fleet path but
+    /// without the `name` wrangler only requires when deploying. The
+    /// database name or id is the local identity, so nothing falls back.
+    #[test]
+    fn d1_local_project_skips_name_but_remote_requires_it() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("wrangler.json"),
+            "{\"main\": \"index.js\", \"compatibility_date\": \"2026-01-01\", \
+              \"d1_databases\": [{\"binding\": \"DB\", \"database_name\": \"mydb\"}]}",
+        )
+        .unwrap();
+        let config = Some(dir.path().join("wrangler.json"));
+        match read_d1_project(config.clone()) {
+            Ok(_) => panic!("the fleet path must still require `name`"),
+            Err(error) => assert!(
+                format!("{error:?}").contains("has no `name`"),
+                "the refusal must name the missing key: {error:?}"
+            ),
+        }
+        let project =
+            read_d1_project_local(config.clone()).expect("the local path skips the `name` check");
+        assert_eq!(project.databases.len(), 1);
+        assert_eq!(project.databases[0].database_name, "mydb");
+        assert_eq!(project.databases[0].database_identity, "mydb");
+        // A `name` of the wrong type is refused on both paths: the fleet
+        // path keeps its wording, the local path names the type error.
+        // Only a missing key is the local default.
+        std::fs::write(
+            dir.path().join("wrangler.json"),
+            "{\"name\": null, \"main\": \"index.js\", \
+              \"compatibility_date\": \"2026-01-01\", \
+              \"d1_databases\": [{\"binding\": \"DB\", \"database_name\": \"mydb\"}]}",
+        )
+        .unwrap();
+        match read_d1_project(config.clone()) {
+            Ok(_) => panic!("the fleet path must refuse a null `name`"),
+            Err(error) => assert!(
+                format!("{error:?}").contains("has no `name`"),
+                "the fleet refusal keeps its wording: {error:?}"
+            ),
+        }
+        match read_d1_project_local(config) {
+            Ok(_) => panic!("the local path must refuse a null `name`"),
+            Err(error) => assert!(
+                format!("{error:?}").contains("must be a string"),
+                "the local refusal names the type error: {error:?}"
+            ),
+        }
     }
 
     /// `ctx.exports` keys a workflow binding by its class name, as workerd
@@ -5495,7 +5784,7 @@ mod tests {
         )
         .unwrap();
         let config = dir.path().join("wrangler.json");
-        match read_project(&config, dir.path(), &VarOverrides::None) {
+        match read_project(&config, dir.path(), &VarOverrides::None, false) {
             Ok(_) => panic!("two workflows on one class must be refused"),
             Err(error) => assert!(
                 format!("{error:?}").contains("more than once"),
@@ -5511,7 +5800,7 @@ mod tests {
                 {\"binding\": \"B\", \"name\": \"beta\", \"class_name\": \"Beta\"}]}",
         )
         .unwrap();
-        read_project(&config, dir.path(), &VarOverrides::None)
+        read_project(&config, dir.path(), &VarOverrides::None, false)
             .expect("one class per workflow must parse");
     }
 
@@ -5535,7 +5824,7 @@ mod tests {
         )
         .unwrap();
         let config = dir.path().join("wrangler.json");
-        match read_project(&config, dir.path(), &VarOverrides::None) {
+        match read_project(&config, dir.path(), &VarOverrides::None, false) {
             Ok(_) => panic!("a workflow on the default export must be refused"),
             Err(error) => assert!(
                 format!("{error:?}").contains("default"),
@@ -6088,7 +6377,7 @@ fi
                 "durable_objects": {"bindings": [{"name": "COUNTER", "class_name": "Counter", "script_name": "a"}]}}"#,
         )
         .unwrap();
-        let error = match read_project(&config, project.path(), &VarOverrides::None) {
+        let error = match read_project(&config, project.path(), &VarOverrides::None, false) {
             Ok(_) => panic!("a durable object binding naming another script must be refused"),
             Err(error) => error,
         };
@@ -6111,7 +6400,7 @@ fi
                 "migrations": [{"tag": "v1", "new_sqlite_classes": ["Counter"]}]}"#,
         )
         .unwrap();
-        let parsed = read_project(&config, project.path(), &VarOverrides::None)
+        let parsed = read_project(&config, project.path(), &VarOverrides::None, false)
             .expect("a binding naming its own script is local and must parse");
         assert_eq!(parsed.script_name, "b");
         assert!(parsed.do_classes.iter().any(|class| class == "Counter"));
@@ -6128,7 +6417,7 @@ fi
                 "durable_objects": {"bindings": [{"name": "COUNTER", "class_name": "Counter", "script_name": 5}]}}"#,
         )
         .unwrap();
-        let error = match read_project(&config, project.path(), &VarOverrides::None) {
+        let error = match read_project(&config, project.path(), &VarOverrides::None, false) {
             Ok(_) => panic!("a non-string `script_name` must be refused, not treated as absent"),
             Err(error) => error,
         };

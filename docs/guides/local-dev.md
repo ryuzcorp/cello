@@ -3,7 +3,7 @@ title: Develop locally
 description: Run your application on cello dev with persistent local state, then operate its D1, KV, and R2 data.
 ---
 
-You develop with `cello dev`. It starts a local object store, deploys the application, and runs one node. It needs no Docker and no cloud bucket. The Worker listener is `http://127.0.0.1:9876` by default.
+You develop with `cello dev`. It starts a local object store, deploys the application, and runs one node. It needs no Docker and no cloud bucket. The Worker listener is `http://127.0.0.1:9876` by default. The config needs no top-level `name`: without one, the app serves under a default derived from the project directory (stable for one project, distinct for two sharing a state directory). Deploying still requires `name`.
 
 ```sh
 cello dev [PROJECT_DIR_OR_CONFIG]
