@@ -4149,6 +4149,40 @@ mod real_engine_tests {
         }
     }
 
+    /// Resolve an image reference to its daemon ID through `/images/json`,
+    /// matching `RepoTags` (or an ID prefix). Production only ever
+    /// inspects slash-free references (`cello-image:<key>`), while the
+    /// test pulls registry names; resolving here keeps the test off the
+    /// compat router's name handling, which varies by daemon.
+    async fn resolve_image_id(docker: &Docker, reference: &str) -> String {
+        let images = docker
+            .expect_control("GET", "/images/json", None, "list test images")
+            .await
+            .expect("list the test images")
+            .json()
+            .expect("image list JSON");
+        let mut held = Vec::new();
+        for entry in images.as_array().into_iter().flatten() {
+            let id = entry.get("Id").and_then(Value::as_str).unwrap_or("?");
+            let tags: Vec<&str> = entry
+                .get("RepoTags")
+                .and_then(Value::as_array)
+                .map(|tags| tags.iter().filter_map(Value::as_str).collect())
+                .unwrap_or_default();
+            held.push(format!("{id} {tags:?}"));
+            if id == reference
+                || id.strip_prefix("sha256:") == Some(reference)
+                || tags.iter().any(|tag| *tag == reference)
+            {
+                return id.to_string();
+            }
+        }
+        panic!(
+            "test image {reference} is not in the daemon; it holds:\n{}",
+            held.join("\n")
+        );
+    }
+
     /// Start one workload container running `entrypoint`, returning its
     /// cell. The entrypoint must keep the container alive.
     async fn start_workload(
@@ -4276,17 +4310,24 @@ mod real_engine_tests {
     #[tokio::test]
     async fn real_engine_networks_egress_and_isolation() {
         let Some(_) = engine_socket() else { return };
-        // The fence image and specs are process-global: serialize only
-        // their install, then release before any await.
+        ensure_domain();
+        let engine = connect_test_engine("cello-engine-test-net").await;
+        // Resolve references to IDs (see `resolve_image_id`): installs
+        // and starts below must not depend on the compat router's name
+        // handling.
+        let image = resolve_image_id(&engine.docker, &workload_image()).await;
+        let fence_image = resolve_image_id(
+            &engine.docker,
+            &std::env::var("CELLO_TEST_FENCE_IMAGE")
+                .expect("CELLO_TEST_FENCE_IMAGE names the prebuilt fence image"),
+        )
+        .await;
+        // The specs and fence image are process-global: serialize only
+        // their install, which touches no await.
         {
             let _serial = SERIAL.lock().unwrap();
-            ensure_domain();
-            let image = workload_image();
-            let fence_image = std::env::var("CELLO_TEST_FENCE_IMAGE")
-                .expect("CELLO_TEST_FENCE_IMAGE names the prebuilt fence image");
             install_specs(vec![test_spec(&image)], Some(fence_image));
         }
-        let engine = connect_test_engine("cello-engine-test-net").await;
         let kind = engine.docker.engine_kind().await;
         engine.ensure_fence().await.expect("the fence installs");
 

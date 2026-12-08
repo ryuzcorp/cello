@@ -116,10 +116,17 @@ jobs:
           podman image exists "$CELLO_TEST_FENCE_IMAGE"
       - name: Engine conformance
         run: cargo test --profile ci -p cello --lib -- real_engine_
-      # Forensics on failure: what the test left behind.
+      # Forensics on failure: images, networks, and what the compat
+      # image endpoint says (the raw reference beside the encoded one,
+      # to pin down name routing).
       - name: Dump engine state
         if: failure()
         run: |
+          podman images --format '{{.Repository}}:{{.Tag}} {{.Id}}' || true
           podman network ls
           podman ps -a
           podman network inspect cello || true
+          for ref in "localhost/cello-fence:ci" "localhost%2Fcello-fence%3Aci" "cello-fence:ci"; do
+            code=$(curl -s -o /dev/null -w '%{http_code}' --unix-socket /run/podman/podman.sock "http://localhost/images/$ref/json" || true)
+            echo "inspect $ref -> $code"
+          done
