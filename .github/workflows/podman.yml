@@ -70,8 +70,19 @@ jobs:
           sudo systemctl stop podman.socket podman.service 2>/dev/null || true
           sudo mkdir -p /run/podman
           sudo rm -f /run/podman/podman.sock
+          # Foreground smoke first: surfaces config/bind errors directly
+          # instead of hiding them in a background log.
+          set +e
+          timeout 8 sudo podman system service --time=0 unix:///run/podman/podman.sock
+          smoke=$?
+          set -e
+          echo "foreground smoke exited $smoke (124 means it served, anything else is the error above)" >&2
           sudo nohup podman system service --time=0 unix:///run/podman/podman.sock \
             >/tmp/podman-service.log 2>&1 &
+          echo "service pid $!" >&2
+          sleep 2
+          pgrep -af "podman system service" || echo "no service process" >&2
+          ls -la /tmp/podman-service.log /run/podman/ 2>&1
           for i in $(seq 1 60); do
             [ -S /run/podman/podman.sock ] && break
             sleep 1
