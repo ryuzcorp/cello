@@ -142,6 +142,116 @@ export default defineConfig({
   integrations: [celloStylex()],
   navigation: {
     actions: [{ href: "/quickstart", label: "Quickstart" }],
+    sidebar: [
+      {
+        label: "Get started",
+        items: ["/introduction", "/install", "/quickstart"],
+      },
+      {
+        label: "Build & deploy",
+        items: [
+          "/guides/local-dev",
+          "/guides/storage",
+          "/guides/deploy",
+          "/guides/staged-versions",
+        ],
+      },
+      {
+        label: "Operate in production",
+        items: [
+          "/guides/run-fleet",
+          "/guides/security",
+          "/guides/telemetry",
+          "/guides/upgrade",
+        ],
+      },
+      {
+        label: "Core concepts",
+        items: [
+          "/concepts/durability",
+          "/concepts/security-boundary",
+          "/concepts/testing",
+        ],
+      },
+      {
+        label: "Services",
+        root: "/services",
+        items: [
+          "/services",
+          {
+            label: "Compute",
+            items: [
+              "/services/workers",
+              "/services/dynamic-workers",
+              "/services/containers",
+            ],
+          },
+          {
+            label: "State & storage",
+            items: [
+              "/services/durable-objects",
+              "/services/durable-object-facets",
+              "/services/d1",
+              "/services/kv",
+              "/services/r2",
+              "/services/cache",
+            ],
+          },
+          {
+            label: "Async & scheduling",
+            items: [
+              "/services/queues",
+              "/services/workflows",
+              "/services/cron-triggers",
+            ],
+          },
+          {
+            label: "Delivery",
+            items: ["/services/static-assets"],
+          },
+        ],
+      },
+      {
+        label: "Reference",
+        root: "/reference",
+        items: [
+          "/reference",
+          "/reference/cli",
+          "/reference/configuration",
+          "/reference/cloudflare-compat",
+          "/reference/limits",
+          "/reference/wasm",
+        ],
+      },
+      {
+        label: "Project",
+        items: [
+          {
+            label: "What Cello adds",
+            items: [
+              "/project/what-cello-adds",
+              "/project/what-cello-adds/fleet-durability",
+              "/project/what-cello-adds/workers-compat",
+              "/project/what-cello-adds/runtime",
+              "/project/what-cello-adds/storage",
+              "/project/what-cello-adds/security-hardening",
+              "/project/what-cello-adds/efficiency",
+              "/project/what-cello-adds/cli",
+              "/project/what-cello-adds/telemetry",
+            ],
+          },
+          "/project/contributing",
+          "/project/release-smoke",
+          "/project/style-guide",
+        ],
+      },
+    ],
+    tabs: [
+      { href: "/introduction", label: "Docs", path: "/" },
+      { href: "/services", label: "Services", path: "/services" },
+      { href: "/reference", label: "Reference", path: "/reference" },
+      { href: "/changelog", label: "Changelog", path: "/changelog" },
+    ],
   },
   footer: {
     copyright: "© 2026 Ryuz Corp.",

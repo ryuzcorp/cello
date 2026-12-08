@@ -1,0 +1,90 @@
+---
+title: Stage versions
+description: Upload a version without serving live traffic, invoke a migration endpoint against real data, and activate it safely.
+---
+
+{/* Modified by Ryuz Corp (Cello): staged invoke page; invoke --header-env. */}
+
+Stage a deployment with `cello deploy --no-activate` when you need to run a database migration or smoke check on new code **before** it serves public traffic.
+
+`cello invoke` sends a single HTTP request to your staged version on one fleet node—using the staged code and bindings against your live data—without moving the serving pointer.
+
+```sh
+# 1. Stage the new build (prints VERSION)
+cello deploy . --bucket "$CELLO_BUCKET" --no-activate
+
+# 2. Run the migration on the staged version
+cello invoke app=VERSION --path /migrate --method POST --bucket "$CELLO_BUCKET"
+
+# 3. Activate for public traffic
+cello activate app=VERSION --bucket "$CELLO_BUCKET"
+```
+
+Public traffic continues hitting the live deployment throughout the invoke.
+
+## Pin the staged generation
+
+Pass one or more `SCRIPT=VERSION` pins to define the staged generation:
+
+- **Single script:** That script receives the request.
+- **Multiple scripts:** Add `--target SCRIPT` (must match one of your pins) to choose the receiver.
+- **Unpinned scripts:** Resolve from the current live generation automatically.
+
+Before running, the node reads each pin's manifest and verifies every module's SHA-256 digest (the same checks `cello activate` runs). Unused pins log a warning after existence checks. If another activation moves the fleet pointer while the invoke loads, the node aborts cleanly and returns `409` so you can retry against a consistent generation.
+
+## Isolation and data access
+
+Staged invokes run in dedicated isolate pools created for that request and retired immediately afterward.
+
+| Aspect | Behavior during `cello invoke` |
+| --- | --- |
+| **Isolates & budgets** | Completely isolated from live traffic; never shares isolates, sockets, or promises. |
+| **Background services** | Never becomes `current`, never consumes queues, never arms crons, and never starts containers. |
+| **D1, KV, Queues, DOs** | Reach live cells and real data (cells always run the live generation). |
+| **Service bindings** | Resolve to pinned staged helpers when pinned, or the live helper otherwise. |
+| **Cache API** | Under `CELLO_CACHE_SCOPE=deployment`, uses a private per-invoke scope discarded on retirement—never touches live cache entries. |
+| **Request host** | `request.url` uses the target script name as host plus `--path`. |
+
+### Timeouts, limits, and retries
+
+- **Background work (`waitUntil`):** The invoke waits until `waitUntil` settles (bounded by one extra handler budget after the response). Keep migration endpoints synchronous so they finish before returning.
+- **Body & streaming limits:** Request bodies are capped by `CELLO_MAX_REQUEST_BODY_BYTES`; streamed responses drain up to 64 MiB; WebSocket upgrades are refused.
+- **Concurrency:** Up to 4 concurrent invokes per node; excess calls return `503` and the CLI automatically fails over to another node.
+- **At-least-once delivery:** An invoke finishes server-side even if the CLI disconnects or hits its 10-minute wait limit. Always make migration endpoints **idempotent**.
+
+## Authentication
+
+Only operators can call staged code. `POST /invoke` lives on the internal listener and requires:
+
+1. The per-request fleet HMAC (bound to method, path, body, timestamp, nonce, and node).
+2. `Authorization: Bearer <token>` whenever `CELLO_OPERATOR_TOKEN` is set.
+
+No public route or peer tunnel can reach a non-activated version. See [Harden a node](/guides/security).
+
+## Command reference
+
+```sh
+cello invoke SCRIPT=VERSION [SCRIPT=VERSION...] --path PATH --bucket NAME \
+  [--target SCRIPT] [--method METHOD] \
+  [--header NAME:VALUE]... [--header-env NAME=VAR]... \
+  [--body TEXT | --body-file PATH] [--json] [--unsafe-public-advertise]
+```
+
+:::tip[Pass secret headers via `--header-env`]
+Use `--header-env Authorization=MIGRATE_TOKEN` instead of `--header`. Command-line arguments are visible to other local users via `/proc/<pid>/cmdline`, while environment variables are not.
+:::
+
+- `--body-file -` reads the request body from stdin.
+- Stdout receives the response body (or a JSON envelope with `--json`); non-2xx responses print the body and exit non-zero.
+
+### HTTP status codes (`POST /invoke`)
+
+| Status | Meaning |
+| --- | --- |
+| `200` | Returns `{"result": {"status", "headers", "body"}}` (`body` is base64-encoded). |
+| `400` | Malformed pin, invalid name/version, or more than 64 pins. |
+| `404` | Well-formed but unknown staged version. |
+| `409` | Fleet pointer moved concurrently while loading the generation; safe to retry. |
+| `413` | Request body exceeded `CELLO_MAX_REQUEST_BODY_BYTES`. |
+| `500` | Load, build, dispatch, or response error. |
+| `503` | Node is draining or at its 4-invoke concurrency cap (CLI retries another live node). |

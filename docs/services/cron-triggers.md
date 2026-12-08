@@ -1,78 +1,67 @@
 ---
 title: Cron Triggers
-description: Run a Worker on a cron schedule, exactly once per occurrence across the fleet.
+description: Run scheduled() Worker handlers on a UTC cron schedule, coordinated so each occurrence runs once across the fleet.
 ---
 
-A Cron Trigger runs a Worker on a schedule. Cello keeps the schedule of a script in one reserved [cell](../concepts/durability.md), so a fleet runs each occurrence once.
+Cron Triggers invoke your Worker's `scheduled()` handler on a UTC schedule. Cello stores each script's schedule in a reserved [cell](/concepts/durability), ensuring every occurrence executes **once** across your fleet.
 
-## Example
+## Minimal example
 
-The full runnable version is in [`examples/cron`](https://github.com/ryuzcorp/cello/tree/main/examples/cron).
+Full source: [`examples/cron`](https://github.com/ryuzcorp/cello/tree/main/examples/cron).
 
 <!-- cello-example: cron -->
 
-Declare the schedule in `wrangler.json`:
+```jsonc
+// wrangler.jsonc
 {
   "triggers": { "crons": ["* * * * *"] }
 }
 ```
 
-Export a `scheduled` handler beside `fetch`:
-
 ```js
+// index.js
 export default {
   async fetch() {
     return new Response("The cron runs once a minute.\n");
   },
-  async scheduled(controller, env, ctx) {
+  async scheduled(controller) {
     console.log("cron", controller.scheduledTime);
   },
 };
 ```
 
-Run it with `cello dev` and watch one line per minute in the node log:
-
 ```sh
 cello dev --logs --port 9876
+# Every minute: cell_console: cron <scheduledTime_ms>
 ```
 
-At each minute boundary the log shows `cell_console: cron <scheduledTime>`, where the number is the occurrence in milliseconds.
+## Supported API and cron syntax
 
-## Use the API
+Export `scheduled(controller, env, ctx)`:
 
-A Worker exports a `scheduled(controller, env, ctx)` handler.
+- `controller.cron` — the matched cron expression.
+- `controller.scheduledTime` — scheduled occurrence timestamp in milliseconds (stays stable across late runs and retries).
+- `controller.noRetry()` — cancels retries for a failed occurrence.
+- `ctx.waitUntil(promise)` — extends execution; Cello drains all `waitUntil()` work before starting the next occurrence.
 
-- `controller.cron` holds the expression text.
-- `controller.scheduledTime` holds the occurrence in milliseconds.
-- `controller.noRetry()` stops the retries of a failed occurrence.
-- `ctx.waitUntil()` extends the invocation. Cello drains this work before the next invocation.
+### Cron dialect (UTC, 1-minute resolution)
 
-A project declares its schedules in a `triggers.crons` array. `cello deploy` fails on a malformed expression, and on `triggers.crons` without `main`. Cello sets no limit on the number of expressions.
+Declare any number of 5-field expressions (`minute hour day-of-month month day-of-week`) in `triggers.crons`. Weekdays run `1–7` starting Sunday (`1-5` = Sunday–Thursday).
 
-Cello reads the Cloudflare cron dialect. An expression has five fields: minute, hour, day of month, month, and day of week. The resolution is one minute, and the zone is UTC. Weekdays are [numbered 1 to 7 from Sunday](https://developers.cloudflare.com/workers/configuration/cron-triggers/), so `1-5` means Sunday to Thursday.
+- Supports `*`, values, `a-b` ranges, `a,b` lists, `/n` steps (must not exceed field width), 3-letter names (`JAN`, `MON`), `L`, `L-<n>`, `LW`, `L-<n>W`, `<d>W`, `<dow>L`, and `<dow>#<n>`.
+- Restricting both day-of-month and day-of-week forms a union (`0 0 1 * MON` runs on the 1st and every Monday).
+- Cello rejects descending ranges (`SAT-SUN`), `*` inside lists (`1,*`), and `triggers.crons` without `main` at deploy time.
 
-Each field takes `*`, a value, an `a-b` range, an `a,b` list, and a `/n` step. The month and day-of-week fields also take three-letter names in any case, such as `JAN` and `MON`. The day-of-month field takes `L`, `L-<n>`, `LW`, `L-<n>W`, and `<d>W`, and the day-of-week field takes `<dow>L` and `<dow>#<n>`. When both day fields are restricted, they form a union, so `0 0 1 * MON` fires on the first day of each month and on every Monday. Only a literal `*` leaves a day field unrestricted.
+### Execution, retries, and downtime
 
-Cello refuses a descending range such as `SAT-SUN` and a list that contains `*`, such as `1,*`. Cloudflare accepts both with surprising results. A step cannot exceed the width of its field, so `*/60` fails in the minute field.
+- **Serialized per script:** One occurrence runs at a time per script. Offload slow work to [Queues](/services/queues) or [Workflows](/services/workflows) so long handlers do not delay the next run.
+- **Retries:** Failed runs retry after `4 s` with exponential doubling up to 6 failures—stopping immediately if the next scheduled occurrence arrives, if `controller.noRetry()` is called, or if cell ownership moves.
+- **After downtime:** Cello executes **one** missed occurrence and skips older ones. Use `controller.scheduledTime` to catch up in app code if needed.
 
-`controller.scheduledTime` holds the scheduled occurrence and not the start of the attempt, so a late run and a retry name the same minute. Cello runs the handlers of one script one at a time and drains the `waitUntil()` work of each before the next. A handler that takes longer than the interval delays the next occurrence. Move long work into a [queue](queues.md) or a [Workflow](workflows.md).
-
-A handler that throws retries after 4 seconds, and the delay doubles after each further failure. Cello gives up after six failures, or at the next occurrence, which never waits for a retry, so a schedule faster than the backoff never retries. `controller.noRetry()` stops the retries. An ownership move loses a pending retry.
-
-After downtime, Cello runs one missed occurrence and skips the rest. Read the interval from `controller.scheduledTime` to catch up in application code.
-
-## Know the differences from Cloudflare
+## Differences from Cloudflare
 
 | Area | Cello behavior |
 | --- | --- |
-| Dialect | Cello rejects a descending range such as `SAT-SUN` and a list that contains `*`. |
-| Delivery | Cello runs one handler for each occurrence across the fleet. After downtime, it runs one missed occurrence and skips the rest. |
-| Serialization | Cello serializes the handlers for one script. It retries a failure until the next occurrence unless the handler calls `noRetry()`. |
-| Service bindings | A `triggers.crons` entry in a service-binding target never runs, and Cello logs a warning when it loads such a target. |
-
-The [Cloudflare compatibility](../reference/cloudflare-compat.md#services) page lists the runtime APIs and the unsupported services.
-
-## Operate it
-
-- `cello deploy` validates every expression and stops the deployment on the first malformed one. Declare the schedules on the script with `main`; a service-binding target never runs its own schedules.
-- The node that owns the reserved cell runs the occurrence, and that node can change. No CLI lists or triggers occurrences; watch the node log with `cello dev --logs` locally, or your log pipeline in production.
+| Strict dialect | Rejects descending ranges (`SAT-SUN`) and `*` in lists (`1,*`). |
+| Service-binding targets | `triggers.crons` on a service-binding target never runs (logs a warning); declare crons on the script with `main`. |
+| Inspection CLI | No CLI to list or manually trigger crons; watch `cello dev --logs` or production logs. |

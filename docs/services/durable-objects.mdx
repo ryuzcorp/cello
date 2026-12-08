@@ -1,0 +1,129 @@
+---
+title: Durable Objects
+description: Run single-writer SQLite actors (cells) reachable from any node by stub, with KV storage, SQL, alarms, and hibernatable WebSockets.
+---
+
+{/* Modified by Ryuz Corp (Cello): stored-stub upgrade note. */}
+
+A Durable Object is a single-threaded actor backed by its own SQLite database. Cello calls each running Durable Object a **cell**: exactly one node owns and serves a cell at a time, and any node in the fleet routes stub calls to its current owner.
+
+In-memory fields are only a cache—eviction or migration drops memory, so always rebuild state from `ctx.storage` inside your constructor. See the [Cloudflare Durable Objects docs](https://developers.cloudflare.com/durable-objects/) for the standard API.
+
+## Minimal example
+
+This counter gives each `?name=` query value its own independent cell. Full source: [`examples/counter`](https://github.com/ryuzcorp/cello/tree/main/examples/counter).
+
+{/* cello-example: counter */}
+
+```jsonc
+// wrangler.jsonc
+{
+  "name": "counter",
+  "main": "index.js",
+  "compatibility_date": "2026-01-01",
+  "durable_objects": {
+    "bindings": [{ "name": "COUNTER", "class_name": "Counter" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Counter"] }]
+}
+```
+
+```js
+// index.js
+export class Counter {
+  constructor(state) {
+    this.state = state;
+  }
+  async fetch() {
+    const n = ((await this.state.storage.get("n")) ?? 0) + 1;
+    await this.state.storage.put("n", n);
+    return Response.json({ n });
+  }
+}
+
+export default {
+  async fetch(request, env) {
+    const name = new URL(request.url).searchParams.get("name") ?? "default";
+    const id = env.COUNTER.idFromName(name);
+    return env.COUNTER.get(id).fetch(request);
+  },
+};
+```
+
+```sh
+cello dev .
+curl "http://127.0.0.1:9876/?name=a"   # {"n":1}
+curl "http://127.0.0.1:9876/?name=a"   # {"n":2}
+curl "http://127.0.0.1:9876/?name=b"   # {"n":1}
+```
+
+## Addressing and routing
+
+Cello creates a cell on the first call to its stub, not on `get()`.
+
+- **`idFromName(name)` / `getByName(name)`:** Derives a 64-hex-digit HMAC-SHA-256 ID keyed by script name + class name. Names up to 1,024 UTF-8 bytes populate `ctx.id.name`; longer names still route. Renaming the Worker script creates a new namespace.
+- **`newUniqueId()` / `idFromString(hex)`:** Generates or parses a random ID (verified by HMAC against namespace mismatches). Store `id.toString()` to reach the cell again.
+- **`ctx.exports` and `ctx.props`:** `ctx.exports` exposes callable handles for module exports (including Durable Object namespaces and `ctx.exports.default.fetch()`); `ctx.props` holds facet props (`{}` if none).
+
+## Storage, SQL, and alarms
+
+Declare your class under `new_sqlite_classes` in `migrations` to enable KV and SQL storage:
+
+- **KV methods:** `ctx.storage.get()`, `put()`, `delete()`, `list()`, and `deleteAll()`. `put(entries, options)` accepts a plain object (omitting `undefined` values; `Map`/`Set` write nothing; arrays parse as single-key form). `list()` enforces `limit <= 2,147,483,647` and rejects `start` combined with `startAfter`.
+- **SQL:** `ctx.storage.sql.exec()` runs queries on the cell's SQLite database. Outside a transaction, consume any SQL write cursor (`RETURNING`) before returning a response, making an outbound call, or calling `storage.sync()`.
+- **Transactions:** `transaction()` and `transactionSync()` group writes atomically (up to 30 s limit). Nested transactions discard only their own writes on failure.
+- **Durability & sync:** Cello holds responses via its output gate until a durability proof covers every write—you do not need to `await` a `put()`. Call `storage.sync()` to wait explicitly for earlier writes (bounded by `CELLO_LTX_DURABILITY_TIMEOUT_SECS` / `CELLO_OPERATION_DEADLINE_MS`). See [Durability](/concepts/durability).
+- **Alarms:** `setAlarm()`, `getAlarm()`, and `deleteAlarm()` schedule one durable alarm per cell (`alarm(alarmInfo)`). `setAlarm()` waits until a wake hint is durable in the bucket.
+- **Hibernatable WebSockets:** `ctx.acceptWebSocket()` keeps clients connected across hibernation on the same node (`webSocketMessage()` wakes the cell). Moving the cell to another node closes sockets so clients reconnect. `setHibernatableWebSocketEventTimeout()` / `getHibernatableWebSocketEventTimeout()` store and return the configured value (capped at 1 week) without aborting active events.
+- **Stored stubs & host objects:** Durable Object stubs stored with `storage.put()` use a versioned envelope (pre-hardening rows read back as plain data once; re-storing restores the live stub). Host objects (`URL`, `URLSearchParams`, `Request`, `Response`, `Headers`, `FormData`, `Blob`, streams, `CryptoKey`, `MessagePort`, `AbortSignal`, R2 bindings) throw `DataCloneError`.
+
+### Concurrency gates (`blockConcurrencyWhile`)
+
+One synchronous turn executes at a time inside a cell. Async handlers can interleave unless you close the input gate with `blockConcurrencyWhile(fn)`:
+
+- **Nesting & siblings:** Nested blocks start on a later turn after the enclosing block's promise settles while keeping the outer gate closed. Sibling nested blocks run sequentially in schedule order. Enclosing timers and subrequests wait for inner blocks to drain (releasing innermost scope first).
+- **Limits & aborts:** Nesting caps at 64 levels and execution caps at 30 seconds. Any throw, rejection, nesting overflow, or timeout aborts and resets the entire object, rolls back open transactions, rejects suspended in-flight events, and breaks the observing stub (a fresh stub reaches the reset cell).
+- **Non-function arguments:** Reject with workerd's WebIDL message rather than throwing synchronously.
+
+### Session bookmarks
+
+Because Cello has no point-in-time recovery (matching workerd's local backend):
+
+- `storage.getCurrentBookmark()` returns `00000000-<seq>-00000000-<32 zeros>`, incrementing `<seq>` on each call (not on writes) and resetting on `deleteAll()`.
+- `getBookmarkForTime()` and `onNextSessionRestoreBookmark()` validate argument types and reject with `This Durable Object's storage back-end does not implement point-in-time recovery.` Take backups at the bucket level instead.
+
+### Boolean binds
+
+:::warning[Migrating boolean columns across `compatibility_date: "2026-11-24"`]
+From `2026-11-24` onward, Cello binds SQL booleans as `TEXT` (`'true'`/`'false'`) to match `workerd` instead of `INTEGER` (`1`/`0`). Override explicitly with `sql_boolean_text` or `no_sql_boolean_text` compatibility flags.
+:::
+
+If you have existing `INTEGER` boolean columns before bumping your compatibility date:
+
+1. Either pin `no_sql_boolean_text` to keep `INTEGER` binds, or
+2. Convert existing rows while still on the old version:
+
+```sql
+UPDATE flags SET flag = CASE flag WHEN 1 THEN 'true' WHEN 0 THEN 'false' ELSE flag END;
+```
+
+Drop and rebuild any `CHECK (flag IN (0, 1))` constraint first. After the bumped version owns the cell, run the idempotent `UPDATE` once more to catch any rows written during cutover.
+
+## Differences from Cloudflare
+
+| Area | Cello behavior |
+| --- | --- |
+| Placement & jurisdiction | Not supported; `newUniqueId({ jurisdiction })` and `namespace.jurisdiction()` throw. |
+| Script rename | Namespace HMAC includes script name, so renaming a script starts fresh cell IDs. |
+| Migrations | Supports `tag` and `new_sqlite_classes` only; renames, deletes, and transfers stop deploy. |
+| Background I/O | Pending I/O stays active after a handler returns without `ctx.waitUntil()`. |
+| RPC stubs | Cannot cross isolate boundaries (see [RPC](/reference/cloudflare-compat#rpc)). |
+| Outbound WebSockets | Do not survive migration to another node. |
+| Stub `connect()` | Validates options identically to `workerd`, then fails (no Fetcher TCP transport). |
+| SQL cursor counters | `rowsRead`/`rowsWritten` count cursor/DML rows (`0/0` for DDL rather than libsql b-tree counts). `toArray()` throws a Cello error near the V8 heap limit. |
+| Reflection | Enumerable keys match `workerd`; `Object.getOwnPropertyNames()` includes non-enumerable Cello internals. |
+
+## Operate it
+
+- **Local dev:** `cello dev .` persists cell SQLite files under `.cello/dev` (`--clean` resets state).
+- **Fleet inspection:** `cello cell list --bucket "$CELLO_BUCKET"` lists active cells. Tune durability timeouts with `CELLO_LTX_DURABILITY_TIMEOUT_SECS` and `CELLO_OPERATION_DEADLINE_MS`.

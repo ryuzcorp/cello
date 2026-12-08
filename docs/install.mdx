@@ -1,0 +1,73 @@
+---
+title: Install
+description: Install the Cello Linux binary or pull the Docker image, and check host requirements.
+---
+
+Install Cello as a standalone Linux binary or run the official container image for `amd64` and `arm64`.
+
+<Tabs>
+  <Tab title="Linux binary">
+    Download the latest stable release from [GitHub Releases](https://github.com/ryuzcorp/cello/releases):
+
+    ```sh
+    curl -fsSL https://cello.ryuzcorp.com/install.sh | sh
+    ```
+
+    Verify the install:
+
+    ```sh
+    cello --version
+    ```
+
+    The installer places `cello` in `/usr/local/bin` (or `~/.local/bin` if `/usr/local/bin` is not writable). Override the install path with `CELLO_INSTALL_DIR`.
+
+    - **Prereleases:** Pass `--beta` or set `CELLO_CHANNEL=beta`.
+    - **Exact version:** Set `CELLO_VERSION=0.3.5` (or `v0.3.5`).
+  </Tab>
+  <Tab title="Docker">
+    Pull the official `amd64` / `arm64` image from GitHub Container Registry:
+
+    ```sh
+    docker run --rm ghcr.io/ryuzcorp/cello:latest --version
+    ```
+
+    - `latest` tracks stable releases only.
+    - `beta` tracks both stable releases and prereleases.
+    - Pin by image digest in production.
+
+    The official image already includes the pinned `esbuild` binary at `/usr/local/bin/esbuild`.
+  </Tab>
+</Tabs>
+
+## Verify build provenance
+
+Every release tarball and container image carries a SLSA provenance attestation.
+
+```sh
+# Release tarball
+gh attestation verify cello-<version>-linux-<arch>.tar.gz --repo ryuzcorp/cello
+
+# Container image (get <digest> from the GitHub Release body)
+gh attestation verify oci://ghcr.io/ryuzcorp/cello@<digest> --repo ryuzcorp/cello
+```
+
+On stable releases, one attestation covers `<version>`, `<major>.<minor>`, `beta`, and `latest` (all point to the same index digest). Prereleases attest `<version>` and `beta`.
+
+## Host requirements
+
+| Requirement | Details |
+| --- | --- |
+| **OS** | Linux (`amd64` or `arm64`). Release builds target Debian Bookworm (`glibc >= 2.36`). |
+| **Bundler (`esbuild`)** | Required on `PATH` when deploying Worker code outside Docker. Asset-only projects need no bundler. |
+| **arm64 page size** | Runs on 4 KiB, 16 KiB (Raspberry Pi 5 default), and 64 KiB page kernels. The allocator targets 64 KiB pages, adding slight memory overhead on 4 KiB kernels. |
+| **Object storage** | Required for every fleet except `cello dev`. Supports S3-compatible, GCS, and Azure Blob. See [Configure storage](/guides/storage). |
+
+<Callout type="warning" title="Use the self-contained esbuild binary, not a wrapper script">
+  On Linux, `cello deploy` confines `esbuild` reads to the project directory with Landlock. If your `esbuild` is a shim (such as from `mise`), set `CELLO_ESBUILD` to the real binary path.
+</Callout>
+
+## Next step
+
+<Card title="15-minute Quickstart" icon="rocket" href="/quickstart">
+  Run a Durable Object locally with `cello dev`, then share it across a two-node fleet and test automatic failover.
+</Card>

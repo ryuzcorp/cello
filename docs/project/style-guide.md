@@ -35,16 +35,19 @@ Use one term per concept, exactly as below.
 | bucket posture | The durability mode that waits for the bucket on every write. |
 | ensemble | The owner node plus the followers that replicate a cell's writes in fleet posture. |
 
-## Page types
+## Page types and navigation
 
-Put each page in the group that matches its type.
+Put each page in the tab and group that matches what the reader wants to accomplish:
 
-- **Get started** (root): the overview, install, and quickstart. Tutorials teach by doing; every command runs as written.
-- **Guides**: how-to tasks under a named goal ("Run a fleet"). Give steps in order, with the expected output.
-- **Concepts**: explanations of how Cello works ("Durability"). No steps; build understanding.
-- **Reference**: complete boundaries: configuration, compatibility matrices, limits. Every option, flag, and variable appears once.
-- **Services**: one page per service with a runnable example and its differences from Cloudflare.
-- **Project**: what Cello adds over upstream, the changelog, contributing, and this guide.
+- **Docs → Get started**: Introduction, Install, and Quickstart. Tutorials teach by doing; every command runs as written. Use `<Steps>` and `<Tabs>` for multi-step or multi-platform flows.
+- **Docs → Build & deploy**: Local development, storage setup, deployment, and staged versions.
+- **Docs → Operate in production**: Fleet operations, security hardening, telemetry, and upgrades.
+- **Docs → Core concepts**: Durability, security boundary, and testing & benchmarks. Build mental models with summary tables before deep mechanics.
+- **Services tab**: Grouped by capability (**Compute**, **State & storage**, **Async & scheduling**, **Delivery**). Every page has a minimal runnable example and a **Differences from Cloudflare** table.
+- **Reference tab**: Complete CLI flags, `CELLO_*` env vars, Cloudflare compatibility matrix, limits, and WebAssembly.
+- **Changelog tab**: Release history, newest first.
+
+Use `.mdx` for pages that include Blume callouts (`:::tip`, `:::warning`, `:::note`, `:::danger`), `<Steps>`, `<Tabs>`, or `<CardGroup>`. Keep HTML comments as JSX comments (`{/* ... */}`) in `.mdx` files.
 
 ## Frontmatter and links
 

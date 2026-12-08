@@ -1,0 +1,37 @@
+---
+title: Upgrade Cello
+description: Choose a rolling or stop-all upgrade path between Cello releases without data loss.
+---
+
+Upgrade Cello by swapping the binary or container image against the same bucket. Some versions support rolling node-by-node upgrades; others require stopping all nodes first.
+
+:::warning[Check your path before upgrading]
+Never run a mixed-version fleet outside a rolling upgrade, and never downgrade past the limit listed for your path below.
+:::
+
+## Upgrade modes
+
+- **Rolling:** Stop one node with `SIGTERM`, wait for its replacement to pass `/.well-known/cello/health`, and repeat for each node. See [Shut down and roll out updates](/guides/run-fleet#shut-down-and-roll-out-updates).
+- **Stop all:** Stop every node in the fleet, then start the new version against the same bucket. No export, import, or migration pass is needed.
+
+## Version upgrade matrix
+
+| From → To | Mode | Rollback & mixed-fleet constraints |
+| --- | --- | --- |
+| `celld` / `0.1.x` → `0.2.0` | **Stop all** | New peer wire protocol; mixed fleets are unsupported. |
+| `0.2.1` → `0.3.0` | **Rolling** | Default durability changes from `bucket` to `fleet`. Do not roll back to `0.2.x` unless shutdown logs confirm `node-log close: sealed epoch`. |
+| `0.3.0` → `0.4.0` | **Stop all** | `0.3.0` nodes cannot read new large KV values. |
+| `0.4.0` → `0.4.1` | **Rolling** | Paged restore starts one lease lifetime after the last `0.4.0` node stops; do not roll back to `0.4.0` after that. |
+| `0.5.1` → `0.6.0` | **Stop all** (`fleet` posture) / **Rolling** (`bucket` posture) | A `0.6.0` node refuses to start against a `0.5.1` follower in `fleet` durability. |
+| `0.6.0` → `0.6.1` | **Rolling** | Wait until all nodes run `0.6.1` before enabling `CELLO_LTX_RETENTION_SECS`, deploying Python Workers, or raising `CELLO_MAX_ASSET_FILE_BYTES` above 25 MiB. Unset `CELLO_LTX_RETENTION_SECS` before rolling back to `0.6.0`. |
+| `0.6.1` → `0.6.2` | **Rolling** | Rollback to `0.6.1` can roll. During mixed rollout, forwarded Durable Object handler failures on an older owner may surface as `500`. |
+| `0.6.2` → `0.6.3` | **Rolling** | Upgrade promptly: `0.6.3` distrusts compromised emSign / eMudhra CAs and blocks empty-DB activation when an ownership record is missing. Rollback to `0.6.2` can roll. |
+
+## Migrating from `celld` or `0.1.x` to `0.2.0+`
+
+1. **Stop every old node.** Cello `0.2.0` uses new peer headers (`cello-tunnel`, `x-cello-overload`, `cello-log-stream`) and cannot mix with `celld` or `0.1.x`.
+2. **Swap the image or binary.** Pull `ghcr.io/ryuzcorp/cello:<semver>` instead of `ghcr.io/ryuzcorp/celld:...`. Keep the same bucket and data directories.
+3. **Rename `CELLD_*` variables to `CELLO_*`.** Every variable renamed one-to-one with no fallbacks (`CELLD_BUCKET` → `CELLO_BUCKET`, `CELLD_OPERATOR_TOKEN` → `CELLO_OPERATOR_TOKEN`, etc.). Cello fails closed at startup if any `CELLD_*` variable is still set.
+4. **Start Cello on the same bucket.** Cello automatically reads existing `celld`-formatted data (runtime pool names, stored stubs, R2 metadata envelopes/cursors, telemetry stamps, and container image references) and writes `cello`-prefixed spellings on new writes.
+
+What does **not** carry over from `celld`: mixed-version peer traffic, internal `__CELLO_*__` globals, the `.celld/dev` local directory, and `celld.*` telemetry/health metric names (`cello.version` has been active since `0.1.0`).

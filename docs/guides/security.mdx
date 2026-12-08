@@ -1,0 +1,100 @@
+---
+title: Harden a node
+description: Isolate public and internal listeners, require an operator token, restrict Worker egress, and protect the fleet bucket.
+---
+
+{/* Modified by Ryuz Corp (Cello): operator token for the internal listener; tenant egress policy; runtime cell isolation; deployment cache scope trade-off; staged invoke. */}
+
+:::warning[Beta threat model]
+Cello is a beta release and is not hardened for hostile multi-tenant workloads. Run one application per fleet, keep nodes on the latest release for security fixes, and read [Security boundary](/concepts/security-boundary) before hosting untrusted code.
+:::
+
+## Isolate public and internal listeners
+
+Cello exposes two plain HTTP listeners and terminates TLS on neither:
+
+| Listener | Traffic | Required protection |
+| --- | --- | --- |
+| `--listen` (public) | Your deployed Worker | Put a TLS-terminating reverse proxy in front; authenticate end users in your proxy or Worker. |
+| `--internal-listen` (default `127.0.0.1:0`) | Peer protocol & operator API | Never expose to the public internet. Restrict to a private network or encrypted overlay (WireGuard, Tailscale) and set `CELLO_OPERATOR_TOKEN`. |
+
+Key routing rules:
+- Setting `--advertise` or a non-loopback `--listen` requires an explicit `--internal-listen`. Route `--advertise` to the internal listener, never the public one.
+- On `--listen`, Cello reserves only `/.well-known/cello/health` (`200 {"ok":true}` or `503`). Your Worker owns every other path, including `/health`.
+- On `--internal-listen`, unknown paths return `404` so operator requests can never hit Worker code.
+- Peer tunnels (`/peer/tunnel`) authenticate on handshake with the fleet HMAC, clock skew limit, and replay protection, then carry plain unsigned HTTP inside the tunnel. Always keep peer traffic on a trusted private or encrypted network.
+
+## Require an operator token
+
+Set `CELLO_OPERATOR_TOKEN` to the same non-empty secret on every node in the fleet:
+
+```sh
+export CELLO_OPERATOR_TOKEN="$(openssl rand -hex 32)"
+```
+
+When set, **every** route on `--internal-listen` (including unknown paths) requires `Authorization: Bearer <token>` (compared in constant time) and returns `401` otherwise. Public health checks (`/.well-known/cello/health`) remain unauthenticated. An empty `CELLO_OPERATOR_TOKEN=""` prevents startup.
+
+- All built-in Cello peers and CLI commands (`d1`, `kv`, `queue`, `diagnose`, `invoke`, `dev`) automatically read `CELLO_OPERATOR_TOKEN` from the environment.
+- External scripts calling `/reload` or `/state` must pass the `Authorization` header themselves.
+- **Rollout & rotation:** Deploy a Cello version that supports `CELLO_OPERATOR_TOKEN` across all nodes before enabling it. Rotating the token requires restarting the fleet (nodes with different tokens refuse each other's peer traffic until updated).
+- Because the internal listener does not terminate TLS, the token travels in cleartext on the wire—keep the encrypted overlay or private network.
+
+## Internal operator API
+
+The internal operator API is alpha and may change between releases. Routes on `--internal-listen`:
+
+| Route | Auth | Purpose |
+| --- | --- | --- |
+| `GET /state` | Operator token (if set) | Live node load, residency, and isolate counters. |
+| `/cell/<SCOPE>` | Operator token (if set) | Resolve or activate a cell. |
+| `/evict/<SCOPE>` | Operator token (if set) | Evict a resident cell (see statuses below). |
+| `/do/<ID>` | Operator token (if set) | Send a direct request to a user Durable Object (refuses reserved `__*` runtime classes). |
+| `POST /shutdown` | Operator token (if set) | Trigger graceful handoff (`?handoff=preserve` keeps ownership for same-node reload). |
+| `/runtime/<SCOPE>` | Fleet HMAC + operator token | Access reserved runtime cells (D1, KV, Queues, Workflows). |
+| `POST /invoke` | Fleet HMAC + operator token | Run one request on a staged version ([Stage versions](/guides/staged-versions)). |
+| `/peer/probe` | Fleet HMAC + operator token | Signed diagnostic probe used by `cello diagnose`. |
+
+### Eviction responses (`/evict/<SCOPE>`)
+
+Accepted evictions wait for completion (`200 {"ok":true}` for both completed evictions and already-absent cells); concurrent callers coalesce. Refusals and failures return immediately with `{"ok":false,"error":{"kind":"...","reason":"..."}}`:
+
+| HTTP | Kind | Reason | Meaning |
+| --- | --- | --- | --- |
+| `409` | `refused` | `cell_active` | Active request or non-hibernatable WebSocket running. |
+| `409` | `refused` | `cell_transitioning` | Another lifecycle transition is in progress. |
+| `409` | `refused` | `alarm_imminent` | Alarm residency policy retains the cell. |
+| `409` | `refused` | `alarm_uncovered` | Alarm coverage unconfirmed or firing alarm blocks pressure shedding. |
+| `409` | `cancelled` | `new_activity` / `alarm_activity` / `node_fenced` | New traffic, alarm activity, or loss of authority cancelled eviction. |
+| `503` | `refused` | `node_unavailable` / `eviction_limit` | Node unavailable or at eviction concurrency limit. |
+| `503` | `failed` | `actor_unavailable` | Could not reach cell actor. |
+| `500` | `failed` | `reply_lost` / `durability_failed` / `durability_timeout` / `runtime_stop_failed` | Stop or durability verification failed (an error does not prove the runtime is still resident). |
+
+Malformed scopes return `400`. In Rust (`AppHandle::evict`), `Evicted` vs `AlreadyAbsent` distinguishes a real stop from prior absence.
+
+## Forwarded headers and request body limits
+
+- **Forwarded headers:** Cello ignores `X-Forwarded-Host` and `X-Forwarded-Proto` by default. Enable `--trust-forwarded-headers` (or `CELLO_TRUST_FORWARDED_HEADERS=1`) **only** when a trusted reverse proxy strips and replaces both headers. Cello reads the last header value and falls back to `cello.local` for malformed `Host` headers. Never trust an unchecked hostname for authorization.
+- **Body size limit:** Public requests and `/do/<ID>` cap bodies at **1 GiB** by default (`CELLO_MAX_REQUEST_BODY_BYTES`). Oversized bodies receive `413`. Non-`GET`/`HEAD` requests to `/do/<ID>` stream when unknown-length or ≥ 1 MiB.
+
+## Restrict Worker egress
+
+By default (`CELLO_EGRESS=open`), Workers can dial any network address via `fetch()`, TCP `connect()`, and outbound WebSockets.
+
+Set `CELLO_EGRESS=public` to block all non-public destinations—loopback, RFC 1918 private networks, link-local, CGNAT (`100.64.0.0/10`), IPv6 ULA, multicast, reserved (`240.0.0.0/4`), IPv4-mapped/NAT64/6to4/Teredo forms, and cloud metadata (`169.254.169.254`):
+
+```sh
+CELLO_EGRESS=public CELLO_EGRESS_ALLOW=10.89.0.7:9000,10.89.0.0/24
+```
+
+How enforcement works:
+- **Connect-time DNS checks:** Hostnames resolve and validate on every dial and every redirect hop, defeating DNS rebinding.
+- **Allowlist (`CELLO_EGRESS_ALLOW`):** Comma-separated CIDRs (any port) or `host:port` pairs (port-scoped on every hop). Redirects to bare IPs match only IP/CIDR/`ip:port` entries—never hostname entries. Invalid values prevent startup.
+- **No tenant proxies in `public` mode:** `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` are ignored for Worker dials so proxies cannot bypass policy. Cello's own bucket, peer, telemetry, and container clients keep normal proxy handling.
+- **Container exemption:** Ports published by `getTcpPort()` on the local node are exempt node-wide.
+- **Refusal behavior:** `fetch()` rejects with `TypeError: fetch failed: egress policy refused ...`; `connect()` rejects `opened`/`closed`; WebSockets emit `error` and close with `1006`. Cello logs `egress_refused` with scheme, host, port, address, and reason (never full URLs or query strings).
+
+## Protect the fleet bucket
+
+The bucket is the fleet's root of authority—it holds code, cell databases, node leases, and the peer HMAC secret. Scope credentials to one bucket per fleet and rotate them immediately if compromised.
+
+See [Security boundary](/concepts/security-boundary) for runtime cell isolation, cache scoping, and tenant boundaries.

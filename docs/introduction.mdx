@@ -1,0 +1,57 @@
+---
+title: Introduction
+description: What Cello is, how nodes and buckets fit together, and where to start.
+---
+
+Cello runs Cloudflare Workers and Durable Objects on your own Linux machines. Each Durable Object runs as a single-writer **cell** with its own SQLite database, and all durable state lives in an object storage bucket you own (S3, R2, Tigris, GCS, or Azure Blob).
+
+There is no Raft cluster, no etcd, and no separate control plane to operate. Point two or more `cello` nodes at the same bucket and they discover each other through leases in that bucket.
+
+<CardGroup cols={2}>
+  <Card title="Install Cello" icon="download" href="/install">
+    Install the Linux binary or pull the Docker image for amd64 or arm64.
+  </Card>
+  <Card title="15-minute Quickstart" icon="rocket" href="/quickstart">
+    Run a Durable Object locally, then deploy it across a two-node fleet and test failover.
+  </Card>
+  <Card title="Explore Services" icon="layers" href="/services">
+    Workers, Durable Objects, D1, KV, R2, Queues, Workflows, Cron, Assets, and Containers.
+  </Card>
+  <Card title="Run a production fleet" icon="server" href="/guides/run-fleet">
+    Add nodes, wire autoscaling, roll out zero-downtime upgrades, and harden listeners.
+  </Card>
+</CardGroup>
+
+## How Cello works
+
+Every Cello deployment rests on four building blocks:
+
+| Concept | What it is |
+| --- | --- |
+| **Cell** | One Durable Object instance with its own SQLite database. Exactly one node owns and serves a cell at a time. |
+| **Node** | A single `cello` process running on a Linux host. Any node can route requests to any cell in the fleet. |
+| **Fleet** | One or more nodes pointed at the same bucket. One fleet runs one application. |
+| **Bucket** | Your S3-compatible, GCS, or Azure Blob bucket. Holds deployments, cell state, ownership records, and node leases. |
+
+When a request hits any node in the fleet, Cello routes it to the cell's current owner. Before acknowledging a write, Cello proves the write survives a node crash:
+
+- **Fleet posture (default):** Replicates the write to one or two peer nodes on disk (`~25 ms` p99) and flushes checkpoints asynchronously to the bucket.
+- **Bucket posture:** Commits each write directly to the bucket before answering (`CELLO_DURABILITY=bucket`).
+
+<Callout type="tip" title="Moving from Cloudflare Workers?">
+  Most Wrangler projects deploy to Cello with the `wrangler.jsonc` you already have. Check the [Cloudflare compatibility matrix](/reference/cloudflare-compat) for supported APIs and known differences.
+</Callout>
+
+## Where to go next
+
+<CardGroup cols={3}>
+  <Card title="Develop locally" icon="terminal" href="/guides/local-dev">
+    Run `cello dev` with persistent local state—no Docker or cloud bucket required.
+  </Card>
+  <Card title="Durability contract" icon="shield-check" href="/concepts/durability">
+    Understand fencing epochs, RPO=0 writes, and automatic failover.
+  </Card>
+  <Card title="CLI & configuration" icon="sliders" href="/reference/cli">
+    Every command, flag, and `CELLO_*` environment variable in one place.
+  </Card>
+</CardGroup>

@@ -1,0 +1,68 @@
+---
+title: Services
+description: Supported Cloudflare Workers APIs and bindings in Cello, organized by capability.
+---
+
+Cello implements the core Cloudflare Workers platform APIs from a single binary and a single object storage bucket. Every service page below includes a runnable `wrangler.jsonc` example and notes every difference from Cloudflare.
+
+## Compute
+
+<CardGroup cols={3}>
+  <Card title="Workers" icon="cpu" href="/services/workers">
+    V8 isolates, `fetch()` handlers, service bindings, RPC, `waitUntil`, and Web APIs.
+  </Card>
+  <Card title="Dynamic Workers" icon="zap" href="/services/dynamic-workers">
+    Load and invoke isolated Worker modules dynamically at runtime.
+  </Card>
+  <Card title="Containers" icon="box" href="/services/containers">
+    Run OCI containers alongside Durable Objects with TCP port publishing.
+  </Card>
+</CardGroup>
+
+## State & storage
+
+<CardGroup cols={3}>
+  <Card title="Durable Objects" icon="database" href="/services/durable-objects">
+    Single-writer SQLite cells with KV storage, SQL, alarms, and hibernatable WebSockets.
+  </Card>
+  <Card title="Durable Object Facets" icon="layers" href="/services/durable-object-facets">
+    Compose typed sub-interfaces and per-facet props on Durable Objects.
+  </Card>
+  <Card title="D1" icon="table" href="/services/d1">
+    SQLite databases backed by Durable Object cells, with `cello d1` migrations.
+  </Card>
+  <Card title="KV" icon="key" href="/services/kv">
+    Eventually consistent key-value namespaces with TTLs, metadata, and bulk CLI tools.
+  </Card>
+  <Card title="R2" icon="hard-drive" href="/services/r2">
+    S3-style object storage bindings stored under your fleet bucket with streaming reads.
+  </Card>
+  <Card title="Cache API" icon="gauge" href="/services/cache">
+    Standard `caches.default` and named caches scoped per deployment.
+  </Card>
+</CardGroup>
+
+## Async & scheduling
+
+<CardGroup cols={3}>
+  <Card title="Queues" icon="list-ordered" href="/services/queues">
+    Durable producer/consumer queues with batching, retries, and dead-letter queues.
+  </Card>
+  <Card title="Workflows" icon="git-branch" href="/services/workflows">
+    Multi-step durable execution with `step.do`, `step.sleep`, and `waitForEvent`.
+  </Card>
+  <Card title="Cron Triggers" icon="clock" href="/services/cron-triggers">
+    Cluster-coordinated `scheduled()` triggers that run once per schedule across the fleet.
+  </Card>
+</CardGroup>
+
+## Delivery
+
+<CardGroup cols={2}>
+  <Card title="Static Assets" icon="file-code" href="/services/static-assets">
+    Serve HTML, JS, CSS, and SPAs directly from the deployment with `ASSETS` binding fallback.
+  </Card>
+  <Card title="Cloudflare compatibility" icon="check-circle" href="/reference/cloudflare-compat">
+    Full API-by-API matrix and `workerd-diff` verification coverage (311/311 tests).
+  </Card>
+</CardGroup>

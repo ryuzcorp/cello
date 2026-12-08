@@ -1,0 +1,120 @@
+---
+title: Durability
+description: How Cello guarantees single-writer cells and RPO=0 writes using object storage fencing, peer replication, and automatic failover.
+---
+
+{/* Modified by Ryuz Corp (Cello): bucket-posture group commit docs: bundle switch opt-in (0075); fleet ops: stable node ids, witness grace, loss record, lease conflict retries, alarm deadline, wake timing (upstream #244, #273, #264, #256, #250, #249, #245, #239, #268, #308). */}
+
+Cello makes two core promises:
+
+1. **Single writer per cell:** Exactly one node owns and writes a cell's SQLite database at any time.
+2. **No lost acknowledged writes (RPO=0):** Cello holds every response until a durability proof covers every write that response can reveal.
+
+Both promises require an object store that implements conditional writes and exact ranged reads, plus a process supervisor (systemd, Docker, or Kubernetes) that restarts exited nodes.
+
+## Fleet vs. bucket durability posture
+
+| Posture | Env var | Durability proof | Typical write latency | Requirements |
+| --- | --- | --- | --- | --- |
+| **Fleet** (default) | `CELLO_DURABILITY=fleet` | One or two peer nodes fsync the write to disk, while bucket upload races in parallel. | `~25 ms` (lab fleet) | 2+ running nodes (a single node falls back to bucket proofs automatically). |
+| **Bucket** | `CELLO_DURABILITY=bucket` | Direct object-store round trip (optional group-commit batching via `CELLO_BUCKET_BUNDLES=1`). | `~600 ms` (lab fleet) | 1+ nodes. |
+
+In a fleet of 3+ nodes under fleet posture, each acknowledged write lives on 3 nodes (owner + 2 followers). The ensemble continues acknowledging while at least 1 follower remains, and automatically recruits a replacement when another peer joins. A bucket upload races every fleet proof so a slow follower can never make a write slower than a bucket round trip.
+
+## Object storage contract
+
+Your bucket must guarantee four primitives (plus a fifth for epoch GC):
+
+- **Conditional create:** Fail if the object already exists.
+- **Conditional overwrite (CAS):** Fail if the object changed since it was read.
+- **Read-after-write consistency:** Reads after a successful write return the new bytes.
+- **Exact ranged reads:** `Range` requests return the exact byte slice requested.
+- **List-after-write consistency** *(required for epoch GC, `CELLO_LTX_RETENTION_SECS`)*: Listings include newly written objects. Amazon S3, Cloudflare R2, GCS, and Azure Blob provide it. On Tigris Global/Dual-region buckets, do not enable epoch GC when nodes span multiple regions.
+
+Every node runs a 4-write conditional probe plus a ranged read at startup and refuses to boot on any contract violation. Run `cello diagnose` (`--read-only` for read-only credentials) to verify a bucket ahead of time.
+
+:::warning[Reserved prefixes — keep lifecycle rules away]
+Cello reserves `probe/`, `cells/`, `nodes/`, `node-cells/`, `fleet/`, `deploy/`, `deploy-blobs/`, `log/`, `wake/`, and `telemetry/` (under your key prefix if configured). Never let application code write there, and never apply bucket lifecycle deletion rules to any reserved prefix except `probe/` and `telemetry/`.
+:::
+
+### Process supervisor requirements
+
+Run every Cello node under a supervisor that restarts exited processes indefinitely and waits at least one lease lifetime (`CELLO_TTL_MS`, default `10000` ms) between restarts. When a node loses its lease, it fences itself and exits with code `3`.
+
+## Output gate (RPO=0 acknowledgement)
+
+Cello holds all externally visible output until a durability proof covers every committed write in the cell:
+
+- HTTP responses (including read-only responses if an earlier write is still uncovered, and error responses whose messages might leak uncommitted reads)
+- Each chunk of a streamed response body
+- Outbound R2 mutations and raw TCP `connect()`, write, TLS upgrade, or shutdown calls
+- Unfinished SQL write cursors outside an explicit transaction (Cello rejects output until you consume the cursor)
+
+### How each proof closes the gate
+
+- **Bucket proof:** After the upload lands, Cello reads the cell's ownership record once (shared across concurrent writes on that cell) and acknowledges only if the record still names this node and epoch. Because it checks the record rather than a local clock, a paused process or skewed clock cannot falsely acknowledge.
+- **Bucket-posture bundles (`CELLO_BUCKET_BUNDLES=1`):** Groups dirty rows across multiple cells into one shared `log/<node>/<generation>/bundle/` PUT per flush round. `CELLO_BUCKET_BUNDLE_LINGER_MS` only lingers when more than one cell is dirty. Bundles write only when all live leases speak format 3.
+- **Fleet proof:** Each follower fsyncs the batch on disk. A takeover seals the prior node-log session before restoring, preventing a stale owner from completing another fleet proof.
+
+## Fencing, ownership, and epochs
+
+### Ownership records (`cells/<cell>/own.json`)
+
+Each cell has one ownership record naming its active owner session and a monotonically increasing **epoch**. A node acquires a cell via conditional create (new cell) or compare-and-swap (takeover), advancing the epoch on every activation or wake.
+
+- **Epoch prefixes (`cells/<cell>/ltx/e<epoch>/`):** A stale owner can only write into its superseded epoch prefix; restores read the active lineage.
+- **Never delete `own.json`:** If `own.json` is missing beside existing LTX files, Cello refuses to start an empty database, logs `cello ownership record lost` (at most once per 10 s), and fails bucket-proved writes (`cello output gate`).
+
+### Recovering a deleted `own.json`
+
+If a bucket lifecycle rule accidentally deletes `own.json`:
+
+1. Stop every node serving the cell with `SIGTERM` (never `POST /shutdown?handoff=preserve`). Wait for shutdown (may hit `CELLO_SHUTDOWN_TOTAL_MS` and log `shutdown_handoff_stalled`).
+2. Wait for the stopped node's log to recover: either restart with the same `CELLO_NODE` until healthy, or wait until `nodes/<node>.json` disappears, has no `log` object, or reports `"state": "sealed"` (a log line `node-log close: sealed epoch` confirms sealing).
+3. Write a released ownership record (naming no node) at the numerically highest `e<epoch>` prefix under `cells/<cell>/ltx/`. The next request acquires the cell at the next epoch and restores its SQLite state.
+
+:::danger[Wait for node-log recovery before writing a released record]
+Writing a released ownership record before the previous owner's node log is sealed skips log recovery and can lose acknowledged writes—and any still-running old owner would become a second writer.
+:::
+
+### Node self-fencing and lease renewal
+
+Each node publishes a lease at `nodes/<node>.json` (`CELLO_TTL_MS`, default `10000` ms) and renews it at 1/3 TTL:
+
+- Each CAS renewal attempt is bounded to half the remaining authority (`250 ms` to `2.5 s`) so one hung store call cannot burn the entire lease.
+- Transient `409` conflicts retry twice with the same guard; `412` races read back a fresh ETag and retry.
+- Once the published expiry passes—or if the lease record disappears or mismatches—the node fences immediately: stops active cells, fails in-flight requests, logs `SELF-FENCE:` (`node_lease_watchdog_fence`, `node_lease_record_missing_fence`, or `node_lease_record_mismatch_fence`), and exits with code `3`.
+- Inspect lease traffic with `RUST_LOG=cello=info,store=debug` (`node_lease_read` / `node_lease_write`).
+
+## Takeover recovery, witness grace, and loss records
+
+Because fleet-mode writes can be acknowledged before reaching the bucket, each node session creates a conditional node-log record before its first fleet-durable (or bundle-durable) acknowledgement.
+
+When a cell activates after a crash, Cello checks the prior owner's node-log record:
+
+1. **Absent or `sealed`:** All acknowledged writes are already in per-cell prefixes; restore immediately.
+2. **Open or recovering:** Cello compare-and-swaps the record to fence it, seals reachable followers, folds retained segments and bundles into per-cell prefixes (in bounded 512 MiB windows), and marks the record `sealed`.
+
+While recovery runs, waiting requests retry with `CELLO_RECOVERY_RETRY_MS` (default `1000`) up to `CELLO_RECOVERY_RETRIES` (default `240`).
+
+### Stable node IDs and witness grace
+
+- **Stable node identity:** Set `CELLO_NODE` explicitly or keep the node's data directory on persistent per-node disk so Cello reuses the pinned `node-id` alongside `peerlog`. Never share one data directory across two processes.
+- **Restarting followers:** A restarting node serves authenticated seal/tail requests for its own session ID before its own startup recovery finishes, allowing fleets that reboot together to recover intact follower disks.
+- **Witness grace (3 TTLs, at least 20 s):** Recovery waits 3 TTLs after a member's lease lapses (or returns `409 WrongTarget` from a fresh session) before declaring it gone, preventing premature data loss during rolling or fleet-wide reboots. While any member is undecided, recovery logs `refusing to seal while member state remains unverified`. Never delete lease or log objects to "unblock" it.
+- **Loss records:** If no complete witness survives past the witness grace, recovery writes `log/<session>.e<epoch>.loss.json` (or `log/<node>.loss.json`) and seals loudly—never prompting and never silently losing data. After a declared loss, sequence numbers restart; reconcile surviving rows by content against the loss record.
+
+## Restore, compaction, and epoch GC
+
+- **Paged restore:** Cells smaller than `CELLO_LTX_PAGED_MIN_MB` download whole. Larger cells open over a sparse local file, fault pages on demand from LTX objects, and hydrate the rest in the background.
+- **Eviction snapshots:** On eviction, Cello proves durability, uploads a clean snapshot (or reuses a short in-epoch L0 chain), verifies bucket restorability, and asynchronously deletes superseded L0/L1 objects from the current epoch.
+- **Epoch GC (`CELLO_LTX_RETENTION_SECS`):** Disabled by default (every activation adds a new epoch prefix). When set to a positive number of seconds, an active cell owner—after confirming its local file is complete and its ownership record still matches—writes `retired.json` and deletes older epoch prefixes below the restore base (retaining its own epoch, the prior epoch, and any epoch younger than the retention window).
+
+## Alarm discovery and the wake format
+
+SQLite is the source of truth for alarm deadlines, retries, and consumption. Bucket objects under `wake/entries/` act only as discovery hints telling Cello which cells to wake.
+
+- **Publication:** Every committed alarm publishes a hint keyed by ownership epoch and SQLite sequence before the response returns.
+- **Scheduling:** `CELLO_WAKER_TICK_MS` (default `60000` ms) controls due-scans and cleanup passes (up to 128 objects / 8 cells per pass). Due-scans also arm an early wakeup for the next upcoming alarm minute so restarted nodes fire alarms on time.
+- **Long-running alarms:** If an alarm runs past `CELLO_OPERATION_DEADLINE_MS` (`15000` ms), Cello renews the watch rather than aborting or re-firing it, preventing duplicate execution while holding the cell out of worker routing until it finishes.
+- **Format 2 migration (from v0.4.1):** Empty fleets initialize format 2 (`wake/format.json`) automatically. Upgrading from `v0.4.1` requires a stopped fleet (stop all nodes, wait for leases to expire, revoke old credentials, back up bucket + node disks, then start the new binary).

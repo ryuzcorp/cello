@@ -1,0 +1,103 @@
+---
+title: Ship telemetry
+description: Export traces and console logs to an OpenTelemetry collector or Parquet files in your bucket, and query them with DuckDB.
+---
+
+Cello records request traces and `console.*` logs with zero overhead when disabled (the default). Choose between two sinks:
+
+- **Parquet in your bucket (`CELLO_OTEL=1`):** Writes hourly Parquet files under `telemetry/` in your fleet bucket—queryable directly with DuckDB and zero collector infrastructure.
+- **OpenTelemetry collector (`CELLO_OTEL=http://collector:4318`):** Sends OTLP/HTTP protobuf batches to `/v1/traces` and `/v1/logs`.
+
+:::note[Beta schema]
+The telemetry schema is `v0-unstable`; column names may change before 1.0. Object metadata stamps the version under `cello-schema` (`cello_schema` on Azure; legacy `celld-schema` / `celld_schema` files keep their retention lifecycle).
+:::
+
+## Configuration
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `CELLO_OTEL` | `0` | `0` disables telemetry; `1` writes Parquet to the bucket; an HTTP(S) URL enables OTLP/HTTP (no query/fragment; `OTEL_EXPORTER_OTLP_ENDPOINT` is ignored). |
+| `CELLO_OTEL_BUCKET` | Fleet bucket | Alternate bucket for Parquet output (shares endpoint and credentials). |
+| `CELLO_OTEL_LOGS` | Matches traces | Where logs go: unset follows traces, `bucket` writes Parquet logs while traces use OTLP, `0` drops logs. Invalid values prevent startup. |
+| `CELLO_OTEL_RETENTION` | `30d` | Auto-delete Parquet files older than `<n>d`, or `none` to manage via your own bucket lifecycle rule on `telemetry/` only. |
+| `CELLO_OTEL_FLUSH_MS` | `300000` (5 min) | Flush interval in milliseconds. |
+| `CELLO_OTEL_FLUSH_BYTES` | `5242880` (5 MiB) | Estimated buffered bytes that trigger an early flush. |
+| `OTEL_TRACES_SAMPLER` | `parentbased_always_on` | Standard sampler (`traceidratio` + `OTEL_TRACES_SAMPLER_ARG` samples a consistent fraction across nodes). |
+| `OTEL_EXPORTER_OTLP_HEADERS` | unset | Comma-separated `name=value` headers for the collector. |
+| `OTEL_EXPORTER_OTLP_TIMEOUT` | `10000` | Collector HTTP timeout in milliseconds. |
+| `OTEL_SERVICE_NAME` | `cello` | OTLP `service.name` resource attribute (wins over `OTEL_RESOURCE_ATTRIBUTES`). |
+| `OTEL_RESOURCE_ATTRIBUTES` | unset | Comma-separated `key=value` OTLP resource attributes (e.g., `service.version`; Cello's build is always `cello.version`). Not written to Parquet files. |
+
+The bucket sink requires `CELLO_BUCKET`; the OTLP sink does not.
+
+## What Cello records
+
+### Traces
+
+Cello creates spans for every stateless Worker request, Durable Object event (fetch, alarm, RPC, WebSocket message), outbound `fetch()`, and cell cold start. Spans record request ID, cell scope, isolate, queue wait, HTTP method/status, outbound URL/status, and durability facts. Any `5xx` response marks the span as an error even if the handler did not throw.
+
+- **Context propagation:** Cello honors incoming W3C `traceparent` headers and forwards them on outbound `fetch()` and Durable Object calls so a request stays in one trace. Unsampled valid contexts preserve their trace ID with the sampled flag cleared.
+- **In-handler access:** Import `getCurrentTraceparent()` from `cloudflare:workers` to read the active `traceparent` (returns `undefined` when telemetry is off or unsampled).
+
+### Console logs
+
+Every `console.*` call becomes a structured log record correlated with its active `trace_id` and `span_id` across `await`:
+
+| Console method | `severity_number` | `severity_text` |
+| --- | --- | --- |
+| `console.debug` | `5` | `DEBUG` |
+| `console.log`, `console.info` | `9` | `INFO` |
+| `console.warn` | `13` | `WARN` |
+| `console.error` | `17` | `ERROR` |
+
+When querying a mix of older log files that lack severity columns, pass `union_by_name = true` in DuckDB.
+
+Cello does not export OTLP metrics yet. Under load, telemetry sheds before user requests (with dropped events counted).
+
+## Query Parquet telemetry with DuckDB
+
+Parquet files are partitioned by node and hour at `telemetry/traces/<node>/<yyyy>/<mm>/<dd>/<hh>/<id>.parquet` (and `telemetry/logs/...`):
+
+```sql
+INSTALL httpfs; LOAD httpfs;
+CREATE SECRET cello_telemetry (
+  TYPE s3, KEY_ID '...', SECRET '...',
+  ENDPOINT 's3.example.com', URL_STYLE 'path'
+);
+
+CREATE VIEW traces AS SELECT * FROM
+  read_parquet('s3://YOUR-BUCKET/telemetry/traces/*/*/*/*/*/*.parquet');
+CREATE VIEW logs AS SELECT * FROM
+  read_parquet('s3://YOUR-BUCKET/telemetry/logs/*/*/*/*/*/*.parquet');
+
+-- Slowest requests
+SELECT name, duration_us, trace_id FROM traces
+  ORDER BY duration_us DESC LIMIT 20;
+
+-- Error logs
+SELECT time_unix_us, body FROM logs WHERE severity_number >= 17;
+
+-- Join logs with their parent span
+SELECT l.body, t.name, t.duration_us FROM logs l
+  JOIN traces t ON l.trace_id = t.trace_id AND l.span_id = t.span_id;
+```
+
+Non-AWS S3 endpoints need `URL_STYLE 'path'` (and `USE_SSL false` for plain HTTP).
+
+## Flushing, retries, and compaction
+
+- **Batching:** Flushes occur every 5 minutes (`CELLO_OTEL_FLUSH_MS`) or 5 MiB (`CELLO_OTEL_FLUSH_BYTES`), whichever comes first. The input buffer holds 8,192 events; when full, new telemetry drops so requests never stall.
+- **OTLP retries:** Transient collector errors (`408`, `429`, `502`, `503`, `504`) retry up to 5 times with exponential backoff + jitter (respecting `Retry-After`, capped at 30 s). Permanent failures drop the batch.
+- **Retention:** The bucket retention sweep runs at startup and every 6 hours after completion.
+- **Short intervals & compaction:** If you lower `CELLO_OTEL_FLUSH_MS` (for example to `5000`) on the bucket sink, run an hourly compaction job on closed hours—never compact the current hour—or small files will slow queries:
+
+```sql
+COPY (
+  SELECT * FROM
+    read_parquet('s3://YOUR-BUCKET/telemetry/traces/<node>/2026/08/09/22/*.parquet')
+  ORDER BY start_unix_us
+) TO 's3://YOUR-BUCKET/telemetry/traces/<node>/2026/08/09/22/compacted.parquet'
+  (FORMAT parquet, COMPRESSION zstd);
+```
+
+Delete the source files after DuckDB finishes writing `compacted.parquet`. For near-live visibility without compaction, send traces to an OTLP collector instead.

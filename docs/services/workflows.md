@@ -1,17 +1,18 @@
 ---
 title: Workflows
-description: Run durable multi-step Workflows as cells, with replay-safe steps, sleeps, events, and retries.
+description: Run durable multi-step Workflows backed by cells, with replay-safe steps, sleeps, events, and automatic retries.
 ---
 
-A Workflow is a durable function that runs as a named sequence of steps, sleeps, and events. Cello runs each instance as a [cell](../concepts/durability.md): exactly one node serves it, and it survives node failures.
+A Workflow executes durable, multi-step logic that survives restarts and node failures. Cello runs each Workflow instance as its own [Durable Object cell](/concepts/durability).
 
-## Example
+## Minimal example
 
-The full runnable version is in [`examples/workflow`](https://github.com/ryuzcorp/cello/tree/main/examples/workflow).
+Full source: [`examples/workflow`](https://github.com/ryuzcorp/cello/tree/main/examples/workflow).
 
 <!-- cello-example: workflow -->
 
-Declare the binding in `wrangler.json`:
+```jsonc
+// wrangler.jsonc
 {
   "workflows": [
     { "binding": "REPORTS", "name": "report-builder", "class_name": "ReportBuilder" }
@@ -19,9 +20,8 @@ Declare the binding in `wrangler.json`:
 }
 ```
 
-Extend `WorkflowEntrypoint` and run each unit of work inside `step.do()`:
-
 ```js
+// index.js
 import { WorkflowEntrypoint } from "cloudflare:workers";
 
 export class ReportBuilder extends WorkflowEntrypoint {
@@ -34,50 +34,39 @@ export class ReportBuilder extends WorkflowEntrypoint {
     });
   }
 }
-```
 
-Create an instance through the binding and poll its status:
-
-```js
+// Trigger and inspect from a fetch handler:
 const instance = await env.REPORTS.create({ params: { url: "https://example.com" } });
 const status = await env.REPORTS.get(instance.id).status();
 ```
 
-## Use the API
+## Supported API
 
-- A class extends `WorkflowEntrypoint` and implements `run(event, step)`. `event.payload` holds the parameters, and the return value becomes the `output` field of `status()`.
-- `step.do(name, callback)` runs a durable step, and it retries the callback on failure.
-- `step.sleep(name, duration)` and `step.sleepUntil(name, timestamp)` stop the instance until a deadline.
-- `step.waitForEvent(name, options)` stops the instance until a matching event arrives. It times out after 24 hours by default. An event that arrives before the instance reaches its wait step is buffered.
-- `env.MY_WORKFLOW.create()`, `createBatch()`, and `get(id)` return an instance. `deleteBatch()` deletes several instances and answers `{deleted: [{id}], errors: [{id, code, message}]}`: an absent or malformed id is a per-item `10400` `workflows.api.error.instance.not_found` error, with duplicates preserved.
-- The class is also in `ctx.exports` under its own name, as the same binding over the same instances: `ctx.exports.ReportBuilder.get(instance.id)` reaches the instance `env.REPORTS` created, and vice versa. Workerd keys it by class name, so two workflows cannot name one class.
-- An instance has `status()`, `sendEvent()`, `pause()`, `resume()`, `restart()`, `terminate()`, and `delete()`. `status()` answers `{status, error, output}` in every state: `error` is `{name, message}` only after a failure, and `output` is `null` until `run()` returns a value. Sending an event to a `complete`, `errored`, or `terminated` instance succeeds and drops the event, leaving the status untouched; sending to a `paused` instance, or before the instance reaches its wait step, buffers the event for `resume()` or the wait.
+- **Entrypoint:** Extend `WorkflowEntrypoint` and implement `run(event, step)`. `event.payload` holds input params, and the returned value becomes `status().output`. Each Workflow class is also available via `ctx.exports.<ClassName>` (two Workflows cannot share a class name).
+- **Steps:**
+  - `step.do(name, [options], callback)` — runs a durable step with automatic retries (default: `5` retries, `10 s` delay, exponential backoff, `10 min` per-attempt timeout).
+  - `step.sleep(name, duration)` / `step.sleepUntil(name, timestamp)` — pauses until a deadline.
+  - `step.waitForEvent(name, options)` — pauses until a matching event arrives (24-hour default timeout; early events buffer).
+- **Binding methods:** `create()`, `createBatch()`, `get(id)`, and `deleteBatch()` (returns `{ deleted, errors }`; absent/malformed IDs report per-item error `10400`).
+- **Instance methods:** `status()` (`{ status, error, output }`), `sendEvent()`, `pause()`, `resume()`, `restart()`, `terminate()`, and `delete()`. Events sent to `complete`/`errored`/`terminated` instances succeed and drop; events sent to `paused` instances buffer until `resume()`.
 
-Each time an instance makes progress, Cello calls `run()` again from the first line. A finished step returns its stored result and does not run its callback again. Put each subrequest, each side effect, and each value that must stay stable inside a `step.do()` callback, as the [rules of Workflows](https://developers.cloudflare.com/workflows/build/rules-of-workflows/) require. A step whose result did not commit before a node failure runs again, so a step callback must tolerate a second attempt.
+### Replay, budgets, and hibernation
 
-`run()` can await work that is not a step, but a replay cannot resume that await. Cello fails the instance when such work keeps `run()` pending for 60 seconds while no step runs or waits.
+- **Deterministic replay:** On each wakeup, Cello re-executes `run()` from the top and returns cached results for completed steps. Put every side effect and non-deterministic value inside `step.do()`, and keep step callbacks idempotent (see Cloudflare's [rules of Workflows](https://developers.cloudflare.com/workflows/build/rules-of-workflows/)).
+- **Non-step work:** Code awaited outside a step fails the instance if it stalls `run()` for more than **60 seconds**.
+- **Handler budget:** If total steps exceed `CELLO_HANDLER_BUDGET_S`, completed steps commit, the drive exits cleanly without consuming alarm retries, and the next replay continues where it left off. A single step longer than the budget never finishes.
+- **Hibernation:** Waiting instances (`sleep`, `waitForEvent`, retry backoff) drop their isolate and hibernate whenever the next deadline is further away than `CELLO_ALARM_RESIDENT_MS` (default 1 hour). Ownership moves preserve all deadlines.
 
-Keep steps short enough that one drive makes progress. An instance whose steps sum past `CELLO_HANDLER_BUDGET_S` does not stall: each alarm-handler drive runs what fits in the budget, the expired handler counts as a failed attempt that does not consume the alarm retry limit, and the retried alarm replays the ledger and continues where the expired drive left off. A single step that outlasts the budget never completes.
-
-A sleep, a wait, and a pending retry each store their deadline, so a crash or a slow replay cannot move the deadline. `status()` reports `waiting` for all three. A waiting instance holds no isolate: its cell hibernates when the next deadline is further away than the near-alarm residency window. That window is one hour, and `CELLO_ALARM_RESIDENT_MS` changes it.
-
-`step.do()` uses the Cloudflare retry defaults when the call supplies no `retries` object: 5 retries, a 10-second delay, exponential backoff, and a 10-minute timeout for one attempt. Cello sets no limit on concurrent instances; fleet memory and the resident-cell cap bound it.
-
-## Know the differences from Cloudflare
+## Differences from Cloudflare
 
 | Area | Cello behavior |
 | --- | --- |
-| Retention | Cello retains a successful or failed instance for 30 days by default. Each duration in the `retention` option can be at most 30 days. |
-| Placement | `locationHint` accepts the Cloudflare values, but fleet ownership selects the cell location. |
-| Step budget | Non-step work cannot remain pending for more than 60 seconds. A step result, an event payload, and the workflow parameters each have a 1 MiB limit. |
-| Events | `sendEvent()` needs an event object with a valid type, a `createBatch()` item needs an object, and `restart()` rejects unknown options; workerd is laxer about all three. |
-| Unavailable | Rollback, a sensitive step result, and a `ReadableStream` step result are unavailable. A `workflows` entry cannot carry `schedules`, `limits`, or a `script_name` that names another script. The Workflows REST API and the `wrangler workflows` commands are unavailable; drive an instance through the binding. |
-
-The [Cloudflare compatibility](../reference/cloudflare-compat.md#services) page lists the runtime APIs and the unsupported services.
+| Retention | Default and maximum retention for completed/failed instances is **30 days**. |
+| Payload limits | Step results, event payloads, and workflow params each cap at **1 MiB**. |
+| Placement | `locationHint` values are accepted, but fleet ownership chooses node placement. |
+| Stricter validation | `sendEvent()` requires a valid `type`, `createBatch()` requires objects, and `restart()` rejects unknown options. |
+| Unavailable | Rollbacks, sensitive or `ReadableStream` step results, `schedules`/`limits`/cross-script `script_name`, Workflows REST API, and CLI commands (drive via bindings). |
 
 ## Operate it
 
-You operate a Workflow through its binding: create, poll `status()`, and `sendEvent()` from a Worker or from `cello dev`. No CLI manages instances.
-
-- Cello runs `step.do()` retries, sleeps, waits, and deadlines on the node that owns the instance cell. A move to another node preserves every deadline.
-- Tune the handler budget with `CELLO_HANDLER_BUDGET_S` and the hibernation window with `CELLO_ALARM_RESIDENT_MS`. Both are node settings; set them on every node.
+Manage instances through Worker bindings in `cello dev` or production. Tune `CELLO_HANDLER_BUDGET_S` and `CELLO_ALARM_RESIDENT_MS` identically across all fleet nodes.

@@ -1,0 +1,90 @@
+---
+title: Containers
+description: Run OCI containers alongside Durable Objects using Docker or Podman, with nftables egress fencing and optional gVisor/Kata isolation.
+---
+
+{/* Modified by Ryuz Corp (Cello): ctx.container.images; fence node-netns exception; exec kill delivery. */}
+
+:::warning[Experimental]
+Containers are experimental in Cello. Configuration keys, `ctx.container` methods, and defaults may change between releases. Container disks are ephemeral—store persistent state in the Durable Object or another binding.
+:::
+
+A Durable Object can start, call over TCP/HTTP/WebSocket, and stop one OCI container on the node that owns the cell. Both `@cloudflare/containers` and `@cloudflare/sandbox` run as published.
+
+## Minimal example
+
+Full source: [`examples/container`](https://github.com/ryuzcorp/cello/tree/main/examples/container) (also see [`examples/sandbox`](https://github.com/ryuzcorp/cello/tree/main/examples/sandbox)).
+
+{/* cello-example: container */}
+
+```jsonc
+// wrangler.jsonc
+{
+  "containers": [
+    { "class_name": "MyContainer", "image": "./Dockerfile", "instance_type": "basic" }
+  ],
+  "durable_objects": {
+    "bindings": [{ "name": "MY_CONTAINER", "class_name": "MyContainer" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["MyContainer"] }]
+}
+```
+
+```js
+// index.js
+import { Container, getContainer } from "@cloudflare/containers";
+
+export class MyContainer extends Container {
+  defaultPort = 8080;
+  sleepAfter = "2m";
+}
+
+export default {
+  async fetch(request, env) {
+    const { pathname } = new URL(request.url);
+    if (pathname.startsWith("/container/")) {
+      return getContainer(env.MY_CONTAINER, pathname).fetch(request);
+    }
+    return new Response("Try /container/<name>\n");
+  },
+};
+```
+
+## Supported `ctx.container` API
+
+- **`start({ entrypoint, env, enableInternet, labels, image })`** — starts the container (`images.default` is the single deployed image per class).
+- **`running` / `monitor()`** — checks engine state and awaits container exit.
+- **`destroy()` / `signal(sig)`** — stops or signals the container.
+- **`getTcpPort(port).fetch()` / `.connect()`** — sends HTTP/WebSocket (`101`) or raw TCP requests to any container port.
+- **`exec()`** — runs a command inside the container (`kill()` and abort signals locate the process via `CELLO_EXEC_ID` in `/proc`, requiring `sh`, `grep`, and `/proc`; missing tools log `container_exec_kill_failed`).
+- **`setInactivityTimeout(ms)`** — sets the idle window (default `10` minutes).
+
+## Building and running images
+
+- **Deploy:** `cello deploy` builds Dockerfiles or pulls images using `docker` on `PATH` (or `CELLO_DOCKER`; Podman works) for `linux/amd64` (`CELLO_CONTAINER_PLATFORM` overrides). Images upload deduplicated to `deploy/images/<key>.tar` alongside `cello-fence`; nodes load them from the bucket and never contact a registry.
+- **Host engine:** Each node serving a container class needs a Docker or Podman daemon on a `unix://` socket (`DOCKER_HOST` or default socket). Nodes without a daemon skip container classes and serve all other classes normally.
+
+## The isolation boundary
+
+By default, containers share the host kernel with all Linux capabilities dropped, `no-new-privileges`, default seccomp, a 1,024-process limit, an orphan-reaping PID 1 init, and no container-to-container networking.
+
+- **Network fence (`cello-fence`):** Before starting any container, Cello installs nftables rules blocking access to the host node, peers, RFC 1918 private networks, CGNAT (`100.64/10`), and IPv4/IPv6 link-local & ULA ranges. `enableInternet: false` attaches to an internal no-egress bridge.
+- **Node-in-container setups:** If `cello` itself runs in a container on a private bridge sharing the host daemon, set `CELLO_FENCE_NODE_NETNS=auto` (plus `CELLO_FENCE_NODE_ADDRS` if IPs are not auto-discovered) to allow `established,related` reply packets back to the node.
+- **Stronger kernel isolation:** Set `CELLO_CONTAINER_RUNTIME` (or per-class `runtime` in `wrangler.jsonc`) to `runsc` (gVisor) or `kata`. Named runtimes write `/etc/resolv.conf` with `1.1.1.1`/`1.0.0.1` (override via `CELLO_CONTAINER_DNS`).
+
+## Resources, sleep, and limits
+
+- **`instance_type`:** Supports `lite`/`dev` (default: 1/16 CPU, 256 MiB), `basic`, `standard-1`/`standard`, `standard-2`, `standard-3`, and `standard-4` (matching [Cloudflare's CPU/RAM tiers](https://developers.cloudflare.com/containers/platform/limits/); disk caps are not enforced).
+- **Memory accounting:** Running container caps count against the node's committed memory—size the node memory limit above your largest instance type plus headroom.
+- **Idle & migration:** Idle cell eviction keeps the container alive until `inactivityTimeout`; moving the cell to another node or restarting the node destroys the container.
+- **`max_instances`:** Enforced across the fleet via shared capacity samples (converges within one refresh; not enforced in `cello dev`).
+
+## Differences from Cloudflare
+
+| Area | Cello behavior |
+| --- | --- |
+| Config keys | Accepts `class_name`, `image`, `name`, `instance_type`, `max_instances`, and Cello-specific `runtime`. |
+| Placement | Always co-located on the cell's owning node. |
+| Unavailable | `inspect()`, `snapshotDirectory()`, `snapshotContainer()`, outbound interception, and `hardTimeout` enforcement (validated `> 0`, then ignored). |
+| macOS dev | Uses published `EXPOSE` ports; `enableInternet: false` has no effect on macOS. |
+| Logging | Watch node logs for `container_start_failed` and `container_exec_kill_failed`. |

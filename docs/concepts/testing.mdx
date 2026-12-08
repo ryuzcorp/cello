@@ -1,0 +1,67 @@
+---
+title: Testing & benchmarks
+description: How Cello verifies Cloudflare API compatibility, formally model-checks coordination, runs deterministic fault simulation, and measures tail latency.
+---
+
+Cello verifies its three core promises—**RPO=0 durability**, **single-writer cell ownership**, and **Cloudflare Workers compatibility**—across four independent layers of testing.
+
+## 1. Dual-runtime conformance (`workerd-diff`)
+
+Cello runs the same Workers and Durable Objects test programs against both **Cloudflare's `workerd`** and **Cello**, asserting identical outputs. Because `workerd` is the reference oracle, expectations never drift toward Cello's implementation.
+
+The suite covers:
+- **311 / 311** `workerd-diff` compatibility tests across Workers, Durable Objects, SQL, KV, streams, alarms, WebSockets, and web globals
+- Ported `workerd` Durable Objects contract tests and Web Platform Tests
+- Full-binary release replay across storage, SQL, alarms, streams, WebSockets, and lifecycle transitions
+
+See [Cloudflare compatibility](/reference/cloudflare-compat) for the full API boundary.
+
+## 2. Formal verification (TLA+)
+
+Cello's coordination protocol is modeled in TLA+ (originating from Heyang Zhou's model checking against upstream `denoland/celld`, which uncovered and helped fix four coordination bugs and a split-brain write-loss scenario).
+
+The model checker exhaustively explores reachable states under two invariants:
+- **At most one writer per epoch**
+- **No lost acknowledged write**
+
+Past protocol bugs—such as a dormant cell resuming at an old epoch while its release is in flight—remain pinned as expected-failure regression configs. TLA+ specs are updated alongside protocol changes (outside CI) with a tracked list of code behaviors not yet modeled.
+
+## 3. Deterministic simulation
+
+Coordination bugs hide in rare timing windows: crashes mid-handoff, lease renewals racing takeovers, or alarms firing against partially restored cells.
+
+Cello's coordination logic lives in a [pure decision core (`crates/logic`)](https://github.com/ryuzcorp/cello/tree/main/crates/logic) with zero I/O. A seeded simulator drives clocks, randomness, and a hostile object store that injects latency, CAS races, lost responses, clock drift, and crashes at every `await` point (excluding non-deterministic V8 execution).
+
+- **Safety checks:** No duplicate epoch writers, no lost acknowledged writes, no expired-lease responses.
+- **Liveness checks:** Armed alarms fire and ownership converges after crashes.
+- Core protocols run across **millions of seeded schedules**, with deliberately broken variants proving the checkers catch faults. Every failure reproduces deterministically from its seed.
+
+## 4. Live fleet chaos lab
+
+Simulation cannot catch real S3 tail latency, kernel page behavior, or V8 memory pressure. A permanent multi-VM fleet lab qualifies every release against a real bucket under rotating workloads (WebSocket chat rooms, tens of thousands of checksummed cells, live deploy cutovers, and memory saturation):
+
+| Fault injected | Verified outcome |
+| --- | --- |
+| `SIGKILL` a node mid-write and wipe its local disk | Recovery restores from bucket; every acknowledged write returns. |
+| Freeze an owner node while peers write to its cells | Unfrozen node sees expired lease and refuses stale state; writes land once. |
+| Partition a node from the bucket | Node fences itself and exits cleanly. |
+| Throttle bucket to `429` on every request | Engine backs off without amplifying retries. |
+| Hard-stop a VM at the provider mid-workload | Cells migrate cleanly; returning host rejoins with zero duplicate residency. |
+
+Every verification sweep records zero body faults, zero status faults, and zero lost acknowledged messages.
+
+## Measured tail performance
+
+| Metric | Measurement | Notes |
+| --- | --- | --- |
+| **Warm resident read** | `~7 ms` p99 | Local execution with zero bucket I/O (fixed-host benchmark). |
+| **RPO=0 fleet write** | `~25 ms` p99 | Replicated to peer follower disk in a 2+ node lab fleet. |
+| **RPO=0 bucket write** | `~600 ms` | Direct single-node object store round trip; concurrent cell writes share one upload. |
+| **Contended epoch claims** | `0` violations | 500 concurrent claimants, 5,500 claim attempts on the same cells. |
+| **Fleet failover (tail)** | `~11 s` tail | 10 nodes (4 vCPU, 8 GB each) holding 10,000 resident cells and 20,000 WebSockets; 2 nodes killed with reserve headroom. |
+
+:::note[Capacity headroom matters during failover]
+A fleet running at its resident memory cap has no room for a dead node's cells, so losing multiple nodes degrades service. Keep reserve headroom in production fleets.
+:::
+
+Found an edge case, schedule violation, or irreproducible number? Report it in the [GitHub issue tracker](https://github.com/ryuzcorp/cello/issues).

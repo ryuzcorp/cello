@@ -1,0 +1,116 @@
+---
+title: D1
+description: Query SQLite databases through a D1 Worker binding, and run migrations or SQL dumps with cello d1.
+---
+
+{/* Modified by Ryuz Corp (Cello): d1 export and import; d1 execute --batch. */}
+
+D1 exposes a SQLite database to your Workers via a binding. Cello stores each D1 database as its own SQLite file inside a dedicated Durable Object cell—giving every acknowledged write RPO=0 durability across node failures. See the [Cloudflare D1 API docs](https://developers.cloudflare.com/d1/worker-api/d1-database/).
+
+## Minimal example
+
+Creates an `entries` table, accepts `POST` inserts, and lists the 20 newest rows. Full source: [`examples/d1`](https://github.com/ryuzcorp/cello/tree/main/examples/d1).
+
+{/* cello-example: d1 */}
+
+```jsonc
+// wrangler.jsonc
+{
+  "name": "d1",
+  "main": "index.js",
+  "compatibility_date": "2026-01-01",
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "guestbook",
+      "database_id": "00000000-0000-0000-0000-000000000000"
+    }
+  ]
+}
+```
+
+```js
+// index.js
+const SCHEMA = `CREATE TABLE IF NOT EXISTS entries (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT NOT NULL, message TEXT NOT NULL, at INTEGER NOT NULL)`;
+
+export default {
+  async fetch(request, env) {
+    await env.DB.exec(SCHEMA);
+    if (request.method === "POST") {
+      const { name, message } = await request.json();
+      const written = await env.DB
+        .prepare("INSERT INTO entries (name, message, at) VALUES (?, ?, ?)")
+        .bind(name, message, Date.now())
+        .run();
+      return Response.json({ id: written.meta.last_row_id }, { status: 201 });
+    }
+    const { results } = await env.DB
+      .prepare("SELECT id, name, message, at FROM entries ORDER BY at DESC LIMIT ?")
+      .bind(20)
+      .all();
+    return Response.json({ entries: results });
+  },
+};
+```
+
+```sh
+cello dev .
+curl -X POST "http://127.0.0.1:9876/" -H 'content-type: application/json' \
+  --data '{"name":"ada","message":"hi"}'
+curl "http://127.0.0.1:9876/"
+```
+
+## Supported API
+
+- **`prepare(sql).bind(...values)`:** Accepts exactly **one** SQL statement with positional `?` / `?NNN` binds. Numbers, strings, booleans (`1`/`0`), `ArrayBuffer`, typed arrays, and byte arrays (`BLOB`) pass; invalid types throw `D1_TYPE_ERROR`.
+- **`all()` / `run()`:** Returns `{ success, results, meta }` including `changes`, `changed_db`, `last_row_id`, `rows_read`, `rows_written`, `timings.sql_duration_ms`, `size_after` (application pages only; fresh DB reports `4096`), `served_by_primary: true`, and `served_by_region: "local"`.
+- **`first([column])`:** Returns the first row (or single column) or `null`. Exempt from the 100,000-row result cap.
+- **`raw({ columnNames })`:** Returns rows as value arrays (optionally prefixed with column names).
+- **`batch(statements)`:** Executes multiple prepared statements inside one atomic transaction and one cell dispatch. Rejects empty arrays.
+- **`exec(sql)`:** Runs one or more parameter-free statements in a single transaction stream (multi-line statements work; `count` tracks statement lines matching Cloudflare). Empty/comment-only input fails with `D1_EXEC_ERROR`.
+- **`withSession([constraintOrBookmark])`:** Always routes to the primary (`getBookmark()` returns `null` initially for `first-primary`/`first-unconstrained`, then `"cello:primary"` after a query; empty strings throw `D1_SESSION_ERROR`).
+
+### Identity, SQL rules, and limits
+
+- **Identity:** Keyed by `database_id` (falling back to `database_name`). Databases auto-create on first use, so watch for typos.
+- **Performance tip:** Each D1 call is one cell dispatch—group related queries in `batch()`.
+- **Limits:** Statement `<= 100,000` bytes, `<= 100` bound parameters, `<= 100` columns per table, string/BLOB/row `<= 2,200,000` bytes, result set `<= 100,000` rows or `32 MiB`.
+- **Allowed vs. forbidden SQL:** `fts5`, `fts5vocab`, and standard D1 `PRAGMA` statements are supported. `BEGIN`, `COMMIT`, `ROLLBACK`, `SAVEPOINT`, `ATTACH`, `DETACH`, `VACUUM`, `load_extension()`, and temporary tables/indexes/triggers/views are forbidden.
+
+## Differences from Cloudflare
+
+| Area | Cello behavior |
+| --- | --- |
+| Read replicas | None; `withSession()` always hits the primary. |
+| Write throughput | Single writer per database; shard across databases for higher write concurrency. |
+| `exec()` multi-line SQL | Runs as one statement stream, so multi-line `CREATE TABLE` statements work. |
+| `dump()` | Throws; use `cello d1 export` instead. |
+| REST API / Time Travel | Not available; use `cello d1` CLI commands and bucket backups. |
+| Invalid UTF-8 `TEXT` | Decodes with U+FFFD replacement characters without altering stored bytes; store raw bytes in `BLOB`. |
+
+## Operate with `cello d1`
+
+Run against a live fleet with `--bucket "$CELLO_BUCKET"`, or append `--local` (omitting `--bucket`/`--endpoint`) to target a running `cello dev` node:
+
+```sh
+# Execute SQL or a file
+cello d1 execute guestbook --command "SELECT count(*) FROM entries" --bucket "$CELLO_BUCKET"
+cello d1 execute guestbook --file dump.sql --bucket "$CELLO_BUCKET"
+
+# Run a JSON array of statements as one atomic batch from stdin
+echo '["INSERT INTO t VALUES (1)", "SELECT * FROM t"]' | \
+  cello d1 execute guestbook --batch --bucket "$CELLO_BUCKET"
+
+# Apply or list migrations
+cello d1 migrations apply guestbook --bucket "$CELLO_BUCKET"
+cello d1 migrations list guestbook --bucket "$CELLO_BUCKET"
+
+# Snapshot SQL export (up to 32 MiB; supports --output, --table, --no-schema, --no-data)
+cello d1 export guestbook --output dump.sql --bucket "$CELLO_BUCKET"
+```
+
+:::tip[Large exports and tail latency]
+`cello d1 export` builds the snapshot inside a single cell call (capped at 32 MiB). For large databases under live traffic, export subsets of tables with `--table`.
+:::

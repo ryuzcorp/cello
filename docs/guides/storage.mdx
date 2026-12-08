@@ -1,0 +1,92 @@
+---
+title: Configure storage
+description: Connect your Cello fleet to Amazon S3, Cloudflare R2, Tigris, Google Cloud Storage, or Azure Blob Storage.
+---
+
+Every node in a fleet connects to the same object storage bucket via `CELLO_BUCKET`. Nodes discover each other through leases in that bucket—there is no join command.
+
+<Callout type="warning" title="Protect bucket credentials">
+  Your bucket credentials grant full control over deployments, cell state, ownership leases, and the fleet peer secret. Scope each credential to a single fleet bucket.
+</Callout>
+
+## Configure a provider
+
+Schemes (`s3://`, `gs://`, `az://`) are case-insensitive. Add a key prefix (`s3://YOUR-BUCKET/PREFIX`) to share one bucket across multiple fleets.
+
+<Tabs>
+  <Tab title="Cloudflare R2">
+    Create an R2 bucket and an S3 API token scoped to it, then export:
+
+    ```sh
+    export AWS_ACCESS_KEY_ID=...
+    export AWS_SECRET_ACCESS_KEY=...
+    export AWS_REGION=auto
+    export S3_ENDPOINT=https://ACCOUNT_ID.r2.cloudflarestorage.com
+    export CELLO_BUCKET=s3://YOUR-BUCKET
+    ```
+  </Tab>
+  <Tab title="Amazon S3 / Tigris">
+    Cello uses the standard AWS credential chain, including environment variables, EC2 instance roles, and EKS Pod Identity:
+
+    ```sh
+    export AWS_ACCESS_KEY_ID=...
+    export AWS_SECRET_ACCESS_KEY=...
+    export AWS_REGION=us-east-1
+    export CELLO_BUCKET=s3://YOUR-BUCKET
+    # For Tigris or custom S3 endpoints, also set:
+    # export S3_ENDPOINT=https://fly.storage.tigris.dev
+    ```
+  </Tab>
+  <Tab title="Google Cloud Storage">
+    Cello uses Application Default Credentials (run `gcloud auth application-default login` or set `GOOGLE_APPLICATION_CREDENTIALS` to a service account key):
+
+    ```sh
+    export CELLO_BUCKET=gs://YOUR-BUCKET
+    ```
+
+    - Do not set `S3_ENDPOINT` or `AWS_*` variables; Cello ignores the storage region for `gs://`.
+    - On Compute Engine, create instances with the `cloud-platform` scope (the default scope only permits storage reads).
+  </Tab>
+  <Tab title="Azure Blob Storage">
+    The bucket name maps to an Azure Blob container:
+
+    ```sh
+    export AZURE_STORAGE_ACCOUNT_NAME=YOUR-ACCOUNT
+    export AZURE_STORAGE_ACCOUNT_KEY=...
+    export CELLO_BUCKET=az://YOUR-CONTAINER
+    ```
+
+    Configure **exactly one** Azure credential family:
+
+    - **Account key:** `AZURE_STORAGE_ACCOUNT_NAME` + `AZURE_STORAGE_ACCOUNT_KEY`.
+    - **System-assigned managed identity:** `AZURE_STORAGE_ACCOUNT_NAME` only (requires `Storage Blob Data Contributor` or equivalent; supported on Azure VMs and AKS nodes, not App Service or Container Apps).
+    - **User-assigned managed identity:** `AZURE_STORAGE_ACCOUNT_NAME` plus exactly one of `AZURE_CLIENT_ID`, `AZURE_OBJECT_ID`, or `AZURE_MSI_RESOURCE_ID`.
+    - **AKS workload identity:** `AZURE_AUTHORITY_HOST` (must be `https://login.microsoftonline.com`), `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, and `AZURE_FEDERATED_TOKEN_FILE`.
+
+    Cello rejects conflicting Azure credential variables or endpoint overrides. For local testing against Azurite, set `AZURE_STORAGE_USE_EMULATOR=true` (Azurite is not qualified for fleets).
+  </Tab>
+</Tabs>
+
+## Supported providers
+
+Cello requires **conditional writes**, **exact ranged reads**, and **read-after-write consistency** to guarantee single-writer cell ownership.
+
+| Provider | Production qualified | Notes |
+| --- | --- | --- |
+| **Amazon S3** | Yes | Full support, including epoch GC. |
+| **Cloudflare R2** | Yes | Primary release test target. |
+| **Tigris** | Yes | Disable epoch GC (`CELLO_LTX_RETENTION_SECS`) if nodes span multiple regions on Global/Dual-region buckets. |
+| **Google Cloud Storage** | Yes | Uses XML API with `x-goog-if-generation-match`. |
+| **Azure Blob Storage** | Yes | Qualified with account keys, VM/AKS managed identity, and AKS workload identity. |
+| **MinIO (Community)** | Dev only | Passes storage test (use `RELEASE.2025-09-07T16-13-09Z` or later). Not qualified for production. |
+| **Backblaze B2 / Hetzner / DO Spaces** | **No** | Do not implement required conditional writes; two nodes could own the same cell. |
+
+## Verify the storage contract
+
+Every node tests conditional writes and ranged reads at startup and refuses to boot if the store violates the contract. You can also test a bucket ahead of time:
+
+```sh
+cello diagnose --bucket "$CELLO_BUCKET"
+```
+
+See [Durability](/concepts/durability) for the full storage contract and the reserved key prefixes that bucket lifecycle rules must never delete.

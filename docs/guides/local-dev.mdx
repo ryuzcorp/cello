@@ -1,0 +1,97 @@
+---
+title: Develop locally
+description: Run your Worker locally with cello dev, supply environment variables, and manage local state.
+---
+
+Run `cello dev` to develop and test Workers locally. It starts an embedded object store, builds and deploys your project, and runs a single node on `http://127.0.0.1:9876`—no Docker or cloud bucket required.
+
+```sh
+cello dev [PROJECT_DIR_OR_CONFIG]
+```
+
+You do not need a top-level `name` in your Wrangler config for `cello dev` (Cello derives a stable default from the project directory). `cello deploy` still requires `name`.
+
+## CLI flags
+
+| Flag | Effect |
+| --- | --- |
+| `--port PORT` | Worker HTTP listener port (default `9876`). |
+| `--host ADDR` | Worker listener interface. The internal operator listener always stays on loopback. |
+| `--logs` | Print node info and warning logs. |
+| `--clean` | Delete local state (`.cello/dev`) before starting. |
+| `--state DIR` | Store local state in `DIR` instead of `PROJECT/.cello/dev` (same as `CELLO_DEV_STATE`). |
+| `--watch-ignore GLOB` | Ignore an extra project-relative glob (repeatable; invalid with `--no-watch`). |
+| `--no-watch` | Disable automatic rebuilds and restarts. |
+
+Set `NO_COLOR` to disable ANSI colors, or `FORCE_COLOR` to force color in non-TTY output (`NO_COLOR` wins if both are set).
+
+## Supply local environment variables
+
+`cello dev` loads local Worker variables automatically, overriding `vars` in your Wrangler config:
+
+1. If `.dev.vars` exists next to your Wrangler config, Cello reads it (matching `wrangler dev`).
+2. Otherwise, Cello reads `.env`, then overrides with `.env.local`.
+
+Lines may start with `export`, and quoted values may span multiple lines (useful for PEM keys). Inline comments after values and variable expansion (`$VAR`) are not supported.
+
+:::warning[Do not commit local files]
+Add `.dev.vars`, `.env`, `.env.local`, and `.cello/` to `.gitignore`. `cello deploy` never reads `.dev.vars` or `.env*` files.
+:::
+
+In `.env` files, invalid binding names or collisions log a warning and are skipped. In `.dev.vars`, they fail the build.
+
+## Keep or reset local state
+
+By default, `cello dev` persists Durable Objects, D1, KV, and R2 state under `PROJECT/.cello/dev` across restarts.
+
+Because Cello does not auto-migrate local state across breaking schema or config changes, pass `--clean` whenever you want a fresh slate:
+
+```sh
+cello dev --clean
+```
+
+`--clean` removes only files Cello created inside the state directory and refuses to delete foreign directories.
+
+### File watching
+
+`cello dev` watches your project directory and rebuilds on source, config, or dotenv edits:
+
+- The previous build keeps serving while the new build compiles.
+- A failed build never replaces the running app.
+- `.cello`, `.git`, `.wrangler`, `node_modules`, and `target` are ignored at every depth.
+
+:::note[Local store scope]
+The embedded `cello dev` store is only for `cello dev`. Fleet nodes and remote operator commands require a supported cloud bucket.
+:::
+
+## Run D1, KV, and R2 CLI commands
+
+Target your running `cello dev` node for D1 commands by adding `--local` (pass the same `--state DIR` if you overrode the state directory):
+
+```sh
+cello d1 migrations apply ledger --local
+```
+
+Against a live fleet bucket, pass `--bucket "$CELLO_BUCKET"`:
+
+```sh
+# D1 migrations and KV bulk import (routed through a running fleet node)
+cello d1 migrations apply ledger --bucket "$CELLO_BUCKET"
+cello kv bulk put sessions wrangler-export.json --bucket "$CELLO_BUCKET"
+
+# R2 object upload (writes directly under r2/<bucket_name>/; no running node needed)
+cello r2 put assets app.zip --path dist/app.zip \
+  --content-type application/zip \
+  --metadata '{"release":"1.2.3"}' \
+  --bucket "$CELLO_BUCKET"
+```
+
+Key CLI behaviors to know:
+
+- **D1:** `migrations_dir` must be a relative path inside the project with no `..` segments.
+- **KV:** Bulk commands use the Wrangler JSON format. `cello kv bulk get` streams output and writes a named file atomically once complete.
+- **R2:** The first argument is the `bucket_name` (not the binding name). `--metadata` maps to `customMetadata` and content flags map to `httpMetadata`. `cello r2 get` streams to stdout; `cello r2 head --json` prints `http` and `custom`.
+- **Pagination:** `cello kv list` and `cello r2 list` return up to 1,000 keys and print the continuation flag (`--after KEY` or `--cursor CURSOR`) to stderr. Pass `--all` to fetch every key, or `--page` on `cello r2 list` for one structured page object.
+- **Streams:** Every Cello CLI command writes data to stdout and status messages to stderr.
+
+See the [CLI reference](/reference/cli) for every subcommand and flag.

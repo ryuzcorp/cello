@@ -1,0 +1,93 @@
+---
+title: Workers
+description: Run stateless JavaScript, TypeScript, and Python Workers in V8 isolates across your Cello fleet.
+---
+
+A Worker is a stateless request handler built on the [Cloudflare Workers Runtime API](https://developers.cloudflare.com/workers/runtime-apis/). Every node in your fleet runs your deployed Worker inside V8 isolates and routes binding calls automatically to the owning cell or fleet bucket.
+
+## Minimal example
+
+Full source: [`examples/hello`](https://github.com/ryuzcorp/cello/tree/main/examples/hello).
+
+{/* cello-example: hello */}
+
+```jsonc
+// wrangler.jsonc
+{ "name": "hello", "main": "index.js", "compatibility_date": "2026-01-01" }
+```
+
+```js
+// index.js
+export default {
+  async fetch(request) {
+    return new Response("Hello from cells! url=" + request.url);
+  },
+};
+```
+
+```sh
+cello dev .
+curl "http://127.0.0.1:9876/?x=1"
+# Hello from cells! url=http://127.0.0.1:9876/?x=1
+```
+
+## Supported handlers
+
+- **`fetch(request, env, ctx)`** — handles inbound HTTP requests and returns a `Response`.
+- **`scheduled(controller, env, ctx)`** — handles [Cron Triggers](/services/cron-triggers).
+- **`queue(batch, env, ctx)`** — consumes messages from [Queues](/services/queues).
+- **`ctx.waitUntil(promise)`** — keeps the isolate alive for background work after the response is sent.
+
+Every export from your main module must be a handler object or class (matching `workerd`). Never store durable state in module globals—Cello shares isolates across requests and retires them at any time.
+
+## How requests flow
+
+Cello serves plain HTTP; terminate TLS at your ingress proxy or load balancer. Because every node holds the active deployment, your load balancer can send requests to any node:
+
+![An ingress terminates TLS and sends a request to any Cello node, which runs the Worker in a V8 isolate, while a binding call goes to the node that owns the cell or to the fleet bucket](workers-flow.svg)
+
+## Differences from Cloudflare
+
+| Area | Cello behavior |
+| --- | --- |
+| Domains & TLS | Plain HTTP only; terminate TLS and route custom domains at your reverse proxy. |
+| `ctx.passThroughOnException()` | No-op (Cello has no CDN origin layer). |
+| Workers AI | Not supported (`ai` bindings and `CELLO_AI_*` env vars are rejected). |
+
+See [Cloudflare compatibility](/reference/cloudflare-compat) for the full runtime matrix.
+
+## Python Workers
+
+Workers whose `main` ends in `.py` run on the [Cloudflare Python Workers API](https://developers.cloudflare.com/workers/languages/python/) via **Pyodide 0.28.3** (CPython 3.13.2, `pyodide_2025_0` wheel ABI). Full source: [`examples/python`](https://github.com/ryuzcorp/cello/tree/main/examples/python).
+
+{/* cello-example: python */}
+
+### Build and deploy requirements
+
+1. Vendor pure-Python packages into `python_modules/` with `uv run pywrangler sync`.
+2. Ensure `esbuild` is on `PATH` (or set `CELLO_ESBUILD`).
+3. Configure `wrangler.jsonc`:
+   - Add `"python_workers"` to `compatibility_flags`.
+   - Set `compatibility_date` between `2026-04-21` and `2026-09-07` (earlier dates require individual legacy Python flags; dates from `2026-09-08` onward require `no_python_workers_314`).
+4. `cello deploy` bundles Pyodide, `python_modules/`, and default module assets (`.py`, `.txt`, `.html`, `.sql`, `.bin`, `.wasm`) mounted at `/session/metadata`. First build caches Pyodide under `~/.cache/cello/pyodide-0.28.3` (override with `CELLO_PYTHON_RUNTIME_DIR` for offline builds).
+
+:::warning[Upgrade all nodes before deploying Python Workers]
+Python deployments require the `python-workers-v1` feature (Cello `0.6.1+`). Upgrade every fleet node first and do not downgrade while a Python Worker is active.
+:::
+
+### Python API support
+
+| Supported | Not supported |
+| --- | --- |
+| `Default(WorkerEntrypoint).fetch` | Python Durable Objects, Workflows, Cron Triggers, or Queue consumers |
+| `workers.Response`, `Response.json`, request bodies & headers | Named entrypoints and Python RPC |
+| `workers.fetch` (outbound HTTP) | Compiled `.so` extensions; `ssl`, `sqlite3`, `lzma`, OpenSSL `hashlib` |
+| `self.env` bindings (tested with KV) & `self.ctx.waitUntil` | `pyodide.ffi.run_sync`, JSPI stack switching, `process.exit()` |
+| Pure-Python packages in `python_modules/` & `from js import ...` | Memory snapshots & `_cloudflare` import patches (e.g., sync FastAPI) |
+
+The Python interpreter initializes lazily on the first request to an isolate; fatal interpreter errors (such as a C stack overflow) trigger isolate replacement on the next request.
+
+## Operate it
+
+- Run locally: `cello dev .`
+- Deploy to a fleet: `cello deploy . --bucket "$CELLO_BUCKET"`

@@ -1,9 +1,9 @@
 ---
 title: CLI reference
-description: Every cello subcommand and flag, generated from the 0.2.1 release binary help tree.
+description: Every cello subcommand, flag, and exit behavior for running nodes, deploying apps, and operating D1, KV, Queues, and R2.
 ---
 
-You run one binary for everything: `cello` starts a node with no subcommand, and every other task is a subcommand. Each listing below comes from the 0.2.1 `--help` tree, and each `--help` screen was run against the release binary. Fleet subcommands take `--bucket` (or `CELLO_BUCKET`), `--endpoint` (or `S3_ENDPOINT`), and `--region` (or `AWS_REGION`, default `us-east-1`). Every command writes data to stdout and messages to stderr.
+One `cello` binary handles everything: running `cello` with no subcommand starts a node, and every operational task is a subcommand. Fleet subcommands accept `--bucket` (or `CELLO_BUCKET`), `--endpoint` (or `S3_ENDPOINT`), and `--region` (or `AWS_REGION`, default `us-east-1`). Every command writes data to stdout and status messages to stderr.
 
 ## Start a node
 

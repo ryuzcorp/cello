@@ -1,25 +1,22 @@
 ---
-title: Static assets
-description: Serve a static directory with or without a Worker, with routing, headers, redirects, and disk caching.
+title: Static Assets
+description: Serve static directories with or without a Worker, supporting _headers, _redirects, SPA routing, and local disk caching.
 ---
 
-Static assets serve the files of a directory, with a Worker or without one. `cello deploy` uploads the directory to the fleet bucket with the deployment, and a node caches a file on its own disk when it first serves that file.
+Serve HTML, JS, CSS, and binary assets directly from your deployment—either standalone or paired with a Worker. `cello deploy` deduplicates files by SHA-256 in your fleet bucket, and each node caches served files on local disk.
 
-## Example
+## Minimal example
 
-The full runnable version is in [`examples/static-assets`](https://github.com/ryuzcorp/cello/tree/main/examples/static-assets).
+Serve `./public` with no Worker needed. Full source: [`examples/static-assets`](https://github.com/ryuzcorp/cello/tree/main/examples/static-assets).
 
 <!-- cello-example: static-assets -->
 
-Serve a `public` directory with no Worker:
-
-```json
+```jsonc
+// wrangler.jsonc
 {
   "assets": { "directory": "./public" }
 }
 ```
-
-A `_headers` file in the directory adds a response header, and a `_redirects` file moves `/home` to `/`. Run it with `cello dev`, then fetch the page and the redirect:
 
 ```sh
 cello dev --port 9876
@@ -29,51 +26,39 @@ curl http://127.0.0.1:9876/home
 
 ![The routing decision for one request: the method test, run_worker_first, the _redirects rules, the html_handling lookup, the pointer re-read after a miss, not_found_handling, and the fall through to the Worker](static-assets-flow.svg)
 
-## Use the API
+## Configuration and routing
 
-The `assets` block configures the directory and the routing:
+Allowed keys in `assets` (unknown keys fail deploy):
 
-- `directory` names the directory to upload.
-- `binding` exposes `env.ASSETS.fetch()` to a Worker.
-- `html_handling` maps a path to an HTML file.
-- `not_found_handling` selects `single-page-application` or `404-page`.
-- `run_worker_first` sends a matching request to the Worker first.
-- A `_headers` file and a `_redirects` file in the directory set headers and redirects.
+| Key | Purpose |
+| --- | --- |
+| `directory` | Path to static files to upload. |
+| `binding` | Exposes `env.ASSETS.fetch(input)` to your Worker (`GET`/`HEAD` only; `405` on other methods; always applies `not_found_handling`). |
+| `html_handling` | Maps clean URLs to HTML: `auto-trailing-slash` *(default)*, `force-trailing-slash`, `drop-trailing-slash`, or `none`. Non-canonical URLs redirect `307`. |
+| `not_found_handling` | `single-page-application` (`200 /index.html`) or `404-page` (`404` nearest `404.html`). With a Worker, applies only to navigation requests. |
+| `run_worker_first` | `true` or up to 100 route patterns (`!` prefix excludes; `/` matches root only) sent to the Worker before asset lookup. Not allowed on asset-only projects. |
 
-The `assets` block accepts `directory`, `binding`, `html_handling`, `not_found_handling`, and `run_worker_first`. Any other key stops the deployment. A project with `assets` and no `main` cannot set `run_worker_first` or declare Worker bindings. It accepts and ignores string-valued `vars` and dotenv entries beside the config, since no Worker receives them. A non-string `vars` value still stops deployment.
+### Request order
 
-`cello deploy` stores each file body once under its SHA-256 digest, and a redeploy uploads only the changed bodies. A file with an unknown extension gets no `Content-Type` header, as with Wrangler.
+1. Only `GET` and `HEAD` hit static assets (all other methods go straight to the Worker).
+2. `run_worker_first` routes matching requests to the Worker first.
+3. `_redirects` in the asset directory runs before file lookup (first match wins; `301`/`302`/`303`/`307`/`308` redirect, `200` rewrites internally).
+4. `html_handling` resolves files; on a miss, the node re-checks `deploy/current.json` at most once per 5 s to pick up newly deployed assets during rollouts.
+5. `not_found_handling` handles misses (or falls through to the Worker; bucket read errors return `502`).
 
-Cello looks up an asset only for a `GET` or a `HEAD` request. Every other method goes to the Worker. `run_worker_first` takes `true`, or a list of up to 100 route patterns in which a `!` prefix excludes a path. A match sends the request to the Worker first. The exact `/` pattern matches only the root path.
+Responses include a strong SHA-256 `ETag` (`If-None-Match` → `304`), `Range` support (`206`/`416`), and default `Cache-Control: public, max-age=0, must-revalidate`. Add long-lived caching for content-hashed assets via `_headers`.
 
-The `_redirects` rules run before any file lookup, and the first match wins. A rule with status 301, 302, 303, 307, or 308 answers with a `Location` header. A rule with status 200 restarts routing at the local path and keeps the original URL.
-
-`html_handling` is `auto-trailing-slash` by default, which maps `/about` to `/about.html` and `/about/` to `/about/index.html`. The other modes are `force-trailing-slash`, `drop-trailing-slash`, and `none`. A non-canonical spelling gets a `307` to the canonical path with the query string.
-
-After a miss, a node re-reads the deployment pointer at most once in five seconds. During a rolling restart, a newer index can then serve a file that an upgraded node references.
-
-`not_found_handling` set to `single-page-application` returns `/index.html` with status 200, and `404-page` returns the nearest `404.html` with status 404. With a Worker, Cello applies it only to a navigation request, and the Worker answers any other miss. With no Worker and no match, the node answers `404`. A body that the fleet bucket cannot supply gives `502` and never reaches the Worker.
-
-The `ETag` is the strong SHA-256 digest of the body, so `If-None-Match` gives `304`. A `Range` header gives `206`, an unsatisfiable range gives `416`, and a `HEAD` response keeps the real `Content-Length`. A plain response carries `Cache-Control: public, max-age=0, must-revalidate`. Set a long `Cache-Control` in a `_headers` rule on a content-hashed file.
-
-A `binding` exposes `env.ASSETS.fetch()`, which takes a `Request`, a `URL`, or a string. It answers `405` for a method other than `GET` or `HEAD`, and it always applies `not_found_handling`.
-
-## Know the differences from Cloudflare
+## Differences from Cloudflare
 
 | Area | Cello behavior |
 | --- | --- |
-| Compression | Cello does not compress an asset response. Use a compressing ingress proxy when a client needs gzip or brotli. |
-| Cache | Cello has no edge cache. Each node keeps a 512 MiB disk cache, configured by `CELLO_ASSET_CACHE_BYTES`, and requires browser revalidation. A node checks the deployment pointer after an asset miss at most once in five seconds. |
-| Validators | Cello reads `If-None-Match` and `If-Range`. It sends no `Last-Modified` header and reads no `If-Modified-Since` header. |
-| `_headers` | A `_headers` file cannot change `connection`, `content-length`, or `transfer-encoding`. |
-| Size limits | A deployment can contain 20,000 assets and 1 GiB in total. A file can be at most 25 MiB. Each `_headers` or `_redirects` file has a 100 KiB limit. |
-| Config keys | `cello deploy` accepts only `directory`, `binding`, `html_handling`, `not_found_handling`, and `run_worker_first` in the `assets` block. The assets binding has one method, `fetch()`; Cello supplies no `unstable_` helper. |
-| Rejected inputs | `cello deploy` refuses a `.assetsignore` file, and it stops the deployment instead of ignoring the file. It also refuses a symbolic link, a special file, a non-UTF-8 name, an unsafe decoded path, and a `_worker.js` entry. |
-
-The [Cloudflare compatibility](../reference/cloudflare-compat.md#services) page lists the runtime APIs and the unsupported services.
+| Compression | No built-in gzip/brotli; enable compression at your ingress proxy. |
+| Validators | Supports `If-None-Match` and `If-Range`; no `Last-Modified` or `If-Modified-Since`. |
+| Protected headers | `_headers` cannot modify `connection`, `content-length`, or `transfer-encoding`. |
+| Rejected inputs | Fails deploy on `.assetsignore`, symlinks, special files, non-UTF-8 or unsafe paths, and `_worker.js`. |
+| Limits | Max `20,000` files, `1 GiB` total deployment, `25 MiB` per file (`CELLO_MAX_ASSET_FILE_BYTES`), `100 KiB` per `_headers`/`_redirects`. |
 
 ## Operate it
 
-- The disk cache holds 512 MiB by default, and `CELLO_ASSET_CACHE_BYTES` changes it. The cache evicts the least recently used file.
-- `CELLO_MAX_ASSET_FILE_BYTES` changes the per-file limit from 25 MiB. It must have the same value on the deployment builder, the managed deployment agent, and the serving nodes. A process reads it once, so a new value needs a restart. An error for a file that is too large reports its path, its size, and the limit.
-- A deployment that exceeds the asset, size, or directive limits stops with an error that names the offending file.
+- **Disk cache:** Defaults to `512 MiB` LRU per node (`CELLO_ASSET_CACHE_BYTES`).
+- **Per-file cap:** If raising `CELLO_MAX_ASSET_FILE_BYTES` above `25 MiB`, set the same value on the deploy builder and every serving node (requires restart).

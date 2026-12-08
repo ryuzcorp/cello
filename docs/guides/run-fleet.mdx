@@ -1,0 +1,143 @@
+---
+title: Run a fleet
+description: Start fleet nodes, add capacity and rebalance cells, wire autoscaling, roll out zero-downtime updates, and diagnose live nodes.
+---
+
+{/* Modified by Ryuz Corp (Cello): CELLO_MEMORY_SCOPE; deploy --sourcemap writes the bundle's external map; operator token for the internal listener; r2 list --delimiter, the --page shape, and --cursor continuation; Workers Cache API page; deployment cache scope; deploy --sourcemap collects the no_bundle sibling map; staged invoke docs; deploy confines esbuild reads to the project; deploy --read-root; CELLO_SQLITE_CACHE_KB; CELLO_C_TRIM_MB; bucket-posture group commit docs: bundle switch default-on, linger, guarantees (0070); bundle switch defaults off (0075); CELLO_BACKGROUND_BUDGET_S (upstream #275); CELLO_TMP_MAX_BYTES (upstream #280); CELLO_SQL_STATEMENT_MS (upstream #274); CELLO_MAX_CELLS_PER_ISOLATE (upstream #278). */}
+
+Run one `cello` process per Linux machine and point every node at the same bucket. Nodes discover each other through leases in the bucket—there is no join command or external coordinator.
+
+Before starting a fleet, make sure you have [installed Cello](/install), [configured storage](/guides/storage), and [deployed your app](/guides/deploy).
+
+## Start a fleet node
+
+Bind the public and internal listeners separately in production:
+
+```sh
+cello \
+  --bucket "$CELLO_BUCKET" \
+  --endpoint "$S3_ENDPOINT" \
+  --region "$AWS_REGION" \
+  --listen 0.0.0.0:8080 \
+  --internal-listen 10.0.0.12:8081 \
+  --advertise node-a.internal:8081
+```
+
+- `--advertise` requires an explicit `--internal-listen`, and so does any non-loopback `--listen`.
+- Route `--advertise` to the internal listener, never to the public listener (Cello cannot verify your routing).
+
+:::warning[Keep the internal listener private]
+Peer traffic is unencrypted HTTP and cell tunnels are unsigned after handshake. Put `--advertise` on a trusted private network or encrypted overlay (WireGuard, Tailscale), never on the public internet, and set `CELLO_OPERATOR_TOKEN`. See [Harden a node](/guides/security).
+:::
+
+## Scale out and rebalance cells
+
+Start each additional node with the same bucket settings and its own reachable `--advertise` address, then add it to your load balancer.
+
+### New activations and eviction
+
+- **Activation:** Whichever node receives a request activates a new cell. If that node is at its residency cap or under memory pressure, it hands activation to the least-loaded peer.
+- **Pressure eviction:** Releases the ownership record (`CELLO_PRESSURE_OWNERSHIP=release`, default) so the cell can activate on another node.
+- **Idle eviction:** Keeps the ownership record so the cell wakes locally. The runtime must stop within `CELLO_OPERATION_DEADLINE_MS` or the cell stays resident until the next idle window.
+
+### Automatic rebalancing
+
+Every `CELLO_REBALANCE_INTERVAL_MS` (default `5000`; `0` disables), nodes read a shared fleet sample (`fleet/capacity-v1.json`) and spread owned cells in proportion to each node's `CELLO_PLACEMENT_WEIGHT` (default: CPU count).
+
+- The most loaded node hands off up to **32 idle cells per cycle** to the most under-loaded peer, stopping 2% below target.
+- Only **hibernated** cells move (their hibernatable WebSockets close with code `1012` so clients reconnect). Without `CELLO_IDLE_EVICT_S`, only cells that hibernate on their own rebalance.
+- Draining nodes and nodes with a cold-activation backlog (`restoring > 0`) receive no cells.
+- Rebalancing pauses automatically during mixed-weight rolling upgrades, or manually via `POST /rebalance/pause` and `POST /rebalance/resume` on any node.
+
+## Wire an autoscaler
+
+Cello does not launch or terminate hosts itself. Instead, each node publishes live load metrics so your orchestrator or autoscaler can add and remove nodes safely.
+
+- **Bucket lease:** Written to `nodes/<node>.json` (TTL `CELLO_TTL_MS`, default `10000`, renewed at 1/3 TTL). Carries a `load` block sampled every second (`owned_cells`, `placement_weight`, `resident_cells`, `host_websockets`, `rss_bytes`, `in_use_bytes`, `cpu_percent_x100`, `open_fds`, `pressured`, `memory_headroom`, `shed_cells`, `restoring`).
+- **Health endpoint:** `GET /.well-known/cello/health` on the public listener returns `200` when ready and `503` while joining or draining.
+- **State endpoint:** `GET /state` on the internal listener returns live counters plus `node_load`.
+
+| `/state` field | What it tells you |
+| --- | --- |
+| `capacity_waiting` | Activations queued behind the residency cap. **Positive means scale up.** |
+| `activation_waiting`, `restoring` | Cold activations waiting for or holding a restore permit. |
+| `owned_cells`, `occupied`, `shedding` | Owned cells (including dormant), resident cells, and pressure shedding. |
+| `handed_off`, `rebalanced`, `rebalance_failed` | Cells handed to peers, moved by rebalancing, or rejected by peers. |
+| `remote_route_refreshes` | Expired route cache lookups (increases normally with lease renewal). |
+| `allocator` | Rust allocator metrics (`allocated_bytes`, `resident_bytes`, `mapped_bytes`, `retained_bytes`; excludes V8). |
+| `libc_malloc` | Linux C allocator `in_use_bytes` and `free_bytes` (used by SQLite and V8). |
+| `deployment.isolates`, `deployment.draining` | Per-script counts (`live`, `live_empty`, `retiring`, `freed`, `heap_bytes`, `external_bytes`). |
+
+**Scaling rules of thumb:**
+- **Scale up** when `capacity_waiting > 0` or any node reports `pressured: true`.
+- **Scale down** only when every surviving node reports `memory_headroom` and a small `restoring` backlog.
+- A `live_empty` count persisting over 30 s signals stalled isolate maintenance; persistent `retiring` means an active turn still holds the heap.
+
+## Shut down and roll out updates
+
+Send `SIGTERM` or `SIGINT` (or `POST /shutdown` on the internal listener) for a graceful handoff:
+
+1. `/.well-known/cello/health` switches to `503`, new public requests get `503`, and in-flight requests finish.
+2. The node claims a fleet drain token so concurrent stops hand off one node at a time (if unavailable within 3/4 of `CELLO_SHUTDOWN_TOTAL_MS`, the node proceeds anyway).
+3. Busy cells hand off first in batches (up to `CELLO_RELEASES`, default `128`): running alarms cancel (the successor retries them), durability is proved, a final snapshot uploads (skipped for databases over ~80 MiB at the default 10 s deadline), and ownership transfers to a peer as dormant.
+
+:::warning[Set orchestrator stop grace above `CELLO_SHUTDOWN_TOTAL_MS`]
+Configure systemd `TimeoutStopSec` or Kubernetes `terminationGracePeriodSeconds` higher than `CELLO_SHUTDOWN_TOTAL_MS` (default `40000` ms) so `SIGKILL` does not cut handoffs short.
+:::
+
+### Rolling updates
+
+Use your orchestrator's rolling update: stop one node with `SIGTERM`, wait for its replacement to pass `/.well-known/cello/health`, then move to the next node.
+
+- A joining node stays unhealthy (`503`) until no node is draining, memory is below low watermark, restore backlogs are small, and ownership settles. After `CELLO_READY_FLEET_GATE_MS` (default `120000`; `0` disables), Cello logs `ready_gate_expired` once—set an orchestrator rollout deadline.
+- Remote calls to a moving cell wait up to `CELLO_OPERATION_DEADLINE_MS` (default `15000`). Use idempotency keys on ambiguous fetch/RPC/D1 retries; WebSocket clients must reconnect.
+- For a same-node restart that keeps ownership records, call `POST /shutdown?handoff=preserve` on the internal listener.
+- Always check [Upgrade Cello](/guides/upgrade) before moving between minor versions.
+
+## Diagnose a fleet
+
+Probe every live node and verify the bucket contract without taking a lease or moving cells:
+
+```sh
+cello diagnose \
+  --bucket "$CELLO_BUCKET" \
+  --endpoint "$S3_ENDPOINT" \
+  --region "$AWS_REGION"
+```
+
+Pass `--peer NODE_ID` (repeatable) to probe specific nodes. The output flags expired leases, bad `--advertise` addresses, unreachable peers, auth errors, protocol mismatches, and each node's `restoring` count. During rolling updates, wait for `restoring=0` before restarting the next node.
+
+## List cells and preview epoch GC
+
+List every activated Durable Object (`Class:ID`):
+
+```sh
+cello cell list --bucket "$CELLO_BUCKET"
+```
+
+- Pass a class name to filter, `--json` for newline-delimited JSON, `--limit N` for page size, `--after SCOPE` to paginate past 1,000 results, or `--all` to fetch everything.
+- D1, KV, and Workflows use reserved `__*` classes marked `"reserved": true` in `--json` output:
+
+```sh
+cello cell list --all --json --bucket "$CELLO_BUCKET" |
+  jq -r 'select(.reserved | not) | .scope'
+```
+
+Preview reclaimable historical epochs without deleting anything:
+
+```sh
+cello cell gc --dry-run --bucket "$CELLO_BUCKET" --grace-secs 3600
+```
+
+Actual deletion runs only on nodes with positive `CELLO_LTX_RETENTION_SECS` while a cell is active (up to 64 epochs per pass, after a write and full local restore; with `CELLO_LTX_COMPACTION=0`, waits for a handoff snapshot).
+
+## Handle hot cells and overload
+
+Cello bounds concurrent admission per cell to protect tail latency:
+
+- **Durable Objects:** Up to `64` concurrent fetches (`CELLO_MAX_CELL_REQUESTS`).
+- **Queue brokers:** Up to `256` concurrent producer calls, committing up to `64` per transaction across up to `4` overlapping transactions.
+
+When full, Cello refuses new work without starting the event, returns `503` with `Retry-After: 1` and `x-cello-overload: cell` (Queues return `{"error":"cell admission refused"}`), and logs `cell_overload_refused` with the scope, node, region, in-flight count, and limit.
+
+See [Configuration](/reference/configuration) for every `CELLO_*` environment variable.

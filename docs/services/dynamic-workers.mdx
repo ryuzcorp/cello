@@ -1,0 +1,58 @@
+---
+title: Dynamic Workers
+description: Load and execute JavaScript or WebAssembly Workers at runtime via a Worker Loader binding.
+---
+
+Dynamic Workers let a running Worker compile and execute code supplied at runtime—such as user scripts or AI-generated modules—inside an isolated V8 context via a `worker_loaders` binding. Cloudflare offers this API in open beta, so interfaces may evolve.
+
+## Minimal example
+
+Full source: [`examples/dynamic-worker-tails`](https://github.com/ryuzcorp/cello/tree/main/examples/dynamic-worker-tails).
+
+{/* cello-example: dynamic-worker-tails */}
+
+```jsonc
+// wrangler.jsonc
+{
+  "worker_loaders": [{ "binding": "LOADER" }]
+}
+```
+
+```js
+// index.js
+const worker = env.LOADER.get("hello-v1", () => ({
+  compatibilityDate: "2025-01-01",
+  mainModule: "worker.js",
+  modules: {
+    "worker.js": `export default { fetch() { return new Response("Hello!\\n"); } }`,
+  },
+}));
+return worker.getEntrypoint().fetch(request);
+```
+
+## Supported API
+
+- **`env.LOADER.get(id, getCode)`** — compiles lazily on first use and weakly memoizes by `id` inside the current isolate's loader binding.
+- **`env.LOADER.load(code)`** — compiles an anonymous Worker on every call.
+- **`WorkerCode`:** `{ mainModule, modules, compatibilityDate, compatibilityFlags, env, globalOutbound, limits, tails }`. `compatibilityDate` is required; relative imports resolve against module keys; WebAssembly uses `{ wasm: bytes }` (see [WebAssembly](/reference/wasm#dynamic-workers)).
+- **Handles:** `stub.getEntrypoint(name, { props, limits })`, `stub.getDurableObjectClass(name, { props })` (for [Facets](/services/durable-object-facets)), and `stub.dispose()` (drops the Worker after in-flight calls complete).
+
+## Isolation and capabilities
+
+:::warning[V8 isolate boundary, not a VM]
+Dynamic Workers run in separate V8 contexts and heaps inside the host `cello` process. They scope capabilities, not kernel/V8 escape safety. For untrusted native execution, use [Containers](/services/containers#the-isolation-boundary) with gVisor or Kata.
+:::
+
+- **Zero ambient bindings:** A loaded Worker inherits no deployment bindings, `vars`, or `worker_loaders`—only what you explicitly pass in `WorkerCode.env` (structured-clone values + Service Binding capabilities up to `1 MiB` total).
+- **Egress control (`globalOutbound`):** Omitted inherits the host egress policy; `null` blocks all `fetch()` and `connect()`; passing a Fetcher brokers `fetch()` calls (TCP `connect()` and WebSockets through a Fetcher throw).
+- **Limits:** Enforces `cpuMs` and `subRequests` in `WorkerCode.limits` and `getEntrypoint()` (the lower bound wins; `allowExperimental` is rejected).
+
+## Differences from Cloudflare
+
+| Area | Cello behavior |
+| --- | --- |
+| Live limits | Process-wide cap of **256** live Dynamic Workers (`255` slots per script generation). Throws when exceeded. |
+| Source size | Default `64 MiB` total module source (`CELLO_MAX_DYNAMIC_WORKER_CODE_BYTES` raises it on each node). |
+| Tails | `WorkerCode.tails` accepts Service Binding Fetchers; delivers post-response events with up to `256 KiB` of console logs per invocation. |
+| Wrangler config | `worker_loaders` accepts `binding` only (`tails`/`limits` in config fail deploy—set them in `WorkerCode`). |
+| Transfers | Loaded entrypoints cannot transfer across Workers; no pipelining or awaitable properties. |

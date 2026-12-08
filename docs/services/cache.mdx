@@ -1,0 +1,69 @@
+---
+title: Cache API
+description: Cache HTTP responses in node memory with caches.default and named caches, scoped per script or per deployment.
+---
+
+{/* Modified by Ryuz Corp (Cello): Workers Cache API page; deployment cache scope. */}
+
+The [Workers Cache API](https://developers.cloudflare.com/workers/runtime-apis/cache/) gives every Worker a process-local, in-memory HTTP cache (`caches.default` and `caches.open(name)`). No Wrangler binding is required—`caches` is available globally.
+
+## Minimal example
+
+```js
+export default {
+  async fetch(request) {
+    const hit = await caches.default.match(request);
+    if (hit) return hit;
+
+    const response = new Response("computed at " + Date.now(), {
+      headers: { "Cache-Control": "max-age=60" },
+    });
+    await caches.default.put(request, response.clone());
+    return response;
+  },
+};
+```
+
+## Supported API
+
+- **`caches.default` / `caches.open(name)`:** Named caches create on first use (`caches.open("default")` is distinct from `caches.default`).
+- **`put(request, response)`:** Snapshots status, status text, headers, and body under the request URL if cacheable. Throws on non-`GET` requests, `206` responses, or `Vary: *`.
+- **`match(request, { ignoreMethod })`:** Returns a fresh `Response` carrying `CF-Cache-Status: HIT` (without `Cache-Tag` or `Age`), or `undefined` on a miss. Supports conditional `If-None-Match`/`If-Modified-Since` (`304`) and `Range` slices (`206` / `416`). `ignoreSearch` and `ignoreVary` throw Cloudflare's unimplemented error.
+- **`delete(request, { ignoreMethod })`:** Purges the entry from the current node's cache and returns whether it existed.
+
+## Freshness and cacheability
+
+Freshness precedence follows Cloudflare: `s-maxage`, then `max-age`, then `Expires` (discounted by `Age` and `Date`). Without explicit freshness headers, Cello applies default edge TTLs:
+
+| HTTP status | Default TTL |
+| --- | --- |
+| `200`, `301` | 120 minutes |
+| `302`, `303` | 20 minutes |
+| `404`, `410` | 3 minutes |
+
+- **Never cached:** `no-store`, `private`, `no-cache` (Cello never revalidates), and responses with `Set-Cookie`—except `Cache-Control: private=set-cookie`, which strips `Set-Cookie` and caches the rest.
+- Request `Cache-Control` and non-wildcard `Vary` headers are ignored.
+
+## Cache scope (`CELLO_CACHE_SCOPE`)
+
+| Mode | Behavior |
+| --- | --- |
+| `script` *(default)* | Each Worker script has an isolated cache. Cached entries survive redeploys of the same script (matching Cloudflare). |
+| `deployment` | All scripts in the serving deployment share `caches.default` and `caches.open(name)` (like one Cloudflare zone). New deployments start with a fresh empty cache. |
+
+:::warning[Enable `deployment` scope only for mutually trusted scripts]
+In `deployment` scope, any co-hosted script can read, overwrite, or purge another script's cached responses. Set it only via node environment at startup (invalid values refuse to boot). See [Security boundary](/concepts/security-boundary#cache-scoping-cello_cache_scope).
+:::
+
+## Differences from Cloudflare
+
+| Area | Cello behavior |
+| --- | --- |
+| Scope | Node-local, in-memory, and best-effort; restarts clear the cache and `delete()` affects only the local node. |
+| `fetch()` integration | None (`cf` cache options are ignored; `caches.default` is independent of `fetch()`). |
+| Purge by tag & custom keys | Unsupported (`Cache-Tag` stripped on `match`; `cf.cacheKey` ignored). |
+
+## Capacity and eviction
+
+- `CELLO_CACHE_MAX_BYTES` defaults to **64 MiB** per cache scope (`0` disables caching; single entries cap at `16 MiB` including headers and key). Eviction is LRU, and `match()` refreshes recency.
+- Under memory pressure (`CELLO_MAX_RSS_MB`), Cello clears the entire cache before shedding cells.

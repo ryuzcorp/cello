@@ -1,0 +1,167 @@
+---
+title: Quickstart
+description: Run a Worker and Durable Object locally, then deploy across a two-node fleet and test failover in 15 minutes.
+---
+
+Build a counter Worker backed by a Durable Object, run it locally with `cello dev`, and then share it across two Cello nodes backed by one bucket.
+
+**Prerequisites:** Linux, `curl`, Node.js (to download `esbuild`), and Docker (for the local S3 bucket).
+
+<Steps>
+  <Step title="Install Cello and esbuild">
+    Install the `cello` binary and check its version:
+
+    ```sh
+    curl -fsSL https://cello.ryuzcorp.com/install.sh | sh
+    cello --version
+    ```
+
+    Download the self-contained `esbuild` release binary (avoid wrapper scripts so Landlock sandboxing works):
+
+    ```sh
+    mkdir -p /tmp/esbuild-dl && cd /tmp/esbuild-dl
+    npm pack @esbuild/linux-x64 >/dev/null
+    tar -xzf esbuild-linux-x64-*.tgz package/bin/esbuild
+    install -m755 package/bin/esbuild ~/.local/bin/esbuild
+    export PATH="$HOME/.local/bin:$PATH"
+    ```
+  </Step>
+
+  <Step title="Create a Worker with one Durable Object">
+    Create a Wrangler project with a `Counter` Durable Object:
+
+    ```sh
+    mkdir -p /tmp/cello-quickstart/src && cd /tmp/cello-quickstart
+
+    cat > wrangler.jsonc <<'EOF'
+    {
+      "name": "quickstart",
+      "main": "src/index.js",
+      "compatibility_date": "2026-01-01",
+      "durable_objects": {
+        "bindings": [{ "name": "COUNTER", "class_name": "Counter" }]
+      },
+      "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Counter"] }]
+    }
+    EOF
+
+    cat > src/index.js <<'EOF'
+    export class Counter {
+      constructor(state) {
+        this.storage = state.storage;
+      }
+      async fetch() {
+        const n = ((await this.storage.get("n")) ?? 0) + 1;
+        await this.storage.put("n", n);
+        return Response.json({ n });
+      }
+    }
+
+    export default {
+      async fetch(request, env) {
+        const id = env.COUNTER.idFromName("demo");
+        return env.COUNTER.get(id).fetch(request);
+      },
+    };
+    EOF
+    ```
+  </Step>
+
+  <Step title="Run locally with cello dev">
+    Start one local node with an embedded object store—no Docker or cloud bucket required:
+
+    ```sh
+    cello dev --port 9876
+    ```
+
+    In a second terminal, call the Worker twice:
+
+    ```sh
+    curl http://127.0.0.1:9876/   # {"n":1}
+    curl http://127.0.0.1:9876/   # {"n":2}
+    ```
+
+    The cell persists its SQLite state across requests. Stop `cello dev` with `Ctrl-C`.
+  </Step>
+
+  <Step title="Deploy to a two-node fleet on one bucket">
+    Start a local S3-compatible store (RustFS) and create a bucket:
+
+    ```sh
+    docker run -d --name cello-quickstart-store \
+      -p 127.0.0.1:9000:9000 \
+      -e RUSTFS_ACCESS_KEY=celloqs -e RUSTFS_SECRET_KEY=celloqs1234 \
+      rustfs/rustfs:latest
+
+    pip install boto3
+    python3 - <<'EOF'
+    import boto3
+    s3 = boto3.client('s3', endpoint_url='http://127.0.0.1:9000',
+        aws_access_key_id='celloqs', aws_secret_access_key='celloqs1234',
+        region_name='us-east-1')
+    s3.create_bucket(Bucket='cello-quickstart')
+    print([b['Name'] for b in s3.list_buckets()['Buckets']])
+    EOF
+    ```
+
+    Deploy the project to the bucket:
+
+    ```sh
+    cd /tmp/cello-quickstart
+    export AWS_ACCESS_KEY_ID=celloqs AWS_SECRET_ACCESS_KEY=celloqs1234
+    cello deploy . --bucket s3://cello-quickstart \
+      --endpoint http://127.0.0.1:9000 --region us-east-1
+    ```
+
+    Start two nodes in separate terminals pointed at the same bucket. They discover each other through bucket leases—there is no join command:
+
+    ```sh
+    # Terminal 1 (node A)
+    cello --bucket s3://cello-quickstart --endpoint http://127.0.0.1:9000 --region us-east-1 \
+      --listen 127.0.0.1:8787 --internal-listen 127.0.0.1:8788 --advertise 127.0.0.1:8788
+
+    # Terminal 2 (node B)
+    cello --bucket s3://cello-quickstart --endpoint http://127.0.0.1:9000 --region us-east-1 \
+      --listen 127.0.0.1:8789 --internal-listen 127.0.0.1:8790 --advertise 127.0.0.1:8790
+    ```
+
+    Send requests to both nodes:
+
+    ```sh
+    curl http://127.0.0.1:8787/   # {"n":1}
+    curl http://127.0.0.1:8787/   # {"n":2}
+    curl http://127.0.0.1:8789/   # {"n":3}
+    curl http://127.0.0.1:8787/   # {"n":4}
+    ```
+
+    Any node can route requests to any cell in the fleet.
+  </Step>
+
+  <Step title="Verify automatic failover">
+    Kill the first node (`Ctrl-C` or `kill <pid>`), then keep calling the second node:
+
+    ```sh
+    curl http://127.0.0.1:8789/
+    ```
+
+    Requests fail briefly while the dead node's lease expires. After ~15–20 seconds, node B claims the cell and returns `{"n":5}`. Zero acknowledged writes are lost.
+  </Step>
+
+  <Step title="Clean up">
+    ```sh
+    docker rm -f cello-quickstart-store
+    rm -rf /tmp/cello-quickstart /tmp/esbuild-dl
+    ```
+  </Step>
+</Steps>
+
+## Next steps
+
+<CardGroup cols={2}>
+  <Card title="Configure production storage" icon="hard-drive" href="/guides/storage">
+    Connect Amazon S3, Cloudflare R2, Tigris, GCS, or Azure Blob Storage.
+  </Card>
+  <Card title="Run a production fleet" icon="server" href="/guides/run-fleet">
+    Configure listeners, rebalancing, autoscaling signals, and rolling restarts.
+  </Card>
+</CardGroup>
