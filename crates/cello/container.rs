@@ -187,6 +187,12 @@ const BRIDGE_NAME_OPTION: &str = "com.docker.network.bridge.name";
 /// DNS, and egress are unaffected. Rules on the host side of the bridge
 /// cover every runtime, gVisor included, and no process inside a container
 /// can see them, let alone remove them.
+///
+/// This is the Docker inet shape byte for byte. Podman installs
+/// [`fence_base_rules`] instead, which admits bridge DNS (port 53) ahead
+/// of the input reject: netavark serves DNS from the bridge gateway while
+/// Docker answers inside the container netns at `127.0.0.11` and never
+/// crosses the fence.
 const FENCE_RULES: &str = r#"table inet cello
 delete table inet cello
 table inet cello {
@@ -251,6 +257,41 @@ mod bridge_fence_tests {
         );
     }
 }
+/// The input-chain lines Podman adds ahead of the reject: netavark serves
+/// container DNS from the bridge gateway (aardvark-dns on port 53), which
+/// the fence would otherwise reject, failing every lookup with
+/// `EAI_AGAIN`. UDP carries the queries, TCP the truncated retries; both
+/// name no address family, so v4 and v6 gateways are covered. The input
+/// chain only sees host-directed traffic, so these lines admit exactly
+/// DNS to the host — every other host port stays rejected by the line
+/// below them, and the forward chain still rejects the private ranges.
+/// Docker keeps [`FENCE_RULES`] unchanged: its embedded resolver answers
+/// at `127.0.0.11` inside the container netns, so opening host port 53 to
+/// Docker bridges would widen the host surface for no benefit.
+const FENCE_PODMAN_DNS_INPUT: &str = r#"    iifname { "cello0", "cello1" } udp dport 53 accept
+    iifname { "cello0", "cello1" } tcp dport 53 accept"#;
+
+/// The installed ruleset before any node-netns exception: [`FENCE_RULES`]
+/// on Docker, plus the DNS exception on Podman. Pure so tests pin the
+/// per-engine shape without a daemon.
+fn fence_base_rules(engine: EngineKind) -> String {
+    match engine {
+        EngineKind::Docker => FENCE_RULES.to_string(),
+        EngineKind::Podman => FENCE_RULES.replacen(
+            "    iifname { \"cello0\", \"cello1\" } reject",
+            &format!("{FENCE_PODMAN_DNS_INPUT}\n    iifname {{ \"cello0\", \"cello1\" }} reject"),
+            1,
+        ),
+    }
+}
+
+/// The payload `ensure_fence` hands the fence container: the engine's inet
+/// base plus the unconditional bridge table. Pure so tests pin the
+/// per-engine composition without a daemon.
+fn fence_install_payload(inet: String) -> String {
+    format!("{inet}{BRIDGE_FENCE_RULES}")
+}
+
 /// Docker's bridge option that forbids traffic between two containers on
 /// the same bridge. The node still reaches every container, because it
 /// speaks from the host side of the bridge. Docker-only: Podman's compat
@@ -416,8 +457,8 @@ mod network_body_tests {
 }
 
 /// The forward chain's private-range reject lines, as anchors for the
-/// node-netns exception. They must match `FENCE_RULES` verbatim, exactly
-/// once each; the fence tests pin that.
+/// node-netns exception. They must match both base rulesets verbatim,
+/// exactly once each; the fence tests pin that.
 const FENCE_FORWARD_REJECT_V4: &str = r#"    iifname { "cello0", "cello1" } ip daddr { 169.254.0.0/16, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10 } reject"#;
 const FENCE_FORWARD_REJECT_V6: &str =
     r#"    iifname { "cello0", "cello1" } ip6 daddr { fe80::/10, fc00::/7 } reject"#;
@@ -607,13 +648,14 @@ fn discover_node_addrs() -> Vec<IpAddr> {
 /// address, and the forward rejects drop the replies, so the node cannot
 /// reach its own containers.
 ///
-/// An empty list installs `FENCE_RULES` byte for byte, so `auto` with no
-/// addresses and every `off` node run exactly today's ruleset. Otherwise one
-/// accept line per family goes directly ahead of that family's private-range
-/// reject, admitting only `established,related` packets toward the node's
-/// own addresses: replies to connections the node opened. A container can
-/// never open a connection through the exception — a new connection's first
-/// packet is never established — so the node's listeners stay closed to its
+/// An empty list installs the engine's base ruleset byte for byte
+/// ([`fence_base_rules`]), so `auto` with no addresses and every `off`
+/// node run exactly today's ruleset. Otherwise one accept line per family
+/// goes directly ahead of that family's private-range reject, admitting
+/// only `established,related` packets toward the node's own addresses:
+/// replies to connections the node opened. A container can never open a
+/// connection through the exception — a new connection's first packet is
+/// never established — so the node's listeners stay closed to its
 /// containers exactly as the input chain keeps them on a host-netns node.
 /// `related` rides along deliberately, as in the input chain: it admits the
 /// ICMP errors (unreachable, packet-too-big) that belong to a live flow, so
@@ -621,7 +663,7 @@ fn discover_node_addrs() -> Vec<IpAddr> {
 /// The exception says nothing about which containers the node may dial; a
 /// hoster running mutually untrusting tenants on one engine still enforces
 /// that above cello.
-fn fence_ruleset(node_addrs: &[IpAddr]) -> String {
+fn fence_ruleset(node_addrs: &[IpAddr], engine: EngineKind) -> String {
     let mut v4: Vec<Ipv4Addr> = Vec::new();
     let mut v6: Vec<Ipv6Addr> = Vec::new();
     for addr in node_addrs {
@@ -631,15 +673,15 @@ fn fence_ruleset(node_addrs: &[IpAddr]) -> String {
         }
     }
     if v4.is_empty() && v6.is_empty() {
-        return FENCE_RULES.to_string();
+        return fence_base_rules(engine);
     }
     v4.sort();
     v4.dedup();
     v6.sort();
     v6.dedup();
-    let mut rules = FENCE_RULES.to_string();
-    // The anchors are pinned to `FENCE_RULES` by the fence tests; if one
-    // ever misses, `replacen` leaves that family without an exception,
+    let mut rules = fence_base_rules(engine);
+    // The anchors are pinned to both base rulesets by the fence tests; if
+    // one ever misses, `replacen` leaves that family without an exception,
     // which fails closed (broken replies, never a hole).
     if !v4.is_empty() {
         let line = format!(
@@ -664,15 +706,16 @@ fn fence_ruleset(node_addrs: &[IpAddr]) -> String {
     rules
 }
 
-/// The ruleset `ensure_fence` installs: the inet table (`FENCE_RULES`
-/// unless `CELLO_FENCE_NODE_NETNS=auto` cuts the node-netns exception)
-/// plus the bridge table (`BRIDGE_FENCE_RULES`, unconditional). Every
+/// The rulesets `ensure_fence` installs: the engine's base inet table
+/// ([`fence_base_rules`]: `FENCE_RULES` unless `CELLO_FENCE_NODE_NETNS=auto`
+/// cuts the node-netns exception) plus the bridge table
+/// (`BRIDGE_FENCE_RULES`, unconditional). Every
 /// misconfiguration fails here, before any container starts: an unknown
 /// mode, an unreadable address list, or an unparseable entry all refuse the
 /// fence rather than install a surprising one.
-fn fence_rules_for_install() -> anyhow::Result<String> {
+fn fence_rules_for_install(engine: EngineKind) -> anyhow::Result<String> {
     if FenceNodeNetns::from_env()? == FenceNodeNetns::Off {
-        return Ok(format!("{FENCE_RULES}{BRIDGE_FENCE_RULES}"));
+        return Ok(fence_install_payload(fence_base_rules(engine)));
     }
     let addrs = fence_node_addrs(std::env::var(FENCE_NODE_ADDRS_ENV))?;
     if addrs.is_empty() {
@@ -691,7 +734,7 @@ fn fence_rules_for_install() -> anyhow::Result<String> {
             "the fence admits replies to the node's own addresses"
         );
     }
-    Ok(format!("{}{BRIDGE_FENCE_RULES}", fence_ruleset(&addrs)))
+    Ok(fence_install_payload(fence_ruleset(&addrs, engine)))
 }
 
 /// The node addresses `auto` admits replies to, from the read of
@@ -1342,7 +1385,7 @@ impl ContainerEngine {
         })?;
         self.ensure_image(&image).await?;
         self.networks().await?;
-        let rules = fence_rules_for_install()?;
+        let rules = fence_rules_for_install(self.engine)?;
         let body = json!({
             "Image": image,
             "Env": [format!("CELLO_NFT={rules}")],
@@ -3038,10 +3081,56 @@ mod fence_node_netns_tests {
     }
 
     /// `off` — and `auto` with no addresses — install exactly today's
-    /// ruleset: default behavior is byte-identical.
+    /// ruleset on Docker: default behavior is byte-identical.
     #[test]
     fn empty_exception_installs_the_legacy_ruleset_byte_for_byte() {
-        assert_eq!(fence_ruleset(&[]), FENCE_RULES);
+        assert_eq!(fence_ruleset(&[], EngineKind::Docker), FENCE_RULES);
+        assert_eq!(fence_base_rules(EngineKind::Docker), FENCE_RULES);
+    }
+
+    /// Podman admits bridge DNS ahead of the input reject and nothing
+    /// else: each `dport 53` line appears exactly once, between the
+    /// established line and the reject, and the forward rejects stand
+    /// unchanged so container isolation and the metadata block hold.
+    /// Docker's shape carries no DNS line: its resolver answers inside
+    /// the container netns and never crosses the fence.
+    #[test]
+    fn podman_base_admits_only_dns_to_the_host() {
+        let rules = fence_base_rules(EngineKind::Podman);
+        for line in FENCE_PODMAN_DNS_INPUT.lines() {
+            assert!(rules.contains(line), "DNS line missing: {line}\n{rules}");
+            assert_eq!(
+                rules.matches(line).count(),
+                1,
+                "duplicated DNS line: {line}\n{rules}"
+            );
+        }
+        let established = rules
+            .find("ct state established,related accept")
+            .expect("input established line");
+        let dns = rules.find("dport 53").expect("DNS exception");
+        let reject = rules
+            .find("iifname { \"cello0\", \"cello1\" } reject")
+            .expect("input reject");
+        assert!(
+            established < dns && dns < reject,
+            "DNS must sit between established and reject:\n{rules}"
+        );
+        for anchor in [FENCE_FORWARD_REJECT_V4, FENCE_FORWARD_REJECT_V6] {
+            assert!(
+                rules.contains(anchor),
+                "forward anchor missing: {anchor}\n{rules}"
+            );
+            assert_eq!(
+                rules.matches(anchor).count(),
+                1,
+                "forward anchor duplicated: {anchor}\n{rules}"
+            );
+        }
+        assert!(
+            !FENCE_RULES.contains("dport 53"),
+            "Docker's ruleset must not open host port 53"
+        );
     }
 
     /// A pin set but empty refuses the fence instead of guessing between
@@ -3067,16 +3156,19 @@ mod fence_node_netns_tests {
     /// chain and nowhere else.
     #[test]
     fn forward_reject_anchors_match_the_legacy_ruleset() {
-        for anchor in [FENCE_FORWARD_REJECT_V4, FENCE_FORWARD_REJECT_V6] {
-            assert!(
-                FENCE_RULES.contains(anchor),
-                "anchor drifted from FENCE_RULES: {anchor}"
-            );
-            assert_eq!(
-                FENCE_RULES.matches(anchor).count(),
-                1,
-                "anchor matches more than the forward chain: {anchor}"
-            );
+        for engine in [EngineKind::Docker, EngineKind::Podman] {
+            let rules = fence_base_rules(engine);
+            for anchor in [FENCE_FORWARD_REJECT_V4, FENCE_FORWARD_REJECT_V6] {
+                assert!(
+                    rules.contains(anchor),
+                    "{engine:?}: anchor drifted: {anchor}"
+                );
+                assert_eq!(
+                    rules.matches(anchor).count(),
+                    1,
+                    "{engine:?}: anchor matches more than the forward chain: {anchor}"
+                );
+            }
         }
     }
 
@@ -3110,7 +3202,7 @@ mod fence_node_netns_tests {
             ip("2001:db8::1"),
         ]);
         assert!(addrs.is_empty(), "unexpected exception: {addrs:?}");
-        assert_eq!(fence_ruleset(&addrs), FENCE_RULES);
+        assert_eq!(fence_ruleset(&addrs, EngineKind::Docker), FENCE_RULES);
     }
 
     /// Container-netns topology (node on a private bridge, same engine):
@@ -3119,7 +3211,7 @@ mod fence_node_netns_tests {
     /// standing for all other private hosts.
     #[test]
     fn container_netns_v4_topology_admits_only_replies_to_the_node() {
-        let rules = fence_ruleset(&[ip("172.18.0.4")]);
+        let rules = fence_ruleset(&[ip("172.18.0.4")], EngineKind::Docker);
         let accept = "iifname { \"cello0\", \"cello1\" } ip daddr { 172.18.0.4 } ct state established,related accept";
         assert!(rules.contains(accept), "{rules}");
         assert!(
@@ -3138,7 +3230,7 @@ mod fence_node_netns_tests {
     #[test]
     fn v6_node_addresses_get_an_ip6_exception_only() {
         for addr in ["fe80::1", "fd00::4"] {
-            let rules = fence_ruleset(&[ip(addr)]);
+            let rules = fence_ruleset(&[ip(addr)], EngineKind::Docker);
             let accept = format!(
                 "iifname {{ \"cello0\", \"cello1\" }} ip6 daddr {{ {addr} }} ct state established,related accept"
             );
@@ -3155,7 +3247,7 @@ mod fence_node_netns_tests {
     /// ahead of its own reject.
     #[test]
     fn mixed_node_gets_both_exceptions() {
-        let rules = fence_ruleset(&[ip("10.9.0.2"), ip("fd00::9")]);
+        let rules = fence_ruleset(&[ip("10.9.0.2"), ip("fd00::9")], EngineKind::Docker);
         assert!(
             rules.contains("ip daddr { 10.9.0.2 } ct state established,related accept"),
             "{rules}"
@@ -3171,7 +3263,10 @@ mod fence_node_netns_tests {
     /// ruleset no matter the install order.
     #[test]
     fn shared_engine_union_renders_every_node() {
-        let rules = fence_ruleset(&[ip("172.18.0.9"), ip("172.18.0.4"), ip("172.18.0.9")]);
+        let rules = fence_ruleset(
+            &[ip("172.18.0.9"), ip("172.18.0.4"), ip("172.18.0.9")],
+            EngineKind::Docker,
+        );
         assert!(
             rules.contains(
                 "ip daddr { 172.18.0.4, 172.18.0.9 } ct state established,related accept"
@@ -3180,21 +3275,77 @@ mod fence_node_netns_tests {
         );
     }
 
-    /// The security property: nothing in the auto ruleset accepts a new
-    /// connection from a bridge. Every accept line carries
-    /// `established,related`, so a container can answer the node but never
-    /// open a connection to it — the node's listeners stay closed to
-    /// tenant code.
+    /// The security property: on Docker nothing accepts a new connection
+    /// from a bridge; on Podman the only new-flow accepts are the DNS
+    /// lines. Every other accept carries `established,related`, so a
+    /// container can ask the host resolver (Podman) and answer the node
+    /// but never open any other connection to it — the node's listeners
+    /// stay closed to tenant code.
     #[test]
     fn new_connections_from_a_bridge_stay_rejected() {
-        let rules = fence_ruleset(&[ip("172.18.0.4"), ip("fd00::4")]);
-        for line in rules
-            .lines()
-            .filter(|line| line.contains("accept") && !line.contains("policy accept"))
-        {
+        for engine in [EngineKind::Docker, EngineKind::Podman] {
+            let rules = fence_ruleset(&[ip("172.18.0.4"), ip("fd00::4")], engine);
+            for line in rules
+                .lines()
+                .filter(|line| line.contains("accept") && !line.contains("policy accept"))
+            {
+                let dns = engine == EngineKind::Podman && line.contains("dport 53");
+                assert!(
+                    line.contains("ct state established,related") || dns,
+                    "{engine:?} accepts new flows: {line}"
+                );
+            }
+        }
+    }
+
+    /// The Podman DNS lines compose with the node-netns exception: DNS
+    /// stays ahead of the input reject while the reply-only exception
+    /// lands ahead of each forward reject.
+    #[test]
+    fn podman_dns_composes_with_the_node_netns_exception() {
+        let rules = fence_ruleset(&[ip("10.89.0.2")], EngineKind::Podman);
+        for line in FENCE_PODMAN_DNS_INPUT.lines() {
+            assert!(rules.contains(line), "DNS line missing: {line}\n{rules}");
+        }
+        let dns = rules.find("dport 53").expect("DNS exception");
+        let input_reject = rules
+            .find("iifname { \"cello0\", \"cello1\" } reject")
+            .expect("input reject");
+        assert!(
+            dns < input_reject,
+            "DNS must precede the input reject:\n{rules}"
+        );
+        assert!(
+            rules.contains("ip daddr { 10.89.0.2 } ct state established,related accept"),
+            "{rules}"
+        );
+    }
+
+    /// The installed payload is the engine's inet base plus the
+    /// unconditional bridge table: the bridge half never varies, the inet
+    /// half carries the Podman DNS exception. Goes through the same
+    /// helper `ensure_fence` uses, so a dropped table or exception fails
+    /// here instead of installing silently short.
+    #[test]
+    fn install_payload_composes_inet_base_with_bridge_table() {
+        for engine in [EngineKind::Docker, EngineKind::Podman] {
+            let installed = fence_install_payload(fence_base_rules(engine));
             assert!(
-                line.contains("ct state established,related"),
-                "accepts new flows: {line}"
+                installed.contains("table inet cello"),
+                "{engine:?}: inet half missing"
+            );
+            assert!(
+                installed.contains("table bridge cello"),
+                "{engine:?}: bridge half missing"
+            );
+            assert!(
+                installed.contains(r#"meta ibrname { "cello0", "cello1" } drop"#),
+                "{engine:?}: bridge drop missing"
+            );
+            assert_eq!(
+                installed.contains("dport 53"),
+                engine == EngineKind::Podman,
+                "{engine:?}: DNS exception on the wrong engine"
             );
         }
     }
@@ -3204,7 +3355,7 @@ mod fence_node_netns_tests {
     /// no exception naming them.
     #[test]
     fn metadata_and_neighbour_ranges_stay_rejected() {
-        let rules = fence_ruleset(&[ip("172.18.0.4")]);
+        let rules = fence_ruleset(&[ip("172.18.0.4")], EngineKind::Docker);
         for range in [
             "169.254.0.0/16",
             "10.0.0.0/8",
@@ -4693,6 +4844,113 @@ mod real_engine_tests {
             .destroy(&server)
             .await
             .expect("remove the test server");
+        engine
+            .destroy(&client)
+            .await
+            .expect("remove the test client");
+    }
+    /// Podman serves container DNS from the netavark gateway, which the
+    /// fence used to reject: a fenced container on Podman failed every
+    /// lookup with `EAI_AGAIN` while still reaching the Internet by
+    /// address. Docker never crosses the fence (`127.0.0.11` answers
+    /// inside the container netns). The Podman fence admits gateway `:53`
+    /// udp+tcp, so a fenced container resolves a public name and
+    /// completes an HTTPS fetch, while every other host port stays
+    /// closed. Fails on origin/main — and on the podman-net base without
+    /// this fix — under Podman; passes with it. On Docker it passes
+    /// before and after.
+    #[tokio::test]
+    async fn real_engine_dns_and_https_fetch_from_fenced_container() {
+        let Some(_) = engine_socket() else {
+            return;
+        };
+        ensure_domain();
+        let engine = connect_test_engine("cello-engine-test-dns").await;
+        // Resolve references to IDs (see `resolve_image_id`): installs
+        // and starts below must not depend on the compat router's name
+        // handling.
+        let image = resolve_image_id(&engine.docker, &workload_image()).await;
+        let fence_image = resolve_image_id(
+            &engine.docker,
+            &std::env::var("CELLO_TEST_FENCE_IMAGE")
+                .expect("CELLO_TEST_FENCE_IMAGE names the prebuilt fence image"),
+        )
+        .await;
+        // The specs and fence image are process-global: serialize only
+        // their install, which touches no await.
+        {
+            let _serial = SERIAL.lock().unwrap();
+            install_specs(vec![test_spec(&image)], Some(fence_image));
+        }
+        engine.ensure_fence().await.expect("the fence installs");
+        let client = start_workload(
+            &engine,
+            "dns-client",
+            vec!["sleep".to_string(), "300".to_string()],
+            true,
+        )
+        .await;
+        // A public name resolves: on the unfixed Podman fence this fails
+        // with EAI_AGAIN (exit 10).
+        let resolved = exec_exit(
+            &engine,
+            &client,
+            vec![
+                "node".to_string(),
+                "-e".to_string(),
+                "require(\"dns\").promises.lookup(\"example.com\")\
+                 .then(()=>process.exit(0),()=>process.exit(10))"
+                    .to_string(),
+            ],
+            Duration::from_secs(60),
+        )
+        .await;
+        assert_eq!(resolved, 0, "a fenced container resolves a public name");
+        // An HTTPS fetch to that name completes.
+        let fetched = exec_exit(
+            &engine,
+            &client,
+            vec![
+                "node".to_string(),
+                "-e".to_string(),
+                "fetch(\"https://example.com/\",{signal:AbortSignal.timeout(20000)})\
+                 .then(async r=>{const b=await r.text();\
+                 process.exit(r.status===200&&b.includes(\"Example Domain\")?0:12)},\
+                 ()=>process.exit(10))"
+                    .to_string(),
+            ],
+            Duration::from_secs(90),
+        )
+        .await;
+        assert_eq!(
+            fetched, 0,
+            "a fenced container completes an HTTPS fetch by name"
+        );
+        // Every other host port stays closed: the resolver's own address
+        // on a non-DNS port must refuse fast through the fence reject.
+        let refused = exec_exit(
+            &engine,
+            &client,
+            vec![
+                "node".to_string(),
+                "-e".to_string(),
+                "const fs=require(\"fs\");\
+                 const line=fs.readFileSync(\"/etc/resolv.conf\",\"utf8\").split(\"\\n\")\
+                 .map(function(l){return l.trim()})\
+                 .filter(function(l){return l.indexOf(\"nameserver\")===0})[0];\
+                 if(!line){process.exit(13)}\
+                 fetch(\"http://\"+line.split(/\\s+/)[1]+\":81/\",\
+                 {signal:AbortSignal.timeout(4000)})\
+                 .then(function(){process.exit(11)},function(){process.exit(0)})"
+                    .to_string(),
+            ],
+            Duration::from_secs(60),
+        )
+        .await;
+        assert_eq!(
+            refused, 0,
+            "a non-DNS host port stays closed to the container"
+        );
         engine
             .destroy(&client)
             .await
