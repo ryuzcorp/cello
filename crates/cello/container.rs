@@ -251,6 +251,9 @@ fn network_create_body(name: &str, internal: bool, bridge: &str, engine: EngineK
 #[allow(clippy::disallowed_methods)]
 // Host bridge state under /sys, not node storage: synchronous sysfs
 // reads over a handful of entries, taken once per container start.
+// Needs the cello process to run as root (the brport attributes are
+// root-writable); otherwise it warns per port and the fence stays the
+// decider.
 fn isolate_bridge_ports(sysfs: &std::path::Path, bridge: &str) {
     let ports = match bridge_ports(sysfs, bridge) {
         Ok(ports) => ports,
