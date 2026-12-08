@@ -1,0 +1,78 @@
+---
+import {
+  table,
+  tableBody,
+  tableHead,
+  tableHeader,
+  tableRow,
+} from "coatx/table";
+import { TAIL_LEDGER, VERIFY_STACK } from "./copy";
+import { join, s, sx } from "./styles";
+---
+
+<section id="benchmarks" class={join(sx(s.section), sx(s.sectionDivider))} aria-labelledby="cl-ledger-title">
+  <div class={sx(s.wrap)}>
+    <div class={sx(s.sectionTopRow)}>
+      <div>
+        <p class={sx(s.kicker)}>Tail latency &amp; verification</p>
+        <h2 id="cl-ledger-title" class={sx(s.h2)}>
+          Measured at p99. Tested by killing live nodes.
+        </h2>
+        <p class={sx(s.lede)}>
+          Numbers from Cello's release fleet lab against real object storage —
+          no synthetic best-case medians.
+        </p>
+      </div>
+      <a href="/concepts/testing" class={sx(s.link)}>
+        Read testing &amp; benchmarks →
+      </a>
+    </div>
+
+    <div class={sx(s.benchSplit)}>
+      <div class={sx(s.ledgerCard)}>
+        <table class={table()}>
+          <thead class={tableHeader()}>
+            <tr class={tableRow()}>
+              <th scope="col" class={join(tableHead(), sx(s.ledgerHead))}>Measurement</th>
+              <th scope="col" class={join(tableHead(), sx(s.ledgerHead))}>Result</th>
+              <th scope="col" class={join(tableHead(), sx(s.ledgerHead))}>Condition</th>
+            </tr>
+          </thead>
+          <tbody class={tableBody()}>
+            {
+              TAIL_LEDGER.map((row) => (
+                <tr class={tableRow()}>
+                  <th scope="row" class={join(sx(s.ledgerCell), sx(s.ledgerMetric))}>
+                    {row.measurement}
+                  </th>
+                  <td class={join(sx(s.ledgerCell), sx(s.ledgerVal))}>
+                    {row.result}
+                  </td>
+                  <td class={sx(s.ledgerCell)}>
+                    {row.condition}
+                  </td>
+                </tr>
+              ))
+            }
+          </tbody>
+        </table>
+      </div>
+
+      <div class={sx(s.verifyStack)}>
+        {
+          VERIFY_STACK.map((item) => (
+            <div class={sx(s.verifyItem)}>
+              <h3 class={sx(s.h3)}>{item.title}</h3>
+              <p class={sx(s.verifyDesc)}>
+                {item.desc}{" "}
+                <a href={item.href} class={sx(s.link)}>
+                  {item.link}
+                </a>
+              </p>
+            </div>
+          ))
+        }
+      </div>
+    </div>
+  </div>
+</section>

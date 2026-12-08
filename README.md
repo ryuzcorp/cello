@@ -1,12 +1,26 @@
-# Cello
+<p align="center">
+  <img src="public/cello-icon.svg" alt="Cello" width="72" height="72" />
+</p>
 
-**Self-hosted, distributed Cloudflare Durable Objects & Workers — on your own machines.**
+<h1 align="center">Cello</h1>
+
+<p align="center">
+  <strong>Self-hosted, distributed Cloudflare Durable Objects &amp; Workers — on your own Linux fleet.</strong>
+</p>
+
+<p align="center">
+  <a href="https://cello.ryuzcorp.com">Website &amp; Docs</a> ·
+  <a href="https://cello.ryuzcorp.com/quickstart">Quickstart</a> ·
+  <a href="https://cello.ryuzcorp.com/concepts/durability">Durability Contract</a> ·
+  <a href="https://cello.ryuzcorp.com/reference/cloudflare-compat">Compatibility</a> ·
+  <a href="https://discord.gg/WnVTMCTz74">Discord</a>
+</p>
+
+---
 
 Run the Cloudflare Workers application you already have from your existing `wrangler.json` on any Linux amd64/arm64 fleet: **Workers, Durable Objects (SQLite & KV), Facets, WebSocket Hibernation, D1, KV, R2, Queues, Workflows, Cron Triggers, Cache API, Dynamic Workers, and static assets**.
 
 Every Durable Object becomes a **cell**: a single-writer actor with its own SQLite database, served by one node at a time. Long-term state, deployments, and ownership records live in your own **Amazon S3, Cloudflare R2, Tigris, Google Cloud Storage, or Azure Blob Storage** bucket. No Cloudflare account, no separate control plane, and no etcd/ZooKeeper/Raft cluster.
-
-[**Website & Docs**](https://cello.ryuzcorp.com) · [**Quickstart**](https://cello.ryuzcorp.com/quickstart) · [**Durability Contract**](https://cello.ryuzcorp.com/concepts/durability) · [**Cloudflare Compatibility**](https://cello.ryuzcorp.com/reference/cloudflare-compat) · [**Discord**](https://discord.gg/WnVTMCTz74)
 
 ---
 

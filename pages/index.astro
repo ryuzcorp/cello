@@ -1,20 +1,17 @@
 ---
 // Standalone landing page for https://cello.ryuzcorp.com/
-// Mounted directly by Blume at `/` with zero `.prose` interference.
 import "../components/landing/base.css";
 import "virtual:cello-stylex.css";
 import { button } from "coatx/button";
-import Benchmarks from "../components/landing/Benchmarks.astro";
-import Bindings from "../components/landing/Bindings.astro";
-import CodeModel from "../components/landing/CodeModel.astro";
 import Faq from "../components/landing/Faq.astro";
-import Fleet from "../components/landing/Fleet.astro";
 import Hero from "../components/landing/Hero.astro";
-import Patterns from "../components/landing/Patterns.astro";
+import StackDirectory from "../components/landing/StackDirectory.astro";
+import TailLedger from "../components/landing/TailLedger.astro";
+import Workbench from "../components/landing/Workbench.astro";
 import { join, s, sx } from "../components/landing/styles";
 import { darkThemeClasses, lightThemeClasses } from "../components/landing/theme.stylex";
 
-const title = "Cello — Self-hosted, distributed Durable Objects";
+const title = "Cello — Self-hosted Durable Objects on your own Linux fleet";
 const description =
   "Run Cloudflare Workers and Durable Objects on your own Linux machines. Single-writer SQLite cells backed by S3, R2, GCS, or Azure — no control plane, no Raft, Apache-2.0.";
 const canonical = "https://cello.ryuzcorp.com/";
@@ -115,9 +112,9 @@ const structuredDataJson = JSON.stringify(structuredData).replaceAll("<", "\\u00
         </a>
 
         <nav class={sx(s.nav)} aria-label="Primary">
+          <a href="#code" class={sx(s.navLink)}>Code</a>
           <a href="#services" class={sx(s.navLink)}>Services</a>
           <a href="#benchmarks" class={sx(s.navLink)}>Benchmarks</a>
-          <a href="#architecture" class={sx(s.navLink)}>Architecture</a>
           <a href="/install" class={sx(s.navLink)}>Docs</a>
           <a href="/changelog" class={sx(s.navLink)}>Changelog</a>
         </nav>
@@ -162,38 +159,38 @@ const structuredDataJson = JSON.stringify(structuredData).replaceAll("<", "\\u00
       </div>
     </header>
 
-    <main class={sx(s.frame)}>
+    <main>
       <Hero />
-      <CodeModel />
-      <Patterns />
-      <Bindings />
-      <Benchmarks />
-      <Fleet />
+      <Workbench />
+      <StackDirectory />
+      <TailLedger />
       <Faq />
 
-      <section class={sx(s.closingBand)} aria-labelledby="cl-closing-title">
-        <div class={sx(s.closingRow)}>
-          <div>
-            <h2 id="cl-closing-title" class={sx(s.closingTitle)}>
-              Run your Durable Objects on your own machines.
-            </h2>
-            <p class={sx(s.closingSub)}>
-              Apache-2.0 · Zero control plane · Signed SLSA provenance
-            </p>
-          </div>
-          <div class={sx(s.closingActions)}>
-            <a
-              href="/quickstart"
-              class={join(button({ variant: "default" }), sx(s.btnBrand))}
-            >
-              Start quickstart →
-            </a>
-            <a
-              href="/concepts/durability"
-              class={join(button({ variant: "outline" }), sx(s.closingGhostBtn))}
-            >
-              Durability contract
-            </a>
+      <section class={sx(s.section)} aria-labelledby="cl-closing-title">
+        <div class={sx(s.wrap)}>
+          <div class={sx(s.closingCard)}>
+            <div>
+              <h2 id="cl-closing-title" class={sx(s.closingTitle)}>
+                Deploy your first two-node fleet in 15 minutes.
+              </h2>
+              <p class={sx(s.closingSub)}>
+                Apache-2.0 open source · Single Linux binary or signed ghcr.io image
+              </p>
+            </div>
+            <div class={sx(s.closingActions)}>
+              <a
+                href="/quickstart"
+                class={join(button({ variant: "default" }), sx(s.btnBrand))}
+              >
+                Start quickstart →
+              </a>
+              <a
+                href="/concepts/durability"
+                class={join(button({ variant: "outline" }), sx(s.btnOutline))}
+              >
+                Durability contract
+              </a>
+            </div>
           </div>
         </div>
       </section>
@@ -207,8 +204,8 @@ const structuredDataJson = JSON.stringify(structuredData).replaceAll("<", "\\u00
             <span>Cello</span>
           </a>
           <p class={sx(s.footerNote)}>
-            Self-hosted, distributed Cloudflare Durable Objects and Workers.
-            Continuation of denoland/celld under Apache-2.0.
+            Self-hosted Cloudflare Durable Objects and Workers on your own Linux
+            machines. Continuation of denoland/celld under Apache-2.0.
           </p>
         </div>
 
@@ -245,12 +242,62 @@ const structuredDataJson = JSON.stringify(structuredData).replaceAll("<", "\\u00
 
       <div class={sx(s.footerBottom)}>
         <span>© 2026 Ryuz Corp. Apache-2.0 License.</span>
-        <span>Built for Linux amd64 &amp; arm64 · S3, R2, Tigris, GCS, Azure</span>
+        <span>Linux amd64 &amp; arm64 · S3, R2, Tigris, GCS, Azure</span>
       </div>
     </footer>
 
     <script is:inline>
       (() => {
+        const strip = document.querySelector("[data-install-strip]");
+        if (strip) {
+          const modeBtn = strip.querySelector("[data-install-mode]");
+          const cmdEl = strip.querySelector("[data-install-cmd]");
+          const copyBtn = strip.querySelector("[data-install-copy]");
+          const binCmd = strip.getAttribute("data-bin") || "";
+          const dockerCmd = strip.getAttribute("data-docker") || "";
+          let mode = "binary";
+          let timer = 0;
+
+          if (modeBtn && cmdEl) {
+            modeBtn.addEventListener("click", () => {
+              mode = mode === "binary" ? "docker" : "binary";
+              modeBtn.textContent = mode === "binary" ? "Binary" : "Docker";
+              cmdEl.textContent = mode === "binary" ? binCmd : dockerCmd;
+            });
+          }
+          if (copyBtn && cmdEl) {
+            copyBtn.addEventListener("click", async () => {
+              try {
+                await navigator.clipboard.writeText(cmdEl.textContent || "");
+                copyBtn.textContent = "Copied";
+              } catch {
+                copyBtn.textContent = "Select";
+              }
+              window.clearTimeout(timer);
+              timer = window.setTimeout(() => {
+                copyBtn.textContent = "Copy";
+              }, 1600);
+            });
+          }
+        }
+
+        const wb = document.querySelector("[data-wb]");
+        if (wb) {
+          const tabs = Array.from(wb.querySelectorAll("[data-wb-tab]"));
+          const panels = Array.from(wb.querySelectorAll("[data-wb-panel]"));
+          for (const tab of tabs) {
+            tab.addEventListener("click", () => {
+              const id = tab.getAttribute("data-wb-tab");
+              for (const t of tabs) {
+                t.setAttribute("aria-selected", t === tab ? "true" : "false");
+              }
+              for (const p of panels) {
+                p.hidden = p.getAttribute("data-wb-panel") !== id;
+              }
+            });
+          }
+        }
+
         for (const btn of document.querySelectorAll("[data-copy-text]")) {
           let timer = 0;
           btn.addEventListener("click", async () => {

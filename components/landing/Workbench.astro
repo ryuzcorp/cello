@@ -1,0 +1,310 @@
+---
+import { tabsList, tabsTab } from "coatx/tabs";
+import { join, s, sx } from "./styles";
+
+const AGENT_RAW = `export class AgentSession {
+  constructor(ctx) {
+    this.sql = ctx.storage.sql;
+    this.storage = ctx.storage;
+    this.sql.exec(\`CREATE TABLE IF NOT EXISTS steps (
+      id INTEGER PRIMARY KEY, role TEXT, body TEXT
+    )\`);
+  }
+
+  async fetch(request) {
+    const { role, body, wakeInMs } = await request.json();
+    this.sql.exec("INSERT INTO steps (role, body) VALUES (?, ?)", role, body);
+    if (wakeInMs) await this.storage.setAlarm(Date.now() + wakeInMs);
+    return Response.json({ rows: this.sql.exec("SELECT * FROM steps").toArray() });
+  }
+
+  async alarm() {
+    // Wakes durably on any healthy node even after SIGKILL.
+  }
+}`;
+
+const WS_RAW = `export class Room {
+  constructor(ctx) {
+    this.ctx = ctx;
+  }
+
+  async fetch() {
+    const [client, server] = Object.values(new WebSocketPair());
+    server.serializeAttachment({ joinedAt: Date.now() });
+    this.ctx.acceptWebSocket(server);
+    return new Response(null, { status: 101, webSocket: client });
+  }
+
+  async webSocketMessage(ws, msg) {
+    this.ctx.storage.sql.exec("INSERT INTO log (msg) VALUES (?)", String(msg));
+    for (const peer of this.ctx.getWebSockets()) peer.send(msg);
+  }
+}`;
+
+const WRANGLER_RAW = `{
+  "name": "app",
+  "main": "src/index.js",
+  "compatibility_date": "2026-11-24",
+  "limits": { "cpu_ms": 30000 },
+  "durable_objects": {
+    "bindings": [{ "name": "AGENT", "class_name": "AgentSession" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["AgentSession"] }],
+  "d1_databases": [{ "binding": "DB", "database_name": "main" }],
+  "kv_namespaces": [{ "binding": "KV", "id": "kv" }],
+  "r2_buckets": [{ "binding": "FILES", "bucket_name": "uploads" }]
+}`;
+
+const CLI_RAW = `# 1. Develop locally with persistent SQLite (no Docker or cloud bucket)
+cello dev --port 9876
+
+# 2. Deploy atomically to S3, R2, Tigris, GCS, or Azure
+cello deploy . --bucket s3://ledger
+
+# 3. Or stage a release, run a migration, then flip serving traffic
+cello deploy . --bucket s3://ledger --no-activate
+cello invoke --bucket s3://ledger --script app --version <ver> POST /migrate
+cello activate --bucket s3://ledger app=<ver>
+
+# 4. Run as many Linux nodes as you need — discovery happens via the bucket
+cello --bucket s3://ledger \\
+  --listen 0.0.0.0:8787 \\
+  --internal-listen 10.0.0.12:8788 \\
+  --advertise node-a.internal:8788`;
+---
+
+<section id="code" class={join(sx(s.section), sx(s.sectionDivider))} aria-labelledby="cl-wb-title">
+  <div class={sx(s.wrap)}>
+    <div class={sx(s.sectionTopRow)}>
+      <div>
+        <p class={sx(s.kicker)}>Drop-in code &amp; workflow</p>
+        <h2 id="cl-wb-title" class={sx(s.h2)}>
+          Standard Workers code. Zero framework rewrite.
+        </h2>
+        <p class={sx(s.lede)}>
+          Write standard Cloudflare Durable Objects and Workers handlers. Run
+          them locally with <code class={sx(s.inlineCode)}>cello dev</code> and
+          deploy the same directory to a multi-node fleet.
+        </p>
+      </div>
+      <a href="/guides/deploy" class={sx(s.link)}>
+        Deployment guide →
+      </a>
+    </div>
+
+    <div data-wb>
+      <div
+        role="tablist"
+        aria-label="Code examples"
+        class={join(tabsList(), sx(s.tabsBar))}
+      >
+        <button type="button" role="tab" aria-selected="true" data-wb-tab="agent" class={tabsTab()}>
+          SQLite Durable Object
+        </button>
+        <button type="button" role="tab" aria-selected="false" data-wb-tab="ws" class={tabsTab()}>
+          WebSocket Hibernation
+        </button>
+        <button type="button" role="tab" aria-selected="false" data-wb-tab="wrangler" class={tabsTab()}>
+          wrangler.jsonc
+        </button>
+        <button type="button" role="tab" aria-selected="false" data-wb-tab="cli" class={tabsTab()}>
+          Fleet CLI
+        </button>
+      </div>
+
+      <!-- Tab 1: SQLite DO -->
+      <div role="tabpanel" data-wb-panel="agent">
+        <div class={sx(s.workbenchCard)}>
+          <div class={sx(s.workbenchCodeCol)}>
+            <div class={sx(s.codeHead)}>
+              <span>src/agent-session.js</span>
+              <button type="button" class={sx(s.codeCopyBtn)} data-copy-text={AGENT_RAW}>
+                Copy
+              </button>
+            </div>
+            <pre class={sx(s.codePre)} tabindex="0"><code><span class={sx(s.synKw)}>export class</span> AgentSession &#123;
+  <span class={sx(s.synKw)}>constructor</span>(ctx) &#123;
+    this.sql = ctx.storage.sql;
+    this.storage = ctx.storage;
+    this.sql.exec(<span class={sx(s.synStr)}>`CREATE TABLE IF NOT EXISTS steps (
+      id INTEGER PRIMARY KEY, role TEXT, body TEXT
+    )`</span>);
+  &#125;
+
+  <span class={sx(s.synKw)}>async</span> fetch(request) &#123;
+    <span class={sx(s.synKw)}>const</span> &#123; role, body, wakeInMs &#125; = <span class={sx(s.synKw)}>await</span> request.json();
+    this.sql.exec(<span class={sx(s.synStr)}>"INSERT INTO steps (role, body) VALUES (?, ?)"</span>, role, body);
+    <span class={sx(s.synKw)}>if</span> (wakeInMs) <span class={sx(s.synKw)}>await</span> this.storage.setAlarm(Date.now() + wakeInMs);
+    <span class={sx(s.synKw)}>return</span> Response.json(&#123; rows: this.sql.exec(<span class={sx(s.synStr)}>"SELECT * FROM steps"</span>).toArray() &#125;);
+  &#125;
+
+  <span class={sx(s.synKw)}>async</span> alarm() &#123;
+    <span class={sx(s.synComment)}>// Wakes durably on any healthy node even after SIGKILL.</span>
+  &#125;
+&#125;</code></pre>
+          </div>
+
+          <div class={sx(s.workbenchNotes)}>
+            <h3 class={sx(s.h3)}>Per-agent or per-tenant SQLite</h3>
+            <ul class={sx(s.noteList)}>
+              <li class={sx(s.noteItem)}>
+                <strong class={sx(s.noteLead)}>RPO=0 output gate</strong>
+                Responses hold until peer disks or your bucket prove every revealed SQLite write durable.
+              </li>
+              <li class={sx(s.noteItem)}>
+                <strong class={sx(s.noteLead)}>Durable wake entries</strong>
+                <code class={sx(s.inlineCode)}>setAlarm()</code> commits a bucket wake entry before returning; one alarm runs at a time.
+              </li>
+              <li class={sx(s.noteItem)}>
+                <strong class={sx(s.noteLead)}>Near-zero idle footprint</strong>
+                Inactive cells evict to LTX objects in your bucket and resume on any node on the next call.
+              </li>
+            </ul>
+          </div>
+        </div>
+      </div>
+
+      <!-- Tab 2: WebSockets -->
+      <div role="tabpanel" data-wb-panel="ws" hidden>
+        <div class={sx(s.workbenchCard)}>
+          <div class={sx(s.workbenchCodeCol)}>
+            <div class={sx(s.codeHead)}>
+              <span>src/room.js</span>
+              <button type="button" class={sx(s.codeCopyBtn)} data-copy-text={WS_RAW}>
+                Copy
+              </button>
+            </div>
+            <pre class={sx(s.codePre)} tabindex="0"><code><span class={sx(s.synKw)}>export class</span> Room &#123;
+  <span class={sx(s.synKw)}>constructor</span>(ctx) &#123;
+    this.ctx = ctx;
+  &#125;
+
+  <span class={sx(s.synKw)}>async</span> fetch() &#123;
+    <span class={sx(s.synKw)}>const</span> [client, server] = Object.values(<span class={sx(s.synKw)}>new</span> WebSocketPair());
+    server.serializeAttachment(&#123; joinedAt: Date.now() &#125;);
+    this.ctx.acceptWebSocket(server);
+    <span class={sx(s.synKw)}>return new</span> Response(<span class={sx(s.synKw)}>null</span>, &#123; status: <span class={sx(s.synNum)}>101</span>, webSocket: client &#125;);
+  &#125;
+
+  <span class={sx(s.synKw)}>async</span> webSocketMessage(ws, msg) &#123;
+    this.ctx.storage.sql.exec(<span class={sx(s.synStr)}>"INSERT INTO log (msg) VALUES (?)"</span>, String(msg));
+    <span class={sx(s.synKw)}>for</span> (<span class={sx(s.synKw)}>const</span> peer <span class={sx(s.synKw)}>of</span> this.ctx.getWebSockets()) peer.send(msg);
+  &#125;
+&#125;</code></pre>
+          </div>
+
+          <div class={sx(s.workbenchNotes)}>
+            <h3 class={sx(s.h3)}>Hibernatable WebSocket rooms</h3>
+            <ul class={sx(s.noteList)}>
+              <li class={sx(s.noteItem)}>
+                <strong class={sx(s.noteLead)}>Tested at 20,000 sockets</strong>
+                Ten small nodes (4 vCPU, 8 GB) held 10,000 cells and 20,000 concurrent WebSockets in lab tests.
+              </li>
+              <li class={sx(s.noteItem)}>
+                <strong class={sx(s.noteLead)}>Pre-accept attachments survive deploys</strong>
+                <code class={sx(s.inlineCode)}>serializeAttachment()</code> persists across hibernation and version rollouts.
+              </li>
+              <li class={sx(s.noteItem)}>
+                <strong class={sx(s.noteLead)}>Bounded frame backpressure</strong>
+                Strict 32 MiB message and 16 MiB pipe caps prevent slow peers from OOMing a node.
+              </li>
+            </ul>
+          </div>
+        </div>
+      </div>
+
+      <!-- Tab 3: Wrangler config -->
+      <div role="tabpanel" data-wb-panel="wrangler" hidden>
+        <div class={sx(s.workbenchCard)}>
+          <div class={sx(s.workbenchCodeCol)}>
+            <div class={sx(s.codeHead)}>
+              <span>wrangler.jsonc</span>
+              <button type="button" class={sx(s.codeCopyBtn)} data-copy-text={WRANGLER_RAW}>
+                Copy
+              </button>
+            </div>
+            <pre class={sx(s.codePre)} tabindex="0"><code>&#123;
+  <span class={sx(s.synKey)}>"name"</span>: <span class={sx(s.synStr)}>"app"</span>,
+  <span class={sx(s.synKey)}>"main"</span>: <span class={sx(s.synStr)}>"src/index.js"</span>,
+  <span class={sx(s.synKey)}>"compatibility_date"</span>: <span class={sx(s.synStr)}>"2026-11-24"</span>,
+  <span class={sx(s.synKey)}>"limits"</span>: &#123; <span class={sx(s.synKey)}>"cpu_ms"</span>: <span class={sx(s.synNum)}>30000</span> &#125;,
+  <span class={sx(s.synKey)}>"durable_objects"</span>: &#123;
+    <span class={sx(s.synKey)}>"bindings"</span>: [&#123; <span class={sx(s.synKey)}>"name"</span>: <span class={sx(s.synStr)}>"AGENT"</span>, <span class={sx(s.synKey)}>"class_name"</span>: <span class={sx(s.synStr)}>"AgentSession"</span> &#125;]
+  &#125;,
+  <span class={sx(s.synKey)}>"migrations"</span>: [&#123; <span class={sx(s.synKey)}>"tag"</span>: <span class={sx(s.synStr)}>"v1"</span>, <span class={sx(s.synKey)}>"new_sqlite_classes"</span>: [<span class={sx(s.synStr)}>"AgentSession"</span>] &#125;],
+  <span class={sx(s.synKey)}>"d1_databases"</span>: [&#123; <span class={sx(s.synKey)}>"binding"</span>: <span class={sx(s.synStr)}>"DB"</span>, <span class={sx(s.synKey)}>"database_name"</span>: <span class={sx(s.synStr)}>"main"</span> &#125;],
+  <span class={sx(s.synKey)}>"kv_namespaces"</span>: [&#123; <span class={sx(s.synKey)}>"binding"</span>: <span class={sx(s.synStr)}>"KV"</span>, <span class={sx(s.synKey)}>"id"</span>: <span class={sx(s.synStr)}>"kv"</span> &#125;],
+  <span class={sx(s.synKey)}>"r2_buckets"</span>: [&#123; <span class={sx(s.synKey)}>"binding"</span>: <span class={sx(s.synStr)}>"FILES"</span>, <span class={sx(s.synKey)}>"bucket_name"</span>: <span class={sx(s.synStr)}>"uploads"</span> &#125;]
+&#125;</code></pre>
+          </div>
+
+          <div class={sx(s.workbenchNotes)}>
+            <h3 class={sx(s.h3)}>No config translation layer</h3>
+            <ul class={sx(s.noteList)}>
+              <li class={sx(s.noteItem)}>
+                <strong class={sx(s.noteLead)}>Per-invocation CPU limits</strong>
+                <code class={sx(s.inlineCode)}>limits.cpu_ms</code> terminates synchronous infinite loops cleanly while preserving SQLite state.
+              </li>
+              <li class={sx(s.noteItem)}>
+                <strong class={sx(s.noteLead)}>Fail-closed deploy validation</strong>
+                Unsupported bindings or config keys are refused at deploy time instead of silently ignored.
+              </li>
+              <li class={sx(s.noteItem)}>
+                <strong class={sx(s.noteLead)}>Landlock-confined bundling</strong>
+                On Linux, <code class={sx(s.inlineCode)}>cello deploy</code> confines esbuild reads strictly inside your project tree.
+              </li>
+            </ul>
+          </div>
+        </div>
+      </div>
+
+      <!-- Tab 4: Fleet CLI -->
+      <div role="tabpanel" data-wb-panel="cli" hidden>
+        <div class={sx(s.workbenchCard)}>
+          <div class={sx(s.workbenchCodeCol)}>
+            <div class={sx(s.codeHead)}>
+              <span>shell · local to fleet</span>
+              <button type="button" class={sx(s.codeCopyBtn)} data-copy-text={CLI_RAW}>
+                Copy
+              </button>
+            </div>
+            <pre class={sx(s.codePre)} tabindex="0"><code><span class={sx(s.synComment)}># 1. Develop locally with persistent SQLite (no Docker or cloud bucket)</span>
+cello dev --port 9876
+
+<span class={sx(s.synComment)}># 2. Deploy atomically to S3, R2, Tigris, GCS, or Azure</span>
+cello deploy . --bucket s3://ledger
+
+<span class={sx(s.synComment)}># 3. Or stage a release, run a migration, then flip serving traffic</span>
+cello deploy . --bucket s3://ledger --no-activate
+cello invoke --bucket s3://ledger --script app --version &lt;ver&gt; POST /migrate
+cello activate --bucket s3://ledger app=&lt;ver&gt;
+
+<span class={sx(s.synComment)}># 4. Run as many Linux nodes as you need — discovery happens via the bucket</span>
+cello --bucket s3://ledger \
+  --listen 0.0.0.0:8787 \
+  --internal-listen 10.0.0.12:8788 \
+  --advertise node-a.internal:8788</code></pre>
+          </div>
+
+          <div class={sx(s.workbenchNotes)}>
+            <h3 class={sx(s.h3)}>Zero-restart rollouts</h3>
+            <ul class={sx(s.noteList)}>
+              <li class={sx(s.noteItem)}>
+                <strong class={sx(s.noteLead)}>No join command</strong>
+                Every node pointed at <code class={sx(s.inlineCode)}>s3://ledger</code> joins the fleet and discovers peers through the bucket.
+              </li>
+              <li class={sx(s.noteItem)}>
+                <strong class={sx(s.noteLead)}>Staged migrations</strong>
+                Run <code class={sx(s.inlineCode)}>cello invoke</code> against a staged version with live bindings before activating it.
+              </li>
+              <li class={sx(s.noteItem)}>
+                <strong class={sx(s.noteLead)}>Live serving audit</strong>
+                <code class={sx(s.inlineCode)}>cello versions</code> reports which deployment generation every active node is serving.
+              </li>
+            </ul>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>

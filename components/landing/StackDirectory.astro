@@ -1,0 +1,71 @@
+---
+import { badge } from "coatx/badge";
+import { DIRECTORY_GROUPS } from "./copy";
+import { join, s, sx } from "./styles";
+---
+
+<section id="services" class={join(sx(s.section), sx(s.sectionDivider))} aria-labelledby="cl-stack-title">
+  <div class={sx(s.wrap)}>
+    <div class={sx(s.sectionTopRow)}>
+      <div>
+        <p class={sx(s.kicker)}>What ships in one binary</p>
+        <h2 id="cl-stack-title" class={sx(s.h2)}>
+          Full Workers surface, plus 136 production patches past celld.
+        </h2>
+        <p class={sx(s.lede)}>
+          Every difference from Cloudflare is documented per API. Unsupported
+          bindings are refused loudly at deploy time instead of failing silently
+          in production.
+        </p>
+      </div>
+      <a href="/reference/cloudflare-compat" class={sx(s.link)}>
+        Full compatibility matrix →
+      </a>
+    </div>
+
+    <div class={sx(s.dirGrid)}>
+      {
+        DIRECTORY_GROUPS.map((group) => (
+          <div class={sx(s.dirCard)}>
+            <h3 class={sx(s.dirTitle)}>{group.title}</h3>
+            <ul class={sx(s.dirList)}>
+              {
+                group.items.map((item) => (
+                  <li class={sx(s.dirItem)}>
+                    <div class={sx(s.dirItemHead)}>
+                      <a href={item.href} class={sx(s.dirItemLink)}>
+                        {item.name}
+                      </a>
+                      {
+                        item.badge ? (
+                          <span class={badge({ variant: "outline" })}>
+                            {item.badge}
+                          </span>
+                        ) : null
+                      }
+                    </div>
+                    <p class={sx(s.dirItemDesc)}>{item.desc}</p>
+                  </li>
+                ))
+              }
+            </ul>
+          </div>
+        ))
+      }
+    </div>
+
+    <div class={sx(s.unsupportedBar)}>
+      <strong>Not implemented (refused at deploy):</strong> Workers AI ·
+      Vectorize · Hyperdrive · Browser Rendering · Email Workers ·
+      BroadcastChannel. See{" "}
+      <a href="/project/what-cello-adds" class={sx(s.link)}>
+        what Cello adds over upstream denoland/celld
+      </a>{" "}
+      and{" "}
+      <a href="/reference/limits" class={sx(s.link)}>
+        known operational limits
+      </a>
+      .
+    </div>
+  </div>
+</section>

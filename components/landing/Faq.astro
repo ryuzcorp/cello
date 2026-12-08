@@ -3,33 +3,26 @@ import { FAQ_ITEMS } from "./copy";
 import { join, s, sx } from "./styles";
 ---
 
-<section id="faq" class={sx(s.band)} aria-labelledby="cl-faq-title">
-  <div class={sx(s.bandPad)}>
-    <div class={sx(s.sectionHeaderRow)}>
-      <div>
-        <p class={sx(s.kicker)}>Questions &amp; limits</p>
-        <h2 id="cl-faq-title" class={sx(s.h2)}>Questions, answered plainly.</h2>
-        <p class={sx(s.lede)}>
-          Every guarantee and operational edge is written down up front in{" "}
-          <a href="/concepts/durability" class={sx(s.link)}>
-            Durability
-          </a>{" "}
-          and{" "}
-          <a href="/reference/limits" class={sx(s.link)}>
-            Known limits
-          </a>
-          .
-        </p>
-      </div>
-    </div>
+<section id="faq" class={join(sx(s.section), sx(s.sectionDivider))} aria-labelledby="cl-faq-title">
+  <div class={sx(s.wrap)}>
+    <p class={sx(s.kicker)}>Tradeoffs &amp; FAQ</p>
+    <h2 id="cl-faq-title" class={sx(s.h2)}>Before you deploy a fleet.</h2>
+    <p class={sx(s.lede)}>
+      Read{" "}
+      <a href="/concepts/durability" class={sx(s.link)}>
+        Durability
+      </a>{" "}
+      and{" "}
+      <a href="/reference/limits" class={sx(s.link)}>
+        Known limits
+      </a>{" "}
+      for the complete operational contract.
+    </p>
 
     <div class={sx(s.faqList)}>
       {
         FAQ_ITEMS.map(([question, answer], idx) => (
-          <details
-            class={join("cl-faq-item", sx(s.faqItem))}
-            open={idx === 0}
-          >
+          <details class={join("cl-faq", sx(s.faqItem))} open={idx === 0}>
             <summary class={sx(s.faqSummary)}>
               <span>{question}</span>
               <span class={sx(s.faqPlus)} data-faq-plus aria-hidden="true">+</span>

@@ -1,280 +1,120 @@
 ---
 import { badge } from "coatx/badge";
 import { button } from "coatx/button";
+import { PIPELINE_STAGES } from "./copy";
 import { join, s, sx } from "./styles";
 
 const INSTALL_BIN = "curl -fsSL https://cello.ryuzcorp.com/install.sh | sh";
 const INSTALL_DOCKER = "docker run --rm ghcr.io/ryuzcorp/cello:latest --version";
 ---
 
-<section class={sx(s.band)} aria-labelledby="cl-hero-title">
-  <div class={sx(s.heroGrid)}>
-    <div class={sx(s.heroLeft)}>
-      <p class={sx(s.eyebrow)}>
-        <span class={join(badge({ variant: "outline" }), sx(s.eyebrowPill))}>
-          v0.3.5 · Apache-2.0
-        </span>
-        <span>Linux amd64 / arm64 · SLSA provenance</span>
-      </p>
+<section class={sx(s.heroSection)} aria-labelledby="cl-hero-title">
+  <div class={sx(s.wrap)}>
+    <div class={sx(s.heroHead)}>
+      <span class={join(badge({ variant: "outline" }), sx(s.eyebrowPill))}>
+        v0.3.5 · Apache-2.0 · Zero control plane
+      </span>
 
       <h1 id="cl-hero-title" class={sx(s.h1)}>
-        Self-hosted, distributed Durable Objects.
+        Durable Objects on your own Linux fleet.
       </h1>
 
       <p class={sx(s.heroLede)}>
-        <strong>Cello</strong> runs your Cloudflare Workers application on your
-        own Linux machines from the{" "}
-        <code class={sx(s.inlineCode)}>wrangler.json</code> you already have.
-        Point any number of nodes at one S3, R2, GCS, or Azure bucket to form a
-        fleet — no control plane, no etcd, no Raft.
+        Run the Cloudflare Workers application you already have from your
+        existing <code class={sx(s.inlineCode)}>wrangler.json</code>. Each
+        Durable Object becomes a single-writer SQLite cell backed by your own
+        S3, R2, GCS, or Azure bucket — no Cloudflare account, no etcd, no Raft.
       </p>
-
-      <div class={sx(s.cliStack)}>
-        <div class={sx(s.cliRow)}>
-          <pre class={sx(s.cliCode)} tabindex="0"><span class={sx(s.cliDollar)}>$</span><code>{INSTALL_BIN}</code></pre>
-          <button
-            type="button"
-            class={sx(s.cliCopy)}
-            data-copy-text={INSTALL_BIN}
-            aria-label="Copy binary install command"
-          >
-            Copy
-          </button>
-        </div>
-
-        <div class={sx(s.cliRow)}>
-          <pre class={sx(s.cliCode)} tabindex="0"><span class={sx(s.cliDollar)}>$</span><code>{INSTALL_DOCKER}</code></pre>
-          <button
-            type="button"
-            class={sx(s.cliCopy)}
-            data-copy-text={INSTALL_DOCKER}
-            aria-label="Copy Docker command"
-          >
-            Copy
-          </button>
-        </div>
-      </div>
 
       <div class={sx(s.heroActions)}>
         <a
           href="/quickstart"
           class={join(button({ variant: "default" }), sx(s.btnBrand))}
         >
-          Start 15-min quickstart
+          Start 15-min quickstart →
         </a>
         <a
           href="/install"
-          class={join(button({ variant: "outline" }), sx(s.btnNeutral))}
+          class={join(button({ variant: "outline" }), sx(s.btnOutline))}
         >
           Read the docs
         </a>
       </div>
 
-      <ul class={sx(s.heroStats)} aria-label="Measured tail performance and conformance">
-        <li>
-          <span class={sx(s.heroStatVal)}>~7 ms</span>
-          <span class={sx(s.heroStatLbl)}>p99 warm read</span>
-        </li>
-        <li>
-          <span class={sx(s.heroStatVal)}>~25 ms</span>
-          <span class={sx(s.heroStatLbl)}>fleet durable write</span>
-        </li>
-        <li>
-          <span class={sx(s.heroStatVal)}>311/311</span>
-          <span class={sx(s.heroStatLbl)}>workerd-diff</span>
-        </li>
-      </ul>
+      <div
+        class={sx(s.installStrip)}
+        data-install-strip
+        data-bin={INSTALL_BIN}
+        data-docker={INSTALL_DOCKER}
+      >
+        <button
+          type="button"
+          class={sx(s.installModeBtn)}
+          data-install-mode
+          aria-label="Switch between binary and Docker install command"
+        >
+          Binary
+        </button>
+        <pre class={sx(s.installPre)} tabindex="0"><span class={sx(s.installDollar)}>$</span><code data-install-cmd>{INSTALL_BIN}</code></pre>
+        <button
+          type="button"
+          class={sx(s.installCopyBtn)}
+          data-install-copy
+        >
+          Copy
+        </button>
+      </div>
+
+      <p class={sx(s.heroFootNote)}>
+        Linux amd64 &amp; arm64 · Signed SLSA provenance · Click "Binary" to
+        switch to Docker
+      </p>
     </div>
 
-    <div class={join("cl-dot-grid", sx(s.heroRight))}>
-      <svg
-        viewBox="0 0 480 430"
-        width="480"
-        height="430"
-        role="img"
-        aria-label="Three Cello nodes serving active Durable Object cells over one shared object storage bucket"
-      >
-        <!-- Bottom shared bucket isometric diamond -->
-        <polygon
-          points="240,210 426,306 240,402 54,306"
-          fill="var(--cl-svg-surface)"
-          stroke="var(--cl-svg-ink)"
-          stroke-width="1.25"
-        />
-        <!-- Dormant cell cubes inside bucket -->
-        <g stroke="var(--cl-svg-ink)" stroke-width="1" stroke-linejoin="round">
-          <!-- Cube helper positions inside bucket -->
-          <g transform="translate(178,295)">
-            <polygon points="0,-9 11,-3 0,3 -11,-3" fill="var(--cl-svg-surface)" />
-            <polygon points="-11,-3 0,3 0,15 -11,9" fill="var(--cl-svg-subtle)" />
-            <polygon points="11,-3 0,3 0,15 11,9" fill="var(--cl-svg-surface)" />
-          </g>
-          <g transform="translate(216,324)">
-            <polygon points="0,-9 11,-3 0,3 -11,-3" fill="var(--cl-svg-surface)" />
-            <polygon points="-11,-3 0,3 0,15 -11,9" fill="var(--cl-svg-subtle)" />
-            <polygon points="11,-3 0,3 0,15 11,9" fill="var(--cl-svg-surface)" />
-          </g>
-          <g transform="translate(248,342)">
-            <polygon points="0,-9 11,-3 0,3 -11,-3" fill="var(--cl-svg-surface)" />
-            <polygon points="-11,-3 0,3 0,15 -11,9" fill="var(--cl-svg-subtle)" />
-            <polygon points="11,-3 0,3 0,15 11,9" fill="var(--cl-svg-surface)" />
-          </g>
-          <g transform="translate(292,312)">
-            <polygon points="0,-9 11,-3 0,3 -11,-3" fill="var(--cl-svg-surface)" />
-            <polygon points="-11,-3 0,3 0,15 -11,9" fill="var(--cl-svg-subtle)" />
-            <polygon points="11,-3 0,3 0,15 11,9" fill="var(--cl-svg-surface)" />
-          </g>
-          <g transform="translate(256,286)">
-            <polygon points="0,-9 11,-3 0,3 -11,-3" fill="var(--cl-svg-surface)" />
-            <polygon points="-11,-3 0,3 0,15 -11,9" fill="var(--cl-svg-subtle)" />
-            <polygon points="11,-3 0,3 0,15 11,9" fill="var(--cl-svg-surface)" />
-          </g>
-        </g>
+    <div class={sx(s.pipelineCard)} aria-label="How a request flows through a Cello fleet">
+      <div class={sx(s.pipelineBar)}>
+        <p class={sx(s.pipelineTitle)}>
+          REQUEST LIFECYCLE · ONE CELL, ONE WRITER, ONE BUCKET
+        </p>
+        <span class={sx(s.pipelineBadge)}>
+          No consensus service · Conditional object-store writes only
+        </span>
+      </div>
 
-        <!-- Vertical dashed persistence links from nodes to bucket -->
-        <g stroke="var(--cl-svg-muted)" stroke-width="1.2" stroke-dasharray="4 4">
-          <line x1="240" y1="146" x2="240" y2="274" />
-          <line x1="126" y1="226" x2="126" y2="306" />
-          <line x1="354" y1="226" x2="354" y2="306" />
-        </g>
+      <div class={sx(s.pipelineGrid)}>
+        {
+          PIPELINE_STAGES.map((stage) => (
+            <div class={sx(s.pipelineStage)}>
+              <div class={sx(s.stageHead)}>
+                <span class={sx(s.stageStep)}>{stage.step}</span>
+                <span class={sx(s.stageMetric)}>{stage.metric}</span>
+              </div>
+              <h2 class={sx(s.stageTitle)}>{stage.title}</h2>
+              <p class={sx(s.stageDesc)}>{stage.desc}</p>
+              <code class={sx(s.stageCode)}>{stage.code}</code>
+            </div>
+          ))
+        }
+      </div>
 
-        <!-- Peer replication dashed links between nodes -->
-        <g stroke="var(--cl-svg-stroke)" stroke-width="1.2" stroke-dasharray="3 3">
-          <line x1="176" y1="154" x2="196" y2="142" />
-          <line x1="304" y1="154" x2="284" y2="142" />
-        </g>
-
-        <!-- Top Node (Node A) -->
-        <polygon
-          points="240,62 324,104 240,146 156,104"
-          fill="var(--cl-svg-surface)"
-          stroke="var(--cl-svg-ink)"
-          stroke-width="1.25"
-        />
-        <!-- Cells on Top Node -->
-        <g stroke="var(--cl-svg-ink)" stroke-width="1" stroke-linejoin="round">
-          <g transform="translate(216,102)">
-            <polygon points="0,-10 12,-4 0,2 -12,-4" fill="var(--cl-svg-brand-light)" />
-            <polygon points="-12,-4 0,2 0,15 -12,9" fill="var(--cl-svg-brand)" />
-            <polygon points="12,-4 0,2 0,15 12,9" fill="var(--cl-svg-brand-dark)" />
-          </g>
-          <g transform="translate(242,88)">
-            <polygon points="0,-10 12,-4 0,2 -12,-4" fill="var(--cl-svg-brand-light)" />
-            <polygon points="-12,-4 0,2 0,15 -12,9" fill="var(--cl-svg-brand)" />
-            <polygon points="12,-4 0,2 0,15 12,9" fill="var(--cl-svg-brand-dark)" />
-          </g>
-          <g transform="translate(268,104)">
-            <polygon points="0,-10 12,-4 0,2 -12,-4" fill="var(--cl-svg-surface)" />
-            <polygon points="-12,-4 0,2 0,15 -12,9" fill="var(--cl-svg-subtle)" />
-            <polygon points="12,-4 0,2 0,15 12,9" fill="var(--cl-svg-surface)" />
-          </g>
-        </g>
-
-        <!-- Left Node (Node B) -->
-        <polygon
-          points="126,142 210,184 126,226 42,184"
-          fill="var(--cl-svg-surface)"
-          stroke="var(--cl-svg-ink)"
-          stroke-width="1.25"
-        />
-        <g stroke="var(--cl-svg-ink)" stroke-width="1" stroke-linejoin="round">
-          <g transform="translate(100,184)">
-            <polygon points="0,-10 12,-4 0,2 -12,-4" fill="var(--cl-svg-surface)" />
-            <polygon points="-12,-4 0,2 0,15 -12,9" fill="var(--cl-svg-subtle)" />
-            <polygon points="12,-4 0,2 0,15 12,9" fill="var(--cl-svg-surface)" />
-          </g>
-          <g transform="translate(126,168)">
-            <polygon points="0,-10 12,-4 0,2 -12,-4" fill="var(--cl-svg-brand-light)" />
-            <polygon points="-12,-4 0,2 0,15 -12,9" fill="var(--cl-svg-brand)" />
-            <polygon points="12,-4 0,2 0,15 12,9" fill="var(--cl-svg-brand-dark)" />
-          </g>
-          <g transform="translate(152,184)">
-            <polygon points="0,-10 12,-4 0,2 -12,-4" fill="var(--cl-svg-brand-light)" />
-            <polygon points="-12,-4 0,2 0,15 -12,9" fill="var(--cl-svg-brand)" />
-            <polygon points="12,-4 0,2 0,15 12,9" fill="var(--cl-svg-brand-dark)" />
-          </g>
-          <g transform="translate(126,198)">
-            <polygon points="0,-10 12,-4 0,2 -12,-4" fill="var(--cl-svg-surface)" />
-            <polygon points="-12,-4 0,2 0,15 -12,9" fill="var(--cl-svg-subtle)" />
-            <polygon points="12,-4 0,2 0,15 12,9" fill="var(--cl-svg-surface)" />
-          </g>
-        </g>
-
-        <!-- Right Node (Node C) -->
-        <polygon
-          points="354,142 438,184 354,226 270,184"
-          fill="var(--cl-svg-surface)"
-          stroke="var(--cl-svg-ink)"
-          stroke-width="1.25"
-        />
-        <g stroke="var(--cl-svg-ink)" stroke-width="1" stroke-linejoin="round">
-          <g transform="translate(328,184)">
-            <polygon points="0,-10 12,-4 0,2 -12,-4" fill="var(--cl-svg-brand-light)" />
-            <polygon points="-12,-4 0,2 0,15 -12,9" fill="var(--cl-svg-brand)" />
-            <polygon points="12,-4 0,2 0,15 12,9" fill="var(--cl-svg-brand-dark)" />
-          </g>
-          <g transform="translate(354,168)">
-            <polygon points="0,-10 12,-4 0,2 -12,-4" fill="var(--cl-svg-brand-light)" />
-            <polygon points="-12,-4 0,2 0,15 -12,9" fill="var(--cl-svg-brand)" />
-            <polygon points="12,-4 0,2 0,15 12,9" fill="var(--cl-svg-brand-dark)" />
-          </g>
-          <g transform="translate(380,184)">
-            <polygon points="0,-10 12,-4 0,2 -12,-4" fill="var(--cl-svg-brand-light)" />
-            <polygon points="-12,-4 0,2 0,15 -12,9" fill="var(--cl-svg-brand)" />
-            <polygon points="12,-4 0,2 0,15 12,9" fill="var(--cl-svg-brand-dark)" />
-          </g>
-          <g transform="translate(354,198)">
-            <polygon points="0,-10 12,-4 0,2 -12,-4" fill="var(--cl-svg-surface)" />
-            <polygon points="-12,-4 0,2 0,15 -12,9" fill="var(--cl-svg-subtle)" />
-            <polygon points="12,-4 0,2 0,15 12,9" fill="var(--cl-svg-surface)" />
-          </g>
-        </g>
-
-        <!-- Technical callout leaders -->
-        <g fill="none" stroke="var(--cl-svg-ink)" stroke-width="1">
-          <polyline points="240,62 272,38 320,38" />
-          <polyline points="240,402 212,418 170,418" />
-        </g>
-        <text
-          x="328"
-          y="42"
-          fill="var(--cl-svg-ink)"
-          font-family="'Geist Mono Variable', ui-monospace, monospace"
-          font-size="11.5"
-        >
-          cello nodes
-        </text>
-        <text
-          x="328"
-          y="57"
-          fill="var(--cl-svg-muted)"
-          font-family="'Geist Mono Variable', ui-monospace, monospace"
-          font-size="10.5"
-        >
-          1 writer / cell
-        </text>
-
-        <text
-          x="162"
-          y="422"
-          text-anchor="end"
-          fill="var(--cl-svg-ink)"
-          font-family="'Geist Mono Variable', ui-monospace, monospace"
-          font-size="11.5"
-        >
-          S3 / R2 / GCS / Azure
-        </text>
-        <text
-          x="162"
-          y="407"
-          text-anchor="end"
-          fill="var(--cl-svg-muted)"
-          font-family="'Geist Mono Variable', ui-monospace, monospace"
-          font-size="10.5"
-        >
-          own.json + LTX WAL
-        </text>
-      </svg>
+      <div class={sx(s.pipelineFooter)}>
+        <span class={sx(s.pipelineStat)}>
+          <strong class={sx(s.statVal)}>~7 ms</strong>
+          <span class={sx(s.statLbl)}>p99 warm read</span>
+        </span>
+        <span class={sx(s.pipelineStat)}>
+          <strong class={sx(s.statVal)}>~25 ms</strong>
+          <span class={sx(s.statLbl)}>fleet durable write</span>
+        </span>
+        <span class={sx(s.pipelineStat)}>
+          <strong class={sx(s.statVal)}>~11 s</strong>
+          <span class={sx(s.statLbl)}>tail failover (2/10 nodes)</span>
+        </span>
+        <span class={sx(s.pipelineStat)}>
+          <strong class={sx(s.statVal)}>311 / 311</strong>
+          <span class={sx(s.statLbl)}>workerd-diff cases</span>
+        </span>
+      </div>
     </div>
   </div>
 </section>

@@ -25,50 +25,22 @@ svg {
   max-width: 100%;
 }
 
-/* Subtle engineering dot-grid canvas & theme-aware SVG variables. */
-:root {
-  --cl-dot: rgba(17, 17, 16, 0.13);
-  --cl-svg-surface: #ffffff;
-  --cl-svg-subtle: #f3f3f0;
-  --cl-svg-ink: #111110;
-  --cl-svg-muted: #66665f;
-  --cl-svg-stroke: #c6c6be;
-  --cl-svg-brand: #f8491d;
-  --cl-svg-brand-light: #ff8b6b;
-  --cl-svg-brand-dark: #c6330e;
+[hidden] {
+  display: none !important;
 }
 
-html[data-theme="dark"] {
-  --cl-dot: rgba(244, 244, 241, 0.14);
-  --cl-svg-surface: #181816;
-  --cl-svg-subtle: #20201d;
-  --cl-svg-ink: #f4f4f1;
-  --cl-svg-muted: #9a9a92;
-  --cl-svg-stroke: #3f3f3a;
-  --cl-svg-brand: #ff6438;
-  --cl-svg-brand-light: #ff9473;
-  --cl-svg-brand-dark: #d93f16;
-}
-
-.cl-dot-grid {
-  background-image: radial-gradient(var(--cl-dot) 1px, transparent 1px);
-  background-size: 16px 16px;
-}
-
-/* Native <details> summary marker reset & chevron rotation. */
-details.cl-faq-item > summary {
+details.cl-faq > summary {
   list-style: none;
 }
 
-details.cl-faq-item > summary::-webkit-details-marker {
+details.cl-faq > summary::-webkit-details-marker {
   display: none;
 }
 
-details.cl-faq-item[open] [data-faq-plus] {
+details.cl-faq[open] [data-faq-plus] {
   transform: rotate(45deg);
 }
 
-/* Theme toggle icon visibility synced with html[data-theme]. */
 html[data-theme="dark"] [data-icon-moon] {
   display: none;
 }

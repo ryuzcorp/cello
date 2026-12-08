@@ -1,5 +1,5 @@
 import * as stylex from "@stylexjs/stylex";
-import { fonts, motion, radii } from "coatx/tokens.stylex";
+import { fonts, motion, radii, shadows } from "coatx/tokens.stylex";
 import { clTokens } from "./tokens.stylex";
 
 const LG = "@media (min-width: 64rem)";
@@ -18,9 +18,9 @@ export const s = stylex.create({
     overflowX: "clip",
   },
 
-  /* Sticky Top Nav aligned to the 1200px architectural frame */
+  /* Header */
   header: {
-    backdropFilter: "blur(10px)",
+    backdropFilter: "blur(12px)",
     backgroundColor: clTokens.bg,
     borderBottomColor: clTokens.border,
     borderBottomStyle: "solid",
@@ -34,12 +34,12 @@ export const s = stylex.create({
     alignItems: "center",
     display: "flex",
     gap: "1.5rem",
-    height: "3.5rem",
+    height: "3.75rem",
     marginInline: "auto",
-    maxWidth: "75rem",
+    maxWidth: "70rem",
     paddingInline: {
-      default: "1rem",
-      [MD]: "1.5rem",
+      default: "1.25rem",
+      [MD]: "2rem",
     },
   },
 
@@ -99,8 +99,6 @@ export const s = stylex.create({
     height: "2rem",
     justifyContent: "center",
     textDecoration: "none",
-    transitionDuration: "140ms",
-    transitionProperty: "color, background-color",
     width: "2rem",
   },
 
@@ -124,113 +122,48 @@ export const s = stylex.create({
     width: "2rem",
   },
 
-  /* Architectural Blueprint Outer Frame (workerd.dev inspired) */
-  frame: {
-    borderLeftColor: {
-      default: "transparent",
-      [LG]: clTokens.border,
-    },
-    borderLeftStyle: "solid",
-    borderLeftWidth: {
-      default: 0,
-      [LG]: 1,
-    },
-    borderRightColor: {
-      default: "transparent",
-      [LG]: clTokens.border,
-    },
-    borderRightStyle: "solid",
-    borderRightWidth: {
-      default: 0,
-      [LG]: 1,
-    },
+  /* Container */
+  wrap: {
     marginInline: "auto",
-    maxWidth: "75rem",
-  },
-
-  band: {
-    borderBottomColor: clTokens.border,
-    borderBottomStyle: "solid",
-    borderBottomWidth: 1,
-  },
-
-  bandPad: {
-    paddingBlock: {
-      default: "3rem",
-      [LG]: "4.25rem",
-    },
-    paddingInline: {
-      default: "1.25rem",
-      [MD]: "2.5rem",
-      [LG]: "3.25rem",
-    },
-  },
-
-  /* Hero 2-col split */
-  heroGrid: {
-    display: "grid",
-    gridTemplateColumns: {
-      default: "minmax(0, 1fr)",
-      [LG]: "minmax(0, 1.12fr) minmax(0, 0.88fr)",
-    },
-  },
-
-  heroLeft: {
-    borderRightColor: {
-      default: "transparent",
-      [LG]: clTokens.border,
-    },
-    borderRightStyle: "solid",
-    borderRightWidth: {
-      default: 0,
-      [LG]: 1,
-    },
-    paddingBlock: {
-      default: "2.75rem",
-      [LG]: "4.5rem",
-    },
-    paddingInline: {
-      default: "1.25rem",
-      [MD]: "2.5rem",
-      [LG]: "3.25rem",
-    },
-  },
-
-  heroRight: {
-    alignItems: "center",
-    backgroundColor: clTokens.bgSubtle,
-    borderTopColor: {
-      default: clTokens.border,
-      [LG]: "transparent",
-    },
-    borderTopStyle: "solid",
-    borderTopWidth: {
-      default: 1,
-      [LG]: 0,
-    },
-    display: "flex",
-    flexDirection: "column",
-    justifyContent: "center",
-    paddingBlock: {
-      default: "2.25rem",
-      [LG]: "2.5rem",
-    },
+    maxWidth: "70rem",
     paddingInline: {
       default: "1.25rem",
       [MD]: "2rem",
     },
   },
 
-  eyebrow: {
+  section: {
+    paddingBlock: {
+      default: "3.75rem",
+      [LG]: "5.25rem",
+    },
+  },
+
+  sectionDivider: {
+    borderTopColor: clTokens.border,
+    borderTopStyle: "solid",
+    borderTopWidth: 1,
+  },
+
+  /* Centered Editorial Hero */
+  heroSection: {
+    paddingBottom: {
+      default: "3.5rem",
+      [LG]: "4.75rem",
+    },
+    paddingTop: {
+      default: "3.25rem",
+      [LG]: "5rem",
+    },
+  },
+
+  heroHead: {
     alignItems: "center",
-    color: clTokens.soft,
     display: "flex",
-    flexWrap: "wrap",
-    fontFamily: fonts.mono,
-    fontSize: "0.75rem",
-    gap: "0.5rem",
-    marginBottom: "1.25rem",
-    marginTop: 0,
+    flexDirection: "column",
+    marginInline: "auto",
+    maxWidth: "48rem",
+    textAlign: "center",
   },
 
   eyebrowPill: {
@@ -240,17 +173,18 @@ export const s = stylex.create({
     fontFamily: fonts.mono,
     fontSize: "0.75rem",
     fontWeight: 600,
+    marginBottom: "1.5rem",
+    paddingBlock: "0.25rem",
+    paddingInline: "0.75rem",
   },
 
   h1: {
     color: clTokens.ink,
-    fontSize: "clamp(2.35rem, 4.4vw, 3.625rem)",
+    fontSize: "clamp(2.35rem, 5vw, 3.875rem)",
     fontWeight: 650,
-    letterSpacing: "-0.035em",
-    lineHeight: 1.04,
-    marginBottom: 0,
-    marginTop: 0,
-    maxWidth: "14ch",
+    letterSpacing: "-0.038em",
+    lineHeight: 1.05,
+    marginBlock: 0,
     textWrap: "balance",
   },
 
@@ -258,34 +192,84 @@ export const s = stylex.create({
     color: clTokens.muted,
     fontSize: {
       default: "1rem",
-      [MD]: "1.0625rem",
+      [MD]: "1.125rem",
     },
     lineHeight: 1.6,
-    marginBottom: "1.75rem",
+    marginBottom: "2rem",
     marginTop: "1.25rem",
-    maxWidth: "52ch",
+    maxWidth: "56ch",
+    textWrap: "pretty",
   },
 
-  cliStack: {
-    display: "flex",
-    flexDirection: "column",
-    gap: "0.625rem",
-    maxWidth: "35rem",
-  },
-
-  cliRow: {
+  heroActions: {
     alignItems: "center",
-    backgroundColor: clTokens.bgCode,
+    display: "flex",
+    flexWrap: "wrap",
+    gap: "0.75rem",
+    justifyContent: "center",
+  },
+
+  btnBrand: {
+    backgroundColor: {
+      default: clTokens.brand,
+      ":hover": {
+        default: null,
+        [FINE_HOVER]: clTokens.brandHover,
+      },
+    },
+    borderColor: clTokens.brand,
+    color: "#ffffff",
+    fontWeight: 600,
+    height: "2.75rem",
+    paddingInline: "1.375rem",
+  },
+
+  btnOutline: {
+    backgroundColor: clTokens.surface,
     borderColor: clTokens.borderStrong,
-    borderRadius: radii.md,
+    color: clTokens.ink,
+    fontWeight: 550,
+    height: "2.75rem",
+    paddingInline: "1.25rem",
+  },
+
+  /* Compact Centered Install Strip */
+  installStrip: {
+    alignItems: "center",
+    backgroundColor: clTokens.surface,
+    borderColor: clTokens.borderStrong,
+    borderRadius: radii.lg,
     borderStyle: "solid",
     borderWidth: 1,
+    boxShadow: shadows.xs,
     display: "flex",
-    minHeight: "2.75rem",
+    marginInline: "auto",
+    marginTop: "1.5rem",
+    maxWidth: "38rem",
     overflow: "hidden",
+    width: "100%",
   },
 
-  cliCode: {
+  installModeBtn: {
+    backgroundColor: clTokens.surfaceMuted,
+    borderBottomWidth: 0,
+    borderLeftWidth: 0,
+    borderRightColor: clTokens.border,
+    borderRightStyle: "solid",
+    borderRightWidth: 1,
+    borderTopWidth: 0,
+    color: clTokens.ink,
+    cursor: "pointer",
+    flexShrink: 0,
+    fontFamily: fonts.mono,
+    fontSize: "0.75rem",
+    fontWeight: 600,
+    height: "2.75rem",
+    minWidth: "4.75rem",
+    paddingInline: "0.75rem",
+  },
+
+  installPre: {
     color: clTokens.ink,
     flexGrow: 1,
     fontFamily: fonts.mono,
@@ -294,17 +278,17 @@ export const s = stylex.create({
     overflowX: "auto",
     paddingBlock: "0.5rem",
     paddingInline: "0.875rem",
+    textAlign: "left",
     whiteSpace: "nowrap",
   },
 
-  cliDollar: {
+  installDollar: {
     color: clTokens.brandDeep,
     marginRight: "0.5rem",
     userSelect: "none",
   },
 
-  cliCopy: {
-    alignItems: "center",
+  installCopyBtn: {
     backgroundColor: "transparent",
     borderBottomWidth: 0,
     borderLeftColor: clTokens.border,
@@ -320,92 +304,268 @@ export const s = stylex.create({
       },
     },
     cursor: "pointer",
-    display: "inline-flex",
     flexShrink: 0,
     fontFamily: fonts.mono,
     fontSize: "0.75rem",
-    fontWeight: 500,
-    gap: "0.375rem",
+    fontWeight: 600,
     height: "2.75rem",
-    justifyContent: "center",
     minWidth: "4.75rem",
     paddingInline: "0.75rem",
-    transitionDuration: "140ms",
-    transitionProperty: "color, background-color",
   },
 
-  heroActions: {
+  heroFootNote: {
+    color: clTokens.soft,
+    fontFamily: fonts.mono,
+    fontSize: "0.75rem",
+    marginBottom: 0,
+    marginTop: "0.875rem",
+  },
+
+  /* Original 4-Stage Request Lifecycle Pipeline Card */
+  pipelineCard: {
+    backgroundColor: clTokens.surface,
+    borderColor: clTokens.border,
+    borderRadius: radii.xl,
+    borderStyle: "solid",
+    borderWidth: 1,
+    boxShadow: shadows.sm,
+    marginTop: "3.25rem",
+    overflow: "hidden",
+  },
+
+  pipelineBar: {
     alignItems: "center",
+    backgroundColor: clTokens.surfaceMuted,
+    borderBottomColor: clTokens.border,
+    borderBottomStyle: "solid",
+    borderBottomWidth: 1,
     display: "flex",
     flexWrap: "wrap",
-    gap: "0.75rem",
-    marginTop: "1.5rem",
-  },
-
-  btnBrand: {
-    backgroundColor: {
-      default: clTokens.brand,
-      ":hover": {
-        default: null,
-        [FINE_HOVER]: clTokens.brandHover,
-      },
-    },
-    borderColor: clTokens.brand,
-    color: "#ffffff",
-    fontWeight: 600,
-    height: "2.625rem",
+    gap: "0.5rem 1rem",
+    justifyContent: "space-between",
+    paddingBlock: "0.75rem",
     paddingInline: "1.25rem",
   },
 
-  btnNeutral: {
-    backgroundColor: clTokens.bg,
-    borderColor: clTokens.borderStrong,
+  pipelineTitle: {
     color: clTokens.ink,
-    fontWeight: 550,
-    height: "2.625rem",
-    paddingInline: "1.125rem",
+    fontFamily: fonts.mono,
+    fontSize: "0.75rem",
+    fontWeight: 600,
+    marginBlock: 0,
   },
 
-  /* Rivet-style single-line hero p99 / verification metrics */
-  heroStats: {
+  pipelineBadge: {
+    color: clTokens.muted,
+    fontFamily: fonts.mono,
+    fontSize: "0.75rem",
+  },
+
+  pipelineGrid: {
+    backgroundColor: clTokens.border,
+    display: "grid",
+    gap: "1px",
+    gridTemplateColumns: {
+      default: "minmax(0, 1fr)",
+      [SM]: "repeat(2, minmax(0, 1fr))",
+      [LG]: "repeat(4, minmax(0, 1fr))",
+    },
+  },
+
+  pipelineStage: {
+    backgroundColor: clTokens.surface,
+    display: "flex",
+    flexDirection: "column",
+    gap: "0.5rem",
+    paddingBlock: "1.375rem",
+    paddingInline: "1.375rem",
+  },
+
+  stageHead: {
+    alignItems: "center",
+    display: "flex",
+    justifyContent: "space-between",
+  },
+
+  stageStep: {
+    color: clTokens.brandDeep,
+    fontFamily: fonts.mono,
+    fontSize: "0.75rem",
+    fontWeight: 700,
+  },
+
+  stageMetric: {
+    backgroundColor: clTokens.surfaceMuted,
+    borderColor: clTokens.border,
+    borderRadius: radii.sm,
+    borderStyle: "solid",
+    borderWidth: 1,
+    color: clTokens.ink,
+    fontFamily: fonts.mono,
+    fontSize: "0.6875rem",
+    fontWeight: 600,
+    paddingBlock: "0.125rem",
+    paddingInline: "0.4375rem",
+  },
+
+  stageTitle: {
+    color: clTokens.ink,
+    fontSize: "0.9375rem",
+    fontWeight: 650,
+    marginBlock: 0,
+  },
+
+  stageDesc: {
+    color: clTokens.muted,
+    fontSize: "0.8125rem",
+    lineHeight: 1.55,
+    marginBlock: 0,
+  },
+
+  stageCode: {
+    color: clTokens.soft,
+    fontFamily: fonts.mono,
+    fontSize: "0.75rem",
+    marginTop: "auto",
+    paddingTop: "0.5rem",
+  },
+
+  pipelineFooter: {
+    backgroundColor: clTokens.surfaceMuted,
     borderTopColor: clTokens.border,
     borderTopStyle: "solid",
     borderTopWidth: 1,
     display: "flex",
     flexWrap: "wrap",
-    gap: "0.75rem 1.5rem",
-    listStyleType: "none",
-    marginBottom: 0,
-    marginTop: "2rem",
-    paddingInline: 0,
-    paddingTop: "1.25rem",
+    gap: "0.75rem 2rem",
+    justifyContent: "space-between",
+    paddingBlock: "0.875rem",
+    paddingInline: "1.375rem",
   },
 
-  heroStatVal: {
+  pipelineStat: {
+    alignItems: "baseline",
+    display: "inline-flex",
+    gap: "0.375rem",
+  },
+
+  statVal: {
     color: clTokens.ink,
     fontFamily: fonts.mono,
-    fontSize: "0.9375rem",
+    fontSize: "0.875rem",
     fontWeight: 700,
     fontVariantNumeric: "tabular-nums",
   },
 
-  heroStatLbl: {
+  statLbl: {
     color: clTokens.muted,
     fontSize: "0.8125rem",
-    marginLeft: "0.375rem",
   },
 
-  /* Code + Mental Model 2-col split (workerd.dev inspired) */
-  split50: {
+  /* Shared Typography */
+  kicker: {
+    color: clTokens.brandDeep,
+    fontFamily: fonts.mono,
+    fontSize: "0.75rem",
+    fontWeight: 600,
+    letterSpacing: "0.06em",
+    marginBottom: "0.5rem",
+    marginTop: 0,
+    textTransform: "uppercase",
+  },
+
+  h2: {
+    color: clTokens.ink,
+    fontSize: "clamp(1.625rem, 3vw, 2.25rem)",
+    fontWeight: 650,
+    letterSpacing: "-0.03em",
+    lineHeight: 1.12,
+    marginBlock: 0,
+    textWrap: "balance",
+  },
+
+  h3: {
+    color: clTokens.ink,
+    fontSize: "1rem",
+    fontWeight: 650,
+    letterSpacing: "-0.015em",
+    lineHeight: 1.3,
+    marginBottom: "0.375rem",
+    marginTop: 0,
+  },
+
+  lede: {
+    color: clTokens.muted,
+    fontSize: "1rem",
+    lineHeight: 1.6,
+    marginBottom: 0,
+    marginTop: "0.625rem",
+    maxWidth: "56ch",
+  },
+
+  inlineCode: {
+    backgroundColor: clTokens.surfaceMuted,
+    borderColor: clTokens.border,
+    borderRadius: radii.xs,
+    borderStyle: "solid",
+    borderWidth: 1,
+    color: clTokens.ink,
+    fontFamily: fonts.mono,
+    fontSize: "0.85em",
+    paddingBlock: "0.06em",
+    paddingInline: "0.3em",
+  },
+
+  link: {
+    color: clTokens.brandDeep,
+    fontWeight: 550,
+    textDecoration: "underline",
+    textDecorationThickness: "1px",
+    textUnderlineOffset: "3px",
+    whiteSpace: "nowrap",
+  },
+
+  sectionTopRow: {
+    alignItems: {
+      default: "flex-start",
+      [MD]: "flex-end",
+    },
+    display: "flex",
+    flexDirection: {
+      default: "column",
+      [MD]: "row",
+    },
+    gap: "1rem",
+    justifyContent: "space-between",
+    marginBottom: "2rem",
+  },
+
+  /* Tabbed Code Workbench */
+  tabsBar: {
+    display: "flex",
+    flexWrap: "wrap",
+    gap: "0.25rem",
+    marginBottom: "1.25rem",
+    maxWidth: "100%",
+  },
+
+  workbenchCard: {
+    backgroundColor: clTokens.surface,
+    borderColor: clTokens.border,
+    borderRadius: radii.xl,
+    borderStyle: "solid",
+    borderWidth: 1,
+    boxShadow: shadows.sm,
     display: "grid",
     gridTemplateColumns: {
       default: "minmax(0, 1fr)",
-      [LG]: "minmax(0, 1.05fr) minmax(0, 0.95fr)",
+      [LG]: "minmax(0, 1.45fr) minmax(0, 0.85fr)",
     },
+    overflow: "hidden",
   },
 
-  codePaneCol: {
-    backgroundColor: clTokens.bgCode,
+  workbenchCodeCol: {
+    backgroundColor: clTokens.codeBg,
     borderRightColor: {
       default: "transparent",
       [LG]: clTokens.border,
@@ -419,9 +579,9 @@ export const s = stylex.create({
     flexDirection: "column",
   },
 
-  codeFileHead: {
+  codeHead: {
     alignItems: "center",
-    backgroundColor: clTokens.bgSubtle,
+    backgroundColor: clTokens.surfaceMuted,
     borderBottomColor: clTokens.border,
     borderBottomStyle: "solid",
     borderBottomWidth: 1,
@@ -429,31 +589,13 @@ export const s = stylex.create({
     display: "flex",
     fontFamily: fonts.mono,
     fontSize: "0.75rem",
-    fontWeight: 500,
     justifyContent: "space-between",
     paddingBlock: "0.5rem",
-    paddingInline: "1.25rem",
-  },
-
-  codeFileHeadMid: {
-    borderTopColor: clTokens.border,
-    borderTopStyle: "solid",
-    borderTopWidth: 1,
-  },
-
-  codePre: {
-    color: clTokens.ink,
-    fontFamily: fonts.mono,
-    fontSize: "0.8125rem",
-    lineHeight: 1.65,
-    marginBlock: 0,
-    overflowX: "auto",
-    paddingBlock: "1.125rem",
-    paddingInline: "1.25rem",
+    paddingInline: "1.125rem",
   },
 
   codeCopyBtn: {
-    backgroundColor: "transparent",
+    backgroundColor: clTokens.surface,
     borderColor: clTokens.border,
     borderRadius: radii.sm,
     borderStyle: "solid",
@@ -472,19 +614,18 @@ export const s = stylex.create({
     paddingInline: "0.5rem",
   },
 
-  codeFoot: {
-    borderTopColor: clTokens.border,
-    borderTopStyle: "solid",
-    borderTopWidth: 1,
-    color: clTokens.soft,
+  codePre: {
+    color: clTokens.ink,
     fontFamily: fonts.mono,
-    fontSize: "0.75rem",
-    marginTop: "auto",
-    paddingBlock: "0.75rem",
+    fontSize: "0.8125rem",
+    lineHeight: 1.65,
+    marginBlock: 0,
+    overflowX: "auto",
+    paddingBlock: "1.125rem",
     paddingInline: "1.25rem",
   },
 
-  proseCol: {
+  workbenchNotes: {
     borderTopColor: {
       default: clTokens.border,
       [LG]: "transparent",
@@ -494,520 +635,208 @@ export const s = stylex.create({
       default: 1,
       [LG]: 0,
     },
-    paddingBlock: {
-      default: "2.5rem",
-      [LG]: "3.5rem",
-    },
-    paddingInline: {
-      default: "1.25rem",
-      [MD]: "2.5rem",
-      [LG]: "3.25rem",
-    },
-  },
-
-  /* Headings & Prose */
-  kicker: {
-    color: clTokens.brandDeep,
-    fontFamily: fonts.mono,
-    fontSize: "0.75rem",
-    fontWeight: 600,
-    letterSpacing: "0.06em",
-    marginBottom: "0.625rem",
-    marginTop: 0,
-    textTransform: "uppercase",
-  },
-
-  h2: {
-    color: clTokens.ink,
-    fontSize: "clamp(1.625rem, 2.8vw, 2.25rem)",
-    fontWeight: 650,
-    letterSpacing: "-0.03em",
-    lineHeight: 1.12,
-    marginBottom: 0,
-    marginTop: 0,
-    textWrap: "balance",
-  },
-
-  h3: {
-    color: clTokens.ink,
-    fontSize: "1.0625rem",
-    fontWeight: 650,
-    letterSpacing: "-0.015em",
-    lineHeight: 1.3,
-    marginBottom: "0.375rem",
-    marginTop: 0,
-  },
-
-  lede: {
-    color: clTokens.muted,
-    fontSize: "1rem",
-    lineHeight: 1.6,
-    marginBottom: 0,
-    marginTop: "0.75rem",
-    maxWidth: "56ch",
-  },
-
-  defList: {
     display: "flex",
     flexDirection: "column",
-    gap: "0.875rem",
-    listStyleType: "none",
-    marginBottom: "1.75rem",
-    marginTop: "1.5rem",
-    paddingInline: 0,
-  },
-
-  defItem: {
-    color: clTokens.muted,
-    fontSize: "0.9375rem",
-    lineHeight: 1.55,
-  },
-
-  defLead: {
-    color: clTokens.ink,
-    fontWeight: 650,
-  },
-
-  inlineCode: {
-    backgroundColor: clTokens.bgSubtle,
-    borderColor: clTokens.border,
-    borderRadius: radii.xs,
-    borderStyle: "solid",
-    borderWidth: 1,
-    color: clTokens.ink,
-    fontFamily: fonts.mono,
-    fontSize: "0.85em",
-    paddingBlock: "0.08em",
-    paddingInline: "0.32em",
-  },
-
-  link: {
-    color: clTokens.brandDeep,
-    fontWeight: 550,
-    textDecoration: "underline",
-    textDecorationThickness: "1px",
-    textUnderlineOffset: "3px",
-  },
-
-  /* 3-Column Pattern Diagrams (workerd.dev inspired) */
-  threeCol: {
-    display: "grid",
-    gridTemplateColumns: {
-      default: "minmax(0, 1fr)",
-      [LG]: "repeat(3, minmax(0, 1fr))",
-    },
-  },
-
-  patternCell: {
-    borderBottomColor: {
-      default: clTokens.border,
-      [LG]: "transparent",
-    },
-    borderBottomStyle: "solid",
-    borderBottomWidth: {
-      default: 1,
-      [LG]: 0,
-    },
-    borderRightColor: {
-      default: "transparent",
-      [LG]: clTokens.border,
-    },
-    borderRightStyle: "solid",
-    borderRightWidth: {
-      default: 0,
-      [LG]: 1,
-    },
-    display: "flex",
-    flexDirection: "column",
-  },
-
-  patternCellLast: {
-    borderBottomWidth: 0,
-    borderRightWidth: 0,
-  },
-
-  patternArt: {
-    alignItems: "center",
-    backgroundColor: clTokens.bgSubtle,
-    borderBottomColor: clTokens.border,
-    borderBottomStyle: "solid",
-    borderBottomWidth: 1,
-    display: "flex",
-    height: "10.5rem",
-    justifyContent: "center",
-    paddingInline: "1.25rem",
-  },
-
-  patternBody: {
-    paddingBlock: "1.5rem",
-    paddingInline: "1.75rem",
-  },
-
-  patternDesc: {
-    color: clTokens.muted,
-    fontSize: "0.875rem",
-    lineHeight: 1.58,
-    marginBlock: 0,
-  },
-
-  /* Bindings 4x2 Grid (sproutboat.com inspired) */
-  sectionHeaderRow: {
-    alignItems: {
-      default: "flex-start",
-      [MD]: "flex-end",
-    },
-    display: "flex",
-    flexDirection: {
-      default: "column",
-      [MD]: "row",
-    },
     gap: "1rem",
-    justifyContent: "space-between",
-    marginBottom: "2rem",
-  },
-
-  bindingsGrid: {
-    borderColor: clTokens.border,
-    borderRadius: radii.lg,
-    borderStyle: "solid",
-    borderWidth: 1,
-    display: "grid",
-    gap: "1px",
-    backgroundColor: clTokens.border,
-    gridTemplateColumns: {
-      default: "minmax(0, 1fr)",
-      [SM]: "repeat(2, minmax(0, 1fr))",
-      [LG]: "repeat(4, minmax(0, 1fr))",
-    },
-    overflow: "hidden",
-  },
-
-  bindingCard: {
-    backgroundColor: {
-      default: clTokens.bg,
-      ":hover": {
-        default: null,
-        [FINE_HOVER]: clTokens.bgSubtle,
-      },
-    },
-    color: clTokens.ink,
-    display: "flex",
-    flexDirection: "column",
-    gap: "0.5rem",
-    paddingBlock: "1.25rem",
-    paddingInline: "1.25rem",
-    textDecoration: "none",
-    transitionDuration: "140ms",
-    transitionProperty: "background-color",
-  },
-
-  bindingTop: {
-    alignItems: "center",
-    display: "flex",
-    justifyContent: "space-between",
-    gap: "0.5rem",
-  },
-
-  bindingName: {
-    color: clTokens.ink,
-    fontSize: "0.9375rem",
-    fontWeight: 650,
-    marginBlock: 0,
-  },
-
-  statusSupported: {
-    backgroundColor: clTokens.okTint,
-    borderColor: clTokens.okBorder,
-    color: clTokens.ok,
-    fontFamily: fonts.mono,
-    fontSize: "0.6875rem",
-    fontWeight: 600,
-    paddingBlock: "0.0625rem",
-    paddingInline: "0.4375rem",
-  },
-
-  bindingDesc: {
-    color: clTokens.muted,
-    fontSize: "0.8125rem",
-    lineHeight: 1.5,
-    marginBlock: 0,
-  },
-
-  bindingApi: {
-    backgroundColor: clTokens.bgSubtle,
-    borderColor: clTokens.border,
-    borderRadius: radii.sm,
-    borderStyle: "solid",
-    borderWidth: 1,
-    color: clTokens.ink,
-    fontFamily: fonts.mono,
-    fontSize: "0.75rem",
-    marginTop: "auto",
-    overflow: "hidden",
-    paddingBlock: "0.3125rem",
-    paddingInline: "0.5rem",
-    textOverflow: "ellipsis",
-    whiteSpace: "nowrap",
-  },
-
-  compatStrip: {
-    display: "flex",
-    flexDirection: "column",
-    gap: "0.5rem",
-    marginTop: "1.25rem",
-  },
-
-  compatLine: {
-    color: clTokens.muted,
-    fontSize: "0.8125rem",
-    lineHeight: 1.6,
-    marginBlock: 0,
-  },
-
-  compatStrong: {
-    color: clTokens.ink,
-    fontWeight: 600,
-    marginRight: "0.375rem",
-  },
-
-  /* Tail Latency & Verification Section (sproutboat.com inspired, ZERO p50) */
-  kpiGrid: {
-    display: "grid",
-    gap: "1rem",
-    gridTemplateColumns: {
-      default: "minmax(0, 1fr)",
-      [SM]: "repeat(2, minmax(0, 1fr))",
-      [LG]: "repeat(4, minmax(0, 1fr))",
-    },
-    marginBottom: "1.75rem",
-  },
-
-  kpiCard: {
-    backgroundColor: clTokens.bg,
-    borderColor: clTokens.border,
-    borderRadius: radii.lg,
-    borderStyle: "solid",
-    borderWidth: 1,
-    paddingBlock: "1.25rem",
-    paddingInline: "1.375rem",
-  },
-
-  kpiVal: {
-    color: clTokens.ink,
-    fontFamily: fonts.mono,
-    fontSize: "clamp(1.5rem, 2.5vw, 2rem)",
-    fontVariantNumeric: "tabular-nums",
-    fontWeight: 700,
-    letterSpacing: "-0.03em",
-    lineHeight: 1.1,
-    marginBottom: "0.375rem",
-    marginTop: 0,
-  },
-
-  kpiLbl: {
-    color: clTokens.ink,
-    fontSize: "0.875rem",
-    fontWeight: 600,
-    marginBottom: "0.25rem",
-    marginTop: 0,
-  },
-
-  kpiSub: {
-    color: clTokens.muted,
-    fontSize: "0.8125rem",
-    lineHeight: 1.5,
-    marginBlock: 0,
-  },
-
-  barCard: {
-    backgroundColor: clTokens.bgSubtle,
-    borderColor: clTokens.border,
-    borderRadius: radii.lg,
-    borderStyle: "solid",
-    borderWidth: 1,
     paddingBlock: "1.5rem",
     paddingInline: "1.5rem",
   },
 
-  barCardHead: {
-    alignItems: "baseline",
+  noteList: {
     display: "flex",
-    flexWrap: "wrap",
-    gap: "0.5rem 1rem",
-    justifyContent: "space-between",
-    marginBottom: "1.25rem",
+    flexDirection: "column",
+    gap: "0.75rem",
+    listStyleType: "none",
+    marginBlock: 0,
+    paddingInline: 0,
   },
 
-  barTitle: {
+  noteItem: {
+    borderTopColor: clTokens.border,
+    borderTopStyle: "solid",
+    borderTopWidth: 1,
+    color: clTokens.muted,
+    fontSize: "0.875rem",
+    lineHeight: 1.55,
+    paddingTop: "0.75rem",
+  },
+
+  noteLead: {
     color: clTokens.ink,
-    fontSize: "0.9375rem",
+    display: "block",
+    fontWeight: 600,
+    marginBottom: "0.125rem",
+  },
+
+  /* 3-Layer Stack Directory */
+  dirGrid: {
+    display: "grid",
+    gap: "1.25rem",
+    gridTemplateColumns: {
+      default: "minmax(0, 1fr)",
+      [LG]: "repeat(3, minmax(0, 1fr))",
+    },
+  },
+
+  dirCard: {
+    backgroundColor: clTokens.surface,
+    borderColor: clTokens.border,
+    borderRadius: radii.xl,
+    borderStyle: "solid",
+    borderWidth: 1,
+    display: "flex",
+    flexDirection: "column",
+    paddingBlock: "1.5rem",
+    paddingInline: "1.5rem",
+  },
+
+  dirTitle: {
+    borderBottomColor: clTokens.border,
+    borderBottomStyle: "solid",
+    borderBottomWidth: 1,
+    color: clTokens.ink,
+    fontSize: "1rem",
     fontWeight: 650,
+    marginBottom: "1rem",
+    marginTop: 0,
+    paddingBottom: "0.75rem",
+  },
+
+  dirList: {
+    display: "flex",
+    flexDirection: "column",
+    gap: "0.75rem",
+    listStyleType: "none",
+    marginBlock: 0,
+    paddingInline: 0,
+  },
+
+  dirItem: {
+    display: "flex",
+    flexDirection: "column",
+    gap: "0.125rem",
+  },
+
+  dirItemHead: {
+    alignItems: "center",
+    display: "flex",
+    gap: "0.5rem",
+    justifyContent: "space-between",
+  },
+
+  dirItemLink: {
+    color: {
+      default: clTokens.ink,
+      ":hover": {
+        default: null,
+        [FINE_HOVER]: clTokens.brandDeep,
+      },
+    },
+    fontSize: "0.875rem",
+    fontWeight: 600,
+    textDecoration: "none",
+  },
+
+  dirItemDesc: {
+    color: clTokens.muted,
+    fontSize: "0.8125rem",
+    lineHeight: 1.5,
     marginBlock: 0,
   },
 
-  barCaption: {
-    color: clTokens.soft,
-    fontFamily: fonts.mono,
+  unsupportedBar: {
+    backgroundColor: clTokens.surfaceMuted,
+    borderColor: clTokens.border,
+    borderRadius: radii.lg,
+    borderStyle: "solid",
+    borderWidth: 1,
+    color: clTokens.muted,
+    fontSize: "0.8125rem",
+    lineHeight: 1.6,
+    marginTop: "1.25rem",
+    paddingBlock: "0.875rem",
+    paddingInline: "1.125rem",
+  },
+
+  /* Tail Ledger + Verification Stack */
+  benchSplit: {
+    alignItems: "start",
+    display: "grid",
+    gap: "1.5rem",
+    gridTemplateColumns: {
+      default: "minmax(0, 1fr)",
+      [LG]: "minmax(0, 1.35fr) minmax(0, 0.9fr)",
+    },
+  },
+
+  ledgerCard: {
+    backgroundColor: clTokens.surface,
+    borderColor: clTokens.border,
+    borderRadius: radii.xl,
+    borderStyle: "solid",
+    borderWidth: 1,
+    overflowX: "auto",
+  },
+
+  ledgerHead: {
     fontSize: "0.75rem",
-    marginBlock: 0,
+    fontWeight: 650,
+    letterSpacing: "0.04em",
+    paddingBlock: "0.75rem",
+    paddingInline: "1rem",
+    textTransform: "uppercase",
+    whiteSpace: "nowrap",
   },
 
-  barRows: {
+  ledgerCell: {
+    color: clTokens.muted,
+    fontSize: "0.8125rem",
+    lineHeight: 1.5,
+    paddingBlock: "0.875rem",
+    paddingInline: "1rem",
+    verticalAlign: "top",
+    whiteSpace: "normal",
+  },
+
+  ledgerMetric: {
+    color: clTokens.ink,
+    fontWeight: 600,
+    textAlign: "left",
+  },
+
+  ledgerVal: {
+    color: clTokens.brandDeep,
+    fontFamily: fonts.mono,
+    fontSize: "0.875rem",
+    fontVariantNumeric: "tabular-nums",
+    fontWeight: 700,
+    whiteSpace: "nowrap",
+  },
+
+  verifyStack: {
     display: "flex",
     flexDirection: "column",
     gap: "0.875rem",
   },
 
-  barRow: {
-    alignItems: "center",
-    display: "grid",
-    gap: "0.75rem 1rem",
-    gridTemplateColumns: {
-      default: "minmax(0, 1fr)",
-      [MD]: "15.5rem minmax(0, 1fr) 4.5rem",
-    },
-  },
-
-  barName: {
-    color: clTokens.ink,
-    fontSize: "0.8125rem",
-    fontWeight: 550,
-  },
-
-  barTrack: {
-    backgroundColor: clTokens.barTrack,
-    borderRadius: radii.xs,
-    height: "0.625rem",
-    overflow: "hidden",
-    width: "100%",
-  },
-
-  barFillBrand: {
-    backgroundColor: clTokens.brand,
-    borderRadius: radii.xs,
-    height: "100%",
-    width: "4.5%",
-  },
-
-  barFillMuted: {
-    backgroundColor: clTokens.soft,
-    borderRadius: radii.xs,
-    height: "100%",
-    width: "100%",
-  },
-
-  barValue: {
-    color: clTokens.ink,
-    fontFamily: fonts.mono,
-    fontSize: "0.8125rem",
-    fontVariantNumeric: "tabular-nums",
-    fontWeight: 650,
-    textAlign: {
-      default: "left",
-      [MD]: "right",
-    },
-  },
-
-  barNote: {
-    borderTopColor: clTokens.border,
-    borderTopStyle: "solid",
-    borderTopWidth: 1,
-    color: clTokens.muted,
-    fontSize: "0.8125rem",
-    lineHeight: 1.55,
-    marginBottom: 0,
-    marginTop: "1.25rem",
-    paddingTop: "1rem",
-  },
-
-  verifyGrid: {
-    display: "grid",
-    gap: "1rem",
-    gridTemplateColumns: {
-      default: "minmax(0, 1fr)",
-      [LG]: "repeat(3, minmax(0, 1fr))",
-    },
-    marginTop: "1.25rem",
-  },
-
-  verifyCard: {
-    backgroundColor: clTokens.bg,
+  verifyItem: {
+    backgroundColor: clTokens.surface,
     borderColor: clTokens.border,
     borderRadius: radii.lg,
     borderStyle: "solid",
     borderWidth: 1,
-    paddingBlock: "1.25rem",
-    paddingInline: "1.375rem",
+    paddingBlock: "1.125rem",
+    paddingInline: "1.25rem",
   },
 
-  /* Fleet Architecture Split */
-  fleetDiagramCol: {
-    alignItems: "center",
-    backgroundColor: clTokens.bgSubtle,
-    borderRightColor: {
-      default: "transparent",
-      [LG]: clTokens.border,
-    },
-    borderRightStyle: "solid",
-    borderRightWidth: {
-      default: 0,
-      [LG]: 1,
-    },
-    display: "flex",
-    justifyContent: "center",
-    paddingBlock: "2.25rem",
-    paddingInline: {
-      default: "1.25rem",
-      [MD]: "2rem",
-    },
-  },
-
-  stepList: {
-    display: "flex",
-    flexDirection: "column",
-    gap: "1rem",
-    listStyleType: "none",
-    marginBottom: "1.5rem",
-    marginTop: "1.5rem",
-    paddingInline: 0,
-  },
-
-  stepRow: {
-    display: "flex",
-    flexDirection: "column",
-    gap: "0.375rem",
-  },
-
-  stepMeta: {
-    color: clTokens.ink,
-    fontSize: "0.875rem",
-    fontWeight: 600,
-    marginBlock: 0,
-  },
-
-  stepNumTag: {
-    color: clTokens.brandDeep,
-    fontFamily: fonts.mono,
-    marginRight: "0.5rem",
-  },
-
-  stepCmd: {
-    backgroundColor: clTokens.bgCode,
-    borderColor: clTokens.border,
-    borderRadius: radii.md,
-    borderStyle: "solid",
-    borderWidth: 1,
-    color: clTokens.ink,
-    fontFamily: fonts.mono,
-    fontSize: "0.78125rem",
+  verifyDesc: {
+    color: clTokens.muted,
+    fontSize: "0.8125rem",
     lineHeight: 1.55,
     marginBlock: 0,
-    overflowX: "auto",
-    paddingBlock: "0.625rem",
-    paddingInline: "0.875rem",
   },
 
-  /* Collapsible <details> FAQ (sproutboat.com inspired) */
+  /* FAQ */
   faqList: {
     borderTopColor: clTokens.border,
     borderTopStyle: "solid",
@@ -1026,8 +855,8 @@ export const s = stylex.create({
     color: clTokens.ink,
     cursor: "pointer",
     display: "flex",
-    fontSize: "1rem",
-    fontWeight: 550,
+    fontSize: "0.9375rem",
+    fontWeight: 600,
     gap: "1rem",
     justifyContent: "space-between",
     paddingBlock: "1.125rem",
@@ -1038,7 +867,6 @@ export const s = stylex.create({
     flexShrink: 0,
     fontFamily: fonts.mono,
     fontSize: "1.25rem",
-    fontWeight: 400,
     lineHeight: 1,
     transitionDuration: "180ms",
     transitionProperty: "transform",
@@ -1047,82 +875,69 @@ export const s = stylex.create({
 
   faqAnswer: {
     color: clTokens.muted,
-    fontSize: "0.9375rem",
-    lineHeight: 1.62,
-    marginBottom: 0,
-    marginTop: 0,
-    maxWidth: "68ch",
+    fontSize: "0.875rem",
+    lineHeight: 1.65,
+    marginBlock: 0,
+    maxWidth: "70ch",
     paddingBottom: "1.25rem",
   },
 
-  /* Closing Band (high-contrast, crisp in both light & dark) */
-  closingBand: {
-    backgroundColor: clTokens.bgInvert,
-    color: clTokens.inkInvert,
-    paddingBlock: {
-      default: "3.25rem",
-      [LG]: "4.25rem",
-    },
-    paddingInline: {
-      default: "1.25rem",
-      [MD]: "2.5rem",
-      [LG]: "3.25rem",
-    },
-  },
-
-  closingRow: {
+  /* Clean Subtle Closing Card (NOT black banner) */
+  closingCard: {
     alignItems: {
       default: "flex-start",
-      [LG]: "center",
+      [MD]: "center",
     },
+    backgroundColor: clTokens.surface,
+    borderColor: clTokens.borderStrong,
+    borderRadius: radii.xl,
+    borderStyle: "solid",
+    borderTopColor: clTokens.brand,
+    borderTopWidth: 3,
+    borderWidth: 1,
     display: "flex",
     flexDirection: {
       default: "column",
-      [LG]: "row",
+      [MD]: "row",
     },
-    gap: "2rem",
+    gap: "1.5rem",
     justifyContent: "space-between",
+    paddingBlock: "2.25rem",
+    paddingInline: {
+      default: "1.5rem",
+      [MD]: "2.5rem",
+    },
   },
 
   closingTitle: {
-    color: clTokens.inkInvert,
-    fontSize: "clamp(1.625rem, 3vw, 2.375rem)",
+    color: clTokens.ink,
+    fontSize: "clamp(1.375rem, 2.5vw, 1.875rem)",
     fontWeight: 650,
-    letterSpacing: "-0.03em",
-    lineHeight: 1.1,
-    marginBottom: "0.5rem",
+    letterSpacing: "-0.025em",
+    lineHeight: 1.15,
+    marginBottom: "0.375rem",
     marginTop: 0,
-    maxWidth: "24ch",
   },
 
   closingSub: {
-    color: clTokens.mutedInvert,
-    fontFamily: fonts.mono,
-    fontSize: "0.8125rem",
+    color: clTokens.muted,
+    fontSize: "0.9375rem",
     marginBlock: 0,
   },
 
   closingActions: {
     display: "flex",
+    flexShrink: 0,
     flexWrap: "wrap",
     gap: "0.75rem",
   },
 
-  closingGhostBtn: {
-    backgroundColor: "transparent",
-    borderColor: "rgba(246, 246, 243, 0.34)",
-    color: "#f6f6f3",
-    fontWeight: 550,
-    height: "2.625rem",
-    paddingInline: "1.125rem",
-  },
-
-  /* Structured Footer */
+  /* Footer */
   footer: {
-    backgroundColor: clTokens.bg,
     borderTopColor: clTokens.border,
     borderTopStyle: "solid",
     borderTopWidth: 1,
+    marginTop: "2rem",
   },
 
   footerInner: {
@@ -1134,7 +949,7 @@ export const s = stylex.create({
       [LG]: "1.6fr 1fr 1fr 1fr",
     },
     marginInline: "auto",
-    maxWidth: "75rem",
+    maxWidth: "70rem",
     paddingBlock: "3rem",
     paddingInline: {
       default: "1.25rem",
@@ -1194,7 +1009,7 @@ export const s = stylex.create({
     gap: "0.5rem 1.5rem",
     justifyContent: "space-between",
     marginInline: "auto",
-    maxWidth: "75rem",
+    maxWidth: "70rem",
     paddingBlock: "1.25rem",
     paddingInline: {
       default: "1.25rem",
@@ -1202,7 +1017,7 @@ export const s = stylex.create({
     },
   },
 
-  /* Syntax highlighting spans */
+  /* Syntax */
   synKey: { color: clTokens.synKey },
   synStr: { color: clTokens.synStr },
   synKw: { color: clTokens.synKw },
