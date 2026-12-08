@@ -52,8 +52,10 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       # Rootful Podman over its unix socket as the runner user (the socket
       # is world-accessible for the job's duration: an ephemeral runner,
-      # no secrets). No error is swallowed: a missing socket at the end
-      # dumps the service log and the unit status before failing.
+      # no secrets). The daemon is started directly, not through the
+      # systemd socket unit: the unit reports listening while its socket
+      # file never appears on these runners. No error is swallowed: a
+      # missing socket at the end dumps the service log before failing.
       - name: Start rootful Podman
         run: |
           set -euo pipefail
@@ -65,35 +67,22 @@ jobs:
             echo "expected podman 4.x (ubuntu-24.04), got $(podman --version)" >&2
             exit 1
           fi
+          sudo systemctl stop podman.socket podman.service 2>/dev/null || true
           sudo mkdir -p /run/podman
-          started=""
-          if sudo systemctl enable --now podman.socket; then
-            started="systemd"
-          else
-            echo "systemd socket activation failed; falling back to podman system service" >&2
-          fi
-          for i in $(seq 1 30); do
+          sudo rm -f /run/podman/podman.sock
+          sudo nohup podman system service --time=0 unix:///run/podman/podman.sock \
+            >/tmp/podman-service.log 2>&1 &
+          for i in $(seq 1 60); do
             [ -S /run/podman/podman.sock ] && break
             sleep 1
           done
           if [ ! -S /run/podman/podman.sock ]; then
-            if [ -z "$started" ]; then
-              sudo nohup podman system service --time=0 unix:///run/podman/podman.sock \
-                >/tmp/podman-service.log 2>&1 &
-              for i in $(seq 1 30); do
-                [ -S /run/podman/podman.sock ] && break
-                sleep 1
-              done
-            fi
-          fi
-          if [ ! -S /run/podman/podman.sock ]; then
-            echo "podman socket never appeared (via ${started:-service fallback})" >&2
-            sudo systemctl status podman.socket --no-pager || true
+            echo "podman socket never appeared" >&2
             cat /tmp/podman-service.log 2>/dev/null || true
             exit 1
           fi
           sudo chmod 666 /run/podman/podman.sock
-          echo "podman socket ready via ${started:-service fallback}"
+          echo "podman socket ready"
       # Workload image the engine tests start, plus the fence image the
       # fence install needs. The fence Dockerfile is the
       # `FENCE_DOCKERFILE` const in `crates/cello/deploy.rs` (pinned by
