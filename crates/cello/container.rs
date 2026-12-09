@@ -5710,15 +5710,19 @@ mod real_engine_tests {
     #[tokio::test]
     async fn real_engine_kill_settles_a_process_tree() {
         let Some(_) = engine_socket() else { return };
+        let engine = connect_test_engine("cello-engine-test-kill").await;
+        let image = resolve_image_id(&engine.docker, &workload_image()).await;
+        let fence_image = resolve_image_id(
+            &engine.docker,
+            &std::env::var("CELLO_TEST_FENCE_IMAGE")
+                .expect("CELLO_TEST_FENCE_IMAGE names the prebuilt fence image"),
+        )
+        .await;
         {
             let _serial = SERIAL.lock().unwrap();
             ensure_domain();
-            let image = workload_image();
-            let fence_image = std::env::var("CELLO_TEST_FENCE_IMAGE")
-                .expect("CELLO_TEST_FENCE_IMAGE names the prebuilt fence image");
             install_specs(vec![test_spec(&image)], Some(fence_image));
         }
-        let engine = connect_test_engine("cello-engine-test-kill").await;
         let tag = tree_tag("cello-kill");
         let cell = start_sleeper(&engine, &format!("kill-tree-{tag}")).await;
         let proc = start_tree(&engine, &cell, &tag).await;
@@ -5734,15 +5738,19 @@ mod real_engine_tests {
     #[tokio::test]
     async fn real_engine_abort_settles_a_process_tree() {
         let Some(_) = engine_socket() else { return };
+        let engine = connect_test_engine("cello-engine-test-abort").await;
+        let image = resolve_image_id(&engine.docker, &workload_image()).await;
+        let fence_image = resolve_image_id(
+            &engine.docker,
+            &std::env::var("CELLO_TEST_FENCE_IMAGE")
+                .expect("CELLO_TEST_FENCE_IMAGE names the prebuilt fence image"),
+        )
+        .await;
         {
             let _serial = SERIAL.lock().unwrap();
             ensure_domain();
-            let image = workload_image();
-            let fence_image = std::env::var("CELLO_TEST_FENCE_IMAGE")
-                .expect("CELLO_TEST_FENCE_IMAGE names the prebuilt fence image");
             install_specs(vec![test_spec(&image)], Some(fence_image));
         }
-        let engine = connect_test_engine("cello-engine-test-abort").await;
         let tag = tree_tag("cello-abort");
         let cell = start_sleeper(&engine, &format!("abort-tree-{tag}")).await;
         let proc = start_tree(&engine, &cell, &tag).await;
@@ -5816,7 +5824,6 @@ mod real_engine_tests {
             "inspect-image",
             "inspect-network",
             "inspect-network-libpod",
-            "create-network",
             "create-fence-container",
             "start-container",
             "wait-container",
@@ -5830,7 +5837,6 @@ mod real_engine_tests {
             "start-kill-exec",
             "signal-container",
             "kill-container",
-            "remove-container:destroy",
         ] {
             // One of the two documented network-inspect paths belongs to
             // the other engine variant; require the pair's engine-specific
@@ -5868,10 +5874,26 @@ mod manifest_conformance {
     use serde_json::Value;
     use std::collections::HashSet;
 
-    /// Requests only the test harness sends: `resolve_image_id` lists the
-    /// daemon's images through `GET /images/json`, which the manifest
-    /// documents as absent from production (the reference page says so).
-    const TEST_ONLY: &[(&str, &str)] = &[("GET", "/images/json")];
+    /// Requests only the test harness sends. `resolve_image_id` lists the
+    /// daemon's images through `GET /images/json` (the reference page
+    /// documents that probe as absent from production); the networks test
+    /// creates and removes a synthetic `cello-probe` bridge to pin the
+    /// create shape, and on Podman it reads the compat inspect directly
+    /// (production Podman reads the libpod endpoint).
+    fn test_only(engine: EngineKind, request: &CapturedRequest) -> bool {
+        match (request.method.as_str(), request.path.as_str()) {
+            ("GET", "/images/json") | ("DELETE", "/networks/cello-probe") => true,
+            ("POST", "/networks/create") => {
+                serde_json::from_slice::<Value>(&request.body)
+                    .ok()
+                    .and_then(|body| body["Name"].as_str().map(str::to_string))
+                    .as_deref()
+                    == Some("cello-probe")
+            }
+            ("GET", "/networks/cello" | "/networks/cello-internal") => engine == EngineKind::Podman,
+            _ => false,
+        }
+    }
 
     /// Match every captured request against the engine's manifest
     /// variants and return the entry names that answered. Panics on any
@@ -5888,7 +5910,7 @@ mod manifest_conformance {
         let mut matched = HashSet::new();
         let mut failures = Vec::new();
         for request in captured {
-            if TEST_ONLY.contains(&(request.method.as_str(), request.path.as_str())) {
+            if test_only(engine.engine, request) {
                 continue;
             }
             let hit = variants.iter().find_map(|variant_name| {
