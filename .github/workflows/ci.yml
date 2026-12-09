@@ -20,6 +20,11 @@
 #                                  manifest still equals the generated one,
 #                                  and a manifest content move carries a
 #                                  MANIFEST_VERSION bump
+#                                `engine-docker` / `engine-podman`: the live
+#                                  container-engine lanes (reusable
+#                                  workflows), required when the engine
+#                                  surface or manifest moved and on `main`,
+#                                  deliberately skipped otherwise
 #                                `ci-ok`: the single required check; a
 #                                  skipped docker job counts as ok
 #   `v*` tag push                publish.yml: verify (including that `ci-ok`
@@ -218,6 +223,10 @@ jobs:
             engine:
               - 'crates/cello/container.rs'
               - 'crates/cello/docker.rs'
+              - 'crates/cello/deploy.rs'
+              - '.github/workflows/ci.yml'
+              - '.github/workflows/docker.yml'
+              - '.github/workflows/podman.yml'
       # The manifest itself: generator plus committed copy.
       - id: manifest
         uses: dorny/paths-filter@0e4a8c6effa4802afeda77dc8d303f8176d7dfad # v3
@@ -299,6 +308,28 @@ jobs:
             scripts/check-manifest-bump.sh "$base" "$head"
           fi
 
+  # Live container-engine lanes: real Docker and Podman 4.9/5.7 run the
+  # `real_engine_*` tests and match every captured request against the
+  # committed manifest. Reusable workflows called once here, so the lanes
+  # execute exactly once; a standalone trigger would run them twice.
+  # `ci-ok` requires them when an engine surface changed and accepts a
+  # deliberate skip otherwise. `main` pushes always run them.
+  engine-docker:
+    name: Engine lanes (Docker)
+    needs: changes
+    if: github.event_name != 'pull_request' || needs.changes.outputs.engine == 'true' || needs.changes.outputs.manifest == 'true'
+    uses: ./.github/workflows/docker.yml
+    permissions:
+      contents: read
+
+  engine-podman:
+    name: Engine lanes (Podman)
+    needs: changes
+    if: github.event_name != 'pull_request' || needs.changes.outputs.engine == 'true' || needs.changes.outputs.manifest == 'true'
+    uses: ./.github/workflows/podman.yml
+    permissions:
+      contents: read
+
   # The single required check: branch protection requires `ci-ok` instead of
   # the old per-arch job names. A skipped docker job counts as ok; skipped
   # lint, test and manifest-drift count as ok only on a pull request that
@@ -308,7 +339,7 @@ jobs:
   ci-ok:
     name: ci-ok
     if: always()
-    needs: [lint, test, changes, docker, manifest-drift]
+    needs: [lint, test, changes, docker, manifest-drift, engine-docker, engine-podman]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -322,7 +353,10 @@ jobs:
           DOCKER: ${{ needs.docker.result }}
           DRIFT: ${{ needs.manifest-drift.result }}
           CODE: ${{ needs.changes.outputs.code }}
+          ENGINE: ${{ needs.changes.outputs.engine }}
           MANIFEST: ${{ needs.changes.outputs.manifest }}
+          ENGINE_DOCKER: ${{ needs.engine-docker.result }}
+          ENGINE_PODMAN: ${{ needs.engine-podman.result }}
           EVENT: ${{ github.event_name }}
         run: |
           set -euo pipefail
@@ -357,4 +391,25 @@ jobs:
               ;;
             *) echo "manifest-drift is required but was $DRIFT" >&2; fail=1 ;;
           esac
+          # Live engine lanes: always required on `main`, and on a pull
+          # request that moved the engine surface or the manifest (which
+          # includes the lane wiring itself). A deliberate skip on any
+          # other pull request is accepted; a skip when required is not.
+          require_engine=0
+          if [ "$EVENT" != "pull_request" ]; then
+            require_engine=1
+          fi
+          if [ "$ENGINE" = "true" ] || [ "$MANIFEST" = "true" ]; then
+            require_engine=1
+          fi
+          for lane in "engine-docker:$ENGINE_DOCKER" "engine-podman:$ENGINE_PODMAN"; do
+            name=${lane%%:*} result=${lane#*:}
+            if [ "$result" = "success" ]; then continue; fi
+            if [ "$result" = "skipped" ] && [ "$require_engine" = 0 ]; then
+              echo "$name skipped: no engine or manifest change"
+              continue
+            fi
+            echo "$name is required but was $result" >&2
+            fail=1
+          done
           exit "$fail"

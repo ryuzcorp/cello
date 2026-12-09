@@ -233,12 +233,14 @@ impl Docker {
             Some(value) => Bytes::from(serde_json::to_vec(&value)?),
             None => Bytes::new(),
         };
-        let request = self.request(method, path, body.clone())?;
+        #[cfg(test)]
+        let recorded = body.clone();
+        let request = self.request(method, path, body)?;
         let (response, _sender) = self.send(request).await?;
         // Record after the send: a socket failure must not count as an
         // attempted request in the manifest-conformance lanes.
         #[cfg(test)]
-        self.record(method, path, "application/json", &body);
+        self.record(method, path, "application/json", &recorded);
         let status = response.status();
         let body = response
             .into_body()
