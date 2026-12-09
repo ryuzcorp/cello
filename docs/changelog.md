@@ -3,6 +3,10 @@ title: Changelog
 description: What shipped in each Cello release, from v0.6.3-ryuzcorp.4 to v0.3.8.
 ---
 
+## Unreleased
+
+- **Engine conformance covers Docker and Podman 4.9/5.7, and checks the manifest against live traffic.** The `real_engine_*` tests now capture every request the node sends the daemon and match it against the committed `cello-engine/v1` entry for the engine variant; an entry that stops describing a real request fails the lane. GitHub-hosted lanes run them on Docker 28.0.4 (ubuntu-24.04), Podman 4.9.3 (ubuntu-24.04), and Podman 5.7.0 (ubuntu-26.04), each asserting its daemon version. No production change.
+
 ## v0.3.8
 v0.3.7 was tagged but never published: the publish gate's CI-run lookup failed on its commit (fixed in this release), so no v0.3.7 release, images, or manifest exist. 0.3.8 ships everything below.
 0.3.8 adds a versioned engine-request manifest (`cello-engine/v1`) so container-engine consumers can pin the exact requests a Cello release sends the engine. No storage format change, no behavior change, no required migration.

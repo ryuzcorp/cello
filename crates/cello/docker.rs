@@ -53,6 +53,23 @@ pub(crate) const LIFECYCLE_TIMEOUT: Duration = Duration::from_secs(60);
 #[derive(Clone, Debug)]
 pub struct Docker {
     socket: PathBuf,
+    /// Every request this client sends, in order, for the engine
+    /// conformance lanes: tests grab the client they hand the engine, run
+    /// a real lifecycle, and match the captured requests against the
+    /// engine manifest. Compiled out of production builds.
+    #[cfg(test)]
+    capture: Option<std::sync::Arc<std::sync::Mutex<Vec<CapturedRequest>>>>,
+}
+
+/// One request as it went on the wire, for manifest conformance.
+#[cfg(test)]
+#[derive(Clone, Debug)]
+pub(crate) struct CapturedRequest {
+    pub method: String,
+    /// The request path including its query, exactly as built.
+    pub path: String,
+    pub content_type: Option<String>,
+    pub body: Vec<u8>,
 }
 
 /// A raw bidirectional stream the daemon hijacked for an exec or attach.
@@ -82,6 +99,38 @@ impl Docker {
     pub fn new(socket: impl Into<PathBuf>) -> Self {
         Self {
             socket: socket.into(),
+            #[cfg(test)]
+            capture: None,
+        }
+    }
+
+    /// Start recording the requests this client sends. Test-only: the
+    /// engine conformance lanes validate the captured traffic against the
+    /// committed manifest, so an entry that stops describing a real
+    /// request fails CI instead of passing the generator-only drift test.
+    #[cfg(test)]
+    pub(crate) fn with_capture(mut self) -> Self {
+        self.capture = Some(std::sync::Arc::new(std::sync::Mutex::new(Vec::new())));
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn captured(&self) -> Vec<CapturedRequest> {
+        self.capture
+            .as_ref()
+            .map(|capture| capture.lock().unwrap().clone())
+            .unwrap_or_default()
+    }
+
+    #[cfg(test)]
+    fn record(&self, method: &str, path: &str, content_type: &str, body: &[u8]) {
+        if let Some(capture) = &self.capture {
+            capture.lock().unwrap().push(CapturedRequest {
+                method: method.to_string(),
+                path: path.to_string(),
+                content_type: Some(content_type.to_string()),
+                body: body.to_vec(),
+            });
         }
     }
 
@@ -184,6 +233,8 @@ impl Docker {
             Some(value) => Bytes::from(serde_json::to_vec(&value)?),
             None => Bytes::new(),
         };
+        #[cfg(test)]
+        self.record(method, path, "application/json", &body);
         let (response, _sender) = self.send(self.request(method, path, body)?).await?;
         let status = response.status();
         let body = response
@@ -335,6 +386,8 @@ impl Docker {
     /// node can hold; a streaming upload is the next step when an image
     /// outgrows that.
     pub async fn post_octets(&self, path: &str, body: Bytes, what: &str) -> anyhow::Result<Reply> {
+        #[cfg(test)]
+        self.record("POST", path, "application/x-tar", &body);
         let request = Request::builder()
             .method("POST")
             .uri(format!("{API}{path}"))
@@ -369,6 +422,13 @@ impl Docker {
         path: &str,
         body: serde_json::Value,
     ) -> anyhow::Result<Box<dyn Stream>> {
+        #[cfg(test)]
+        self.record(
+            "POST",
+            path,
+            "application/json",
+            &serde_json::to_vec(&body)?,
+        );
         let request = Request::builder()
             .method("POST")
             .uri(format!("{API}{path}"))
