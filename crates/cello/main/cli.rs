@@ -51,6 +51,7 @@ pub(crate) enum Action {
     Credentials(Vec<String>),
     Token(Vec<String>),
     Disconnect(Vec<String>),
+    EngineManifest(Vec<String>),
     Help,
     Version,
 }
@@ -102,6 +103,7 @@ pub(crate) fn action_from_process() -> anyhow::Result<Action> {
             "credentials" => return Ok(Action::Credentials(arguments)),
             "token" => return Ok(Action::Token(arguments)),
             "disconnect" => return Ok(Action::Disconnect(arguments)),
+            "engine-manifest" => return Ok(Action::EngineManifest(arguments)),
             _ => {}
         }
     }
@@ -300,6 +302,7 @@ USAGE:
   cello queue info|peek|purge|pause|resume|redrive QUEUE --bucket [s3://|gs://|az://]NAME[/PREFIX]
   cello r2 get|head|put|delete|list BUCKET [KEY] --bucket [s3://|gs://|az://]NAME[/PREFIX]
   cello diagnose --bucket [s3://|gs://|az://]NAME[/PREFIX] [OPTIONS] [--peer NODE_ID]...
+  cello engine-manifest [--engine docker|podman] [--apparmor]
 
 Production install: cello --bucket s3://NAME [OPTIONS]
                     cello --bucket gs://NAME [OPTIONS]
@@ -340,6 +343,13 @@ OPTIONS:
                          when a trusted proxy replaces both headers
   -h, --help             Show this help
   -V, --version          Show the cello version
+
+`cello engine-manifest` prints the versioned manifest of every request this
+node sends the container engine, generated from the same constants and
+constructors the node uses. The full document covers the docker, podman,
+and podman+apparmor variants; `--engine docker|podman` prints one variant
+(`--apparmor` selects the Podman AppArmor shape). See
+Engine manifest in the reference docs.
 
 ENVIRONMENT:
   Boolean variables accept only `0` or `1`; invalid values stop startup.

@@ -37,7 +37,7 @@ const API: &str = "";
 /// under the IoContext lifetime, which the event waits out). Waits,
 /// hijacked streams, and image transfers are inherently long and stay
 /// unbounded: `call`, `post_octets`, and `hijack`.
-const CONTROL_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const CONTROL_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How long a container lifecycle call waits for the daemon: create,
 /// start, and remove. These touch storage and the runtime, so a

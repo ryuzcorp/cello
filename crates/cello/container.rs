@@ -38,6 +38,12 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{mpsc, watch};
 
+/// The versioned engine-request manifest (`cello engine-manifest`), generated
+/// from this module's own `const`s and `fn`s. A child module so the drift
+/// test lives next to the pinned constants it guards.
+#[path = "container_engine_manifest.rs"]
+pub mod engine_manifest;
+
 /// One `containers[]` entry of a deployment, as the node sees it.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ContainerSpec {
@@ -632,6 +638,39 @@ fn fence_base_rules(engine: EngineKind) -> String {
 /// per-engine composition without a daemon.
 fn fence_install_payload(inet: String) -> String {
     format!("{inet}{BRIDGE_FENCE_RULES}")
+}
+
+/// The `POST /containers/create` body that installs the fence, pure so
+/// tests and the engine manifest pin the per-shape bytes without a daemon:
+/// `image` is the fence image reference, `node` this node's id, `rules`
+/// the installed ruleset ([`fence_rules_for_install`]), and `apparmor` the
+/// [`fence_loads_apparmor_profile`] verdict. [`ensure_fence`] sends exactly
+/// this value; the manifest publishes its template with the same slots.
+fn fence_create_body(image: &str, node: &str, rules: &str, apparmor: bool) -> Value {
+    let mut env = vec![format!("CELLO_NFT={rules}")];
+    if apparmor {
+        env.push("CELLO_APPARMOR=1".to_string());
+        env.push(format!("CELLO_PROFILE={CELLO_APPARMOR_PROFILE}"));
+    }
+    let mut host_config = json!({
+        "NetworkMode": "host",
+        "CapAdd": ["NET_ADMIN"],
+    });
+    if apparmor {
+        host_config["SecurityOpt"] = json!(["apparmor=unconfined"]);
+        host_config["CapAdd"] = json!(["NET_ADMIN", "MAC_ADMIN"]);
+        host_config["Binds"] = json!([
+            "/sys/kernel/security:/sys/kernel/security",
+            "/etc/apparmor.d:/etc/apparmor.d:ro"
+        ]);
+    }
+    json!({
+        "Image": image,
+        "Env": env,
+        "Cmd": ["sh", "-c", FENCE_SH],
+        "Labels": { "cello.node": node, "cello.fence": "1" },
+        "HostConfig": host_config,
+    })
 }
 
 /// Docker's bridge option that forbids traffic between two containers on
@@ -1757,30 +1796,7 @@ impl ContainerEngine {
         // run unkilled. Docker fences (and kernels without enforcement)
         // skip all of this and keep the old privileges.
         let apparmor = fence_loads_apparmor_profile(self.engine, node_kernel_enforces_apparmor());
-        let mut env = vec![format!("CELLO_NFT={rules}")];
-        if apparmor {
-            env.push("CELLO_APPARMOR=1".to_string());
-            env.push(format!("CELLO_PROFILE={CELLO_APPARMOR_PROFILE}"));
-        }
-        let mut host_config = json!({
-            "NetworkMode": "host",
-            "CapAdd": ["NET_ADMIN"],
-        });
-        if apparmor {
-            host_config["SecurityOpt"] = json!(["apparmor=unconfined"]);
-            host_config["CapAdd"] = json!(["NET_ADMIN", "MAC_ADMIN"]);
-            host_config["Binds"] = json!([
-                "/sys/kernel/security:/sys/kernel/security",
-                "/etc/apparmor.d:/etc/apparmor.d:ro"
-            ]);
-        }
-        let body = json!({
-            "Image": image,
-            "Env": env,
-            "Cmd": ["sh", "-c", FENCE_SH],
-            "Labels": { "cello.node": self.node, "cello.fence": "1" },
-            "HostConfig": host_config,
-        });
+        let body = fence_create_body(&image, &self.node, &rules, apparmor);
         // A timed-out create may leave a stopped fence container whose
         // id this call never learned; it carries the cello.node label,
         // so the next restart's reap removes it. Accepted as-is: eager
@@ -2703,9 +2719,23 @@ const EXEC_ID_ENV: &str = "CELLO_EXEC_ID";
 /// would let a prefixed name select an unrelated process. `path` is the
 /// environ file (a shell word, quoted by the caller); the redirect sits
 /// on `tr`, ahead of the pipe, so no leading-redirect subtlety.
+///
+/// Test-only: the runtime builds the scan from [`KILL_SCAN_TEMPLATE`],
+/// which carries this fragment inline. Tests keep the two in sync and run
+/// the real fragment through `sh` below.
+#[cfg(test)]
 fn kill_scan_entry_match(path: &str, id: u64) -> String {
     format!("tr '\\0' '\\n' <{path} 2>/dev/null|grep -qx \"{EXEC_ID_ENV}={id};\"")
 }
+
+/// The kill-scan template with its two numeric slots: `{id}` is the exec
+/// marker [`kill_scan_script`] substitutes, `{signal}` the signal number.
+/// The manifest (`engine_manifest`) hashes this template and publishes the
+/// slot patterns, so Noite can pin the scan without byte-copying it; the
+/// runtime [`kill_scan_script`] substitutes the same slots, so the two can
+/// never drift. Both interpolations stay numeric, so the command cannot
+/// inject. A zero match exits nonzero.
+const KILL_SCAN_TEMPLATE: &str = "m=0;for d in /proc/[0-9]*;do if tr '\\0' '\\n' <\"$d/environ\" 2>/dev/null|grep -qx \"CELLO_EXEC_ID={id};\" 2>/dev/null;then kill -{signal} \"${d#/proc/}\" 2>/dev/null;m=$((m+1));fi;done;exit $((m == 0))";
 
 /// The shell scan that signals one exec's process tree: every `/proc`
 /// entry whose environment carries the exec's marker as a whole
@@ -2714,13 +2744,11 @@ fn kill_scan_entry_match(path: &str, id: u64) -> String {
 /// does need `sh`, `tr`, `grep`, and `/proc` — plus, on Podman, the
 /// `cello-default` AppArmor profile (see `CELLO_APPARMOR_PROFILE`), since
 /// the stock `containers-default` profile denies both the environ reads
-/// and the signals. Both interpolations are numeric, so the command
-/// cannot inject. A zero match exits nonzero.
+/// and the signals. A zero match exits nonzero.
 fn kill_scan_script(id: u64, signal: u32) -> String {
-    format!(
-          "m=0;for d in /proc/[0-9]*;do if {} 2>/dev/null;then kill -{signal} \"${{d#/proc/}}\" 2>/dev/null;m=$((m+1));fi;done;exit $((m == 0))",
-          kill_scan_entry_match("\"$d/environ\"", id)
-      )
+    KILL_SCAN_TEMPLATE
+        .replace("{id}", &id.to_string())
+        .replace("{signal}", &signal.to_string())
 }
 
 /// The `POST /containers/{id}/exec` body that runs the kill scan, pure
