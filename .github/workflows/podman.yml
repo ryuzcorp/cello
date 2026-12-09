@@ -1,11 +1,17 @@
-# Cello on Podman: the container-engine conformance lane.
+# Cello on Podman: the container-engine conformance lanes.
 #
-# The normal `ci.yml` suite never sees a container engine (and the
-# Docker lane has no daemon either); these are the only tests that drive
-# a real one. They run against the rootful Podman on an ubuntu-24.04
-# runner (Podman 4.9.x, the version the sandbox plane targets), where the
-# test process and the daemon share the host, and they stay skipped
+# The normal `ci.yml` suite never sees a container engine; these are the
+# only tests that drive a real daemon, together with the Docker lane in
+# `docker.yml`. They run rootful on GitHub-hosted Ubuntu runners, where
+# the test process and the daemon share the host, and stay skipped
 # everywhere else (`CELLO_TEST_ENGINE_SOCK` unset).
+#
+# Two lanes pin the versions the stack targets: Podman 4.9.3 (ubuntu-24.04,
+# runner image 20261129.29.1) reproduces the ICC/netavark behaviour the
+# sandbox plane was written against, and Podman 5.7.0 (ubuntu-26.04,
+# runner image 20261129.15.1) is the version Noite prod runs. The version
+# assertions below fail loudly when a runner image drifts, instead of
+# silently testing one version twice.
 #
 # The filter runs every `real_engine_*` lib test; later slices extend
 # the lane by adding tests under that prefix, no workflow change needed.
@@ -26,12 +32,14 @@ concurrency:
 
 jobs:
   podman-engine:
-    name: Engine conformance (Podman)
-    # Pinned to 24.04: it ships Podman 4.9.x, the version the ICC bug and
-    # Noite prod target. `ubuntu-latest` drifts (it served 5.7.0), which
-    # would silently stop reproducing the 4.9-only behaviour; the version
-    # assertion below fails loudly instead.
-    runs-on: ubuntu-24.04
+    name: Engine conformance (Podman ${{ matrix.minor }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: ubuntu-24.04, minor: "4.9" }
+          - { runner: ubuntu-26.04, minor: "5.7" }
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     permissions:
       contents: read
@@ -51,9 +59,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
           toolchain: 1.98.1
+      # Per-minor key: the matrix legs share one job id and cache scope.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          key: podman
+          key: podman-${{ matrix.minor }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
       # Rootful Podman over its unix socket as the runner user (the socket
       # is world-accessible for the job's duration: an ephemeral runner,
@@ -67,9 +76,9 @@ jobs:
           command -v podman >/dev/null || sudo apt-get install -y podman
           podman --version
           podman info 2>/dev/null | grep -iE 'version|backend' | head -5 || true
-          major=$(podman --version | sed -E 's/^podman version ([0-9]+).*/\1/')
-          if [ "$major" != "4" ]; then
-            echo "expected podman 4.x (ubuntu-24.04), got $(podman --version)" >&2
+          minor=$(podman --version | sed -E 's/^podman version ([0-9]+\.[0-9]+).*/\1/')
+          if [ "$minor" != "${{ matrix.minor }}" ]; then
+            echo "expected podman ${{ matrix.minor }} on ${{ matrix.runner }}, got $(podman --version)" >&2
             exit 1
           fi
           # The test asserts the installed bridge table through nftables.

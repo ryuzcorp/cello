@@ -1,0 +1,100 @@
+# Cello on Docker: the container-engine conformance lane.
+#
+# The normal `ci.yml` suite never sees a daemon; this lane and the Podman
+# lanes in `podman.yml` are the only tests that drive a real engine. It
+# runs against the preinstalled rootful Docker daemon on an ubuntu-24.04
+# runner (Docker 28.0.4, runner image 20261129.29.1), where the test
+# process and the daemon share the host, and stays skipped everywhere
+# else (`CELLO_TEST_ENGINE_SOCK` unset). The version assertion fails
+# loudly when the runner image drifts.
+#
+# The filter runs every `real_engine_*` lib test, including the manifest
+# conformance check: each captured request must match a committed
+# `cello-engine/v1` entry for this engine.
+name: docker
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: docker-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  docker-engine:
+    name: Engine conformance (Docker)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    env:
+      CELLO_TEST_IMAGE: node:26-trixie-slim
+      CELLO_TEST_FENCE_IMAGE: cello-fence:ci
+      CELLO_TEST_ENGINE_SOCK: /var/run/docker.sock
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: 1.98.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: docker
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      # The daemon is the runner's own rootful Docker; the tests dial its
+      # socket as the runner user. The fence container gets NET_ADMIN from
+      # the manifest, and the test asserts the installed bridge table
+      # through the host's nftables (passwordless sudo, ephemeral runner).
+      - name: Check the daemon
+        run: |
+          set -euo pipefail
+          docker version
+          major=$(docker version --format '{{.Server.Version}}' | cut -d. -f1)
+          if [ "$major" != "28" ]; then
+            echo "expected Docker 28.x on ubuntu-24.04, got $(docker version --format '{{.Server.Version}}')" >&2
+            exit 1
+          fi
+          command -v nft >/dev/null || sudo apt-get install -y nftables
+          test -S /var/run/docker.sock
+      # Workload image the engine tests start, plus the fence image the
+      # fence install needs. The fence Dockerfile is the
+      # `FENCE_DOCKERFILE` const in `crates/cello/deploy.rs` (pinned by
+      # its unit test); the job extracts it rather than duplicating it.
+      - name: Pull and build test images
+        run: |
+          set -euo pipefail
+          docker pull "$CELLO_TEST_IMAGE"
+          python3 - <<'EOF' > /tmp/fence.Dockerfile
+          import re
+          src = open('crates/cello/deploy.rs').read()
+          m = re.search(r'const FENCE_DOCKERFILE: &str = "(.*?)";', src)
+          assert m, "FENCE_DOCKERFILE const not found"
+          open('/tmp/fence.Dockerfile', 'w').write(
+              m.group(1).encode().decode('unicode_escape'))
+          EOF
+          cat /tmp/fence.Dockerfile
+          docker build -t cello-fence:ci -f /tmp/fence.Dockerfile /tmp
+          docker image inspect "$CELLO_TEST_FENCE_IMAGE" >/dev/null
+      - name: Engine conformance
+        run: cargo test --profile ci -p cello --lib -- real_engine_
+      - name: Dump engine state
+        if: failure()
+        run: |
+          docker version || true
+          docker images --format '{{.Repository}}:{{.Tag}} {{.ID}}' || true
+          echo "--- service processes and listeners ---"
+          pgrep -af dockerd || true
+          ss -lxp 2>/dev/null | grep -i docker || echo "no docker listeners seen by ss"
+          docker network ls
+          docker ps -a
+          docker network inspect cello || true
+          echo "--- installed fence tables ---"
+          sudo -n nft list tables || echo "nft list failed"
+          sudo -n nft list table bridge cello || true

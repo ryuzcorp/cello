@@ -4944,11 +4944,12 @@ mod lifecycle_tests {
 
 /// Real-daemon engine conformance: black-box tests against a live
 /// container engine, skipped unless `CELLO_TEST_ENGINE_SOCK` names its
-/// socket. The normal gate (and the Docker lane) never sets it, so these
-/// never run there; the Podman CI job sets it to the rootful Podman
-/// socket on an ubuntu-24.04 runner, where cello and the daemon share
-/// the host. Each test serializes on `SERIAL`: `install_specs` and the
-/// fence image are process-global.
+/// socket. The normal gate never sets it; the Docker and Podman CI jobs
+/// set it to the rootful daemon socket (Podman 4.9.3 on ubuntu-24.04 and
+/// 5.7.0 on ubuntu-26.04), where cello and the daemon share the host.
+/// Each test serializes on `SERIAL`: `install_specs` and the fence image
+/// are process-global. Every test also matches the requests it sent
+/// against the engine manifest (`manifest_conformance`).
 #[cfg(test)]
 mod real_engine_tests {
     use super::kill_tests::ensure_domain;
@@ -4990,12 +4991,21 @@ mod real_engine_tests {
             .tempdir()
             .expect("engine test data dir")
             .keep();
-        let docker = Docker::new(&socket);
+        let docker = Docker::new(&socket).with_capture();
         Arc::new(
             ContainerEngine::connect(docker, node.to_string(), None, None, Vec::new(), data_dir)
                 .await
                 .expect("connect the test engine"),
         )
+    }
+
+    /// Match every request this engine sent against the manifest variant
+    /// its daemon selects. A manifest entry that stops describing a real
+    /// request fails here, in the engine's own lane.
+    fn assert_manifest_conformance(
+        engine: &Arc<ContainerEngine>,
+    ) -> std::collections::HashSet<String> {
+        super::manifest_conformance::assert_requests_match(engine, &engine.docker.captured())
     }
 
     fn test_spec(image: &str) -> ContainerSpec {
@@ -5451,6 +5461,7 @@ mod real_engine_tests {
             .destroy(&client)
             .await
             .expect("remove the test client");
+        assert_manifest_conformance(&engine);
     }
     /// Podman serves container DNS from the netavark gateway, which the
     /// fence used to reject: a fenced container on Podman failed every
@@ -5558,6 +5569,7 @@ mod real_engine_tests {
             .destroy(&client)
             .await
             .expect("remove the test client");
+        assert_manifest_conformance(&engine);
     }
 
     /// One workload container running `sleep`, with a caller-chosen scope
@@ -5713,6 +5725,7 @@ mod real_engine_tests {
         await_tree_exit_and_spare_container(&engine, &cell, &proc, 9, 137).await;
         await_tree_dead(&engine, &cell, &tag).await;
         engine.destroy(&cell).await.expect("remove the test cell");
+        assert_manifest_conformance(&engine);
     }
 
     /// The same tree through the abort signal: SIGTERM settles it with no
@@ -5736,5 +5749,655 @@ mod real_engine_tests {
         await_tree_exit_and_spare_container(&engine, &cell, &proc, 15, 143).await;
         await_tree_dead(&engine, &cell, &tag).await;
         engine.destroy(&cell).await.expect("remove the test cell");
+        assert_manifest_conformance(&engine);
+    }
+
+    /// The request shapes a plain lifecycle drives, matched against the
+    /// manifest: a PTY exec (hijacked start, inspect, resize), a kill
+    /// exec, a plain signal, and the destroy kill/remove. The four tests
+    /// above cover the fence, networks, DNS and process-tree paths; this
+    /// one covers the remaining documented calls, so the lane proves the
+    /// manifest against live traffic on both engines.
+    #[tokio::test]
+    async fn real_engine_requests_match_the_manifest() {
+        let Some(_) = engine_socket() else { return };
+        ensure_domain();
+        let engine = connect_test_engine("cello-engine-test-manifest").await;
+        let image = resolve_image_id(&engine.docker, &workload_image()).await;
+        let fence_image = resolve_image_id(
+            &engine.docker,
+            &std::env::var("CELLO_TEST_FENCE_IMAGE")
+                .expect("CELLO_TEST_FENCE_IMAGE names the prebuilt fence image"),
+        )
+        .await;
+        {
+            let _serial = SERIAL.lock().unwrap();
+            install_specs(vec![test_spec(&image)], Some(fence_image));
+        }
+        engine.ensure_fence().await.expect("the fence installs");
+        let cell = start_sleeper(&engine, "manifest-tree").await;
+        let proc = engine
+            .exec(
+                &cell,
+                ExecParams {
+                    cmd: vec!["sleep".to_string(), "300".to_string()],
+                    env: Vec::new(),
+                    cwd: None,
+                    user: None,
+                    combined: false,
+                    pty: true,
+                    cols: Some(80),
+                    rows: Some(24),
+                },
+            )
+            .await
+            .expect("exec a PTY sleeper");
+        proc.resize(100, 40).await.expect("resize the PTY exec");
+        proc.kill(9).await.expect("kill the PTY exec");
+        assert_eq!(
+            proc.wait().await.expect("the PTY exec reports its exit"),
+            137,
+            "the kill settles the PTY exec"
+        );
+        engine
+            .signal(&cell, 15)
+            .await
+            .expect("signal the container");
+        engine.destroy(&cell).await.expect("remove the test cell");
+
+        let matched = assert_manifest_conformance(&engine);
+        let prefixes: &[&str] = match engine.engine {
+            EngineKind::Docker => &["docker"],
+            EngineKind::Podman => &["podman", "podman+apparmor"],
+        };
+        for entry in [
+            "detect-engine-version",
+            "reap-list-containers",
+            "inspect-image",
+            "inspect-network",
+            "inspect-network-libpod",
+            "create-network",
+            "create-fence-container",
+            "start-container",
+            "wait-container",
+            "container-logs",
+            "create-workload-container",
+            "inspect-container",
+            "create-exec",
+            "start-exec-stream",
+            "inspect-exec",
+            "resize-exec",
+            "start-kill-exec",
+            "signal-container",
+            "kill-container",
+            "remove-container:destroy",
+        ] {
+            // One of the two documented network-inspect paths belongs to
+            // the other engine variant; require the pair's engine-specific
+            // member, not both.
+            let required = match (engine.engine, entry) {
+                (EngineKind::Docker, "inspect-network-libpod") => continue,
+                (EngineKind::Podman, "inspect-network") => continue,
+                _ => entry,
+            };
+            assert!(
+                prefixes
+                    .iter()
+                    .any(|prefix| matched.contains(&format!("{prefix}:{required}"))),
+                "the {} lane did not exercise {required}: {matched:?}",
+                match engine.engine {
+                    EngineKind::Docker => "Docker",
+                    EngineKind::Podman => "Podman",
+                }
+            );
+        }
+    }
+}
+
+/// Manifest conformance for requests on the wire: the `real_engine_*`
+/// lanes capture every request the node sends the daemon (see
+/// [`Docker::with_capture`]) and match it against the engine manifest the
+/// node publishes. The drift test in `container_engine_manifest` proves
+/// the generator equals the committed file; this proves the committed
+/// entries still describe what the runtime actually sends, on each engine
+/// variant, so a manifest that misdescribes a request cannot merge green.
+#[cfg(test)]
+mod manifest_conformance {
+    use super::*;
+    use crate::docker::CapturedRequest;
+    use serde_json::Value;
+    use std::collections::HashSet;
+
+    /// Requests only the test harness sends: `resolve_image_id` lists the
+    /// daemon's images through `GET /images/json`, which the manifest
+    /// documents as absent from production (the reference page says so).
+    const TEST_ONLY: &[(&str, &str)] = &[("GET", "/images/json")];
+
+    /// Match every captured request against the engine's manifest
+    /// variants and return the entry names that answered. Panics on any
+    /// request no entry describes.
+    pub(super) fn assert_requests_match(
+        engine: &ContainerEngine,
+        captured: &[CapturedRequest],
+    ) -> HashSet<String> {
+        let manifest = engine_manifest::manifest();
+        let variants: &[&str] = match engine.engine {
+            EngineKind::Docker => &["docker"],
+            EngineKind::Podman => &["podman", "podman+apparmor"],
+        };
+        let mut matched = HashSet::new();
+        let mut failures = Vec::new();
+        for request in captured {
+            if TEST_ONLY.contains(&(request.method.as_str(), request.path.as_str())) {
+                continue;
+            }
+            let hit = variants.iter().find_map(|variant_name| {
+                let variant = &manifest["variants"][*variant_name];
+                variant["requests"].as_array()?.iter().find_map(|entry| {
+                    request_matches(entry, variant, &engine.node, request).then(|| {
+                        format!("{variant_name}:{}", entry["name"].as_str().unwrap_or("?"))
+                    })
+                })
+            });
+            match hit {
+                Some(name) => {
+                    matched.insert(name);
+                }
+                None => failures.push(format!(
+                    "{} {}\n    body: {}",
+                    request.method,
+                    request.path,
+                    String::from_utf8_lossy(&request.body)
+                        .chars()
+                        .take(400)
+                        .collect::<String>()
+                )),
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "captured engine requests not described by the manifest:\n{}",
+            failures.join("\n")
+        );
+        matched
+    }
+
+    fn request_matches(
+        entry: &Value,
+        variant: &Value,
+        node: &str,
+        request: &CapturedRequest,
+    ) -> bool {
+        if entry["method"].as_str() != Some(request.method.as_str()) {
+            return false;
+        }
+        let (path, query) = request
+            .path
+            .split_once('?')
+            .unwrap_or((request.path.as_str(), ""));
+        path_matches(entry, variant, path)
+            && query_matches(entry, variant, query)
+            && body_matches(entry, variant, node, request)
+    }
+
+    fn path_matches(entry: &Value, variant: &Value, path: &str) -> bool {
+        let Some(template) = entry["path_template"].as_str() else {
+            return false;
+        };
+        let template: Vec<&str> = template.split('/').collect();
+        let actual: Vec<&str> = path.split('/').collect();
+        template.len() == actual.len()
+            && template
+                .iter()
+                .zip(&actual)
+                .all(|(want, got)| match slot_name(want) {
+                    Some(slot) => slot_value_ok(entry, variant, slot, got, false),
+                    None => want == got,
+                })
+    }
+
+    fn query_matches(entry: &Value, variant: &Value, query: &str) -> bool {
+        let Some(template) = entry["query_template"].as_str() else {
+            return query.is_empty();
+        };
+        let template = parse_query(template);
+        let actual = parse_query(query);
+        if template.len() != actual.len() {
+            return false;
+        }
+        template.iter().all(|(key, want)| {
+            actual
+                .iter()
+                .find(|(actual_key, _)| actual_key == key)
+                .is_some_and(|(_, got)| match slot_name(want) {
+                    Some(slot) => slot_value_ok(entry, variant, slot, got, true),
+                    None => want == got,
+                })
+        })
+    }
+
+    fn body_matches(entry: &Value, variant: &Value, node: &str, request: &CapturedRequest) -> bool {
+        let body = &entry["body"];
+        match body["class"].as_str() {
+            Some("none") => request.body.is_empty(),
+            Some("octet-stream") => {
+                request.content_type.as_deref() == Some("application/x-tar")
+                    && !request.body.is_empty()
+            }
+            Some("security-exact") => security_exact_matches(entry, body, variant, node, request),
+            Some("structural") => structural_matches(body, request, node),
+            _ => false,
+        }
+    }
+
+    fn security_exact_matches(
+        entry: &Value,
+        body: &Value,
+        variant: &Value,
+        node: &str,
+        request: &CapturedRequest,
+    ) -> bool {
+        let Ok(actual) = serde_json::from_slice::<Value>(&request.body) else {
+            return false;
+        };
+        if let Some(instances) = body["instances"].as_array() {
+            return instances.iter().any(|instance| instance["body"] == actual);
+        }
+        if entry["name"].as_str() == Some("create-fence-container") {
+            let Some(template) = body["template"].as_object() else {
+                return false;
+            };
+            let Some(image) = actual["Image"].as_str() else {
+                return false;
+            };
+            let Some(ruleset) = variant["constants"]["installed_payload"]["value"].as_str() else {
+                return false;
+            };
+            let expected = substitute(
+                &Value::Object(template.clone()),
+                &[("{image}", image), ("{node}", node), ("{ruleset}", ruleset)],
+            );
+            return expected == actual;
+        }
+        if let Some(fixed) = body.get("body") {
+            // `start-kill-exec` carries the exact JSON body; its only
+            // placeholder shape (`Tty`) belongs to the structural entry.
+            return *fixed == actual;
+        }
+        false
+    }
+
+    fn structural_matches(body: &Value, request: &CapturedRequest, node: &str) -> bool {
+        let Ok(actual) = serde_json::from_slice::<Value>(&request.body) else {
+            return false;
+        };
+        if body.get("fields").is_some() {
+            return exec_matches(body, &actual);
+        }
+        if body.get("body").is_some() {
+            return start_exec_matches(&body["body"], &actual);
+        }
+        if body.get("template").is_some() {
+            return workload_matches(body, &actual, node);
+        }
+        false
+    }
+
+    /// Exec creates: the ordinary shape (always fields present) or the
+    /// kill shape (the scan script, no env), both from the constructors.
+    fn exec_matches(body: &Value, actual: &Value) -> bool {
+        let Some(object) = actual.as_object() else {
+            return false;
+        };
+        let normal = field_set_ok(object, &body["fields"]);
+        let kill = field_set_ok(object, &body["kill_shape"])
+            && actual["Cmd"].as_array().is_some_and(|cmd| {
+                cmd.len() == 3
+                    && cmd[0] == "sh"
+                    && cmd[1] == "-c"
+                    && cmd[2].as_str().is_some_and(|script| {
+                        script.contains("CELLO_EXEC_ID=") && script.contains("exit $((m == 0))")
+                    })
+            });
+        let shape_ok = actual["AttachStdin"].is_boolean()
+            && actual["AttachStdout"].is_boolean()
+            && actual["AttachStderr"].is_boolean()
+            && actual.get("Tty").is_none_or(Value::is_boolean)
+            && actual["Cmd"]
+                .as_array()
+                .is_some_and(|cmd| !cmd.is_empty() && cmd.iter().all(Value::is_string))
+            && actual.get("Env").is_none_or(|env| {
+                env.as_array()
+                    .is_some_and(|env| env.iter().all(Value::is_string))
+            })
+            && actual.get("User").is_none_or(Value::is_string)
+            && actual.get("WorkingDir").is_none_or(Value::is_string);
+        (normal || kill) && shape_ok
+    }
+
+    fn field_set_ok(object: &serde_json::Map<String, Value>, fields: &Value) -> bool {
+        let always: HashSet<&str> = fields["always"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        let conditional: HashSet<&str> = fields["conditional"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        object
+            .keys()
+            .all(|key| always.contains(key.as_str()) || conditional.contains(key.as_str()))
+            && always.iter().all(|key| object.contains_key(*key))
+    }
+
+    fn start_exec_matches(template: &Value, actual: &Value) -> bool {
+        let Some(object) = actual.as_object() else {
+            return false;
+        };
+        let Some(template) = template.as_object() else {
+            return false;
+        };
+        object.len() == template.len()
+            && template.iter().all(|(key, want)| {
+                let Some(got) = actual.get(key) else {
+                    return false;
+                };
+                match want.as_str() {
+                    Some(marker) if marker.starts_with('{') => !got.is_string(),
+                    Some(want) => got.as_str() == Some(want),
+                    None => got == want,
+                }
+            })
+    }
+
+    /// The workload create: template keys are the allowed top level, the
+    /// default env is present, labels name this node, and every resource
+    /// value sits inside the manifest's bounds.
+    fn workload_matches(body: &Value, actual: &Value, node: &str) -> bool {
+        let template = &body["template"];
+        let Some(object) = actual.as_object() else {
+            return false;
+        };
+        let Some(allowed) = template.as_object() else {
+            return false;
+        };
+        if !object.keys().all(|key| allowed.contains_key(key)) {
+            return false;
+        }
+        let Some(image) = actual["Image"].as_str() else {
+            return false;
+        };
+        if !image_reference_ok(image) {
+            return false;
+        }
+        let Some(env) = actual["Env"].as_array() else {
+            return false;
+        };
+        let env: Vec<&str> = env.iter().filter_map(Value::as_str).collect();
+        if env.len() != actual["Env"].as_array().map_or(0, Vec::len) {
+            return false;
+        }
+        let defaults: Vec<&str> = body["default_env"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        if !defaults.iter().all(|entry| env.contains(entry)) {
+            return false;
+        }
+        if !env
+            .iter()
+            .any(|entry| entry.starts_with("CLOUDFLARE_DURABLE_OBJECT_ID="))
+            || env.iter().any(|entry| entry.starts_with("CELLO_EXEC_ID="))
+        {
+            return false;
+        }
+        let Some(labels) = actual["Labels"].as_object() else {
+            return false;
+        };
+        if labels.get("cello.node").and_then(Value::as_str) != Some(node)
+            || ["cello.cell", "cello.class"].iter().any(|key| {
+                labels
+                    .get(*key)
+                    .and_then(Value::as_str)
+                    .is_none_or(str::is_empty)
+            })
+            || !labels.keys().all(|key| key.starts_with("cello."))
+        {
+            return false;
+        }
+        let Some(host) = actual["HostConfig"].as_object() else {
+            return false;
+        };
+        let Some(host_allowed) = template["HostConfig"].as_object() else {
+            return false;
+        };
+        if !host.keys().all(|key| host_allowed.contains_key(key)) {
+            return false;
+        }
+        let bounds = &body["bounds"];
+        let in_bounds = |key: &str, limit: &str| {
+            host[key]
+                .as_u64()
+                .is_some_and(|value| value > 0 && value <= bounds[limit].as_u64().unwrap_or(0))
+        };
+        matches!(
+            host["NetworkMode"].as_str(),
+            Some("cello" | "cello-internal")
+        ) && host["PublishAllPorts"] == json!(false)
+            && host["CapDrop"] == json!(["ALL"])
+            && host["Init"] == json!(true)
+            && host["PidsLimit"].as_u64() == bounds["pids_limit"].as_u64()
+            && in_bounds("NanoCpus", "nano_cpus_max")
+            && in_bounds("Memory", "memory_bytes_max")
+            && host["MemorySwap"] == host["Memory"]
+            && host["SecurityOpt"] == template["HostConfig"]["SecurityOpt"]
+            && actual.get("Cmd").is_none_or(|cmd| {
+                cmd.as_array()
+                    .is_some_and(|cmd| !cmd.is_empty() && cmd.iter().all(Value::is_string))
+            })
+    }
+
+    fn substitute(value: &Value, subs: &[(&str, &str)]) -> Value {
+        match value {
+            Value::String(text) => {
+                let mut text = text.clone();
+                for (marker, replacement) in subs {
+                    text = text.replace(*marker, replacement);
+                }
+                Value::String(text)
+            }
+            Value::Array(items) => {
+                Value::Array(items.iter().map(|item| substitute(item, subs)).collect())
+            }
+            Value::Object(map) => Value::Object(
+                map.iter()
+                    .map(|(key, item)| (key.clone(), substitute(item, subs)))
+                    .collect(),
+            ),
+            scalar => scalar.clone(),
+        }
+    }
+
+    fn slot_name(segment: &str) -> Option<&str> {
+        segment
+            .strip_prefix('{')
+            .and_then(|segment| segment.strip_suffix('}'))
+    }
+
+    fn slot_value_ok(entry: &Value, variant: &Value, slot: &str, value: &str, query: bool) -> bool {
+        let spec = entry.get("slots").and_then(|slots| slots.get(slot));
+        if let Some(values) = spec
+            .and_then(|spec| spec.get("values"))
+            .and_then(Value::as_array)
+        {
+            return values
+                .iter()
+                .filter_map(Value::as_str)
+                .any(|want| want == value);
+        }
+        if let Some(max) = spec
+            .and_then(|spec| spec.get("max"))
+            .and_then(Value::as_u64)
+        {
+            let min = spec
+                .and_then(|spec| spec.get("min"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            return value
+                .parse::<u64>()
+                .is_ok_and(|number| number >= min && number <= max);
+        }
+        if let Some(pattern) = spec
+            .and_then(|spec| spec.get("pattern"))
+            .and_then(Value::as_str)
+        {
+            return matches_pattern(pattern, value) || (slot == "image" && daemon_image_id(value));
+        }
+        match slot {
+            "image" => image_reference_ok(value) || daemon_image_id(value),
+            "cell" => variant["constants"]["container_name"]["pattern"]
+                .as_str()
+                .is_some_and(|pattern| matches_pattern(pattern, value)),
+            "id" | "exec_id" if !query => matches_pattern(r"[A-Za-z0-9_.:-]+", value),
+            _ => !value.is_empty() && !value.contains('/'),
+        }
+    }
+
+    fn image_reference_ok(value: &str) -> bool {
+        matches_pattern(r"cello-image:[0-9a-f]{64}", value) || daemon_image_id(value)
+    }
+
+    fn daemon_image_id(value: &str) -> bool {
+        matches_pattern(r"(sha256:)?[0-9a-f]{64}", value)
+    }
+
+    fn matches_pattern(pattern: &str, value: &str) -> bool {
+        regex::Regex::new(&format!("^(?:{pattern})$")).is_ok_and(|pattern| pattern.is_match(value))
+    }
+
+    fn parse_query(query: &str) -> Vec<(&str, &str)> {
+        query
+            .split('&')
+            .filter(|pair| !pair.is_empty())
+            .map(|pair| pair.split_once('=').unwrap_or((pair, "")))
+            .collect()
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn captured(method: &str, path: &str, body: Value) -> CapturedRequest {
+            CapturedRequest {
+                method: method.to_string(),
+                path: path.to_string(),
+                content_type: Some("application/json".to_string()),
+                body: serde_json::to_vec(&body).unwrap(),
+            }
+        }
+
+        fn matches(variant: &str, request: &CapturedRequest) -> bool {
+            let manifest = engine_manifest::manifest();
+            let variant = &manifest["variants"][variant];
+            variant["requests"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|entry| request_matches(entry, variant, "test-node", request))
+        }
+
+        #[test]
+        fn runtime_bodies_match_their_entries() {
+            let network = network_create_body("cello", false, OPEN_BRIDGE, EngineKind::Docker);
+            assert!(matches(
+                "docker",
+                &captured("POST", "/networks/create", network)
+            ));
+
+            let rules = fence_install_payload(fence_base_rules(EngineKind::Docker));
+            let fence = fence_create_body("cello-image:abcd", "test-node", &rules, false);
+            assert!(matches(
+                "docker",
+                &captured("POST", "/containers/create", fence)
+            ));
+
+            let exec = exec_create_body(&ExecParams {
+                cmd: vec!["sh".to_string()],
+                env: vec![("CELLO_EXEC_ID".to_string(), "1;".to_string())],
+                cwd: None,
+                user: None,
+                combined: false,
+                pty: false,
+                cols: None,
+                rows: None,
+            });
+            assert!(matches(
+                "docker",
+                &captured(
+                    "POST",
+                    "/containers/cello-0123456789abcdef01234567/exec",
+                    exec
+                )
+            ));
+
+            assert!(matches(
+                "docker",
+                &captured("POST", "/exec/abcdef/start", json!({"Detach": true}))
+            ));
+        }
+
+        #[test]
+        fn workload_body_matches_within_bounds() {
+            let (vcpu, memory) = instance_resources("basic").expect("basic instance");
+            let mut env: Vec<String> = DEFAULT_ENV.iter().map(|e| e.to_string()).collect();
+            env.push("CLOUDFLARE_DURABLE_OBJECT_ID=scope".to_string());
+            let body = json!({
+                "Image": format!("cello-image:{}", "a".repeat(64)),
+                "Env": env,
+                "Labels": {
+                    "cello.node": "test-node",
+                    "cello.cell": "scope",
+                    "cello.class": "test",
+                },
+                "HostConfig": {
+                    "NetworkMode": "cello",
+                    "PublishAllPorts": false,
+                    "CapDrop": ["ALL"],
+                    "SecurityOpt": ["no-new-privileges"],
+                    "PidsLimit": PIDS_LIMIT,
+                    "Init": true,
+                    "NanoCpus": (vcpu * 1e9) as u64,
+                    "Memory": memory,
+                    "MemorySwap": memory,
+                },
+                "Cmd": ["sleep", "300"],
+            });
+            let path = "/containers/create?name=cello-0123456789abcdef01234567";
+            assert!(matches("docker", &captured("POST", path, body.clone())));
+            let mut over = body;
+            over["HostConfig"]["NanoCpus"] = json!(u64::MAX / 2);
+            assert!(!matches("docker", &captured("POST", path, over)));
+        }
+
+        #[test]
+        fn a_wrong_request_does_not_match() {
+            let network = network_create_body("cello", false, OPEN_BRIDGE, EngineKind::Docker);
+            let mut wrong = network.clone();
+            wrong["Options"] = json!({});
+            assert!(!matches(
+                "docker",
+                &captured("POST", "/networks/create", wrong)
+            ));
+            assert!(!matches(
+                "docker",
+                &captured("PUT", "/networks/create", network)
+            ));
+        }
     }
 }
