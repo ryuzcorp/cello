@@ -140,9 +140,12 @@ jobs:
           # check run by name: any app with `checks: write` can create a
           # check run called `ci-ok`, but only GitHub Actions running this
           # file produces a run here. The run's own `ci-ok` job must have
-          # passed too.
+          # passed too. The query deliberately omits the runs API `status`
+          # filter: on 2026-12-09 it returned zero runs for a completed /
+          # successful ci run (tag v0.3.7), so success is enforced by the
+          # `conclusion == "success"` select below instead.
           command -v jq >/dev/null 2>&1 || { echo "refusing: jq is required" >&2; exit 1; }
-          run_id=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$sha&event=push&branch=main&status=success&per_page=100" \
+          run_id=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$sha&event=push&branch=main&per_page=100" \
             --jq "[.workflow_runs[] | select(.head_sha == \"$sha\" and .path == \".github/workflows/ci.yml\" and .event == \"push\" and .head_branch == \"main\" and .conclusion == \"success\")] | first | .id // empty")
           if [ -z "$run_id" ]; then
             echo "refusing tag $GITHUB_REF_NAME: no successful ci run for the main push of $sha" >&2
