@@ -233,9 +233,12 @@ impl Docker {
             Some(value) => Bytes::from(serde_json::to_vec(&value)?),
             None => Bytes::new(),
         };
+        let request = self.request(method, path, body.clone())?;
+        let (response, _sender) = self.send(request).await?;
+        // Record after the send: a socket failure must not count as an
+        // attempted request in the manifest-conformance lanes.
         #[cfg(test)]
         self.record(method, path, "application/json", &body);
-        let (response, _sender) = self.send(self.request(method, path, body)?).await?;
         let status = response.status();
         let body = response
             .into_body()
@@ -387,7 +390,7 @@ impl Docker {
     /// outgrows that.
     pub async fn post_octets(&self, path: &str, body: Bytes, what: &str) -> anyhow::Result<Reply> {
         #[cfg(test)]
-        self.record("POST", path, "application/x-tar", &body);
+        let recorded = body.clone();
         let request = Request::builder()
             .method("POST")
             .uri(format!("{API}{path}"))
@@ -396,6 +399,8 @@ impl Docker {
             .body(Full::new(body))
             .context("build Docker request")?;
         let (response, _sender) = self.send(request).await?;
+        #[cfg(test)]
+        self.record("POST", path, "application/x-tar", &recorded);
         let status = response.status();
         let body = response
             .into_body()
@@ -422,13 +427,9 @@ impl Docker {
         path: &str,
         body: serde_json::Value,
     ) -> anyhow::Result<Box<dyn Stream>> {
+        let body = Bytes::from(serde_json::to_vec(&body)?);
         #[cfg(test)]
-        self.record(
-            "POST",
-            path,
-            "application/json",
-            &serde_json::to_vec(&body)?,
-        );
+        let recorded = body.clone();
         let request = Request::builder()
             .method("POST")
             .uri(format!("{API}{path}"))
@@ -436,9 +437,11 @@ impl Docker {
             .header(CONTENT_TYPE, "application/json")
             .header(CONNECTION, "Upgrade")
             .header(UPGRADE, "tcp")
-            .body(Full::new(Bytes::from(serde_json::to_vec(&body)?)))
+            .body(Full::new(body))
             .context("build Docker request")?;
         let (mut response, _sender) = self.send(request).await?;
+        #[cfg(test)]
+        self.record("POST", path, "application/json", &recorded);
         if response.status() != StatusCode::SWITCHING_PROTOCOLS {
             let status = response.status();
             let body = response
