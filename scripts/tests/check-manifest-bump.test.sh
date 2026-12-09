@@ -29,10 +29,14 @@ SH=$(command -v sh)
 
 # A PATH without jq: symlinks to everything the script needs but jq.
 # (git works through a symlink: it falls back to its compiled-in exec dir.)
+# `type -P`, not `command -v`: only a real file can be symlinked, while a
+# function or alias name would print bare and leave a dangling link.
 nojq=$tmp/nojq-bin
 mkdir -p "$nojq"
 for tool in sh git sed; do
-  ln -s "$(command -v "$tool")" "$nojq/$tool"
+  target=$(type -P "$tool")
+  [ -n "$target" ] || { fail "tool not on PATH as a file: $tool"; continue; }
+  ln -s "$target" "$nojq/$tool"
 done
 
 # --- repo fixtures -------------------------------------------------------
