@@ -280,14 +280,111 @@
             "class": "none"
           },
           "callers": [
-            "reap",
-            "create_and_start:pre-create-orphan-removal",
-            "destroy",
+            "reap"
+          ],
+          "method": "DELETE",
+          "name": "remove-container:reap",
+          "note": "container.rs reap() removes each listed id through call_control; best-effort.",
+          "path_template": "/containers/{id}",
+          "query_template": "force=true",
+          "slots": {
+            "id": {
+              "kind": "opaque",
+              "note": "daemon-assigned container id"
+            }
+          },
+          "timeout_class": "control"
+        },
+        {
+          "body": {
+            "class": "none"
+          },
+          "callers": [
             "ensure_fence:cleanup"
           ],
           "method": "DELETE",
-          "name": "remove-container",
-          "note": "The pre-create orphan removal rides the lifecycle bound; every other caller is a control call. destroy() kills (SIGKILL) first so the wait task reports 137.",
+          "name": "remove-container:ensure-fence-cleanup",
+          "note": "container.rs ensure_fence() removes the fence id through call_lifecycle (labelled 'remove fence container'); best-effort after the verdict.",
+          "path_template": "/containers/{id}",
+          "query_template": "force=true",
+          "slots": {
+            "id": {
+              "kind": "opaque",
+              "note": "daemon-assigned container id"
+            }
+          },
+          "timeout_class": "lifecycle"
+        },
+        {
+          "body": {
+            "class": "none"
+          },
+          "callers": [
+            "create_and_start:pre-create-orphan-removal"
+          ],
+          "method": "DELETE",
+          "name": "remove-container:pre-create-removal",
+          "note": "container.rs create_and_start() removes a previous run's container under the cell name through call_lifecycle before creating; best-effort.",
+          "path_template": "/containers/{id}",
+          "query_template": "force=true",
+          "slots": {
+            "id": {
+              "kind": "opaque",
+              "note": "daemon-assigned container id"
+            }
+          },
+          "timeout_class": "lifecycle"
+        },
+        {
+          "body": {
+            "class": "none"
+          },
+          "callers": [
+            "create_and_start:retry-loop"
+          ],
+          "method": "DELETE",
+          "name": "remove-container:retry-loop",
+          "note": "container.rs create_and_start() re-removes the name through call_lifecycle on each 409 round (up to 20 rounds under the aggregate budget); best-effort.",
+          "path_template": "/containers/{id}",
+          "query_template": "force=true",
+          "slots": {
+            "id": {
+              "kind": "opaque",
+              "note": "daemon-assigned container id"
+            }
+          },
+          "timeout_class": "lifecycle"
+        },
+        {
+          "body": {
+            "class": "none"
+          },
+          "callers": [
+            "create_and_start:failed-start-cleanup"
+          ],
+          "method": "DELETE",
+          "name": "remove-container:failed-start-cleanup",
+          "note": "container.rs create_and_start() force-removes the name through call_lifecycle when anything at or after the create fails; best-effort, a 404 is fine.",
+          "path_template": "/containers/{id}",
+          "query_template": "force=true",
+          "slots": {
+            "id": {
+              "kind": "opaque",
+              "note": "daemon-assigned container id"
+            }
+          },
+          "timeout_class": "lifecycle"
+        },
+        {
+          "body": {
+            "class": "none"
+          },
+          "callers": [
+            "destroy"
+          ],
+          "method": "DELETE",
+          "name": "remove-container:destroy",
+          "note": "container.rs destroy() removes the name through call_control; best-effort, after a SIGKILL so the wait task reports 137.",
           "path_template": "/containers/{id}",
           "query_template": "force=true",
           "slots": {
@@ -328,7 +425,7 @@
           ],
           "method": "POST",
           "name": "load-image",
-          "note": "Sent only when the image is absent. Noite's proxy refuses this call: the runner pre-deploys images, so a fleet never needs it.",
+          "note": "Sent only when the image is absent. Under the planned Noite consumption the proxy would refuse this call: the runner pre-deploys images, so a fleet never needs it.",
           "path_template": "/images/load",
           "query_template": "quiet=true",
           "timeout_class": "unbounded"
@@ -1112,14 +1209,111 @@
             "class": "none"
           },
           "callers": [
-            "reap",
-            "create_and_start:pre-create-orphan-removal",
-            "destroy",
+            "reap"
+          ],
+          "method": "DELETE",
+          "name": "remove-container:reap",
+          "note": "container.rs reap() removes each listed id through call_control; best-effort.",
+          "path_template": "/containers/{id}",
+          "query_template": "force=true",
+          "slots": {
+            "id": {
+              "kind": "opaque",
+              "note": "daemon-assigned container id"
+            }
+          },
+          "timeout_class": "control"
+        },
+        {
+          "body": {
+            "class": "none"
+          },
+          "callers": [
             "ensure_fence:cleanup"
           ],
           "method": "DELETE",
-          "name": "remove-container",
-          "note": "The pre-create orphan removal rides the lifecycle bound; every other caller is a control call. destroy() kills (SIGKILL) first so the wait task reports 137.",
+          "name": "remove-container:ensure-fence-cleanup",
+          "note": "container.rs ensure_fence() removes the fence id through call_lifecycle (labelled 'remove fence container'); best-effort after the verdict.",
+          "path_template": "/containers/{id}",
+          "query_template": "force=true",
+          "slots": {
+            "id": {
+              "kind": "opaque",
+              "note": "daemon-assigned container id"
+            }
+          },
+          "timeout_class": "lifecycle"
+        },
+        {
+          "body": {
+            "class": "none"
+          },
+          "callers": [
+            "create_and_start:pre-create-orphan-removal"
+          ],
+          "method": "DELETE",
+          "name": "remove-container:pre-create-removal",
+          "note": "container.rs create_and_start() removes a previous run's container under the cell name through call_lifecycle before creating; best-effort.",
+          "path_template": "/containers/{id}",
+          "query_template": "force=true",
+          "slots": {
+            "id": {
+              "kind": "opaque",
+              "note": "daemon-assigned container id"
+            }
+          },
+          "timeout_class": "lifecycle"
+        },
+        {
+          "body": {
+            "class": "none"
+          },
+          "callers": [
+            "create_and_start:retry-loop"
+          ],
+          "method": "DELETE",
+          "name": "remove-container:retry-loop",
+          "note": "container.rs create_and_start() re-removes the name through call_lifecycle on each 409 round (up to 20 rounds under the aggregate budget); best-effort.",
+          "path_template": "/containers/{id}",
+          "query_template": "force=true",
+          "slots": {
+            "id": {
+              "kind": "opaque",
+              "note": "daemon-assigned container id"
+            }
+          },
+          "timeout_class": "lifecycle"
+        },
+        {
+          "body": {
+            "class": "none"
+          },
+          "callers": [
+            "create_and_start:failed-start-cleanup"
+          ],
+          "method": "DELETE",
+          "name": "remove-container:failed-start-cleanup",
+          "note": "container.rs create_and_start() force-removes the name through call_lifecycle when anything at or after the create fails; best-effort, a 404 is fine.",
+          "path_template": "/containers/{id}",
+          "query_template": "force=true",
+          "slots": {
+            "id": {
+              "kind": "opaque",
+              "note": "daemon-assigned container id"
+            }
+          },
+          "timeout_class": "lifecycle"
+        },
+        {
+          "body": {
+            "class": "none"
+          },
+          "callers": [
+            "destroy"
+          ],
+          "method": "DELETE",
+          "name": "remove-container:destroy",
+          "note": "container.rs destroy() removes the name through call_control; best-effort, after a SIGKILL so the wait task reports 137.",
           "path_template": "/containers/{id}",
           "query_template": "force=true",
           "slots": {
@@ -1160,7 +1354,7 @@
           ],
           "method": "POST",
           "name": "load-image",
-          "note": "Sent only when the image is absent. Noite's proxy refuses this call: the runner pre-deploys images, so a fleet never needs it.",
+          "note": "Sent only when the image is absent. Under the planned Noite consumption the proxy would refuse this call: the runner pre-deploys images, so a fleet never needs it.",
           "path_template": "/images/load",
           "query_template": "quiet=true",
           "timeout_class": "unbounded"
@@ -1943,14 +2137,111 @@
             "class": "none"
           },
           "callers": [
-            "reap",
-            "create_and_start:pre-create-orphan-removal",
-            "destroy",
+            "reap"
+          ],
+          "method": "DELETE",
+          "name": "remove-container:reap",
+          "note": "container.rs reap() removes each listed id through call_control; best-effort.",
+          "path_template": "/containers/{id}",
+          "query_template": "force=true",
+          "slots": {
+            "id": {
+              "kind": "opaque",
+              "note": "daemon-assigned container id"
+            }
+          },
+          "timeout_class": "control"
+        },
+        {
+          "body": {
+            "class": "none"
+          },
+          "callers": [
             "ensure_fence:cleanup"
           ],
           "method": "DELETE",
-          "name": "remove-container",
-          "note": "The pre-create orphan removal rides the lifecycle bound; every other caller is a control call. destroy() kills (SIGKILL) first so the wait task reports 137.",
+          "name": "remove-container:ensure-fence-cleanup",
+          "note": "container.rs ensure_fence() removes the fence id through call_lifecycle (labelled 'remove fence container'); best-effort after the verdict.",
+          "path_template": "/containers/{id}",
+          "query_template": "force=true",
+          "slots": {
+            "id": {
+              "kind": "opaque",
+              "note": "daemon-assigned container id"
+            }
+          },
+          "timeout_class": "lifecycle"
+        },
+        {
+          "body": {
+            "class": "none"
+          },
+          "callers": [
+            "create_and_start:pre-create-orphan-removal"
+          ],
+          "method": "DELETE",
+          "name": "remove-container:pre-create-removal",
+          "note": "container.rs create_and_start() removes a previous run's container under the cell name through call_lifecycle before creating; best-effort.",
+          "path_template": "/containers/{id}",
+          "query_template": "force=true",
+          "slots": {
+            "id": {
+              "kind": "opaque",
+              "note": "daemon-assigned container id"
+            }
+          },
+          "timeout_class": "lifecycle"
+        },
+        {
+          "body": {
+            "class": "none"
+          },
+          "callers": [
+            "create_and_start:retry-loop"
+          ],
+          "method": "DELETE",
+          "name": "remove-container:retry-loop",
+          "note": "container.rs create_and_start() re-removes the name through call_lifecycle on each 409 round (up to 20 rounds under the aggregate budget); best-effort.",
+          "path_template": "/containers/{id}",
+          "query_template": "force=true",
+          "slots": {
+            "id": {
+              "kind": "opaque",
+              "note": "daemon-assigned container id"
+            }
+          },
+          "timeout_class": "lifecycle"
+        },
+        {
+          "body": {
+            "class": "none"
+          },
+          "callers": [
+            "create_and_start:failed-start-cleanup"
+          ],
+          "method": "DELETE",
+          "name": "remove-container:failed-start-cleanup",
+          "note": "container.rs create_and_start() force-removes the name through call_lifecycle when anything at or after the create fails; best-effort, a 404 is fine.",
+          "path_template": "/containers/{id}",
+          "query_template": "force=true",
+          "slots": {
+            "id": {
+              "kind": "opaque",
+              "note": "daemon-assigned container id"
+            }
+          },
+          "timeout_class": "lifecycle"
+        },
+        {
+          "body": {
+            "class": "none"
+          },
+          "callers": [
+            "destroy"
+          ],
+          "method": "DELETE",
+          "name": "remove-container:destroy",
+          "note": "container.rs destroy() removes the name through call_control; best-effort, after a SIGKILL so the wait task reports 137.",
           "path_template": "/containers/{id}",
           "query_template": "force=true",
           "slots": {
@@ -1991,7 +2282,7 @@
           ],
           "method": "POST",
           "name": "load-image",
-          "note": "Sent only when the image is absent. Noite's proxy refuses this call: the runner pre-deploys images, so a fleet never needs it.",
+          "note": "Sent only when the image is absent. Under the planned Noite consumption the proxy would refuse this call: the runner pre-deploys images, so a fleet never needs it.",
           "path_template": "/images/load",
           "query_template": "quiet=true",
           "timeout_class": "unbounded"
