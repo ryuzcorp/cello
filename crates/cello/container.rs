@@ -5907,19 +5907,25 @@ mod manifest_conformance {
         captured: &[CapturedRequest],
     ) -> HashSet<String> {
         let manifest = engine_manifest::manifest();
-        let variants: &[&str] = match engine.engine {
-            EngineKind::Docker => &["docker"],
-            EngineKind::Podman => &["podman", "podman+apparmor"],
-        };
+        // A Podman host selects one of two manifest variants per operation:
+        // the fence shape follows the node kernel hint, while the workload
+        // profile follows the fence's host-side verdict, so a workload that
+        // drops `apparmor=cello-default` on an enforcing host must not fall
+        // back to the plain variant and pass.
+        let fence_apparmor = engine.engine == EngineKind::Podman
+            && fence_loads_apparmor_profile(engine.engine, node_kernel_enforces_apparmor());
+        let workload_apparmor = engine.engine == EngineKind::Podman && host_apparmor_reported();
         let mut matched = HashSet::new();
         let mut failures = Vec::new();
         for request in captured {
             if test_only(engine.engine, request) {
                 continue;
             }
-            let hit = variants.iter().find_map(|variant_name| {
-                let variant = &manifest["variants"][*variant_name];
-                variant["requests"].as_array()?.iter().find_map(|entry| {
+            let variant_name =
+                variant_for(engine.engine, request, fence_apparmor, workload_apparmor);
+            let variant = &manifest["variants"][variant_name];
+            let hit = variant["requests"].as_array().and_then(|entries| {
+                entries.iter().find_map(|entry| {
                     request_matches(entry, variant, &engine.node, request).then(|| {
                         format!("{variant_name}:{}", entry["name"].as_str().unwrap_or("?"))
                     })
@@ -5946,6 +5952,35 @@ mod manifest_conformance {
             failures.join("\n")
         );
         matched
+    }
+
+    /// The manifest variant this request must match: one per Podman host
+    /// shape, selected by the same verdicts the runtime used, never either
+    /// variant opportunistically.
+    fn variant_for(
+        engine: EngineKind,
+        request: &CapturedRequest,
+        fence_apparmor: bool,
+        workload_apparmor: bool,
+    ) -> &'static str {
+        if engine == EngineKind::Docker {
+            return "docker";
+        }
+        let fence_create = request.method == "POST"
+            && request.path.split('?').next() == Some("/containers/create")
+            && serde_json::from_slice::<Value>(&request.body)
+                .ok()
+                .is_some_and(|body| body["Labels"]["cello.fence"] == json!("1"));
+        let apparmor = if fence_create {
+            fence_apparmor
+        } else {
+            workload_apparmor
+        };
+        if apparmor {
+            "podman+apparmor"
+        } else {
+            "podman"
+        }
     }
 
     fn request_matches(

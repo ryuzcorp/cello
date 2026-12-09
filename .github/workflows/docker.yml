@@ -56,9 +56,12 @@ jobs:
         run: |
           set -euo pipefail
           docker version
-          major=$(docker version --format '{{.Server.Version}}' | cut -d. -f1)
-          if [ "$major" != "28" ]; then
-            echo "expected Docker 28.x on ubuntu-24.04, got $(docker version --format '{{.Server.Version}}')" >&2
+          # The exact version the ubuntu-24.04 runner image ships
+          # (20261129.29.1). A runner bump must be reviewed here rather
+          # than silently changing what "the Docker lane" means.
+          got=$(docker version --format '{{.Server.Version}}')
+          if [ "$got" != "28.0.4" ]; then
+            echo "expected Docker 28.0.4 on ubuntu-24.04, got $got" >&2
             exit 1
           fi
           command -v nft >/dev/null || sudo apt-get install -y nftables
