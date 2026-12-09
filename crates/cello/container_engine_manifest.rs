@@ -25,11 +25,12 @@
 //! bump: the drift test proves the bytes did not move.
 
 use super::{
-    apparmor_security_opt, exec_create_body, fence_base_rules, fence_create_body,
-    fence_install_payload, instance_resources, kill_exec_body, network_create_body, ExecParams,
-    BRIDGE_FENCE_RULES, BRIDGE_NAME_OPTION, CELLO_APPARMOR_PROFILE, DEFAULT_CONTAINER_DNS,
-    DEFAULT_ENV, FENCE_PODMAN_DNS_INPUT, FENCE_RULES, FENCE_SH, ICC_OPTION, INTERNAL_BRIDGE,
-    KILL_SCAN_TEMPLATE, OPEN_BRIDGE, PIDS_LIMIT,
+    apparmor_security_opt, docker_network_inspect_path, exec_create_body, fence_base_rules,
+    fence_create_body, fence_install_payload, instance_resources, kill_exec_body,
+    network_create_body, ExecParams, BRIDGE_FENCE_RULES, BRIDGE_NAME_OPTION,
+    CELLO_APPARMOR_PROFILE, DEFAULT_CONTAINER_DNS, DEFAULT_ENV, FENCE_PODMAN_DNS_INPUT,
+    FENCE_RULES, FENCE_SH, ICC_OPTION, INTERNAL_BRIDGE, KILL_SCAN_TEMPLATE, OPEN_BRIDGE,
+    PIDS_LIMIT,
 };
 use crate::docker::{EngineKind, CONTROL_TIMEOUT, LIFECYCLE_TIMEOUT};
 use serde_json::{json, Value};
@@ -125,7 +126,7 @@ fn fence_slots() -> Value {
     json!({
         "image": {"pattern": "cello-image:[0-9a-f]{64}", "note": "the fence image reference the deploy saved beside the container images"},
         "node": {"kind": "opaque", "note": "this node's id; the scope rides in labels because scopes are not all legal in a name"},
-        "ruleset": {"constant": "fence_ruleset", "note": "the installed ruleset for this variant; see constants.fence_ruleset"},
+        "ruleset": {"constant": "installed_payload", "note": "the CELLO_NFT bytes ensure_fence installs for this variant (engine inet base plus the unconditional bridge table); with CELLO_FENCE_NODE_NETNS=auto the node-netns exception is derived at runtime, see constants.fence_ruleset"},
     })
 }
 
@@ -154,9 +155,12 @@ fn network_create_instances(engine: EngineKind) -> Value {
 /// The always/conditional field sets of a structural exec body, derived by
 /// calling the runtime constructor with and without the optional fields.
 fn exec_field_sets() -> Value {
+    // The minimal fixture carries the runtime-normalized env: exec() mints
+    // CELLO_EXEC_ID and strips a caller-forged marker before building the
+    // body, so every ordinary exec on the wire carries Env.
     let minimal = exec_create_body(&ExecParams {
         cmd: vec!["sh".to_string()],
-        env: vec![],
+        env: vec![("CELLO_EXEC_ID".to_string(), "1;".to_string())],
         cwd: None,
         user: None,
         combined: false,
@@ -372,13 +376,13 @@ fn requests(engine: EngineKind, apparmor: bool) -> Vec<Value> {
         EngineKind::Docker => entries.push(request(
             "inspect-network",
             "GET",
-            "/networks/{name}/json",
+            &docker_network_inspect_path("{name}"),
             None,
             "control",
             no_body(),
             &["networks:docker-arm"],
             Some(json!({"name": {"values": ["cello", "cello-internal"]}})),
-            Some("Fresh when the compat Options carry the bridge name and the ICC option; a stale bridge is recreated."),
+            Some("Fresh when the compat Options carry the bridge name and the ICC option; a stale bridge is recreated. The path is the shared docker_network_inspect_path builder (no /json); the drift test pins it."),
         )),
         EngineKind::Podman => entries.push(request(
             "inspect-network-libpod",
@@ -436,8 +440,8 @@ fn requests(engine: EngineKind, apparmor: bool) -> Vec<Value> {
             "lifecycle",
             no_body(),
             &["ensure_fence", "create_and_start"],
-            Some(json!({"id": container_slot})),
-            None,
+            Some(json!({"id": {"kind": "opaque", "note": "fence: daemon-assigned id from create; workload: the cell name (cello-[0-9a-f]{24}) the container was created under"}})),
+            Some("The fence starts the id its create returned; the workload starts the cell name. One entry: method, path shape and timeout class are identical."),
         ),
         request(
             "wait-container",
@@ -447,18 +451,18 @@ fn requests(engine: EngineKind, apparmor: bool) -> Vec<Value> {
             "unbounded",
             no_body(),
             &["ensure_fence", "watch_exit"],
-            Some(json!({"id": container_slot})),
+            Some(json!({"id": {"kind": "opaque", "note": "fence: daemon-assigned id from create; workload: the cell name (cello-[0-9a-f]{24})"}})),
             Some("Long-polled: the body arrives when the container exits. The fence wait carries the install verdict; the workload wait publishes the exit."),
         ),
         request(
             "container-logs",
             "GET",
-            "/containers/{id}/logs?stdout=true&stderr=true&tail=50",
-            None,
+            "/containers/{id}/logs",
+            Some("stdout=true&stderr=true&tail=50"),
             "control",
             no_body(),
             &["ensure_fence:verdict-and-errors"],
-            Some(json!({"id": container_slot})),
+            Some(json!({"id": {"kind": "opaque", "note": "fence: daemon-assigned id from create"}})),
             Some("tail=50 bounds the body structurally. The fence verdict CELLO_HOST_APPARMOR=1/0 rides these logs."),
         ),
     ]);
@@ -466,6 +470,17 @@ fn requests(engine: EngineKind, apparmor: bool) -> Vec<Value> {
     if apparmor_security_opt(engine, apparmor).is_some() {
         workload_security_opt.push("apparmor=cello-default".to_string());
     }
+    // The AppArmor fence shape follows the node's kernel hint, but the
+    // workload profile follows the fence's host-side verdict: a Podman
+    // fence that reports CELLO_HOST_APPARMOR=0 runs the workload without
+    // the profile, a combination the hint-shaped SecurityOpt above does
+    // not show — hence the note on the entry below.
+    let workload_apparmor_note = if matches!(engine, EngineKind::Podman) && apparmor {
+        " On Podman+AppArmor the fence shape follows the node kernel hint while the workload profile follows the fence's host-side verdict: a CELLO_HOST_APPARMOR=0 report runs the workload without apparmor=cello-default."
+    } else {
+        ""
+    };
+    let workload_note = format!("Canonical artifact is Linux: non-Linux builds send PublishAllPorts=true (client-side port publishing where the daemon lacks host-networking parity); the drift test pins the Linux value. A container's own env never carries the exec kill marker: params named CELLO_EXEC_ID are filtered before the body is built, so the main process does not carry the kill marker. Runtime/Binds appear only under operator configuration (per-class runtime, node runtime default, or CELLO_CONTAINER_DNS).{workload_apparmor_note}");
     entries.extend([
         request(
             "create-workload-container",
@@ -481,7 +496,7 @@ fn requests(engine: EngineKind, apparmor: bool) -> Vec<Value> {
                     "Labels": {"cello.node": "{node}", "cello.cell": "{scope}", "cello.class": "{class}", "cello.user.{name}": "{value}"},
                     "HostConfig": {
                         "NetworkMode": "{cello|cello-internal}",
-                        "PublishAllPorts": !cfg!(target_os = "linux"),
+                        "PublishAllPorts": false,
                         "CapDrop": ["ALL"],
                         "SecurityOpt": workload_security_opt,
                         "PidsLimit": PIDS_LIMIT,
@@ -504,7 +519,7 @@ fn requests(engine: EngineKind, apparmor: bool) -> Vec<Value> {
                 "image": image_slot,
                 "note": "409 (a name whose previous container is still being removed) retries briefly, up to 20 rounds; 404 is a no-such-image error.",
             })),
-            Some("A container's own env never carries the exec kill marker: params named CELLO_EXEC_ID are filtered before the body is built. Runtime/Binds appear only under operator configuration (per-class runtime, node runtime default, or CELLO_CONTAINER_DNS)."),
+            Some(workload_note.as_str()),
         ),
         request(
             "inspect-container",
@@ -542,13 +557,13 @@ fn requests(engine: EngineKind, apparmor: bool) -> Vec<Value> {
         request(
             "create-exec",
             "POST",
-            "/containers/{id}/exec",
+            "/containers/{cell}/exec",
             None,
             "control",
             json!({"class": "structural", "fields": exec_field_sets(), "kill_shape": kill_exec_field_sets(), "cmd": "kill_shape runs [\"sh\", \"-c\", kill_scan_template]; Cmd/Env/WorkingDir/User otherwise", "note": "The exec id doubles as the in-container kill marker (CELLO_EXEC_ID=<id>;), minted before the daemon creates anything; a caller-forged marker in params env is stripped first."}),
             &["exec", "kill_via_exec"],
-            Some(json!({"id": container_slot})),
-            None,
+            Some(json!({"cell": name_slot})),
+            Some("Addressed by the workload's cell name (cello-[0-9a-f]{24}), the name the container was created under — never by a daemon id."),
         ),
         request(
             "start-exec-stream",
@@ -638,7 +653,7 @@ fn constants(engine: EngineKind, apparmor: bool) -> Value {
     );
     constants.insert(
         "kill_scan".to_string(),
-        json!({"class": "security-exact", "source": "container.rs:KILL_SCAN_TEMPLATE", "template": KILL_SCAN_TEMPLATE, "sha256": sha256_hex(KILL_SCAN_TEMPLATE), "slots": {"id": {"type": "uint64", "note": "exec marker id"}, "signal": {"type": "uint32", "note": "kill -N"}}, "note": "Both interpolations are numeric, so the command cannot inject. Whole-entry grep -qx matching keeps a MY_CELLO_EXEC_ID prefix from redirecting the kill."}),
+        json!({"class": "security-exact", "source": "container.rs:KILL_SCAN_TEMPLATE", "template": KILL_SCAN_TEMPLATE, "sha256": sha256_hex(KILL_SCAN_TEMPLATE), "slots": {"id": {"type": "uint64", "note": "exec marker id"}, "signal": {"type": "uint32", "note": "kill -N"}}, "note": "Both interpolations are numeric, so the command cannot inject. The scan matches whole converted lines (grep -x), so a MY_CELLO_EXEC_ID prefix does not select a process; this is a filter on the bytes the daemon reports, not a proof against adversarial environ contents."}),
     );
     constants.insert(
         "network_create_bodies".to_string(),
@@ -786,8 +801,8 @@ pub fn run(arguments: Vec<String>) -> anyhow::Result<()> {
 #[cfg(test)]
 mod engine_manifest_tests {
     use super::super::{
-        container_logs_path, container_name, exec_resize_path, kill_scan_entry_match,
-        kill_scan_script,
+        container_logs_path, container_name, docker_network_inspect_path, exec_resize_path,
+        kill_scan_entry_match, kill_scan_script,
     };
     use super::*;
 
@@ -953,17 +968,68 @@ mod engine_manifest_tests {
         );
     }
 
-    /// The logs path template is the real path builder with a marker.
+    /// The logs entry keeps path and query in their own templates; the
+    /// reassembled pair is the real logs path builder.
     #[test]
     fn logs_path_template_matches_builder() {
+        let generated = manifest();
+        let logs = generated["variants"]["docker"]["requests"]
+            .as_array()
+            .expect("requests are an array")
+            .iter()
+            .find(|entry| entry["name"] == "container-logs")
+            .expect("container-logs entry present");
+        let reassembled = format!(
+            "{}?{}",
+            logs["path_template"].as_str().expect("path template"),
+            logs["query_template"].as_str().expect("query template")
+        );
         assert_eq!(
+            reassembled,
             container_logs_path("{id}"),
-            "/containers/{id}/logs?stdout=true&stderr=true&tail=50"
+            "reassembled path + query is the builder output"
         );
         assert_eq!(
             exec_resize_path("abc", 80, 24),
             "/exec/abc/resize?h=24&w=80",
             "h is rows, w is cols"
         );
+    }
+
+    /// The Docker network-inspect path is the shared runtime builder.
+    #[test]
+    fn docker_inspect_path_matches_builder() {
+        let generated = manifest();
+        let inspect = generated["variants"]["docker"]["requests"]
+            .as_array()
+            .expect("requests are an array")
+            .iter()
+            .find(|entry| entry["name"] == "inspect-network")
+            .expect("inspect-network entry present");
+        assert_eq!(
+            inspect["path_template"].as_str().expect("path template"),
+            docker_network_inspect_path("{name}"),
+            "manifest pins the builder output"
+        );
+    }
+
+    /// The canonical artifact is Linux: the workload template pins
+    /// PublishAllPorts=false on every target.
+    #[test]
+    fn workload_template_is_target_independent() {
+        let generated = manifest();
+        for variant in ["docker", "podman", "podman+apparmor"] {
+            let workload = generated["variants"][variant]["requests"]
+                .as_array()
+                .expect("requests are an array")
+                .iter()
+                .find(|entry| entry["name"] == "create-workload-container")
+                .expect("workload entry present");
+            assert_eq!(
+                workload["body"]["template"]["HostConfig"]["PublishAllPorts"],
+                serde_json::json!(false),
+                "canonical Linux value in {variant}"
+            );
+        }
     }
 }
