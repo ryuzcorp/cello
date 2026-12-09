@@ -15,20 +15,18 @@
 #
 # The filter runs every `real_engine_*` lib test; later slices extend
 # the lane by adding tests under that prefix, no workflow change needed.
+#
+# Called once from `ci.yml` (engine-podman), so the lanes run a single time
+# and `ci-ok` gates on their result; the standalone trigger would run them
+# twice. `workflow_dispatch` stays for manual lane runs.
 name: podman
 
 on:
-  push:
-    branches: [main]
-  pull_request:
+  workflow_call:
   workflow_dispatch:
 
 permissions:
   contents: read
-
-concurrency:
-  group: podman-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   podman-engine:

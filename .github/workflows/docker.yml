@@ -11,20 +11,18 @@
 # The filter runs every `real_engine_*` lib test, including the manifest
 # conformance check: each captured request must match a committed
 # `cello-engine/v1` entry for this engine.
+#
+# Called once from `ci.yml` (engine-docker), so the lanes run a single time
+# and `ci-ok` gates on their result; the standalone trigger would run them
+# twice. `workflow_dispatch` stays for manual lane runs.
 name: docker
 
 on:
-  push:
-    branches: [main]
-  pull_request:
+  workflow_call:
   workflow_dispatch:
 
 permissions:
   contents: read
-
-concurrency:
-  group: docker-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   docker-engine:
