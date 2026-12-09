@@ -67,10 +67,10 @@
               "AttachStdin",
               "AttachStdout",
               "Cmd",
+              "Env",
               "Tty"
             ],
             "conditional": [
-              "Env",
               "User",
               "WorkingDir"
             ]
@@ -139,7 +139,7 @@
         },
         "kill_scan": {
           "class": "security-exact",
-          "note": "Both interpolations are numeric, so the command cannot inject. Whole-entry grep -qx matching keeps a MY_CELLO_EXEC_ID prefix from redirecting the kill.",
+          "note": "Both interpolations are numeric, so the command cannot inject. The scan matches whole converted lines (grep -x), so a MY_CELLO_EXEC_ID prefix does not select a process; this is a filter on the bytes the daemon reports, not a proof against adversarial environ contents.",
           "sha256": "f69dcf7696ac430c0f6922ea99dcccb2fcb305326e05e34e54b76324afaffbe9",
           "slots": {
             "id": {
@@ -439,8 +439,8 @@
           ],
           "method": "GET",
           "name": "inspect-network",
-          "note": "Fresh when the compat Options carry the bridge name and the ICC option; a stale bridge is recreated.",
-          "path_template": "/networks/{name}/json",
+          "note": "Fresh when the compat Options carry the bridge name and the ICC option; a stale bridge is recreated. The path is the shared docker_network_inspect_path builder (no /json); the drift test pins it.",
+          "path_template": "/networks/{name}",
           "slots": {
             "name": {
               "values": [
@@ -575,8 +575,8 @@
               "note": "this node's id; the scope rides in labels because scopes are not all legal in a name"
             },
             "ruleset": {
-              "constant": "fence_ruleset",
-              "note": "the installed ruleset for this variant; see constants.fence_ruleset"
+              "constant": "installed_payload",
+              "note": "the CELLO_NFT bytes ensure_fence installs for this variant (engine inet base plus the unconditional bridge table); with CELLO_FENCE_NODE_NETNS=auto the node-netns exception is derived at runtime, see constants.fence_ruleset"
             }
           },
           "timeout_class": "lifecycle"
@@ -591,11 +591,12 @@
           ],
           "method": "POST",
           "name": "start-container",
+          "note": "The fence starts the id its create returned; the workload starts the cell name. One entry: method, path shape and timeout class are identical.",
           "path_template": "/containers/{id}/start",
           "slots": {
             "id": {
               "kind": "opaque",
-              "note": "daemon-assigned container id"
+              "note": "fence: daemon-assigned id from create; workload: the cell name (cello-[0-9a-f]{24}) the container was created under"
             }
           },
           "timeout_class": "lifecycle"
@@ -615,7 +616,7 @@
           "slots": {
             "id": {
               "kind": "opaque",
-              "note": "daemon-assigned container id"
+              "note": "fence: daemon-assigned id from create; workload: the cell name (cello-[0-9a-f]{24})"
             }
           },
           "timeout_class": "unbounded"
@@ -630,11 +631,12 @@
           "method": "GET",
           "name": "container-logs",
           "note": "tail=50 bounds the body structurally. The fence verdict CELLO_HOST_APPARMOR=1/0 rides these logs.",
-          "path_template": "/containers/{id}/logs?stdout=true&stderr=true&tail=50",
+          "path_template": "/containers/{id}/logs",
+          "query_template": "stdout=true&stderr=true&tail=50",
           "slots": {
             "id": {
               "kind": "opaque",
-              "note": "daemon-assigned container id"
+              "note": "fence: daemon-assigned id from create"
             }
           },
           "timeout_class": "control"
@@ -739,7 +741,7 @@
           ],
           "method": "POST",
           "name": "create-workload-container",
-          "note": "A container's own env never carries the exec kill marker: params named CELLO_EXEC_ID are filtered before the body is built. Runtime/Binds appear only under operator configuration (per-class runtime, node runtime default, or CELLO_CONTAINER_DNS).",
+          "note": "Canonical artifact is Linux: non-Linux builds send PublishAllPorts=true (client-side port publishing where the daemon lacks host-networking parity); the drift test pins the Linux value. A container's own env never carries the exec kill marker: params named CELLO_EXEC_ID are filtered before the body is built, so the main process does not carry the kill marker. Runtime/Binds appear only under operator configuration (per-class runtime, node runtime default, or CELLO_CONTAINER_DNS).",
           "path_template": "/containers/create",
           "query_template": "name={cell}",
           "slots": {
@@ -828,10 +830,10 @@
                 "AttachStdin",
                 "AttachStdout",
                 "Cmd",
+                "Env",
                 "Tty"
               ],
               "conditional": [
-                "Env",
                 "User",
                 "WorkingDir"
               ]
@@ -855,11 +857,12 @@
           ],
           "method": "POST",
           "name": "create-exec",
-          "path_template": "/containers/{id}/exec",
+          "note": "Addressed by the workload's cell name (cello-[0-9a-f]{24}), the name the container was created under — never by a daemon id.",
+          "path_template": "/containers/{cell}/exec",
           "slots": {
-            "id": {
-              "kind": "opaque",
-              "note": "daemon-assigned container id"
+            "cell": {
+              "note": "first 24 hex of sha256(\"node\\nscope\"); the scope rides in labels",
+              "pattern": "cello-[0-9a-f]{24}"
             }
           },
           "timeout_class": "control"
@@ -998,10 +1001,10 @@
               "AttachStdin",
               "AttachStdout",
               "Cmd",
+              "Env",
               "Tty"
             ],
             "conditional": [
-              "Env",
               "User",
               "WorkingDir"
             ]
@@ -1070,7 +1073,7 @@
         },
         "kill_scan": {
           "class": "security-exact",
-          "note": "Both interpolations are numeric, so the command cannot inject. Whole-entry grep -qx matching keeps a MY_CELLO_EXEC_ID prefix from redirecting the kill.",
+          "note": "Both interpolations are numeric, so the command cannot inject. The scan matches whole converted lines (grep -x), so a MY_CELLO_EXEC_ID prefix does not select a process; this is a filter on the bytes the daemon reports, not a proof against adversarial environ contents.",
           "sha256": "f69dcf7696ac430c0f6922ea99dcccb2fcb305326e05e34e54b76324afaffbe9",
           "slots": {
             "id": {
@@ -1503,8 +1506,8 @@
               "note": "this node's id; the scope rides in labels because scopes are not all legal in a name"
             },
             "ruleset": {
-              "constant": "fence_ruleset",
-              "note": "the installed ruleset for this variant; see constants.fence_ruleset"
+              "constant": "installed_payload",
+              "note": "the CELLO_NFT bytes ensure_fence installs for this variant (engine inet base plus the unconditional bridge table); with CELLO_FENCE_NODE_NETNS=auto the node-netns exception is derived at runtime, see constants.fence_ruleset"
             }
           },
           "timeout_class": "lifecycle"
@@ -1519,11 +1522,12 @@
           ],
           "method": "POST",
           "name": "start-container",
+          "note": "The fence starts the id its create returned; the workload starts the cell name. One entry: method, path shape and timeout class are identical.",
           "path_template": "/containers/{id}/start",
           "slots": {
             "id": {
               "kind": "opaque",
-              "note": "daemon-assigned container id"
+              "note": "fence: daemon-assigned id from create; workload: the cell name (cello-[0-9a-f]{24}) the container was created under"
             }
           },
           "timeout_class": "lifecycle"
@@ -1543,7 +1547,7 @@
           "slots": {
             "id": {
               "kind": "opaque",
-              "note": "daemon-assigned container id"
+              "note": "fence: daemon-assigned id from create; workload: the cell name (cello-[0-9a-f]{24})"
             }
           },
           "timeout_class": "unbounded"
@@ -1558,11 +1562,12 @@
           "method": "GET",
           "name": "container-logs",
           "note": "tail=50 bounds the body structurally. The fence verdict CELLO_HOST_APPARMOR=1/0 rides these logs.",
-          "path_template": "/containers/{id}/logs?stdout=true&stderr=true&tail=50",
+          "path_template": "/containers/{id}/logs",
+          "query_template": "stdout=true&stderr=true&tail=50",
           "slots": {
             "id": {
               "kind": "opaque",
-              "note": "daemon-assigned container id"
+              "note": "fence: daemon-assigned id from create"
             }
           },
           "timeout_class": "control"
@@ -1667,7 +1672,7 @@
           ],
           "method": "POST",
           "name": "create-workload-container",
-          "note": "A container's own env never carries the exec kill marker: params named CELLO_EXEC_ID are filtered before the body is built. Runtime/Binds appear only under operator configuration (per-class runtime, node runtime default, or CELLO_CONTAINER_DNS).",
+          "note": "Canonical artifact is Linux: non-Linux builds send PublishAllPorts=true (client-side port publishing where the daemon lacks host-networking parity); the drift test pins the Linux value. A container's own env never carries the exec kill marker: params named CELLO_EXEC_ID are filtered before the body is built, so the main process does not carry the kill marker. Runtime/Binds appear only under operator configuration (per-class runtime, node runtime default, or CELLO_CONTAINER_DNS).",
           "path_template": "/containers/create",
           "query_template": "name={cell}",
           "slots": {
@@ -1756,10 +1761,10 @@
                 "AttachStdin",
                 "AttachStdout",
                 "Cmd",
+                "Env",
                 "Tty"
               ],
               "conditional": [
-                "Env",
                 "User",
                 "WorkingDir"
               ]
@@ -1783,11 +1788,12 @@
           ],
           "method": "POST",
           "name": "create-exec",
-          "path_template": "/containers/{id}/exec",
+          "note": "Addressed by the workload's cell name (cello-[0-9a-f]{24}), the name the container was created under — never by a daemon id.",
+          "path_template": "/containers/{cell}/exec",
           "slots": {
-            "id": {
-              "kind": "opaque",
-              "note": "daemon-assigned container id"
+            "cell": {
+              "note": "first 24 hex of sha256(\"node\\nscope\"); the scope rides in labels",
+              "pattern": "cello-[0-9a-f]{24}"
             }
           },
           "timeout_class": "control"
@@ -1926,10 +1932,10 @@
               "AttachStdin",
               "AttachStdout",
               "Cmd",
+              "Env",
               "Tty"
             ],
             "conditional": [
-              "Env",
               "User",
               "WorkingDir"
             ]
@@ -1998,7 +2004,7 @@
         },
         "kill_scan": {
           "class": "security-exact",
-          "note": "Both interpolations are numeric, so the command cannot inject. Whole-entry grep -qx matching keeps a MY_CELLO_EXEC_ID prefix from redirecting the kill.",
+          "note": "Both interpolations are numeric, so the command cannot inject. The scan matches whole converted lines (grep -x), so a MY_CELLO_EXEC_ID prefix does not select a process; this is a filter on the bytes the daemon reports, not a proof against adversarial environ contents.",
           "sha256": "f69dcf7696ac430c0f6922ea99dcccb2fcb305326e05e34e54b76324afaffbe9",
           "slots": {
             "id": {
@@ -2441,8 +2447,8 @@
               "note": "this node's id; the scope rides in labels because scopes are not all legal in a name"
             },
             "ruleset": {
-              "constant": "fence_ruleset",
-              "note": "the installed ruleset for this variant; see constants.fence_ruleset"
+              "constant": "installed_payload",
+              "note": "the CELLO_NFT bytes ensure_fence installs for this variant (engine inet base plus the unconditional bridge table); with CELLO_FENCE_NODE_NETNS=auto the node-netns exception is derived at runtime, see constants.fence_ruleset"
             }
           },
           "timeout_class": "lifecycle"
@@ -2457,11 +2463,12 @@
           ],
           "method": "POST",
           "name": "start-container",
+          "note": "The fence starts the id its create returned; the workload starts the cell name. One entry: method, path shape and timeout class are identical.",
           "path_template": "/containers/{id}/start",
           "slots": {
             "id": {
               "kind": "opaque",
-              "note": "daemon-assigned container id"
+              "note": "fence: daemon-assigned id from create; workload: the cell name (cello-[0-9a-f]{24}) the container was created under"
             }
           },
           "timeout_class": "lifecycle"
@@ -2481,7 +2488,7 @@
           "slots": {
             "id": {
               "kind": "opaque",
-              "note": "daemon-assigned container id"
+              "note": "fence: daemon-assigned id from create; workload: the cell name (cello-[0-9a-f]{24})"
             }
           },
           "timeout_class": "unbounded"
@@ -2496,11 +2503,12 @@
           "method": "GET",
           "name": "container-logs",
           "note": "tail=50 bounds the body structurally. The fence verdict CELLO_HOST_APPARMOR=1/0 rides these logs.",
-          "path_template": "/containers/{id}/logs?stdout=true&stderr=true&tail=50",
+          "path_template": "/containers/{id}/logs",
+          "query_template": "stdout=true&stderr=true&tail=50",
           "slots": {
             "id": {
               "kind": "opaque",
-              "note": "daemon-assigned container id"
+              "note": "fence: daemon-assigned id from create"
             }
           },
           "timeout_class": "control"
@@ -2606,7 +2614,7 @@
           ],
           "method": "POST",
           "name": "create-workload-container",
-          "note": "A container's own env never carries the exec kill marker: params named CELLO_EXEC_ID are filtered before the body is built. Runtime/Binds appear only under operator configuration (per-class runtime, node runtime default, or CELLO_CONTAINER_DNS).",
+          "note": "Canonical artifact is Linux: non-Linux builds send PublishAllPorts=true (client-side port publishing where the daemon lacks host-networking parity); the drift test pins the Linux value. A container's own env never carries the exec kill marker: params named CELLO_EXEC_ID are filtered before the body is built, so the main process does not carry the kill marker. Runtime/Binds appear only under operator configuration (per-class runtime, node runtime default, or CELLO_CONTAINER_DNS). On Podman+AppArmor the fence shape follows the node kernel hint while the workload profile follows the fence's host-side verdict: a CELLO_HOST_APPARMOR=0 report runs the workload without apparmor=cello-default.",
           "path_template": "/containers/create",
           "query_template": "name={cell}",
           "slots": {
@@ -2695,10 +2703,10 @@
                 "AttachStdin",
                 "AttachStdout",
                 "Cmd",
+                "Env",
                 "Tty"
               ],
               "conditional": [
-                "Env",
                 "User",
                 "WorkingDir"
               ]
@@ -2722,11 +2730,12 @@
           ],
           "method": "POST",
           "name": "create-exec",
-          "path_template": "/containers/{id}/exec",
+          "note": "Addressed by the workload's cell name (cello-[0-9a-f]{24}), the name the container was created under — never by a daemon id.",
+          "path_template": "/containers/{cell}/exec",
           "slots": {
-            "id": {
-              "kind": "opaque",
-              "note": "daemon-assigned container id"
+            "cell": {
+              "note": "first 24 hex of sha256(\"node\\nscope\"); the scope rides in labels",
+              "pattern": "cello-[0-9a-f]{24}"
             }
           },
           "timeout_class": "control"

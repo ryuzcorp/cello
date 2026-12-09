@@ -1687,7 +1687,12 @@ impl ContainerEngine {
                 EngineKind::Docker => {
                     let current = self
                         .docker
-                        .call_control("GET", &format!("/networks/{name}"), None, "inspect network")
+                        .call_control(
+                            "GET",
+                            &docker_network_inspect_path(name),
+                            None,
+                            "inspect network",
+                        )
                         .await?;
                     let options = || {
                         current
@@ -3250,6 +3255,13 @@ fn address_of(info: &Value) -> Address {
 /// so tests pin both branches without a domain.
 fn aggregate_budget_spent(start_us: u64, now_us: u64) -> bool {
     Duration::from_micros(now_us.saturating_sub(start_us)) >= LIFECYCLE_TIMEOUT
+}
+
+/// The Docker bridge-inspect path, pure so the engine manifest pins it
+/// without a daemon: compat `GET /networks/{name}`, no `/json` suffix
+/// (the `/json` suffix lives only on the versioned libpod path).
+fn docker_network_inspect_path(name: &str) -> String {
+    format!("/networks/{name}")
 }
 
 /// The stopped-container logs query: `tail` bounds the body

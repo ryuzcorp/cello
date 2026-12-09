@@ -20,10 +20,10 @@ No engine flags prints the whole document: the `docker`, `podman`, and `podman+a
 ## What's inside
 
 - **requests**: `{method, path-template, query-template?, timeout-class, body, callers}`. Variable slots are named (`{cell}`, `{image}`, `{exec_id}`, `{signal}`, `{rows}`, `{cols}`) with an allowed value set or pattern each; everything outside a slot is literal. Timeout classes are `control` (10 s), `lifecycle` (60 s), and `unbounded` (waits, hijacked exec streams, image transfers).
-- **constants**: `{name, sha256, source, value?}`. Hashes are over the raw strings — the nftables rulesets, the Podman DNS admit lines, `FENCE_SH`, the `cello-default` AppArmor profile, the kill-scan template — never over serialized JSON. The full values ride beside the hashes for review.
+- **constants**: `{name, sha256, source, value?}`. Policy strings (nftables rulesets, Podman DNS admit lines, `FENCE_SH`, the `cello-default` AppArmor profile, the kill-scan template) hash over the raw string. Structured bodies (network-create instances, workload bounds) hash over the canonical JSON bytes: object keys sorted, array order preserved (`serde_json` without `preserve_order`, re-serialized). The full values ride beside the hashes for review.
 - **body classes**: `security-exact` (fence payload, fence `HostConfig`, profile, network-create bodies, kill-scan template) versus `structural` (exec/kill bodies with always/conditional field sets, workload `HostConfig` within the stated bounds).
 
-Every `security-exact` template is built by calling the runtime constructor with slot markers, and the test suite proves substitution reproduces the exact bytes the node sends. The committed copy lives at `docs/reference/engine-manifest.json`; `cello engine-manifest` regenerates it byte for byte.
+Every `security-exact` template is built by calling the runtime constructor with slot markers, and the substitution tests prove the security-exact templates reproduce the exact bytes the node sends; the remaining entries pin field sets and value bounds structurally. The drift test compares the generator with the committed JSON — it does not compare entries with live runtime traffic. The committed copy lives at `docs/reference/engine-manifest.json`; `cello engine-manifest` regenerates it byte for byte.
 
 ## Bumping the version
 
@@ -33,4 +33,4 @@ Change `MANIFEST_VERSION` in `crates/cello/container_engine_manifest.rs` (`cello
 
 - `POST /images/load` is a call Cello genuinely sends (when the image is absent from the engine); Noite's proxy refuses it as policy because the runner pre-deploys images. The manifest documents the call as sent, with that policy in a note.
 - `GET /images/json` appears only in `#[cfg(test)]` engine probes and is not part of the production manifest.
-- A container's own env never carries the exec kill marker: params named `CELLO_EXEC_ID` are filtered before the workload body is built, so a kill scan cannot signal the container's main process. `Runtime` and `Binds` appear only under operator configuration (per-class runtime, node default, or `CELLO_CONTAINER_DNS`); the stock shapes carry neither.
+- A container's own env never carries the exec kill marker: params named `CELLO_EXEC_ID` are filtered before the workload body is built, so the main process does not carry the kill marker. The scan matches whole converted environ lines (`grep -x`), which keeps a `MY_CELLO_EXEC_ID` prefix from selecting a process — a filter on the reported bytes, not a guarantee against adversarial environ contents. `Runtime` and `Binds` appear only under operator configuration (per-class runtime, node default, or `CELLO_CONTAINER_DNS`); the stock shapes carry neither.
