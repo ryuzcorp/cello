@@ -25,14 +25,14 @@
 //! bump: the drift test proves the bytes did not move.
 
 use super::{
+    apparmor_security_opt, exec_create_body, fence_base_rules, fence_create_body,
+    fence_install_payload, instance_resources, kill_exec_body, network_create_body, ExecParams,
     BRIDGE_FENCE_RULES, BRIDGE_NAME_OPTION, CELLO_APPARMOR_PROFILE, DEFAULT_CONTAINER_DNS,
     DEFAULT_ENV, FENCE_PODMAN_DNS_INPUT, FENCE_RULES, FENCE_SH, ICC_OPTION, INTERNAL_BRIDGE,
-    KILL_SCAN_TEMPLATE, OPEN_BRIDGE, PIDS_LIMIT, apparmor_security_opt, exec_create_body,
-    fence_base_rules, fence_create_body, fence_install_payload, instance_resources, kill_exec_body,
-    network_create_body, ExecParams,
+    KILL_SCAN_TEMPLATE, OPEN_BRIDGE, PIDS_LIMIT,
 };
-use crate::docker::{CONTROL_TIMEOUT, EngineKind, LIFECYCLE_TIMEOUT};
-use serde_json::{Value, json};
+use crate::docker::{EngineKind, CONTROL_TIMEOUT, LIFECYCLE_TIMEOUT};
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 /// The manifest format version. Bump on any change to the generated
@@ -67,7 +67,6 @@ pub fn canonical(manifest: &Value) -> String {
     out.push('\n');
     out
 }
-
 
 fn sorted_keys(value: &Value) -> Vec<String> {
     value
@@ -138,14 +137,17 @@ fn network_create_instances(engine: EngineKind) -> Value {
         EngineKind::Podman => "podman",
     };
     Value::Array(
-        [("cello", false, OPEN_BRIDGE), ("cello-internal", true, INTERNAL_BRIDGE)]
-            .iter()
-            .map(|(name, internal, bridge)| {
-                let body = network_create_body(name, *internal, bridge, engine);
-                let sha256 = sha256_canonical(&body);
-                json!({"network": name, "engine": engine_name, "body": body, "sha256": sha256})
-            })
-            .collect(),
+        [
+            ("cello", false, OPEN_BRIDGE),
+            ("cello-internal", true, INTERNAL_BRIDGE),
+        ]
+        .iter()
+        .map(|(name, internal, bridge)| {
+            let body = network_create_body(name, *internal, bridge, engine);
+            let sha256 = sha256_canonical(&body);
+            json!({"network": name, "engine": engine_name, "body": body, "sha256": sha256})
+        })
+        .collect(),
     )
 }
 
@@ -227,7 +229,11 @@ fn workload_bounds() -> Value {
         .as_object()
         .expect("instance table is an object")
         .values()
-        .map(|entry| entry["memory_bytes"].as_u64().expect("memory_bytes is a number"))
+        .map(|entry| {
+            entry["memory_bytes"]
+                .as_u64()
+                .expect("memory_bytes is a number")
+        })
         .max()
         .expect("instance table is not empty");
     json!({
@@ -680,7 +686,9 @@ pub fn run(arguments: Vec<String>) -> anyhow::Result<()> {
             "--engine" => {
                 engine = Some(
                     args.next()
-                        .ok_or_else(|| anyhow::anyhow!("{usage}\n--engine requires docker or podman"))?
+                        .ok_or_else(|| {
+                            anyhow::anyhow!("{usage}\n--engine requires docker or podman")
+                        })?
                         .to_string(),
                 );
             }
@@ -710,16 +718,17 @@ pub fn run(arguments: Vec<String>) -> anyhow::Result<()> {
         Some("podman") => variant_envelope(EngineKind::Podman, apparmor),
         Some(other) => anyhow::bail!("{usage}\n--engine wants docker or podman, got {other}"),
     };
-    crate::cli_output::Output::new(crate::cli_output::Format::Text).bytes(canonical(&value).as_bytes())
+    crate::cli_output::Output::new(crate::cli_output::Format::Text)
+        .bytes(canonical(&value).as_bytes())
 }
 
 #[cfg(test)]
 mod engine_manifest_tests {
-    use super::*;
     use super::super::{
         container_logs_path, container_name, exec_resize_path, kill_scan_entry_match,
         kill_scan_script,
     };
+    use super::*;
 
     /// Substitute `{slot}` markers with concrete values throughout a template,
     /// the way Noite substitutes them when it validates proxy traffic.
@@ -744,12 +753,11 @@ mod engine_manifest_tests {
         }
     }
 
-    fn committed_path() -> String {
-        format!(
-            "{}/../../docs/reference/engine-manifest.json",
-            env!("CARGO_MANIFEST_DIR")
-        )
-    }
+    /// The committed copy, baked in at compile time so the test needs no
+    /// filesystem access (direct `std::fs` reads are disallowed in this
+    /// crate). Regenerate it with `cello engine-manifest` from the repo
+    /// root into `docs/reference/engine-manifest.json`.
+    const COMMITTED: &str = include_str!("../../docs/reference/engine-manifest.json");
 
     /// The committed copy is the generated manifest byte for byte: any
     /// engine-call change that moves the manifest fails here until the
@@ -758,11 +766,9 @@ mod engine_manifest_tests {
     /// changed, bumps MANIFEST_VERSION.
     #[test]
     fn committed_manifest_matches_generated() {
-        let committed = std::fs::read_to_string(committed_path())
-            .expect("committed docs/reference/engine-manifest.json exists");
         let generated = canonical(&manifest());
         assert_eq!(
-            committed, generated,
+            COMMITTED, generated,
             "engine manifest drift: regenerate with `cello engine-manifest > docs/reference/engine-manifest.json` and bump MANIFEST_VERSION when the content changed"
         );
     }
@@ -837,15 +843,19 @@ mod engine_manifest_tests {
                 .as_array()
                 .expect("network instances are an array");
             assert_eq!(instances.len(), 2, "both bridges in {variant}");
-            for (name, internal, bridge) in
-                [("cello", false, OPEN_BRIDGE), ("cello-internal", true, INTERNAL_BRIDGE)]
-            {
+            for (name, internal, bridge) in [
+                ("cello", false, OPEN_BRIDGE),
+                ("cello-internal", true, INTERNAL_BRIDGE),
+            ] {
                 let expected = network_create_body(name, internal, bridge, engine);
                 let found = instances
                     .iter()
                     .find(|instance| instance["network"] == name)
                     .expect("both bridges present");
-                assert_eq!(found["body"], expected, "manifest pins the constructor output");
+                assert_eq!(
+                    found["body"], expected,
+                    "manifest pins the constructor output"
+                );
                 assert_eq!(
                     found["sha256"].as_str().expect("sha is a string"),
                     &sha256_canonical(&expected),
@@ -875,7 +885,9 @@ mod engine_manifest_tests {
         assert!(
             name.starts_with("cello-")
                 && name.len() == "cello-".len() + 24
-                && name["cello-".len()..].chars().all(|c| c.is_ascii_hexdigit()),
+                && name["cello-".len()..]
+                    .chars()
+                    .all(|c| c.is_ascii_hexdigit()),
             "cello-[0-9a-f]{{24}}: {name}"
         );
     }
