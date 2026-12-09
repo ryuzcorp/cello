@@ -114,3 +114,11 @@ cello r2 list <bucket-name> [--prefix P] [--delimiter D] [--cursor C] [--page] [
 ```
 
 The bucket name is the `bucket_name` from the project's `r2_buckets` entry, not the binding name. `r2` reads the fleet bucket directly and needs no running node. `get` writes the object to stdout as bytes. A `get` or `head` of an absent key fails with `no object ...`; with `--json` it also prints `{"error":"not_found",...}` first. `delete` of an absent key succeeds. With `--page`, `list` prints one binding-shaped page object; continue a truncated listing with `--cursor`.
+
+## Engine manifest
+
+```sh
+cello engine-manifest [--engine docker|podman] [--apparmor]
+```
+
+Prints the versioned manifest (`cello-engine/v1`) of every request this node sends the container engine, generated from the same constants and constructors the node uses. The full document covers the `docker`, `podman`, and `podman+apparmor` variants; `--engine docker|podman` prints one variant (`--apparmor` selects the Podman AppArmor shape). Noite vendors this manifest per pinned Cello version and reviews its diff at pin time. See [Engine manifest](./engine-manifest.md).
