@@ -5710,6 +5710,9 @@ mod real_engine_tests {
     #[tokio::test]
     async fn real_engine_kill_settles_a_process_tree() {
         let Some(_) = engine_socket() else { return };
+        // The shared test runtime must install its host handle before the
+        // engine connects (connect writes the resolv.conf through asyncrt).
+        ensure_domain();
         let engine = connect_test_engine("cello-engine-test-kill").await;
         let image = resolve_image_id(&engine.docker, &workload_image()).await;
         let fence_image = resolve_image_id(
@@ -5720,7 +5723,6 @@ mod real_engine_tests {
         .await;
         {
             let _serial = SERIAL.lock().unwrap();
-            ensure_domain();
             install_specs(vec![test_spec(&image)], Some(fence_image));
         }
         let tag = tree_tag("cello-kill");
@@ -5738,6 +5740,9 @@ mod real_engine_tests {
     #[tokio::test]
     async fn real_engine_abort_settles_a_process_tree() {
         let Some(_) = engine_socket() else { return };
+        // The shared test runtime must install its host handle before the
+        // engine connects (connect writes the resolv.conf through asyncrt).
+        ensure_domain();
         let engine = connect_test_engine("cello-engine-test-abort").await;
         let image = resolve_image_id(&engine.docker, &workload_image()).await;
         let fence_image = resolve_image_id(
@@ -5748,7 +5753,6 @@ mod real_engine_tests {
         .await;
         {
             let _serial = SERIAL.lock().unwrap();
-            ensure_domain();
             install_specs(vec![test_spec(&image)], Some(fence_image));
         }
         let tag = tree_tag("cello-abort");
