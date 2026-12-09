@@ -3,7 +3,7 @@ title: Engine manifest
 description: The versioned manifest of every request Cello sends the container engine, and how Noite pins against it.
 ---
 
-`cello-engine/v1` is the versioned manifest of every request a Cello node sends the container engine (Docker or Podman over the daemon socket). Noite's engine proxy validates sandbox traffic against it: Noite vendors the manifest per pinned Cello version and refuses to boot when the running Cello's manifest hash differs from the vendored one, so a Cello change that moves engine bytes can never slip past a pin review the way hand-copied byte pins did.
+`cello-engine/v1` is the versioned manifest of every request a Cello node sends the container engine (Docker or Podman over the daemon socket). The plan is for Noite's engine proxy to validate sandbox traffic against it: Noite would vendor the manifest per pinned Cello version and refuse to boot when the running Cello's manifest hash differs from the vendored one, so a Cello change that moves engine bytes could never slip past a pin review the way hand-copied byte pins did. Not yet implemented on either side: this document is the spec Noite will pin against.
 
 ## The manifest is a review gate, not a trust anchor
 

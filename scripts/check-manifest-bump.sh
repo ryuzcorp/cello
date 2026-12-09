@@ -31,8 +31,8 @@ if git diff --quiet "$base" "$head" -- "$manifest_path"; then
   echo "manifest content unchanged: no bump required"
   exit 0
 fi
-old_ver=$(git show "$base:$generator_path" | sed -n 's/^pub const MANIFEST_VERSION: "\([^"]*\)".*/\1/p')
-new_ver=$(git show "$head:$generator_path" | sed -n 's/^pub const MANIFEST_VERSION: "\([^"]*\)".*/\1/p')
+old_ver=$(git show "$base:$generator_path" | sed -n 's/^pub const MANIFEST_VERSION[^"]*"\([^"]*\)".*/\1/p')
+new_ver=$(git show "$head:$generator_path" | sed -n 's/^pub const MANIFEST_VERSION[^"]*"\([^"]*\)".*/\1/p')
 [ -n "${new_ver:-}" ] || {
   echo "refusing: MANIFEST_VERSION is missing at $head" >&2
   exit 1

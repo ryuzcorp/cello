@@ -121,4 +121,4 @@ The bucket name is the `bucket_name` from the project's `r2_buckets` entry, not 
 cello engine-manifest [--engine docker|podman] [--apparmor]
 ```
 
-Prints the versioned manifest (`cello-engine/v1`) of every request this node sends the container engine, generated from the same constants and constructors the node uses. The full document covers the `docker`, `podman`, and `podman+apparmor` variants; `--engine docker|podman` prints one variant (`--apparmor` selects the Podman AppArmor shape). Noite vendors this manifest per pinned Cello version and reviews its diff at pin time. See [Engine manifest](./engine-manifest.md).
+Prints the versioned manifest (`cello-engine/v1`) of every request this node sends the container engine, generated from the same constants and constructors the node uses. The full document covers the `docker`, `podman`, and `podman+apparmor` variants; `--engine docker|podman` prints one variant (`--apparmor` selects the Podman AppArmor shape). Noite plans to vendor this manifest per pinned Cello version and review its diff at pin time (spec, not yet implemented). See [Engine manifest](./engine-manifest.md).
