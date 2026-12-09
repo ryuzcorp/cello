@@ -68,10 +68,14 @@ jobs:
         run: cargo fmt --check
       # The release scripts carry their own tests: `publish-release.sh` decides
       # whether a retried publish may re-use an already-published `<version>`,
-      # which only a stubbed registry can exercise. It needs no toolchain, so
-      # it runs here rather than in a job of its own.
+      # which only a stubbed registry can exercise, and
+      # `check-manifest-bump.sh` decides whether a manifest move needs a
+      # version bump, which only throwaway git repos can exercise. They need
+      # no toolchain, so they run here rather than in a job of their own.
       - name: Release script tests
-        run: scripts/tests/publish-release.test.sh
+        run: |
+          scripts/tests/publish-release.test.sh
+          scripts/tests/check-manifest-bump.test.sh
 
   test:
     name: Test (${{ matrix.suffix }})
