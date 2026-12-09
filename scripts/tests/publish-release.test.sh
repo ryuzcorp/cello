@@ -201,6 +201,7 @@ new_case() {
   printf 'v%s' "$ver" >"$dir/tag"
   printf 'amd64 tarball\n' >"$dir/dist/cello-$ver-linux-amd64.tar.gz"
   printf 'arm64 tarball\n' >"$dir/dist/cello-$ver-linux-arm64.tar.gz"
+  printf '{"manifest_version":"cello-engine/v1"}\n' >"$dir/dist/cello-engine-manifest-$ver.json"
   (
     cd "$dir/dist"
     sha256sum "cello-$ver-linux-amd64.tar.gz" >SHA256SUMS-amd64
@@ -546,6 +547,35 @@ case_promote_refuses_a_missing_release_file() {
     fail "promote-missing-file: stderr was: $(cat "$dir/stderr")"
   [ -z "$(creates "$dir")" ] || fail "promote-missing-file: moved: $(creates "$dir")"
   ok "promote refuses a missing release file before moving a channel tag"
+}
+
+case_stitch_refuses_a_missing_engine_manifest() {
+  local dir rc=0
+  dir=$(new_case stitch-missing-manifest)
+  rm -f "$dir/dist/cello-engine-manifest-$version.json"
+  run "$dir" stitch || rc=$?
+  [ "$rc" -ne 0 ] || { fail "stitch-missing-manifest: expected a refusal"; return; }
+  grep -q 'refusing: missing release file: .*cello-engine-manifest-' "$dir/stderr" ||
+    fail "stitch-missing-manifest: stderr was: $(cat "$dir/stderr")"
+  [ -z "$(creates "$dir")" ] || fail "stitch-missing-manifest: wrote: $(creates "$dir")"
+  ok "stitch refuses a missing engine manifest"
+}
+
+case_release_carries_the_engine_manifest() {
+  local dir rc=0 index
+  dir=$(new_case release-manifest)
+  index=$(prepare_stitched "$dir") || return
+  run "$dir" promote INDEX_DIGEST="$index" || rc=$?
+  [ "$rc" -eq 0 ] || { fail "release-manifest: exit $rc: $(cat "$dir/stderr")"; return; }
+  grep -q "dist/cello-engine-manifest-$version.json" "$dir/release.log" ||
+    fail "release-manifest: the manifest is not attached: $(cat "$dir/release.log")"
+  grep -q "cello-engine-manifest-$version.json" "$dir/dist/SHA256SUMS" ||
+    fail "release-manifest: SHA256SUMS lacks the manifest"
+  grep -q "Engine manifest:" "$dir/notes.md" ||
+    fail "release-manifest: notes do not point at the manifest"
+  grep -q "dist/cello-$version-linux-amd64.tar.gz" "$dir/release.log" ||
+    fail "release-manifest: the tarballs are missing from the release"
+  ok "the release attaches the engine manifest, checksums it and notes it"
 }
 
 # The order is the fix: a release or a moved channel tag before the

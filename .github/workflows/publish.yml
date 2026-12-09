@@ -318,6 +318,23 @@ jobs:
           pattern: release-*
           merge-multiple: true
           path: dist
+      # The engine manifest ships with the binary it constrains: emit it
+      # from the release tarball's own cello, so the asset is the exact
+      # document that binary generates. stitch() checksums it into
+      # SHA256SUMS (covered by the file attestation below) and promote()
+      # attaches it to the GitHub Release beside the tarballs.
+      - name: Emit the engine manifest
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          set -euo pipefail
+          tarball="dist/cello-$VERSION-linux-amd64.tar.gz"
+          [ -f "$tarball" ] || { echo "missing release file: $tarball" >&2; exit 1; }
+          rm -rf /tmp/manifest-cello
+          mkdir -p /tmp/manifest-cello
+          tar -xzf "$tarball" -C /tmp/manifest-cello cello
+          /tmp/manifest-cello/cello engine-manifest > "dist/cello-engine-manifest-$VERSION.json"
+          rm -rf /tmp/manifest-cello
       # Publishes the immutable `<version>` index and nothing else: no channel
       # tag moves and no release is created until both attestations below
       # succeed. A retry accepts an existing `<version>` only when it is
