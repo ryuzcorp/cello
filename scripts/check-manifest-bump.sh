@@ -12,8 +12,12 @@
 # away before comparing — `jq 'del(.cello_version)'` when jq is installed
 # (all CI runners), else deleting the exact key line with sed (the
 # generator emits `"cello_version": "<semver>",` on its own line in stable
-# key order, so the line match is exact). A change that keeps the content
-# identical (a mechanical refactor, or a bare re-stamp) needs no bump. A
+# key order, so the line match is exact). The sed stays narrow on purpose:
+# a value-shape change of the stamp (say the generator emitted a number)
+# is flagged by sed but still exempted by jq, and the generator always
+# emits a quoted string — broadening sed past the quoted-string shape
+# would let same-line content ride the exempted line. A change that keeps the
+# content identical (a mechanical refactor, or a bare re-stamp) needs no bump. A
 # manifest that is new at <head> needs no bump either.
 #
 # The manifest-drift CI job runs this on the merge base with origin/main.
