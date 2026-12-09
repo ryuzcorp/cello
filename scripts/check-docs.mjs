@@ -37,6 +37,33 @@ function frontmatterBlock(lines) {
 }
 
 let failures = 0;
+//The landing page stamps the release version in two places outside docs/:
+//the hero eyebrow (`vX.Y.Z · ...`) and the JSON-LD `softwareVersion`. Both
+//must track crates/cello/Cargo.toml, or the deployed site advertises a
+//stale release (0.3.5 survived 0.3.6 unnoticed).
+const crateToml = readFileSync(new URL("../crates/cello/Cargo.toml", import.meta.url), "utf8");
+const crateVersion = crateToml.match(/^version\s*=\s*"([^"]+)"/m)?.[1];
+let versionFailures = 0;
+if (!crateVersion) {
+  console.error("FAIL crates/cello/Cargo.toml: no version line");
+  versionFailures++;
+} else {
+  const hero = readFileSync(new URL("../components/landing/Hero.astro", import.meta.url), "utf8");
+  if (!hero.includes(`v${crateVersion} ·`)) {
+    console.error(`FAIL components/landing/Hero.astro: eyebrow does not carry v${crateVersion}`);
+    versionFailures++;
+  }
+  const landing = readFileSync(new URL("../pages/index.astro", import.meta.url), "utf8");
+  if (!landing.includes(`softwareVersion: "${crateVersion}"`)) {
+    console.error(`FAIL pages/index.astro: softwareVersion is not "${crateVersion}"`);
+    versionFailures++;
+  }
+}
+failures += versionFailures;
+if (versionFailures === 0) {
+  console.log(`landing version: hero eyebrow and softwareVersion track ${crateVersion}`);
+}
+
 for (const file of markdown(docs)) {
   const lines = readFileSync(file, "utf8").split("\n");
   const short = file.split("/docs/")[1];
@@ -58,7 +85,7 @@ for (const file of markdown(docs)) {
   failures++;
 }
 if (failures > 0) {
-  console.error(`${failures} page(s) with unparseable frontmatter`);
+  console.error(`${failures} docs check failure(s)`);
   process.exit(1);
 }
 console.log("docs frontmatter: every page sets title and description on line 1");
