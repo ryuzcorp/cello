@@ -4206,6 +4206,9 @@ async fn async_main(
         Action::Disconnect(arguments) => {
             return cello::control_plane::handle_disconnect_command(arguments).await
         }
+        Action::EngineManifest(arguments) => {
+            return cello::container::engine_manifest::run(arguments)
+        }
         Action::Help => {
             print_help()?;
             return Ok(());
