@@ -28,6 +28,10 @@ pub(crate) struct Settings {
     /// shutdown. Never inferred from the environment, so an ambient variable
     /// cannot change what a stop promises.
     pub(crate) require_drain_proof: bool,
+    /// Permit a `Handoff` stop to satisfy `require_drain_proof`. Without it a
+    /// handoff is refused: cells were released to successors, so the
+    /// certificate is per-node, not a quiet snapshot a migration may copy.
+    pub(crate) allow_handoff_proof: bool,
 }
 
 pub(crate) enum Action {
@@ -182,6 +186,7 @@ pub(crate) fn action_from_process() -> anyhow::Result<Action> {
             std::env::var_os("CELLO_INTERNAL_DEV_STORE").map(std::path::PathBuf::from)
         },
         require_drain_proof: false,
+        allow_handoff_proof: false,
     };
     let mut args = arguments.into_iter();
     while let Some(argument) = args.next() {
@@ -230,6 +235,10 @@ pub(crate) fn action_from_process() -> anyhow::Result<Action> {
                 anyhow::bail!("--require-drain-proof applies to a serving node, not `diagnose`");
             }
             "--require-drain-proof" => settings.require_drain_proof = true,
+            "--drain-proof-handoff" if diagnose => {
+                anyhow::bail!("--drain-proof-handoff applies to a serving node, not `diagnose`");
+            }
+            "--drain-proof-handoff" => settings.allow_handoff_proof = true,
             "--trust-forwarded-headers" => settings.trust_forwarded_headers = true,
             "--peer" if diagnose => {
                 let peer = args
@@ -270,6 +279,9 @@ pub(crate) fn action_from_process() -> anyhow::Result<Action> {
             "--advertise or CELLO_ADVERTISE requires an explicit --internal-listen or \
              CELLO_INTERNAL_ADDR; the default internal listener uses a random loopback port"
         );
+    }
+    if settings.allow_handoff_proof && !settings.require_drain_proof {
+        anyhow::bail!("--drain-proof-handoff requires --require-drain-proof");
     }
     if settings.dev_store.is_some() {
         anyhow::ensure!(
@@ -356,8 +368,14 @@ OPTIONS:
                          applies a sealed (or never-published) bucket node-log
                          record, and finishes the local durability shutdown.
                          Otherwise exit 4 with a stderr summary. Requires a
-                         bucket-backed runtime; local-only nodes always exit 4.
-                         A SIGKILL or crash is never proof
+                         bucket-backed runtime and a Preserve stop; a handoff
+                         exits 4 unless --drain-proof-handoff says a per-node
+                         certificate is what the caller wants. Local-only nodes
+                         always exit 4. A SIGKILL or crash is never proof
+  --drain-proof-handoff
+                         With --require-drain-proof, accept a Handoff stop.
+                         The certificate stays per-node: cells were released
+                         to successors, so it is not a quiet bucket snapshot
   -h, --help             Show this help
   -V, --version          Show the cello version
 
@@ -504,6 +522,7 @@ mod action_serving_tests {
                 trust_forwarded_headers: false,
                 dev_store: None,
                 require_drain_proof: false,
+                allow_handoff_proof: false,
             });
             assert!(node.serves(), "a node is a serving invocation");
         }
