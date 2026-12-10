@@ -35,18 +35,25 @@ Install Cello as a standalone Linux binary or run the official container image f
     - `beta` tracks both stable releases and prereleases.
     - Pin by image digest in production.
 
-    The image's entrypoint is `cello`, so node flags are appended to the `docker run` command. A node whose stop a migration consumer must trust takes `--require-drain-proof`. A migration stop must be Preserve; `docker stop` sends `SIGTERM`, a handoff, which exits `4` unless you also pass `--drain-proof-handoff` to accept the per-node certificate:
+    The image's entrypoint is `cello`, so node flags are appended to the `docker run` command. A node whose stop a migration consumer must trust takes `--require-drain-proof`. A migration stop must be Preserve; `docker stop` sends `SIGTERM`, a handoff, which exits `4` unless you also pass `--drain-proof-handoff` to accept the per-node certificate. This supervisor-style example does exactly that:
 
     ```sh
     docker run -d --name cello \
       --stop-timeout 60 \
       -e CELLO_BUCKET=s3://YOUR-BUCKET \
-      ghcr.io/ryuzcorp/cello:latest --require-drain-proof
+      ghcr.io/ryuzcorp/cello:latest --require-drain-proof --drain-proof-handoff
     ```
 
     `--stop-timeout` must exceed Cello's `CELLO_SHUTDOWN_TOTAL_MS` (default 40 s); otherwise Docker sends `SIGKILL` before the node can report its verdict. Pass storage credentials the way Cello reads them: `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY` (and `AWS_SESSION_TOKEN`), a mounted credential file, or an instance/task role. The flag exists from the release that introduced it; an older image rejects it as an unknown option.
 
-    With the flag and a Preserve stop, `docker wait cello` reports `0` only after the required drain, a bucket-sealed (or never published) node log without a declared bundle loss, and the local durability shutdown; `4` (visible with `docker inspect --format '{{.State.ExitCode}}' cello`) means the stop did not prove portable state. The complete contract is in the [CLI reference](./reference/cli.md#stop-proof).
+    For a **migration** certificate, do not use `docker stop`: give the node an internal listener the supervisor can reach (for example `--internal-listen 0.0.0.0:9877` bound only on a private container network), run it without `--drain-proof-handoff`, and send the Preserve stop yourself:
+
+    ```sh
+    curl -fsS -X POST 'http://cello:9877/shutdown?handoff=preserve'
+    docker wait cello   # 0 only with the migration certificate
+    ```
+
+    The internal listener carries operator routes with no TLS; keep it off tenant-reachable networks (the [security guide](./guides/security.md) covers the trade-off). With the flag and a Preserve stop, `docker wait cello` reports `0` only after the required drain, a bucket-sealed (or never published) node log without a declared bundle loss, and the local durability shutdown; `4` (visible with `docker inspect --format '{{.State.ExitCode}}' cello`) means the stop did not prove portable state. The complete contract is in the [CLI reference](./reference/cli.md#stop-proof).
 
     The official image already includes the pinned `esbuild` binary at `/usr/local/bin/esbuild`.
   </Tab>
