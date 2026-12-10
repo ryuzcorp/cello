@@ -23,6 +23,11 @@ pub(crate) struct Settings {
     /// Set only by the `cello dev` supervisor for its child node. No fleet
     /// flag or public environment variable selects the local backend.
     pub(crate) dev_store: Option<std::path::PathBuf>,
+    /// Opt-in stop contract for a migration consumer: exit 0 only after the
+    /// required drain, a bucket-sealed node log, and a finished local
+    /// shutdown. Never inferred from the environment, so an ambient variable
+    /// cannot change what a stop promises.
+    pub(crate) require_drain_proof: bool,
 }
 
 pub(crate) enum Action {
@@ -176,6 +181,7 @@ pub(crate) fn action_from_process() -> anyhow::Result<Action> {
         } else {
             std::env::var_os("CELLO_INTERNAL_DEV_STORE").map(std::path::PathBuf::from)
         },
+        require_drain_proof: false,
     };
     let mut args = arguments.into_iter();
     while let Some(argument) = args.next() {
@@ -220,6 +226,10 @@ pub(crate) fn action_from_process() -> anyhow::Result<Action> {
                 );
             }
             "--unsafe-public-advertise" => settings.unsafe_public_advertise = true,
+            "--require-drain-proof" if diagnose => {
+                anyhow::bail!("--require-drain-proof applies to a serving node, not `diagnose`");
+            }
+            "--require-drain-proof" => settings.require_drain_proof = true,
             "--trust-forwarded-headers" => settings.trust_forwarded_headers = true,
             "--peer" if diagnose => {
                 let peer = args
@@ -341,6 +351,13 @@ OPTIONS:
                          Let X-Forwarded-Host and X-Forwarded-Proto set the
                          scheme and host in request.url. Set this option only
                          when a trusted proxy replaces both headers
+  --require-drain-proof
+                         Exit 0 only when the stop drains the required mode,
+                         applies a sealed (or never-published) bucket node-log
+                         record, and finishes the local durability shutdown.
+                         Otherwise exit 4 with a stderr summary. Requires a
+                         bucket-backed runtime; local-only nodes always exit 4.
+                         A SIGKILL or crash is never proof
   -h, --help             Show this help
   -V, --version          Show the cello version
 
@@ -486,6 +503,7 @@ mod action_serving_tests {
                 unsafe_public_advertise: false,
                 trust_forwarded_headers: false,
                 dev_store: None,
+                require_drain_proof: false,
             });
             assert!(node.serves(), "a node is a serving invocation");
         }

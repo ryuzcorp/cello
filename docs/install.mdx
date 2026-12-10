@@ -35,6 +35,16 @@ Install Cello as a standalone Linux binary or run the official container image f
     - `beta` tracks both stable releases and prereleases.
     - Pin by image digest in production.
 
+    The image's entrypoint is `cello`, so node flags are appended to the `docker run` command. A node whose stop a migration consumer must trust takes `--require-drain-proof` (and `docker stop`'s `SIGTERM` still hands off):
+
+    ```sh
+    docker run -d --name cello \
+      -e CELLO_BUCKET=s3://YOUR-BUCKET \
+      ghcr.io/ryuzcorp/cello:latest --require-drain-proof
+    ```
+
+    With the flag, `docker wait cello` reports `0` only after the required drain, a bucket-sealed node log, and the local durability shutdown; `4` (visible with `docker inspect --format '{{.State.ExitCode}}' cello`) means the stop did not prove portable state. The complete contract is in the [CLI reference](./reference/cli.md#stop-proof).
+
     The official image already includes the pinned `esbuild` binary at `/usr/local/bin/esbuild`.
   </Tab>
 </Tabs>

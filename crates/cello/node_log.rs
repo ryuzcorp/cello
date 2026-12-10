@@ -4126,6 +4126,33 @@ const EPOCH_GC_SETTLED_RETRY_MS: u64 = 60 * 60 * 1000;
 /// still keeps one tick from listing the bucket thousands of times.
 pub(crate) const EPOCH_GC_CELLS_PER_PASS: usize = 32;
 
+/// What a graceful close proved about this session's bucket node-log record.
+///
+/// A shutdown consumer that copies `cells/` to another instance needs the
+/// record to say the bucket is complete, because a takeover that reads an
+/// `Open` record first folds that session's follower and bundle rows back
+/// into per-cell objects. `Sealed` and `NoRecord` are both safe for a
+/// successor: the first says every acknowledged row is already per-cell, the
+/// second says this session never acknowledged a durable write at all (the
+/// record is published before the first acknowledgement, never after), so it
+/// can have left nothing behind in a follower or a bundle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LogSealProof {
+    /// `nodes/<node>.json` reads `sealed`: the seal CAS was applied.
+    Sealed,
+    /// No record was ever published: nothing was acknowledged past the bucket.
+    NoRecord,
+    /// The record is `Open`, unreadable, or its seal write did not apply. A
+    /// successor must recover the session before it serves these cells.
+    Open,
+}
+
+// Encoded in `NodeLogManager::seal_proof`; `LOG_SEAL_OPEN` is the zero value
+// so a process that never reaches the close path fails closed.
+const LOG_SEAL_OPEN: u8 = 0;
+const LOG_SEAL_SEALED: u8 = 1;
+const LOG_SEAL_NO_RECORD: u8 = 2;
+
 /// Everything node-log recovery needs from the node: the bucket, the signed
 /// peer client, address resolution, and the raw per-cell upload.
 pub struct NodeLogManager {
@@ -4216,6 +4243,12 @@ pub struct NodeLogManager {
     /// A bundle flush between its PUT and its credit; the graceful seal
     /// waits this out after latching `closing`.
     flush_in_flight: std::sync::atomic::AtomicBool,
+    /// What the graceful close proved about this session's bucket record,
+    /// encoded as [`LogSealProof`]. Zero stays `Open`: only an applied seal
+    /// write (or a session that published no record at all) moves it, so a
+    /// caller can gate a stop on the bucket holding every acknowledged row
+    /// without reading logs or inferring from a drain.
+    seal_proof: std::sync::atomic::AtomicU8,
     /// Bucket-posture session epoch once `ensure_bucket_record` publishes the
     /// bucket-session record through the live-session lease chain (0 = none).
     /// The record is created before the first bundle-credited ack and never
@@ -4474,6 +4507,28 @@ impl DurabilityOwner {
             self.stop_local_now();
             false
         }
+    }
+
+    /// What this shutdown proved about the bucket node log after quiescing.
+    ///
+    /// `None` means this process had no bucket-backed runtime durability
+    /// stack — no owner at all, or a follower-only one. Nothing portable was
+    /// proven in that case: a consumer must not treat the stop as a copy of
+    /// acknowledged data, and the local replica cache is not portable.
+    ///
+    /// `Some(LogSealProof::Sealed | LogSealProof::NoRecord)` is the proof a
+    /// migration consumer needs before copying `cells/`: the bucket record
+    /// says every acknowledged row is a per-cell object, or the session never
+    /// acknowledged one. `Some(LogSealProof::Open)` means the close left the
+    /// record recoverable-but-unsealed; a successor must recover it first.
+    ///
+    /// This is only meaningful after [`Self::quiesce_and_seal_within`]
+    /// returned `true` (or [`Self::quiesce_and_seal`] completed): the latch
+    /// moves inside the graceful close, and a timed-out close reports `Open`.
+    pub fn log_seal_proof(&self) -> Option<LogSealProof> {
+        self.stack
+            .as_ref()
+            .map(|stack| stack.manager.log_seal_proof())
     }
 
     /// Stops local admission and joins all admitted durability tasks.
@@ -5309,6 +5364,30 @@ impl NodeLogManager {
         self.shipper_injection_calls.store(0, Ordering::SeqCst);
     }
 
+    /// What the graceful close proved about this session's bucket record.
+    ///
+    /// [`LogSealProof::Open`] is also the answer before any close ran, so a
+    /// consumer that stops without reaching the close path fails closed. The
+    /// value moves only inside [`Self::close_gracefully`] (and its bucket
+    /// counterpart) after the seal write applied, never on a best-effort
+    /// attempt that left the record Open.
+    pub fn log_seal_proof(&self) -> LogSealProof {
+        match self.seal_proof.load(Ordering::SeqCst) {
+            LOG_SEAL_SEALED => LogSealProof::Sealed,
+            LOG_SEAL_NO_RECORD => LogSealProof::NoRecord,
+            _ => LogSealProof::Open,
+        }
+    }
+
+    fn record_seal_proof(&self, proof: LogSealProof) {
+        let encoded = match proof {
+            LogSealProof::Sealed => LOG_SEAL_SEALED,
+            LogSealProof::NoRecord => LOG_SEAL_NO_RECORD,
+            LogSealProof::Open => LOG_SEAL_OPEN,
+        };
+        self.seal_proof.store(encoded, Ordering::SeqCst);
+    }
+
     #[cfg(all(test, cello_internal_tests))]
     pub fn shipper_injection_calls_for_world(&self) -> u64 {
         self.shipper_injection_calls.load(Ordering::SeqCst)
@@ -5380,6 +5459,7 @@ impl NodeLogManager {
             shortfall_logged_ms: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             closing: std::sync::atomic::AtomicBool::new(false),
             flush_in_flight: std::sync::atomic::AtomicBool::new(false),
+            seal_proof: std::sync::atomic::AtomicU8::new(LOG_SEAL_OPEN),
             bucket_epoch: std::sync::atomic::AtomicU64::new(0),
             bucket_fenced: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
@@ -6649,13 +6729,22 @@ impl NodeLogManager {
         // eprintln, not tracing: this runs on the way out of the process,
         // and buffered stdout may never flush before exit.
         let Some(current) = transition.current() else {
+            // No record was ever published, which the ack path cannot do:
+            // the record is created before the first acknowledgement. This
+            // session therefore acknowledged nothing outside the bucket.
             eprintln!("node-log close: no folded log; nothing to seal");
+            self.record_seal_proof(LogSealProof::NoRecord);
             return;
         };
         let Ok(record) = log_from_wire(&current) else {
             eprintln!("node-log close: folded log unreadable; left as is");
             return;
         };
+        if record.state == LogState::Sealed {
+            // A previous close already published the seal; its proof stands.
+            self.record_seal_proof(LogSealProof::Sealed);
+            return;
+        }
         let may_have_fleet_acks = current.may_have_fleet_acks;
         // "Tiered" includes bundle coverage, but a sealed
         // record tells every future recovery there is nothing to gather —
@@ -6692,7 +6781,10 @@ impl NodeLogManager {
             .write(Some(log_to_wire(&sealed, may_have_fleet_acks)))
             .await
         {
-            Ok(()) => eprintln!("node-log close: sealed epoch {}", sealed.epoch),
+            Ok(()) => {
+                self.record_seal_proof(LogSealProof::Sealed);
+                eprintln!("node-log close: sealed epoch {}", sealed.epoch);
+            }
             Err(error) => eprintln!("node-log close: seal not durable: {error:#}"),
         }
     }
@@ -6726,13 +6818,20 @@ impl NodeLogManager {
         // eprintln, not tracing: this runs on the way out of the process,
         // and buffered stdout may never flush before exit.
         let Some(current) = transition.current() else {
+            // See `close_gracefully`: no record means no acknowledgement,
+            // because the record precedes the first one.
             eprintln!("node-log close: no folded log; nothing to seal");
+            self.record_seal_proof(LogSealProof::NoRecord);
             return;
         };
         let Ok(record) = log_from_wire(&current) else {
             eprintln!("node-log close: folded log unreadable; left as is");
             return;
         };
+        if record.state == LogState::Sealed {
+            self.record_seal_proof(LogSealProof::Sealed);
+            return;
+        }
         if record.kind != log_tier::SessionKind::Bucket {
             // A fleet record is not ours to seal here; the shipper path owns
             // it and returned early only because no shipper is installed.
@@ -6769,7 +6868,10 @@ impl NodeLogManager {
             .write(Some(log_to_wire(&sealed, may_have_fleet_acks)))
             .await
         {
-            Ok(()) => eprintln!("node-log close: sealed epoch {}", sealed.epoch),
+            Ok(()) => {
+                self.record_seal_proof(LogSealProof::Sealed);
+                eprintln!("node-log close: sealed epoch {}", sealed.epoch);
+            }
             Err(error) => eprintln!("node-log close: seal not durable: {error:#}"),
         }
     }
@@ -10114,6 +10216,11 @@ mod bucket_executor_tests {
                 "open",
                 "undrainable bundles keep the record open"
             );
+            assert_eq!(
+                manager.log_seal_proof(),
+                LogSealProof::Open,
+                "a record left open must never report a seal proof"
+            );
         });
     }
 
@@ -10152,6 +10259,11 @@ mod bucket_executor_tests {
                 lease_state(&bucket).await,
                 "sealed",
                 "drained bundles let the close seal"
+            );
+            assert_eq!(
+                manager.log_seal_proof(),
+                LogSealProof::Sealed,
+                "the applied seal write is the proof a consumer gates on"
             );
             assert!(
                 !bundle_keys(&bucket, "cells/c0/ltx/").await.is_empty(),

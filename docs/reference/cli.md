@@ -24,10 +24,23 @@ cello --bucket s3://YOUR-BUCKET [OPTIONS]
 | `--read-only` | Skip the bucket write probe. |
 | `--unsafe-public-advertise` | Permit a literal public IP in `--advertise`. |
 | `--trust-forwarded-headers` | Let `X-Forwarded-Host` and `X-Forwarded-Proto` set the scheme and host in `request.url`. |
+| `--require-drain-proof` | Make the stop promise durable, portable state: exit `0` only after the required drain, a bucket-sealed (or never-published) node-log record, and a finished local durability shutdown. Anything else exits `4`. See [stop proof](#stop-proof). |
 | `-h, --help` | Show the help. |
 | `-V, --version` | Show the version. |
 
 `cello diagnose --bucket s3://YOUR-BUCKET [--peer NODE_ID]... [--json] [--read-only]` reads the node leases and probes each live peer. It takes no lease and changes no ownership. Without `--read-only` it also tests the conditional write, which writes and deletes a small object under the `probe/` prefix.
+
+### Stop proof
+
+A graceful stop exits `0` by default even when its deadline cut the drain, so a supervisor cannot read exit `0` as "the bucket holds every acknowledged write". `--require-drain-proof` opts into a stop contract for migration consumers:
+
+- The mode's own drain must complete. `POST /shutdown?handoff=preserve` also waits for every connection and WebSocket; `SIGTERM` (handoff) waits for every cell to leave this node.
+- The node-log record in the bucket must be sealed, or this session must never have published one (the record is published before the first acknowledgement, so its absence proves this session acknowledged nothing outside the bucket).
+- The local durability shutdown must join every admitted task.
+
+The portable state at exit `0` is the bucket alone: the per-cell objects under `cells/` plus the `nodes/<node>.json` record reading `sealed`. Local files — the replica cache and the clean-reload certificate — are not portable and are never claimed.
+
+Exit `4` means the stop did not prove that contract; the stderr summary names the failed fact (`drained=`, `durability_quiesced=`, `node_log=`, `local_shutdown=`). A local-only node (`CELLO_TEST_SCRIPT_PATH` with no bucket, or any ownerless process) always exits `4`: it has no bucket durability to prove. A `SIGKILL`, crash, or self-fence (`3`) is never a success. Without the flag, exit behavior is unchanged.
 
 ## Deploy and release
 
