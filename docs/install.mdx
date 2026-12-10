@@ -57,7 +57,7 @@ Install Cello as a standalone Linux binary or run the official container image f
 
     Omit the header only on a node without `CELLO_OPERATOR_TOKEN`; with it set (recommended), every internal route answers 401 without the bearer.
 
-    The internal listener carries operator routes with no TLS; keep it off tenant-reachable networks (the [security guide](./guides/security.md) covers the trade-off). With the flag and a Preserve stop, `docker wait cello` reports `0` only after the required drain, a bucket-sealed (or never published) node log without a declared bundle loss, and the local durability shutdown; `4` (visible with `docker inspect --format '{{.State.ExitCode}}' cello`) means the stop did not prove portable state. The complete contract is in the [CLI reference](./reference/cli.md#stop-proof).
+    The internal listener carries operator routes with no TLS; keep it off tenant-reachable networks (the [security guide](./guides/security.md) covers the trade-off). With the flag and a Preserve stop, `docker wait cello` reports `0` only after the required drain, a bucket-sealed (or never published) node log without a declared bundle loss, the local durability shutdown, and no live staged-invoke task; `4` (visible with `docker inspect --format '{{.State.ExitCode}}' cello`) means the stop did not prove portable state. The complete contract is in the [CLI reference](./reference/cli.md#stop-proof).
 
     The official image already includes the pinned `esbuild` binary at `/usr/local/bin/esbuild`.
   </Tab>
