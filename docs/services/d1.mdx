@@ -114,3 +114,33 @@ cello d1 export guestbook --output dump.sql --bucket "$CELLO_BUCKET"
 :::tip[Large exports and tail latency]
 `cello d1 export` builds the snapshot inside a single cell call (capped at 32 MiB). For large databases under live traffic, export subsets of tables with `--table`.
 :::
+
+### Measure D1 size (`d1-size/v1`)
+
+`cello d1 size DATABASE [PROJECT] --bucket NAME` reports the bytes a D1 quota counts, read from the owning cell's live SQLite:
+
+```
+(page_count - freelist_count - Cello's control pages) * page_size
+```
+
+The subtraction is the same one `meta.size_after` uses (see [Differences from Cloudflare](#differences-from-cloudflare)): Cello's control tables live in the same file, and a D1 database in workerd never carries them. The measurement reads only SQLite's page counters and the btrees of Cello's own control objects; application rows and table contents are never read or serialized. One engine read is capped at 5 seconds, and each fleet request the command sends at 60 seconds (a cold owner may need to restore first); a caller that needs a strict total bound should impose its own process deadline.
+
+```sh
+cello d1 size guestbook --bucket "$CELLO_BUCKET" --json
+cello d1 size guestbook --local --json
+```
+
+`--json` prints one object:
+
+```json
+{ "version": 1, "bytes": 4096, "materialized": true }
+```
+
+The command is operator-only and rides the signed `/runtime/<scope>` route; there is no Worker binding operation for it. The wire body is `{"size":{"version":1}}` and the owner answers `{"result":{"version":1,"bytes":N}}`. A caller that names a version the engine does not speak gets a typed refusal.
+
+**Failures are never zero.** An unreachable fleet, a timeout, a refused or failed restore, a partially recovered owner, and an engine that cannot read the metadata all exit non-zero. Treat every such outcome as *unknown*, not as an empty database: a consumer must keep its previous reading rather than unfreeze or qualify on it.
+
+**The one zero is explicit.** When the fleet bucket holds neither `cells/<scope>/own.json` nor any object under `cells/<scope>/ltx/`, the identity was never claimed, so there is nothing to measure. The command prints `{ "version": 1, "bytes": 0, "materialized": false }` without contacting a node; waking a never-claimed cell is exactly what would create it. Do not conflate the cases: a *measured* empty database is its schema page (4096 bytes), and an absent measurement is unknown. Only `materialized: false` may be counted as zero.
+
+A cold owner (evicted, handed off, or restarted) is restored from its durable lineage -- including folding any acknowledged bundle tail -- before the reading is taken, following the same recovery path as an ordinary request. A restore that cannot produce the expected lineage is an error, never a zero.
+

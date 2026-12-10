@@ -22,7 +22,8 @@
 
 mod common;
 
-use common::{announced, cello_command, forward_announce};
+use cello::js::d1_cell_scope;
+use common::{announced, cello_command, forward_announce, NO_EXTRA_ENV};
 use serde_json::Value;
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -45,11 +46,12 @@ fn copy_dir(src: &Path, dst: &Path) {
     }
 }
 
-/// A booted `cello dev` and its address. Kills the child on drop, so a
+/// A booted `cello dev` and its addresses. Kills the child on drop, so a
 /// failing assertion cannot leak a server onto its port.
 struct TestNode {
     child: Child,
     public: String,
+    internal: String,
 }
 
 impl TestNode {
@@ -84,11 +86,12 @@ impl TestNode {
         let mut node = Self {
             child,
             public: String::new(),
+            internal: String::new(),
         };
         // Readiness is the announced public address answering with the app
         // loaded. The port is ephemeral (`--port 0`): the announce line is
         // the node's own report of where it bound, so no probe-then-bind
-        // race can hand us another test's node.
+        // race can hand the test another test's node.
         node.public = poll_until("boot", Duration::from_secs(120), || {
             if let Some(status) = node.child.try_wait().expect("poll child") {
                 panic!(
@@ -101,6 +104,9 @@ impl TestNode {
                 return None;
             }
             Some(public)
+        });
+        node.internal = poll_until("internal announce", Duration::from_secs(10), || {
+            announced(&announced_lines, "cello internal listening on ")
         });
         node
     }
@@ -163,6 +169,30 @@ fn get_json(node: &TestNode, path: &str) -> Value {
     let (status, body) = get(&node.public, path).expect("public GET");
     assert_eq!(status, 200, "GET {path}: {body}");
     serde_json::from_str(&body).expect("JSON body")
+}
+
+/// One `cello d1` invocation against the running dev node, as a consumer
+/// like Noite would run it: the binary under test, the project's local
+/// state, and the same flags a fleet caller passes.
+fn d1(project: &Path, arguments: &[&str]) -> std::process::Output {
+    let mut command = cello_command(project, NO_EXTRA_ENV);
+    command.current_dir(project).arg("d1").args(arguments);
+    command.output().expect("run cello d1")
+}
+
+fn d1_ok(project: &Path, arguments: &[&str]) -> std::process::Output {
+    let output = d1(project, arguments);
+    assert!(
+        output.status.success(),
+        "cello d1 {arguments:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    output
+}
+
+fn d1_size(project: &Path, database: &str) -> Value {
+    let output = d1_ok(project, &["size", database, "--local", "--json"]);
+    serde_json::from_slice(&output.stdout).expect("size JSON")
 }
 
 fn poll_until(
@@ -240,6 +270,30 @@ fn d1_export_is_operator_only() {
             .unwrap_or_default()
             .contains("operator"),
         "{fetched}"
+    );
+
+    // The same gate covers the quota reading: stub RPC has no size method
+    // and a crafted stub.fetch() size carries no operator marker.
+    let rpc_size = get_json(&node, "/rpc-size");
+    assert_eq!(rpc_size["ok"], true, "{rpc_size}");
+    assert_eq!(rpc_size["result"]["threw"], true, "{rpc_size}");
+    assert!(
+        rpc_size["result"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("is not a function"),
+        "{rpc_size}"
+    );
+
+    let fetch_size = get_json(&node, "/fetch-size");
+    assert_eq!(fetch_size["ok"], true, "{fetch_size}");
+    assert_eq!(fetch_size["result"]["status"], 403, "{fetch_size}");
+    assert!(
+        fetch_size["result"]["body"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("operator"),
+        "{fetch_size}"
     );
 
     // A forged operator init key gains nothing: the Request constructor
@@ -421,4 +475,116 @@ fn d1_export_is_operator_only() {
     assert_eq!(settle["ok"], true, "{settle}");
     assert_eq!(settle["result"]["status"], 409, "{settle}");
     assert_eq!(settle["result"]["refuseStatus"], 409, "{settle}");
+}
+
+/// `d1-size/v1` end to end: the signed operator path measures, grows and
+/// shrinks with the application's pages, a cold owner resumes the exact
+/// database before answering, the unauthenticated entrance refuses, and a
+/// never-materialized identity answers the explicit zero without a node (so
+/// the read never creates what it measures).
+#[test]
+fn d1_size_is_signed_and_survives_a_cold_owner_resume() {
+    let dir = tempfile::Builder::new()
+        .prefix("cello-d1-size-")
+        .tempdir()
+        .expect("tempdir");
+    let app_project = dir.path().join("app");
+    copy_dir(&fixture_dir().join("app"), &app_project);
+
+    // Boot once to seed the bound database, then measure it.
+    let node = TestNode::boot(&app_project);
+    let seed = get_json(&node, "/seed");
+    assert_eq!(seed["ok"], true, "{seed}");
+
+    let empty = d1_size(&app_project, "gate-db");
+    assert_eq!(empty["version"], 1, "{empty}");
+    assert_eq!(empty["materialized"], true, "{empty}");
+    let empty_bytes = empty["bytes"].as_u64().expect("bytes");
+    assert!(
+        empty_bytes >= 4096,
+        "a measured empty database is its schema page: {empty}"
+    );
+
+    // The signed route is the only way in: an unsigned `/runtime/<scope>`
+    // POST is refused by the fleet HMAC gate before any cell dispatch.
+    let scope = d1_cell_scope("gate-db");
+    let (status, body) = request_timeout(
+        &node.internal,
+        "POST",
+        &format!("/runtime/{scope}"),
+        Duration::from_secs(10),
+    )
+    .expect("unsigned internal POST");
+    assert_eq!(status, 401, "{body}");
+    assert!(
+        body.contains("peer authentication failed"),
+        "the unsigned probe must be refused by peer auth: {body}"
+    );
+
+    // Growth: the rows the application writes are the rows the operator
+    // measures. The statement rides the ordinary CLI path, so the read is
+    // proven on the same signed route.
+    d1_ok(
+        &app_project,
+        &[
+            "execute",
+            "gate-db",
+            "--local",
+            "--command",
+            "INSERT INTO gate (v) SELECT hex(randomblob(200)) FROM \
+             (WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < 300) \
+              SELECT i FROM n)",
+        ],
+    );
+    let grown = d1_size(&app_project, "gate-db");
+    let grown_bytes = grown["bytes"].as_u64().expect("bytes");
+    assert!(
+        grown_bytes > empty_bytes,
+        "writing 300 rows must grow the reading: {grown} (was {empty_bytes})"
+    );
+
+    // Shrink: freed pages return to the freelist and leave the count.
+    d1_ok(
+        &app_project,
+        &[
+            "execute",
+            "gate-db",
+            "--local",
+            "--command",
+            "DELETE FROM gate",
+        ],
+    );
+    let shrunk = d1_size(&app_project, "gate-db");
+    let shrunk_bytes = shrunk["bytes"].as_u64().expect("bytes");
+    assert!(
+        shrunk_bytes < grown_bytes,
+        "deleting the rows must shrink the reading: {shrunk} (was {grown_bytes})"
+    );
+    assert!(
+        shrunk_bytes >= 4096,
+        "the schema page never leaves: {shrunk}"
+    );
+
+    // A kill leaves the bucket (the dev object store) behind but the node's
+    // local data directory is removed, so the next boot must rebuild the
+    // cell from its durable lineage rather than reopen a local image.
+    drop(node);
+    std::fs::remove_dir_all(app_project.join(".cello/dev/runtime"))
+        .expect("remove local runtime state");
+    let resumed_node = TestNode::boot(&app_project);
+    let resumed = d1_size(&app_project, "gate-db");
+    assert_eq!(
+        resumed["bytes"].as_u64().expect("bytes"),
+        shrunk_bytes,
+        "a cold owner must resume the same database before measuring: {resumed}"
+    );
+    assert_eq!(resumed["materialized"], true, "{resumed}");
+
+    // With no node running, a never-materialized identity still answers --
+    // and only because the bucket proves it was never claimed.
+    drop(resumed_node);
+    let unused = d1_size(&app_project, "never-used-db");
+    assert_eq!(unused["version"], 1, "{unused}");
+    assert_eq!(unused["bytes"], 0, "{unused}");
+    assert_eq!(unused["materialized"], false, "{unused}");
 }
