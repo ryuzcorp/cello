@@ -6414,6 +6414,7 @@ async fn async_main(
             let seal = match seal_proof {
                 Some(cello::node_log::LogSealProof::Sealed) => "sealed",
                 Some(cello::node_log::LogSealProof::NoRecord) => "no-record",
+                Some(cello::node_log::LogSealProof::LossDeclared) => "loss-declared",
                 Some(cello::node_log::LogSealProof::Open) => "open",
                 None => "no-bucket-durability",
             };
@@ -6572,6 +6573,9 @@ mod drain_proof_tests {
             (true, false, Some(LogSealProof::Sealed), true),
             (true, true, Some(LogSealProof::Sealed), false),
             (true, true, Some(LogSealProof::Open), true),
+            // A sealed record that also declared bundle rows unrecoverable is
+            // not a complete snapshot of what this session acknowledged.
+            (true, true, Some(LogSealProof::LossDeclared), true),
             // A follower-only or ownerless process proves no bucket durability.
             (true, true, None, true),
         ] {

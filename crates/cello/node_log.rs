@@ -4145,6 +4145,12 @@ pub enum LogSealProof {
     /// The record is `Open`, unreadable, or its seal write did not apply. A
     /// successor must recover the session before it serves these cells.
     Open,
+    /// The record sealed, but this session also declared retained bundle rows
+    /// unrecoverable. The seal's "every acknowledged row is per-cell" claim
+    /// excludes rows already declared lost, so the bucket is not a complete
+    /// copy of everything this session acknowledged: a migration consumer
+    /// must not treat the stop as a full snapshot.
+    LossDeclared,
 }
 
 // Encoded in `NodeLogManager::seal_proof`; `LOG_SEAL_OPEN` is the zero value
@@ -4249,6 +4255,11 @@ pub struct NodeLogManager {
     /// caller can gate a stop on the bucket holding every acknowledged row
     /// without reading logs or inferring from a drain.
     seal_proof: std::sync::atomic::AtomicU8,
+    /// A retained bundle was declared unrecoverable at some point in this
+    /// process. The seal's per-cell barrier treats a declared loss as
+    /// resolved, so without this latch a sealed record would still be
+    /// reported as a clean snapshot over rows the bucket will never hold.
+    bundle_loss_declared: std::sync::atomic::AtomicBool,
     /// Bucket-posture session epoch once `ensure_bucket_record` publishes the
     /// bucket-session record through the live-session lease chain (0 = none).
     /// The record is created before the first bundle-credited ack and never
@@ -5373,6 +5384,9 @@ impl NodeLogManager {
     /// attempt that left the record Open.
     pub fn log_seal_proof(&self) -> LogSealProof {
         match self.seal_proof.load(Ordering::SeqCst) {
+            LOG_SEAL_SEALED if self.bundle_loss_declared.load(Ordering::SeqCst) => {
+                LogSealProof::LossDeclared
+            }
             LOG_SEAL_SEALED => LogSealProof::Sealed,
             LOG_SEAL_NO_RECORD => LogSealProof::NoRecord,
             _ => LogSealProof::Open,
@@ -5381,7 +5395,7 @@ impl NodeLogManager {
 
     fn record_seal_proof(&self, proof: LogSealProof) {
         let encoded = match proof {
-            LogSealProof::Sealed => LOG_SEAL_SEALED,
+            LogSealProof::Sealed | LogSealProof::LossDeclared => LOG_SEAL_SEALED,
             LogSealProof::NoRecord => LOG_SEAL_NO_RECORD,
             LogSealProof::Open => LOG_SEAL_OPEN,
         };
@@ -5460,6 +5474,7 @@ impl NodeLogManager {
             closing: std::sync::atomic::AtomicBool::new(false),
             flush_in_flight: std::sync::atomic::AtomicBool::new(false),
             seal_proof: std::sync::atomic::AtomicU8::new(LOG_SEAL_OPEN),
+            bundle_loss_declared: std::sync::atomic::AtomicBool::new(false),
             bucket_epoch: std::sync::atomic::AtomicU64::new(0),
             bucket_fenced: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
@@ -7493,6 +7508,11 @@ impl NodeLogManager {
         }
         // Declare before answering. A caller that seals or restores on this
         // answer must do it against a durable record of what was lost.
+        if !unreadable.is_empty() {
+            // Latch before the declaration writes, so no answer can report a
+            // clean barrier while this process knows rows are unrecoverable.
+            self.bundle_loss_declared.store(true, Ordering::SeqCst);
+        }
         for (key, (reason, rows)) in unreadable {
             self.declare_bundle_loss(&key, &rows, &reason).await?;
         }

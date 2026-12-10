@@ -35,12 +35,12 @@ cello --bucket s3://YOUR-BUCKET [OPTIONS]
 A graceful stop exits `0` by default even when its deadline cut the drain, so a supervisor cannot read exit `0` as "the bucket holds every acknowledged write". `--require-drain-proof` opts into a stop contract for migration consumers:
 
 - The mode's own drain must complete. `POST /shutdown?handoff=preserve` also waits for every connection and WebSocket; `SIGTERM` (handoff) waits for every cell to leave this node.
-- The node-log record in the bucket must be sealed, or this session must never have published one (the record is published before the first acknowledgement, so its absence proves this session acknowledged nothing outside the bucket).
+- The node-log record in the bucket must be sealed, or this session must never have published one (the record is published before the first acknowledgement, so its absence proves this session acknowledged nothing outside the bucket). A sealed record that also declared retained bundle rows unrecoverable is **not** accepted: those rows have no per-cell copy, so the bucket is not a full snapshot.
 - The local durability shutdown must join every admitted task.
 
-The portable state at exit `0` is the bucket alone: the per-cell objects under `cells/` plus the `nodes/<node>.json` record reading `sealed`. Local files — the replica cache and the clean-reload certificate — are not portable and are never claimed.
+The portable state at exit `0` is the bucket alone: the per-cell objects under `cells/` plus, when a record was published, `nodes/<node>.json` reading `sealed` (`nodes/<node>.json` can carry `"log": null` when nothing was acknowledged past the bucket). Local files — the replica cache and the clean-reload certificate — are not portable and are never claimed.
 
-Exit `4` means the stop did not prove that contract; the stderr summary names the failed fact (`drained=`, `durability_quiesced=`, `node_log=`, `local_shutdown=`). A local-only node (`CELLO_TEST_SCRIPT_PATH` with no bucket, or any ownerless process) always exits `4`: it has no bucket durability to prove. A `SIGKILL`, crash, or self-fence (`3`) is never a success. Without the flag, exit behavior is unchanged.
+Exit `4` means the stop did not prove that contract; the stderr summary names the failed fact (`drained=`, `durability_quiesced=`, `node_log=sealed|no-record|loss-declared|open|no-bucket-durability`, `local_shutdown=`). A local-only node (`CELLO_TEST_SCRIPT_PATH` with no bucket, or any ownerless process) always exits `4`: it has no bucket durability to prove. A `SIGKILL`, crash, or self-fence (`3`) is never a success. Without the flag, exit behavior is unchanged.
 
 ## Deploy and release
 
