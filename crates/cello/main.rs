@@ -279,10 +279,12 @@ fn drain_proof_complete(
     durability_quiesced: bool,
     seal: Option<cello::node_log::LogSealProof>,
     local_shutdown: bool,
+    invokes_quiet: bool,
 ) -> bool {
     drained
         && durability_quiesced
         && local_shutdown
+        && invokes_quiet
         && matches!(
             seal,
             Some(cello::node_log::LogSealProof::Sealed | cello::node_log::LogSealProof::NoRecord)
@@ -6416,6 +6418,21 @@ async fn async_main(
         // certificate — are not portable and are never claimed here. A
         // follower-only or ownerless process reports `None` and fails closed.
         let mode_proven = stop_mode_provable(shutdown_mode, settings.allow_handoff_proof);
+        // A fence that arrived after the drain loop (the lease can expire
+        // during transport flush or cleanup) outranks any certificate: the
+        // node no longer holds the authority the proof would claim.
+        if let Ok(code) = fence_rx.try_recv() {
+            tracing::error!(
+                event = "fence_during_final_cleanup",
+                "SELF-FENCE during final cleanup"
+            );
+            exit_flushed(code);
+        }
+        // An admitted `/invoke` runs in a detached task (the connection may
+        // already be gone), so the shell drain does not wait for it. Its
+        // permit is the exact count of live invoke tasks: refuse to certify
+        // while one can still write.
+        let invokes_quiet = app.invoke_permits.available_permits() == MAX_CONCURRENT_INVOKES;
         let seal_proof = durability_owner
             .as_ref()
             .and_then(cello::node_log::DurabilityOwner::log_seal_proof);
@@ -6425,6 +6442,7 @@ async fn async_main(
                 durability_quiesced,
                 seal_proof,
                 local_shutdown_complete,
+                invokes_quiet,
             ))
         {
             let seal = match seal_proof {
@@ -6444,7 +6462,8 @@ async fn async_main(
             eprintln!(
                 "cello drain proof incomplete (mode={shutdown_mode:?} drained={drained} \
                  durability_quiesced={durability_quiesced} node_log={seal} \
-                 local_shutdown={local_shutdown_complete}); exiting {EXIT_DRAIN_PROOF_INCOMPLETE}"
+                 local_shutdown={local_shutdown_complete} invokes_quiet={invokes_quiet}); \
+                 exiting {EXIT_DRAIN_PROOF_INCOMPLETE}"
             );
             exit_flushed(EXIT_DRAIN_PROOF_INCOMPLETE);
         }
@@ -6580,6 +6599,7 @@ mod drain_proof_tests {
             true,
             true,
             Some(LogSealProof::Sealed),
+            true,
             true
         ));
         // The record is published before the first acknowledgement, so its
@@ -6588,24 +6608,28 @@ mod drain_proof_tests {
             true,
             true,
             Some(LogSealProof::NoRecord),
+            true,
             true
         ));
 
-        for (drained, quiesced, seal, local) in [
-            (false, true, Some(LogSealProof::Sealed), true),
-            (true, false, Some(LogSealProof::Sealed), true),
-            (true, true, Some(LogSealProof::Sealed), false),
-            (true, true, Some(LogSealProof::Open), true),
+        for (drained, quiesced, seal, local, invokes_quiet) in [
+            (false, true, Some(LogSealProof::Sealed), true, true),
+            (true, false, Some(LogSealProof::Sealed), true, true),
+            (true, true, Some(LogSealProof::Sealed), false, true),
+            (true, true, Some(LogSealProof::Open), true, true),
             // A sealed record that also declared bundle rows unrecoverable is
             // not a complete snapshot of what this session acknowledged.
-            (true, true, Some(LogSealProof::LossDeclared), true),
+            (true, true, Some(LogSealProof::LossDeclared), true, true),
             // A follower-only or ownerless process proves no bucket durability.
-            (true, true, None, true),
+            (true, true, None, true, true),
+            // An admitted invoke task may still be writing.
+            (true, true, Some(LogSealProof::Sealed), true, false),
         ] {
             assert!(
-                !drain_proof_complete(drained, quiesced, seal, local),
+                !drain_proof_complete(drained, quiesced, seal, local, invokes_quiet),
                 "an incomplete stop must never satisfy the drain proof: \
-                 drained={drained} quiesced={quiesced} seal={seal:?} local={local}"
+                 drained={drained} quiesced={quiesced} seal={seal:?} local={local} \
+                 invokes_quiet={invokes_quiet}"
             );
         }
     }

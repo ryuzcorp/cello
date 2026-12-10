@@ -180,6 +180,9 @@ impl Node {
         if strict {
             command.arg("--require-drain-proof");
         }
+        // Keep the node's pinned id, replicas and reload state inside the
+        // fixture, so the TempDir owns everything the child writes.
+        command.env("CELLO_TEST_DATA_DIR", project.join(".test-data"));
         let mut child = command
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
