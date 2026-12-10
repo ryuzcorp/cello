@@ -10292,6 +10292,60 @@ mod bucket_executor_tests {
         });
     }
 
+    /// An unreadable retained bundle is declared lost, and that declaration
+    /// makes the seal not a clean snapshot: the per-cell barrier now passes
+    /// (the rows are permanently unrecoverable, not pending), so without the
+    /// loss latch the close would report `Sealed` over acknowledged rows the
+    /// bucket will never hold. Fail-before: deleting the latch in
+    /// `uncovered_bundle_rows_for` makes the proof `Sealed` and this test red.
+    #[test]
+    fn unreadable_bundle_latches_declared_loss() {
+        let runtime = crate::asyncrt::shared_test_runtime();
+        runtime.block_on(async {
+            let dir = tempfile::tempdir().expect("test dir");
+            let nudged = Arc::new(tokio::sync::Notify::new());
+            let (manager, bucket) = test_manager_with_nudge(
+                dir.path(),
+                Box::new({
+                    let nudged = nudged.clone();
+                    move || nudged.notify_one()
+                }),
+            );
+            open_gate(&manager);
+            publish_bucket_open(&manager, &bucket).await;
+            assert!(
+                manager.put_bundle(vec![bundle_entry("c0", 1)]).await,
+                "open record credits"
+            );
+            // The retained object stops decoding, as on bit rot or a torn PUT.
+            let bundles = bundle_keys(&bucket, "log/n0/gen1/bundle/").await;
+            assert_eq!(bundles.len(), 1, "one retained bundle");
+            bucket
+                .put(&bundles[0], b"not a bundle envelope".to_vec())
+                .await
+                .expect("corrupt the retained bundle");
+            let ownership = manager.ownership.clone();
+            let waker = nudged.clone();
+            let _writer = crate::asyncrt::spawn(apply_one_lease_write(ownership, waker));
+            manager.close_gracefully().await;
+            assert_eq!(
+                lease_state(&bucket).await,
+                "sealed",
+                "the declared loss resolves the per-cell barrier"
+            );
+            assert_eq!(
+                manager.log_seal_proof(),
+                LogSealProof::LossDeclared,
+                "a declared loss must never read as a clean snapshot"
+            );
+            let declarations = bundle_keys(&bucket, "log/n0/gen1.").await;
+            assert!(
+                declarations.iter().any(|key| key.contains(".loss.json")),
+                "the loss is a durable record: {declarations:?}"
+            );
+        });
+    }
+
     /// Loop-level executor wiring, lone cell: a single dirty cell uploads
     /// per-cell even while bundling is armed — a one-cell bundle would save
     /// no PUT but add a record re-read, a GC delete and bookkeeping. The ack

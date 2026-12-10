@@ -256,6 +256,15 @@ fn clean_reload_is_eligible(
     durability_quiesced && drained && shutdown_mode == ShutdownMode::Preserve
 }
 
+/// Whether the stop mode can satisfy `--require-drain-proof`.
+///
+/// Preserve keeps ownership for a same-node restart and drains the whole
+/// request shell. A Handoff released the cells to successors: its exit 0 is a
+/// per-node certificate, so a caller that copies the bucket must opt in to it.
+fn stop_mode_provable(shutdown_mode: ShutdownMode, allow_handoff: bool) -> bool {
+    shutdown_mode == ShutdownMode::Preserve || allow_handoff
+}
+
 /// The `--require-drain-proof` verdict.
 ///
 /// Every fact is required, and the storage fact is the bucket node log, not
@@ -4064,6 +4073,7 @@ fn shutdown_accept_failure_test_action() -> Action {
         trust_forwarded_headers: false,
         dev_store: None,
         require_drain_proof: false,
+        allow_handoff_proof: false,
     })
 }
 
@@ -6393,7 +6403,10 @@ async fn async_main(
         "final log flush reached",
     );
     if settings.require_drain_proof {
-        // The opt-in stop contract for a migration consumer. `drained` is the
+        // The opt-in stop contract for a migration consumer. A Handoff stop
+        // releases cells to successors, so its exit 0 describes this node's
+        // writers, not a quiet bucket a migration may copy: it needs the
+        // explicit `--drain-proof-handoff` opt-in. `drained` is the
         // required mode's own definition (Preserve also waits for every
         // connection and WebSocket; Handoff waits for every cell to leave).
         // It proves the request shell, not storage: the portable fact is the
@@ -6402,15 +6415,18 @@ async fn async_main(
         // published one). Local files — the replica cache and a clean-reload
         // certificate — are not portable and are never claimed here. A
         // follower-only or ownerless process reports `None` and fails closed.
+        let mode_proven = stop_mode_provable(shutdown_mode, settings.allow_handoff_proof);
         let seal_proof = durability_owner
             .as_ref()
             .and_then(cello::node_log::DurabilityOwner::log_seal_proof);
-        if !drain_proof_complete(
-            drained,
-            durability_quiesced,
-            seal_proof,
-            local_shutdown_complete,
-        ) {
+        if !(mode_proven
+            && drain_proof_complete(
+                drained,
+                durability_quiesced,
+                seal_proof,
+                local_shutdown_complete,
+            ))
+        {
             let seal = match seal_proof {
                 Some(cello::node_log::LogSealProof::Sealed) => "sealed",
                 Some(cello::node_log::LogSealProof::NoRecord) => "no-record",
@@ -6418,6 +6434,13 @@ async fn async_main(
                 Some(cello::node_log::LogSealProof::Open) => "open",
                 None => "no-bucket-durability",
             };
+            if !mode_proven {
+                eprintln!(
+                    "cello drain proof refused: a Handoff stop is per-node; stop with \
+                     POST /shutdown?handoff=preserve, or pass --drain-proof-handoff to \
+                     accept the released-cells certificate"
+                );
+            }
             eprintln!(
                 "cello drain proof incomplete (mode={shutdown_mode:?} drained={drained} \
                  durability_quiesced={durability_quiesced} node_log={seal} \
@@ -6585,6 +6608,16 @@ mod drain_proof_tests {
                  drained={drained} quiesced={quiesced} seal={seal:?} local={local}"
             );
         }
+    }
+
+    /// A handoff certificate is per-node: strict mode refuses it unless the
+    /// caller explicitly accepts released cells.
+    #[test]
+    fn handoff_needs_an_explicit_opt_in() {
+        assert!(stop_mode_provable(ShutdownMode::Preserve, false));
+        assert!(stop_mode_provable(ShutdownMode::Preserve, true));
+        assert!(!stop_mode_provable(ShutdownMode::Handoff, false));
+        assert!(stop_mode_provable(ShutdownMode::Handoff, true));
     }
 
     /// The incomplete status must stay distinct from success and from the

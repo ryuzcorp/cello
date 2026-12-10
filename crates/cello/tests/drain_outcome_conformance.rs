@@ -363,12 +363,14 @@ fn local_only_stop_never_claims_a_bucket_proof() {
     );
 }
 
-/// A deployed node on the development store proves its stop in the bucket:
-/// strict exits `0` only with portable per-cell data and a sealed-or-absent
-/// session log, and a handoff whose cell cannot finish inside the budget
-/// exits `4`.
+/// A deployed node on the development store proves its stop in the bucket.
+/// Per-cell acks publish no session log (`NoRecord`), which is the accepted
+/// proof that nothing was acknowledged outside the bucket; a handoff whose
+/// cell cannot finish inside the budget exits `4`. A *sealed* bucket-session
+/// record needs bundling, which has no production enablement today, so the
+/// seal path is pinned by the node-log unit tests instead.
 #[test]
-fn bucket_stop_seals_before_zero_and_times_out_incomplete() {
+fn bucket_stop_proves_no_record_and_refuses_a_cut_handoff() {
     // One deployment per node: each case must read only its own bucket state.
     let clean_project = copy_fixture("cello-drain-clean-");
     deploy_fixture(clean_project.path());
@@ -396,9 +398,9 @@ fn bucket_stop_seals_before_zero_and_times_out_incomplete() {
     );
     assert_eq!(exit_code(clean.stop(true)), 0, "a proven stop exits zero");
     let (log_state, cells) = bucket_after_exit(clean_project.path(), "drain-proof-node");
-    assert!(
-        matches!(log_state.as_deref(), Some("sealed") | None),
-        "exit 0 must leave the session log sealed or unpublished, got {log_state:?}"
+    assert_eq!(
+        log_state, None,
+        "per-cell acks publish no session log: this leg is the NoRecord proof"
     );
     assert!(
         cells.iter().any(|key| key.contains("/ltx/")),
@@ -442,6 +444,10 @@ fn bucket_stop_seals_before_zero_and_times_out_incomplete() {
     assert!(
         output.contains("mode=Handoff") && output.contains("drained=false"),
         "the stderr summary reports the cut handoff drain: {output}"
+    );
+    assert!(
+        output.contains("a Handoff stop is per-node"),
+        "a handoff without the opt-in is refused for its mode, not only its drain: {output}"
     );
 
     // The ordinary stop is unchanged: no flag, no proof requirement.
