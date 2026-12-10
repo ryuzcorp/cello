@@ -22,7 +22,7 @@
 
 mod common;
 
-use common::{announced, cello_command, forward_announce};
+use common::{announced, cello_command};
 use std::io::{BufRead, Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
@@ -139,6 +139,9 @@ struct Node {
     public: String,
     internal: String,
     lines: Arc<Mutex<Vec<String>>>,
+    /// Both output collectors. Process exit does not synchronize them, so the
+    /// stop joins them before any assertion reads the lines.
+    readers: Vec<std::thread::JoinHandle<()>>,
 }
 
 impl Node {
@@ -164,11 +167,14 @@ impl Node {
         let stdout = child.stdout.take().expect("piped stdout");
         let stderr = child.stderr.take().expect("piped stderr");
         let lines: Arc<Mutex<Vec<String>>> = Arc::default();
-        forward_announce(stderr, Arc::clone(&lines));
-        {
+        let mut readers = Vec::new();
+        for stream in [
+            Box::new(stdout) as Box<dyn Read + Send>,
+            Box::new(stderr) as Box<dyn Read + Send>,
+        ] {
             let lines = Arc::clone(&lines);
-            std::thread::spawn(move || {
-                let mut reader = std::io::BufReader::new(stdout);
+            readers.push(std::thread::spawn(move || {
+                let mut reader = std::io::BufReader::new(stream);
                 let mut line = String::new();
                 while reader.read_line(&mut line).is_ok_and(|read| read > 0) {
                     lines
@@ -176,13 +182,14 @@ impl Node {
                         .expect("announce lock")
                         .push(std::mem::take(&mut line));
                 }
-            });
+            }));
         }
         let mut node = Self {
             child,
             public: String::new(),
             internal: String::new(),
             lines,
+            readers,
         };
         node.public = poll_until("boot", Duration::from_secs(180), || {
             if let Some(status) = node.child.try_wait().expect("poll child") {
@@ -211,12 +218,15 @@ impl Node {
         };
         let status = post(&self.internal, path);
         assert_eq!(status, 200, "the internal shutdown route accepts the stop");
-        poll_until("stop", Duration::from_secs(90), || {
-            if let Some(status) = self.child.try_wait().expect("poll child") {
-                return Some(status);
-            }
-            None
-        })
+        let status = poll_until("stop", Duration::from_secs(90), || {
+            self.child.try_wait().expect("poll child")
+        });
+        // `try_wait` says the process exited, not that the pipes drained. Join
+        // the collectors so a caller cannot miss the final summary line.
+        for reader in self.readers.drain(..) {
+            reader.join().expect("output reader");
+        }
+        status
     }
 }
 
