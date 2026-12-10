@@ -1,11 +1,13 @@
 ---
 title: Changelog
-description: What shipped in each Cello release, from v0.6.3-ryuzcorp.4 to v0.3.8.
+description: What shipped in each Cello release, from v0.6.3-ryuzcorp.4 to v0.3.9.
 ---
 
-## Unreleased
+## v0.3.9
 
-**Breaking changes.** None. This is an opt-in flag; the default stop and its exit codes are unchanged.
+0.3.9 adds an operator-only D1 size read (`cello d1 size`), an opt-in strict stop contract (`--require-drain-proof`) that lets a migration consumer trust exit `0`, and engine conformance lanes for Docker 28.0.4 and Podman 4.9.3/5.7.0 that check the committed manifest against live traffic. No storage format change and no required migration.
+
+**Breaking changes.** None. The drain-proof flag is opt-in (the default stop and its exit codes are unchanged) and `d1 size` is a new operator-only command.
 
 - **Operator-only `d1-size/v1`.** `cello d1 size DATABASE` measures the bytes a D1 quota counts -- the file's live pages without Cello's control tables, times the page size, the same definition `meta.size_after` uses -- from the owning cell's live SQLite in one turn. It rides the signed `/runtime/<scope>` route; there is no Worker binding operation for it. The engine's metadata read is capped at 5 seconds and never serializes application rows. Every failure (unreachable fleet, timeout, failed or partial recovery, an unreadable metadata read, a zero-page or corrupt header, or an implausible page size) is an error, never a zero. The only zero is explicit: a database with neither an ownership record nor LTX under its cell prefix was never materialized, and is answered without waking (and creating) it. `--json` prints `{"version":1,"bytes":N,"materialized":true|false}`. Ordinary `size_after` metadata is unchanged.
 - **Engine conformance covers Docker and Podman 4.9/5.7, and checks the manifest against live traffic.** The `real_engine_*` tests now capture every request the node sends the daemon and match it against the committed `cello-engine/v1` entry for the engine variant; an entry that stops describing a real request fails the lane. GitHub-hosted lanes run them on Docker 28.0.4 (ubuntu-24.04), Podman 4.9.3 (ubuntu-24.04), and Podman 5.7.0 (ubuntu-26.04), each asserting its daemon version. No production change.
