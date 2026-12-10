@@ -6,7 +6,8 @@
 // Reaching stdout past `Output` is what mixed the result rows and the
 // summary onto one stream here in the first place.
 
-//! `cello d1` — run SQL and migrations against a deployed D1 database.
+//! `cello d1` — run SQL and migrations, dump a database, and measure its
+//! size against a deployed D1 database.
 //!
 //! A D1 database is a cell, so it is only reachable through the node that owns
 //! it. This command finds the fleet the way `cello diagnose` does — it walks
@@ -32,7 +33,7 @@ use crate::cli_options::FleetFlags;
 use crate::cli_options::FLEET_HELP;
 use crate::cli_output::{align, Format, Output, Record};
 use crate::note;
-use crate::operator_cell::{Fleet, Reachable, Subject};
+use crate::operator_cell::{Reachable, Subject};
 use std::borrow::Cow;
 
 /// One result row with its keys in SELECT order: the columns as they
@@ -113,6 +114,33 @@ impl Record for Pending {
 
     fn text(&self) -> Cow<'_, str> {
         Cow::Borrowed(&self.name)
+    }
+}
+
+/// The `d1-size/v1` answer. `materialized: false` is the only zero this
+/// command reports, and it comes from proof in the bucket rather than from
+/// a failed measurement.
+struct SizeReport {
+    version: u8,
+    bytes: u64,
+    materialized: bool,
+}
+
+impl Record for SizeReport {
+    fn json(&self) -> Value {
+        serde_json::json!({
+            "version": self.version,
+            "bytes": self.bytes,
+            "materialized": self.materialized,
+        })
+    }
+
+    fn text(&self) -> Cow<'_, str> {
+        if self.materialized {
+            Cow::Owned(format!("{} bytes", self.bytes))
+        } else {
+            Cow::Owned(format!("{} bytes (never materialized)", self.bytes))
+        }
     }
 }
 
@@ -288,31 +316,75 @@ async fn run_with(
             )
         })?;
     let scope = crate::js::d1_cell_scope(&declaration.database_identity);
+    let is_size = matches!(&command.action, Action::Size);
     let subject = Subject {
         noun: "database",
         source: "d1",
-        // A migration on a large table is not a diagnostic ping.
-        timeout: std::time::Duration::from_secs(120),
+        // A migration on a large table is not a diagnostic ping. A size
+        // read may have to restore a cold owner first, so it carries its
+        // own end-to-end bound: long enough for recovery, never unbounded.
+        timeout: std::time::Duration::from_secs(if is_size { 60 } else { 120 }),
     };
-    let database = if command.local {
-        open_dev_database(
-            command.project.clone(),
+    // Both paths need the bucket before reaching the fleet. A size read
+    // first proves the database was ever materialized: waking a
+    // never-claimed cell is what creates it, so the quota read may not
+    // reach the fleet at all in that case.
+    let bucket = if command.local {
+        let config = crate::deploy::resolve_config(command.project.clone())?;
+        let project = crate::dev::DevState::project_dir(&config)?;
+        let database = crate::dev::DevState::database_for_project(
+            &project,
             command.state.clone(),
+            &environment,
+        );
+        if !database.exists() {
+            bail!(
+                "no cello dev state at {}; run `cello dev` in {} first, with the same `--state DIR` \
+                 (or `CELLO_DEV_STATE`) when the node uses one",
+                database.display(),
+                project.display()
+            );
+        }
+        crate::bucket::Bucket::open_dev(&database)?
+    } else {
+        let storage = command.fleet.clone().resolve("cello d1")?;
+        crate::fleet::bucket_client(
+            &storage.bucket,
+            storage.endpoint.as_deref(),
+            &storage.region,
+        )?
+    };
+    if is_size && !crate::operator_cell::has_durable_identity(&bucket, &scope).await? {
+        // Proven never materialized: neither an ownership record nor an LTX
+        // object exists for this exact cell. Answering here is what keeps
+        // the read from creating the very database it measures. This is the
+        // only zero `cello d1 size` reports.
+        let mut out = Output::new(if command.json {
+            Format::Json
+        } else {
+            Format::Text
+        });
+        out.row(&SizeReport {
+            version: crate::storage::D1_SIZE_VERSION,
+            bytes: 0,
+            materialized: false,
+        })?;
+        return out.finish();
+    }
+    let database = if command.local {
+        Reachable::open_local(
+            &bucket,
             command.unsafe_public_advertise,
             subject,
             scope,
-            &environment,
+            None,
         )
-        .await?
+        .await
+        .context("reach the `cello dev` node; it must be running while this command works")?
     } else {
-        let storage = command.fleet.clone().resolve("cello d1")?;
-        Reachable::open(
-            Fleet {
-                bucket: &storage.bucket,
-                endpoint: storage.endpoint.as_deref(),
-                region: &storage.region,
-                unsafe_public_advertise: command.unsafe_public_advertise,
-            },
+        Reachable::open_local(
+            &bucket,
+            command.unsafe_public_advertise,
             subject,
             scope,
             None,
@@ -461,6 +533,23 @@ async fn run_with(
                 None => return out.bytes(sql.as_bytes()),
             }
         }
+        Action::Size => {
+            let result = database.size().await?;
+            let version = result
+                .get("version")
+                .and_then(Value::as_u64)
+                .and_then(|version| u8::try_from(version).ok())
+                .ok_or_else(|| anyhow!("the database reply carried no d1-size version"))?;
+            let bytes = result
+                .get("bytes")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| anyhow!("the database reply carried no d1-size bytes"))?;
+            out.row(&SizeReport {
+                version,
+                bytes,
+                materialized: true,
+            })?;
+        }
         Action::MigrationsList => {
             let pending = database.pending(declaration).await?;
             if pending.is_empty() {
@@ -498,37 +587,6 @@ struct Migration {
     sql: String,
 }
 
-/// The `cello dev` node's database, reached through the project's local
-/// store: the store carries that node's leases and secret exactly like a
-/// fleet bucket carries its fleet's, so discovery and signing work
-/// unchanged. The node must be running: a stopped node leaves only
-/// expired leases behind, and a project `cello dev` never ran has no
-/// state at all.
-async fn open_dev_database(
-    project: Option<PathBuf>,
-    state: Option<PathBuf>,
-    unsafe_public_advertise: bool,
-    subject: Subject,
-    scope: String,
-    environment: impl Fn(&str) -> Option<std::ffi::OsString>,
-) -> anyhow::Result<Reachable> {
-    let config = crate::deploy::resolve_config(project)?;
-    let project = crate::dev::DevState::project_dir(&config)?;
-    let database = crate::dev::DevState::database_for_project(&project, state, environment);
-    if !database.exists() {
-        bail!(
-            "no cello dev state at {}; run `cello dev` in {} first, with the same `--state DIR` \
-             (or `CELLO_DEV_STATE`) when the node uses one",
-            database.display(),
-            project.display()
-        );
-    }
-    let bucket = crate::bucket::Bucket::open_dev(&database)?;
-    Reachable::open_local(&bucket, unsafe_public_advertise, subject, scope, None)
-        .await
-        .context("reach the `cello dev` node; it must be running while this command works")
-}
-
 /// One entrance into the fleet: a node's address and the identity a request
 /// to it must be signed for.
 impl Reachable {
@@ -537,6 +595,30 @@ impl Reachable {
         // exec(): the operator asked to see the result, not only the count.
         self.call(serde_json::json!({ "exec": { "sql": source, "rows": true } }))
             .await
+    }
+
+    /// The operator's quota reading. The owner measures from its live
+    /// SQLite and answers a typed error when it cannot; no default crosses
+    /// this boundary, so a missing or unrecognized reply is an error rather
+    /// than a zero size.
+    async fn size(&self) -> anyhow::Result<Value> {
+        let result = self
+            .call(serde_json::json!({
+                "size": { "version": crate::storage::D1_SIZE_VERSION },
+            }))
+            .await?;
+        let version = result.get("version").and_then(Value::as_u64);
+        let bytes = result.get("bytes").and_then(Value::as_u64);
+        match (version, bytes) {
+            (Some(version), Some(_)) if version == u64::from(crate::storage::D1_SIZE_VERSION) => {
+                Ok(result)
+            }
+            (Some(version), _) => bail!(
+                "the database answered d1-size version {version}; this command speaks version {}",
+                crate::storage::D1_SIZE_VERSION
+            ),
+            _ => bail!("the database reply carried no d1-size measurement"),
+        }
     }
 
     /// The database as SQL, read under one transaction on the owner: schema
@@ -773,6 +855,9 @@ enum Action {
     Batch,
     MigrationsList,
     MigrationsApply,
+    /// The operator's quota reading: the application bytes the owning cell's
+    /// live SQLite holds, or a typed failure. Never a default.
+    Size,
 }
 
 struct Command {
@@ -807,11 +892,16 @@ impl Command {
             return Ok(None);
         };
         let mut is_export = false;
+        let mut is_size = false;
         let action = match first.as_str() {
             "--help" | "-h" | "help" => return Ok(None),
             "execute" => None,
             "export" => {
                 is_export = true;
+                None
+            }
+            "size" => {
+                is_size = true;
                 None
             }
             // An option in the subcommand slot means the subcommand is
@@ -912,6 +1002,20 @@ impl Command {
                     no_data,
                 }
             }
+            None if is_size => {
+                if sql.is_some() || file.is_some() {
+                    bail!("`cello d1 size` takes no --command or --file; it measures the live database");
+                }
+                if batch {
+                    bail!("`cello d1 size` takes no --batch; it measures the live database");
+                }
+                if export_options {
+                    bail!(
+                        "--output, --table, --no-schema, and --no-data belong to `cello d1 export`"
+                    );
+                }
+                Action::Size
+            }
             None => {
                 if export_options {
                     bail!(
@@ -976,11 +1080,12 @@ impl Command {
 
 pub fn print_help() {
     let text = format!(
-        r#"cello d1 — run SQL, migrations, and exports against a deployed D1 database
+        r#"cello d1 — run SQL, migrations, exports, and size reads against a deployed D1 database
 
 USAGE:
   cello d1 execute DATABASE (--command SQL | --file PATH | --batch) [PROJECT] --bucket NAME
   cello d1 export DATABASE [--output PATH] [--table NAME]... [PROJECT] --bucket NAME
+  cello d1 size   DATABASE [PROJECT] --bucket NAME
   cello d1 migrations apply DATABASE [PROJECT] --bucket NAME
   cello d1 migrations list  DATABASE [PROJECT] --bucket NAME
 
@@ -1002,7 +1107,7 @@ needs.
 fleet: it reads the database identity from PROJECT as usual, then reaches
 the running dev node through the project's local state (PROJECT/.cello/dev,
 or the `--state`/`CELLO_DEV_STATE` directory when one is set) — the local
-store carries that node's leases and secret, so execute, export, and
+store carries that node's leases and secret, so execute, export, size, and
 migrations work unchanged. Pass `--state DIR` when the node runs with
 `cello dev --state DIR` (or `CELLO_DEV_STATE`). The dev node must be running.
 `--local` takes no --bucket, --endpoint, CELLO_BUCKET, or S3_ENDPOINT.
@@ -1029,6 +1134,22 @@ snapshot even while the database takes writes. It prints to stdout, or to
 --output. Import a dump with `cello d1 execute DATABASE --file dump.sql`,
 which replays it in one transaction, as `wrangler d1 execute --file` does.
 
+`size` measures the bytes a D1 quota counts -- the file's live pages without
+Cello's own control tables, times the page size -- read on the owning node
+from its live SQLite. A cold owner is restored first, so this can wake a
+sleeping database; the measurement is one metadata read and never serializes
+application rows. --json prints
+{{"version":1,"bytes":N,"materialized":true}}.
+
+Any failure is an error: an unreachable fleet, a timeout, a failed or partial
+recovery, and an engine that cannot read the metadata all exit non-zero.
+Treat those as unknown, never as zero. The one zero is explicit: when the
+bucket holds neither `cells/<scope>/own.json` nor any object under
+`cells/<scope>/ltx/`, the database was never materialized, and the command
+prints {{"version":1,"bytes":0,"materialized":false}} without contacting a
+node -- waking a never-claimed cell is what would create it. A measured empty
+database is its schema page (4096 bytes), not zero.
+
 OPTIONS:
   --command SQL       SQL to run; several statements are permitted
   --file PATH         Read the SQL from a file instead
@@ -1039,7 +1160,8 @@ OPTIONS:
   --state DIR         With --local, use DIR as the `cello dev` state
                       directory instead of PROJECT/.cello/dev
                       (CELLO_DEV_STATE sets the same)
-  --json              Print one JSON object per row instead of a table
+  --json              Print JSON instead of text (one object per row for
+                      execute, one size object for size)
   --output PATH       Write the export to a file instead of stdout
   --table NAME        Export only this table, its indexes, and its triggers;
                       repeat for several; views are left out of a filtered export
@@ -1169,6 +1291,126 @@ mod d1_export_cli_tests {
             };
             assert!(error.contains(fragment), "arguments {arguments:?}: {error}");
         }
+    }
+
+    #[test]
+    fn size_parses_with_local_and_json() {
+        let command = parse(&["size", "mydb", "--local", "--json"])
+            .expect("parse")
+            .expect("command");
+        assert_eq!(command.database, "mydb");
+        assert!(command.local);
+        assert!(command.json);
+        assert!(matches!(command.action, Action::Size));
+    }
+
+    #[test]
+    fn size_refuses_the_other_subcommands_options() {
+        for (arguments, fragment) in [
+            (
+                ["size", "db", "--command", "SELECT 1"].as_slice(),
+                "takes no --command or --file",
+            ),
+            (
+                ["size", "db", "--file", "q.sql"].as_slice(),
+                "takes no --command or --file",
+            ),
+            (["size", "db", "--batch"].as_slice(), "takes no --batch"),
+            (
+                ["size", "db", "--table", "a"].as_slice(),
+                "belong to `cello d1 export`",
+            ),
+            (
+                ["size", "db", "--no-schema"].as_slice(),
+                "belong to `cello d1 export`",
+            ),
+        ] {
+            let error = match parse(arguments) {
+                Err(error) => error.to_string(),
+                Ok(_) => panic!("accepted {arguments:?}"),
+            };
+            assert!(error.contains(fragment), "arguments {arguments:?}: {error}");
+        }
+    }
+
+    /// A database whose cell was never claimed has no ownership record and
+    /// no LTX, so the answer is the explicit zero -- and it needs no running
+    /// node. If the preflight measured by reaching the fleet instead, this
+    /// would fail with "no node leases" and, worse, create the database.
+    #[test]
+    fn size_reports_a_never_materialized_database_without_a_node() {
+        let runtime = crate::asyncrt::shared_test_runtime();
+        runtime.block_on(async {
+            let dir = tempfile::tempdir().expect("tempdir");
+            std::fs::write(
+                dir.path().join("wrangler.json"),
+                r#"{
+                "name": "d1-size-test",
+                "main": "index.js",
+                "compatibility_date": "2026-01-01",
+                "d1_databases": [{ "binding": "DB", "database_name": "never" }]
+            }"#,
+            )
+            .expect("wrangler");
+            std::fs::write(
+                dir.path().join("index.js"),
+                "export default { fetch() { return new Response('ok'); } };",
+            )
+            .expect("worker");
+            let state = dir.path().join(".cello/dev");
+            std::fs::create_dir_all(&state).expect("state dir");
+            std::fs::File::create(state.join("objects.sqlite3")).expect("state db");
+            run_isolated(vec![
+                "size".to_string(),
+                "never".to_string(),
+                dir.path().display().to_string(),
+                "--local".to_string(),
+                "--json".to_string(),
+            ])
+            .await
+            .expect("a never-materialized size needs no live node");
+        });
+    }
+
+    /// A bucket that cannot be read is unknown, never the explicit zero.
+    /// The command must fail (a non-zero exit in the binary) rather than
+    /// print `materialized: false` for a fleet it could not inspect.
+    #[test]
+    fn size_fails_closed_when_the_state_store_cannot_be_read() {
+        let runtime = crate::asyncrt::shared_test_runtime();
+        runtime.block_on(async {
+            let dir = tempfile::tempdir().expect("tempdir");
+            std::fs::write(
+                dir.path().join("wrangler.json"),
+                r#"{
+                "name": "d1-size-bucket-failure",
+                "main": "index.js",
+                "compatibility_date": "2026-01-01",
+                "d1_databases": [{ "binding": "DB", "database_name": "never" }]
+            }"#,
+            )
+            .expect("wrangler");
+            std::fs::write(
+                dir.path().join("index.js"),
+                "export default { fetch() { return new Response('ok'); } };",
+            )
+            .expect("worker");
+            let state = dir.path().join(".cello/dev");
+            std::fs::create_dir_all(&state).expect("state dir");
+            // A directory where the store file belongs: `exists()` passes,
+            // so the command reaches the bucket read, which cannot open.
+            std::fs::create_dir(state.join("objects.sqlite3")).expect("block the store");
+            let error = run_isolated(vec![
+                "size".to_string(),
+                "never".to_string(),
+                dir.path().display().to_string(),
+                "--local".to_string(),
+                "--json".to_string(),
+            ])
+            .await
+            .expect_err("an unreadable bucket must fail the command, not answer zero");
+            assert!(!format!("{error:#}").trim().is_empty());
+        });
     }
 
     #[test]

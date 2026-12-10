@@ -82,6 +82,28 @@ fn entrance_path(scope: &str, name: Option<&str>) -> String {
     path
 }
 
+/// Whether `scope`'s cell identity exists in the fleet's durable records.
+///
+/// A claim writes `cells/<scope>/own.json` before it opens the epoch's LTX
+/// prefix, so either object proves the identity has been materialized at
+/// least once. Only when both are absent may `cello d1 size` report the
+/// database as never materialized (zero bytes) without waking it: waking a
+/// never-claimed cell is exactly what creates it, and a quota read must not
+/// create the thing it measures.
+///
+/// A read error is not evidence of absence. Callers propagate it, so a
+/// bucket that cannot answer makes the size `unknown` rather than zero.
+pub(crate) async fn has_durable_identity(bucket: &Bucket, scope: &str) -> anyhow::Result<bool> {
+    if bucket
+        .head(&format!("cells/{scope}/own.json"))
+        .await?
+        .is_some()
+    {
+        return Ok(true);
+    }
+    bucket.list_any(&format!("cells/{scope}/ltx")).await
+}
+
 impl Reachable {
     pub(crate) async fn open(
         fleet: Fleet<'_>,
@@ -310,5 +332,108 @@ pub(crate) fn report(refused: &[String]) -> String {
         String::new()
     } else {
         format!("\n  {}", refused.join("\n  "))
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::disallowed_methods)] // A test drives the host filesystem directly.
+mod durable_identity_tests {
+    //! The proof a size read relies on before it may answer zero without
+    //! waking a cell. Only this exact cell's ownership record or LTX counts:
+    //! another cell's objects must not be read as evidence.
+    use super::*;
+
+    async fn bucket() -> (tempfile::TempDir, Bucket) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let bucket =
+            Bucket::open_dev(&dir.path().join("objects.sqlite3")).expect("open dev bucket");
+        (dir, bucket)
+    }
+
+    #[test]
+    fn only_this_cells_record_or_ltx_proves_it_was_materialized() {
+        let runtime = crate::asyncrt::shared_test_runtime();
+        runtime.block_on(async {
+            let (_dir, bucket) = bucket().await;
+            let scope = "D1:00000000000000000000000000000001";
+            let other = "D1:00000000000000000000000000000002";
+
+            assert!(
+                !has_durable_identity(&bucket, scope)
+                    .await
+                    .expect("absent reads"),
+                "nothing has been written for this cell"
+            );
+
+            // Another database's objects are unrelated storage, not lineage.
+            bucket
+                .put(
+                    &format!("cells/{other}/ltx/e1/0000000000-0000000001.l0"),
+                    b"x".to_vec(),
+                )
+                .await
+                .expect("put other ltx");
+            bucket
+                .put(&format!("cells/{other}/own.json"), b"{}".to_vec())
+                .await
+                .expect("put other record");
+            assert!(
+                !has_durable_identity(&bucket, scope)
+                    .await
+                    .expect("absent reads"),
+                "another cell's state must not prove this one"
+            );
+
+            // An LTX object proves a claim even if the record read is stale.
+            bucket
+                .put(
+                    &format!("cells/{scope}/ltx/e1/0000000000-0000000001.l0"),
+                    b"x".to_vec(),
+                )
+                .await
+                .expect("put ltx");
+            assert!(
+                has_durable_identity(&bucket, scope)
+                    .await
+                    .expect("ltx reads"),
+                "LTX proves the identity"
+            );
+
+            // The ownership record alone proves it: an empty cell that never
+            // flushed any LTX is still a materialized identity.
+            let empty = "D1:00000000000000000000000000000003";
+            bucket
+                .put(&format!("cells/{empty}/own.json"), b"{}".to_vec())
+                .await
+                .expect("put record");
+            assert!(
+                has_durable_identity(&bucket, empty)
+                    .await
+                    .expect("record reads"),
+                "the ownership record proves the identity"
+            );
+        });
+    }
+
+    /// A bucket that cannot answer is unknown, not absence. Callers turn
+    /// this error into a non-zero exit; a regression that returned
+    /// `Ok(false)` would report a broken fleet as an empty database and
+    /// let a consumer count real bytes as zero.
+    #[test]
+    fn a_bucket_read_failure_is_an_error_not_absence() {
+        let runtime = crate::asyncrt::shared_test_runtime();
+        runtime.block_on(async {
+            let dir = tempfile::tempdir().expect("temp dir");
+            let path = dir.path().join("objects.sqlite3");
+            let bucket = Bucket::open_dev(&path).expect("open dev bucket");
+            // Replace the store path with a directory: the handle stays
+            // live, while every later read of the same path fails to open.
+            std::fs::remove_file(&path).expect("remove store");
+            std::fs::create_dir(&path).expect("block the store path");
+            let error = has_durable_identity(&bucket, "D1:00000000000000000000000000000004")
+                .await
+                .expect_err("a read failure must not read as absence");
+            assert!(!format!("{error:#}").trim().is_empty());
+        });
     }
 }

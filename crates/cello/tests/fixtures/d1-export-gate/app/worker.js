@@ -1,8 +1,8 @@
 // Modified by Ryuz Corp (Cello): D1 export operator-gate fixture; Queue/KV operator fetch gate; Queue/KV stub-RPC allowlists; Queue DLQ RPC refusal; Queue send cell-side validation; KV prototype-safe operator lookup. Apache-2.0.
 // A Worker with its own D1 binding probes the operator-only surface: stub RPC
-// `__d1Export`/`__d1Migrate` and the `fetch` export/migrate/exec-rows branches
-// must refuse, while the binding's own query/batch/exec and the fetch query
-// branch keep working. Every probe uses the Worker's own bound database, so
+// `__d1Export`/`__d1Migrate`/`__d1Size` and the `fetch`
+// export/migrate/size/exec-rows branches must refuse, while the binding's own
+// query/batch/exec and the fetch query branch keep working. Every probe uses the Worker's own bound database, so
 // the suite passes whether or not a forged binding for another database is
 // possible. The same shape covers the KV and Queue operator-only fetch
 // branches below: stub.fetch() without the host-set marker is refused, the
@@ -47,6 +47,16 @@ export default {
         }
         case 'fetch-export': {
           const res = await stubPost(env.DB._stub, { export: {} });
+          return { status: res.status, body: (await res.text()).slice(0, 300) };
+        }
+        case 'rpc-size': {
+          try {
+            const size = await env.DB._stub.__d1Size({ version: 1 });
+            return { threw: false, bytes: size && size.bytes };
+          } catch (e) { return { threw: true, name: e.name, message: String(e.message || e) }; }
+        }
+        case 'fetch-size': {
+          const res = await stubPost(env.DB._stub, { size: { version: 1 } });
           return { status: res.status, body: (await res.text()).slice(0, 300) };
         }
         case 'fetch-forged-operator': {

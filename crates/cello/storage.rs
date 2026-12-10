@@ -2939,6 +2939,17 @@ pub const D1_MAX_RESULT_BYTES: usize = 32 * 1024 * 1024;
 /// its JSON serialization) inside the same 128 MiB isolate heap.
 pub const D1_MAX_EXPORT_BYTES: usize = 32 * 1024 * 1024;
 
+/// The version of the operator `d1-size` measurement. A caller names the
+/// version it speaks; an engine that does not know it refuses the request
+/// rather than answering a number whose definition may differ.
+pub const D1_SIZE_VERSION: u8 = 1;
+
+/// How long one `d1-size` metadata read may take on the owning connection.
+/// The read walks SQLite's page counters and its control tables' btrees,
+/// never an application row, so this is an outage bound rather than a size
+/// budget. A timeout is an error: the caller must not read it as zero.
+const D1_SIZE_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// One exported INSERT stays this far under the engine's SQL text limit, so
 /// the dump replays through `d1 execute`, whose statements the same limit
 /// bounds. A single row wider than the budget still goes out alone rather
@@ -2995,6 +3006,14 @@ pub enum D1Request {
         /// Schema only: no INSERTs and no sequence reset.
         #[serde(default)]
         no_data: bool,
+    },
+    /// `cello d1 size`: the bytes a D1 quota counts, read from the owner's
+    /// live SQLite. Operator-only at the ingress; a Worker binding has no
+    /// way to ask for it.
+    Size {
+        /// The protocol version the caller speaks. `1` measures
+        /// `(page_count - freelist_count - Cello's control pages) * page_size`.
+        version: u8,
     },
 }
 
@@ -3085,6 +3104,14 @@ pub enum D1Response {
         /// The tables whose schema and/or data the dump holds, in emission
         /// order: every user table, or the requested subset.
         tables: Vec<String>,
+    },
+    Size {
+        /// Echoes [`D1_SIZE_VERSION`], so a consumer can detect an engine
+        /// that answered under a definition it does not speak.
+        version: u8,
+        /// Application bytes only: the file's live pages without Cello's
+        /// control tables. A measured empty database is one schema page.
+        bytes: u64,
     },
 }
 
@@ -5152,6 +5179,22 @@ pub fn d1_run(scope: &str, request: &D1Request) -> Result<D1Response, D1Failure>
             })
             .unwrap_or_else(|| Err(d1_error(format!("no db for {scope}"))))
         }
+        D1Request::Size { version } => {
+            if *version != D1_SIZE_VERSION {
+                return Err(d1_error(format!(
+                    "unsupported d1-size version {version}; this engine speaks {D1_SIZE_VERSION}"
+                )));
+            }
+            with(scope, |connection| {
+                d1_database_size_checked(connection)
+                    .map(|bytes| D1Response::Size {
+                        version: D1_SIZE_VERSION,
+                        bytes,
+                    })
+                    .map_err(d1_error)
+            })
+            .unwrap_or_else(|| Err(d1_error(format!("no db for {scope}"))))
+        }
     }
 }
 
@@ -5242,6 +5285,123 @@ fn d1_internal_object(name: &str) -> bool {
         || lower.starts_with("_litestream_")
         || lower.starts_with("sqlite_autoindex__litestream_")
         || cello_ltx::db::is_control_table(&lower)
+}
+
+/// Whether SQLite's reported page size is one SQLite can actually use: a
+/// power of two from 512 through 65536. A corrupt header can make the
+/// pragma answer a number outside that set, and the checked reading must
+/// not multiply by it.
+fn d1_plausible_page_size(page_size: u64) -> bool {
+    (512..=65536).contains(&page_size) && page_size.is_power_of_two()
+}
+
+/// The operator's `d1-size` measurement: the same definition as
+/// [`d1_database_size`], with every read failure an error.
+///
+/// `size_after` keeps its historical zero defaulting inside the per-statement
+/// metadata: a Worker reading `meta.size_after` must not gain a new failure
+/// mode. A quota reading has the opposite obligation. A missing page count,
+/// a missing `dbstat` answer, or a read that overruns its deadline is
+/// `unknown`, never `0` -- zero would let a consumer believe a database is
+/// empty and skip a cap.
+///
+/// The read touches SQLite's page counters and only the btrees of Cello's own
+/// control objects; application rows and table contents are never read or
+/// serialized.
+fn d1_database_size_checked(connection: &Connection) -> Result<u64, String> {
+    without_sql_authorizer(connection, || {
+        // SAFETY: the handle belongs to this live connection, and the guard
+        // removes its progress handler when it drops below. No application
+        // statement runs on this connection inside the same turn, so the
+        // one-deadline-per-connection rule holds.
+        let deadline =
+            unsafe { StatementDeadline::arm(connection.handle(), Some(D1_SIZE_READ_TIMEOUT)) };
+        let measured = (|| {
+            let page_size: u64 = connection
+                .query_row("SELECT page_size FROM pragma_page_size()", [], |row| {
+                    row.get(0)
+                })
+                .map_err(|error| format!("d1 size: read the page size: {error}"))?;
+            if !d1_plausible_page_size(page_size) {
+                return Err(format!(
+                    "d1 size: SQLite reported an implausible page size ({page_size}); \
+                     the database size is unknown"
+                ));
+            }
+            let live: u64 = connection
+                .query_row(
+                    "SELECT page_count - freelist_count \
+                     FROM pragma_page_count(), pragma_freelist_count()",
+                    [],
+                    |row| row.get(0),
+                )
+                .map_err(|error| format!("d1 size: read the page count: {error}"))?;
+            // An opened cell always has at least its schema and control
+            // pages. Zero live pages means an uninitialized or corrupt
+            // header, not an empty database; answering zero would let a
+            // consumer mistake an unreadable database for an empty one.
+            if live == 0 {
+                return Err(
+                    "d1 size: SQLite reports no live pages (an uninitialized or corrupt \
+                     database); the database size is unknown"
+                        .to_string(),
+                );
+            }
+            let internal = d1_internal_pages_checked(connection)?;
+            let application = live.checked_sub(internal).ok_or_else(|| {
+                format!(
+                    "d1 size: Cello's control pages ({internal}) exceed the \
+                     file's live pages ({live})"
+                )
+            })?;
+            application
+                .checked_mul(page_size)
+                .ok_or_else(|| "d1 size: the byte count overflowed".to_string())
+        })();
+        drop(deadline);
+        if measured.is_err() && statement_timed_out() {
+            return Err(format!(
+                "d1 size: the metadata read exceeded {}ms; the database size is unknown",
+                D1_SIZE_READ_TIMEOUT.as_millis()
+            ));
+        }
+        measured
+    })
+}
+
+/// [`d1_internal_pages`] with failures reported rather than folded into zero.
+/// The two share the object classification and the `dbstat` lookup; only the
+/// operator's reading may refuse an answer.
+fn d1_internal_pages_checked(connection: &Connection) -> Result<u64, String> {
+    let mut statement = connection
+        .prepare("SELECT name FROM sqlite_master WHERE type IN ('table','index')")
+        .map_err(|error| format!("d1 size: list Cello's objects: {error}"))?;
+    let names: Vec<String> = statement
+        .query_map([], |row| row.get::<_, String>(0))
+        .map_err(|error| format!("d1 size: list Cello's objects: {error}"))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| format!("d1 size: list Cello's objects: {error}"))?;
+    drop(statement);
+    let mut names = names;
+    names.sort();
+    names.dedup();
+    let mut pages = 0u64;
+    for name in names {
+        if !d1_internal_object(&name) {
+            continue;
+        }
+        let count: u64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM dbstat WHERE name = ?1",
+                [&name],
+                |row| row.get(0),
+            )
+            .map_err(|error| format!("d1 size: measure Cello's object {name:?}: {error}"))?;
+        pages = pages
+            .checked_add(count)
+            .ok_or_else(|| "d1 size: the internal page count overflowed".to_string())?;
+    }
+    Ok(pages)
 }
 
 /// The string-in, string-out wrapper the V8 op calls: `{ok: ...}` or
@@ -7732,6 +7892,151 @@ mod binding_leftovers_tests {
         // Cello's.
         assert!(grown.size_after > 12288);
         assert_eq!(grown.size_after % page_size, 0, "a whole number of pages");
+    }
+}
+
+#[cfg(test)]
+mod d1_size_tests {
+    //! The operator's quota reading. These pin what `size_after` cannot: the
+    //! growth and shrink of the application's pages, and that every way of
+    //! failing to measure is an error rather than zero.
+    use super::d1_test_db::TestDb;
+    use super::*;
+
+    fn measured(db: &TestDb) -> u64 {
+        match d1_run(
+            &db.scope,
+            &D1Request::Size {
+                version: D1_SIZE_VERSION,
+            },
+        ) {
+            Ok(D1Response::Size { version, bytes }) => {
+                assert_eq!(version, D1_SIZE_VERSION);
+                bytes
+            }
+            Ok(_) => panic!("d1 size answered the wrong shape"),
+            Err(failure) => panic!("d1 size failed: {}", failure.message),
+        }
+    }
+
+    /// The per-statement metadata's answer for the same database, so the
+    /// operator reading is proven to reuse the definition rather than
+    /// drift from it.
+    fn metadata(db: &TestDb) -> u64 {
+        match d1_run(
+            &db.scope,
+            &D1Request::Prepared {
+                sql: "SELECT 1 AS one".to_string(),
+                params: Vec::new(),
+                first: false,
+            },
+        ) {
+            Ok(D1Response::Prepared(result)) => result.meta.size_after,
+            Ok(_) => panic!("a prepared statement answered the wrong shape"),
+            Err(failure) => panic!("SELECT 1 failed: {}", failure.message),
+        }
+    }
+
+    /// A measured empty database is its schema page, growth is counted, and
+    /// deleting the rows back to the freelist shrinks the reading -- the
+    /// same numbers `size_after` reports at each step.
+    #[test]
+    fn size_follows_growth_and_shrink() {
+        let db = TestDb::open("size-growth");
+        let empty = measured(&db);
+        assert_eq!(empty, 4096, "an empty D1 is one schema page");
+        assert_eq!(empty, metadata(&db));
+
+        db.exec("CREATE TABLE g (id INTEGER PRIMARY KEY, v TEXT)");
+        db.exec(
+            "INSERT INTO g (v) SELECT hex(randomblob(200)) FROM \
+             (WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < 300) \
+              SELECT i FROM n)",
+        );
+        let grown = measured(&db);
+        assert!(grown > empty, "{grown} did not grow past {empty}");
+        assert_eq!(grown, metadata(&db));
+
+        db.exec("DELETE FROM g");
+        let shrunk = measured(&db);
+        assert!(shrunk < grown, "{shrunk} did not shrink below {grown}");
+        assert!(shrunk >= empty, "{shrunk} fell below the schema page");
+        assert_eq!(shrunk, metadata(&db));
+    }
+
+    /// A caller that names a version this engine does not speak gets a typed
+    /// refusal, not a number measured under another definition.
+    #[test]
+    fn size_refuses_an_unknown_version() {
+        let db = TestDb::open("size-version");
+        let failure = match d1_run(
+            &db.scope,
+            &D1Request::Size {
+                version: D1_SIZE_VERSION + 1,
+            },
+        ) {
+            Err(failure) => failure,
+            Ok(_) => panic!("an unknown d1-size version must not answer a size"),
+        };
+        assert!(
+            failure.message.contains("unsupported d1-size version"),
+            "{}",
+            failure.message
+        );
+    }
+
+    /// A closed or never-opened scope is an error: the operator reading may
+    /// not turn "no database" into an empty one.
+    #[test]
+    fn size_is_an_error_when_the_database_is_unavailable() {
+        let db = TestDb::open("size-closed");
+        close(&db.scope);
+        match d1_run(
+            &db.scope,
+            &D1Request::Size {
+                version: D1_SIZE_VERSION,
+            },
+        ) {
+            Err(failure) => assert!(failure.message.contains("no db"), "{}", failure.message),
+            Ok(_) => panic!("a closed database must not answer a size"),
+        }
+    }
+
+    /// A zero-byte or uninitialized SQLite header reports no live pages.
+    /// That is an unreadable database, not an empty one: the checked read
+    /// must refuse rather than answer zero, which a consumer could take as
+    /// "proven empty" and use to clear a cap.
+    #[test]
+    fn size_refuses_a_database_with_no_live_pages() {
+        let connection = Connection::open_in_memory().expect("in-memory sqlite");
+        assert_eq!(
+            connection
+                .query_row("SELECT page_count FROM pragma_page_count()", [], |row| {
+                    row.get::<_, u64>(0)
+                })
+                .expect("page count"),
+            0,
+            "a fresh in-memory database has no pages"
+        );
+        let failure = d1_database_size_checked(&connection)
+            .expect_err("a zero-page database must not measure as zero");
+        assert!(
+            failure.contains("no live pages"),
+            "the refusal must name the cause: {failure}"
+        );
+    }
+
+    /// The multiplication may only use a page size SQLite can actually
+    /// have: a power of two from 512 through 65536. A corrupt header that
+    /// reports anything else must be refused, not multiplied.
+    #[test]
+    fn size_refuses_an_implausible_page_size() {
+        for plausible in [512, 1024, 4096, 8192, 65536] {
+            assert!(d1_plausible_page_size(plausible), "{plausible}");
+        }
+        for implausible in [0, 1, 256, 1000, 12_288, 131_072, u64::MAX] {
+            assert!(!d1_plausible_page_size(implausible), "{implausible}");
+        }
     }
 }
 

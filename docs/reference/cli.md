@@ -69,11 +69,12 @@ cello cell gc --dry-run [CLASS] --bucket NAME [--grace-secs N] [--limit N] [--af
 ```sh
 cello d1 execute DATABASE (--command SQL | --file PATH | --batch) [PROJECT] --bucket NAME [--json]
 cello d1 export DATABASE [--output PATH] [--table NAME]... [--no-schema] [--no-data] [PROJECT] --bucket NAME
+cello d1 size DATABASE [PROJECT] --bucket NAME [--json]
 cello d1 migrations apply DATABASE [PROJECT] --bucket NAME
 cello d1 migrations list DATABASE [PROJECT] --bucket NAME
 ```
 
-`DATABASE` is a `database_name` the project declares in `d1_databases`. `execute` prints a table; `--json` prints one JSON object per row, with keys in SELECT order. `--batch` reads a JSON array of `{"sql", "params"}` from stdin and runs it as one transactional batch (requires `--json`). `export` writes the database as SQL read under one transaction; `--table` (repeatable) exports only those tables with their indexes and triggers. Append `--local` to target the `cello dev` node instead of the fleet; `--local` takes no `--bucket`, needs no top-level `name`, and takes `--state DIR` when the dev node runs with an explicit state directory.
+`DATABASE` is a `database_name` the project declares in `d1_databases`. `execute` prints a table; `--json` prints one JSON object per row, with keys in SELECT order. `--batch` reads a JSON array of `{"sql", "params"}` from stdin and runs it as one transactional batch (requires `--json`). `export` writes the database as SQL read under one transaction; `--table` (repeatable) exports only those tables with their indexes and triggers. `size` reports the bytes a D1 quota counts, read from the owner's live SQLite; `--json` prints `{"version":1,"bytes":N,"materialized":true}`. Every measurement failure exits non-zero and means *unknown*; the only zero is `"materialized": false`, printed when the bucket holds no ownership record and no LTX for the database, so the read never creates a never-used database. Append `--local` to target the `cello dev` node instead of the fleet; `--local` takes no `--bucket`, needs no top-level `name`, and takes `--state DIR` when the dev node runs with an explicit state directory.
 
 ## KV
 

@@ -12479,6 +12479,9 @@ class __D1DatabaseCell {
       } else if (body.export !== undefined) {
         if (!operator) return refuse("export", "cello d1 export");
         result = this.__d1Export(body.export || {});
+      } else if (body.size !== undefined) {
+        if (!operator) return refuse("size", "cello d1 size");
+        result = this.__d1Size(body.size || {});
       } else if (body.batch !== undefined) {
         // The CLI's batch path rides the Worker's own __d1Batch, so the two
         // share one transactional implementation rather than two.
@@ -12509,6 +12512,15 @@ class __D1DatabaseCell {
       tables,
       no_schema: !!options.no_schema,
       no_data: !!options.no_data,
+    });
+  }
+  // The operator's quota reading. The engine walks SQLite's page counters
+  // and Cello's own btrees only -- never an application row -- and answers
+  // an error rather than a zero size when it cannot measure.
+  __d1Size(options) {
+    return __d1Run(__sqlStorageScope(this.ctx.storage.sql), {
+      mode: "size",
+      version: options.version,
     });
   }
   // Apply one migration and record it. The engine runs the file, the
