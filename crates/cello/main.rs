@@ -62,6 +62,16 @@ static ALLOC: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 /// the complete shutdown grace.
 const CONNECTION_DRAIN_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// The exit status of `--require-drain-proof` when the stop did not prove a
+/// complete drain, a bucket-sealed node log, and a finished local shutdown.
+///
+/// `0` is the only success; `3` stays the self-fence status (see the
+/// durability docs). A distinct status lets a migration supervisor tell "the
+/// node stopped without proof" from "the node crashed" and from "the node
+/// fenced itself", without reading logs a tenant can control or a log rotation
+/// can delete.
+const EXIT_DRAIN_PROOF_INCOMPLETE: i32 = 4;
+
 /// Retry a failed shutdown accept quickly enough to keep peer and health
 /// traffic available, then reduce repeated error work while the listener is
 /// unavailable. The complete shutdown deadline still bounds every retry.
@@ -244,6 +254,30 @@ fn clean_reload_is_eligible(
     shutdown_mode: ShutdownMode,
 ) -> bool {
     durability_quiesced && drained && shutdown_mode == ShutdownMode::Preserve
+}
+
+/// The `--require-drain-proof` verdict.
+///
+/// Every fact is required, and the storage fact is the bucket node log, not
+/// the drain: `drained` describes requests and cells, while a migration
+/// consumer copies `cells/` and needs the record to say the bucket already
+/// holds every acknowledged row. `NoRecord` qualifies because the record is
+/// published before the first acknowledgement, so its absence proves this
+/// session acknowledged none. `None` means no bucket-backed runtime stack, so
+/// nothing portable was proven.
+fn drain_proof_complete(
+    drained: bool,
+    durability_quiesced: bool,
+    seal: Option<cello::node_log::LogSealProof>,
+    local_shutdown: bool,
+) -> bool {
+    drained
+        && durability_quiesced
+        && local_shutdown
+        && matches!(
+            seal,
+            Some(cello::node_log::LogSealProof::Sealed | cello::node_log::LogSealProof::NoRecord)
+        )
 }
 
 type HttpReply = Response<UnsyncBoxBody<Bytes, std::io::Error>>;
@@ -4029,6 +4063,7 @@ fn shutdown_accept_failure_test_action() -> Action {
         unsafe_public_advertise: false,
         trust_forwarded_headers: false,
         dev_store: None,
+        require_drain_proof: false,
     })
 }
 
@@ -6323,7 +6358,7 @@ async fn async_main(
             ),
         }
     }
-    if let Some(owner) = &mut durability_owner {
+    let local_shutdown_complete = if let Some(owner) = &mut durability_owner {
         let remaining = process_deadline.saturating_duration_since(tokio::time::Instant::now());
         let completed = if remaining.is_zero() {
             owner.stop_local_now();
@@ -6334,7 +6369,12 @@ async fn async_main(
         if !completed {
             eprintln!("cello local durability shutdown exceeded the process deadline");
         }
-    }
+        completed
+    } else {
+        // No owner had admitted tasks to join; strict proof still refuses
+        // below because it requires a bucket seal that only an owner proves.
+        true
+    };
     #[cfg(all(test, cello_internal_tests))]
     shutdown_accept_failure_test_checkpoint(
         shutdown_accept_failure_test_active,
@@ -6352,6 +6392,39 @@ async fn async_main(
         shutdown_accept_failure_test_active,
         "final log flush reached",
     );
+    if settings.require_drain_proof {
+        // The opt-in stop contract for a migration consumer. `drained` is the
+        // required mode's own definition (Preserve also waits for every
+        // connection and WebSocket; Handoff waits for every cell to leave).
+        // It proves the request shell, not storage: the portable fact is the
+        // bucket node log, which `quiesce_and_seal_within` only proves when
+        // `close_gracefully` applied a `Sealed` record (or this session never
+        // published one). Local files — the replica cache and a clean-reload
+        // certificate — are not portable and are never claimed here. A
+        // follower-only or ownerless process reports `None` and fails closed.
+        let seal_proof = durability_owner
+            .as_ref()
+            .and_then(cello::node_log::DurabilityOwner::log_seal_proof);
+        if !drain_proof_complete(
+            drained,
+            durability_quiesced,
+            seal_proof,
+            local_shutdown_complete,
+        ) {
+            let seal = match seal_proof {
+                Some(cello::node_log::LogSealProof::Sealed) => "sealed",
+                Some(cello::node_log::LogSealProof::NoRecord) => "no-record",
+                Some(cello::node_log::LogSealProof::Open) => "open",
+                None => "no-bucket-durability",
+            };
+            eprintln!(
+                "cello drain proof incomplete (mode={shutdown_mode:?} drained={drained} \
+                 durability_quiesced={durability_quiesced} node_log={seal} \
+                 local_shutdown={local_shutdown_complete}); exiting {EXIT_DRAIN_PROOF_INCOMPLETE}"
+            );
+            exit_flushed(EXIT_DRAIN_PROOF_INCOMPLETE);
+        }
+    }
     exit_flushed(0);
 }
 
@@ -6468,6 +6541,55 @@ pub(crate) fn bin_test_runtime() -> &'static tokio::runtime::Runtime {
         runtime
     });
     &RUNTIME
+}
+
+#[cfg(test)]
+mod drain_proof_tests {
+    use super::*;
+    use cello::node_log::LogSealProof;
+
+    /// Every fact gates the verdict; a consumer that sees exit 0 can rely on
+    /// all of them, so one false must never pass.
+    #[test]
+    fn complete_requires_all_facts_and_a_bucket_proof() {
+        assert!(drain_proof_complete(
+            true,
+            true,
+            Some(LogSealProof::Sealed),
+            true
+        ));
+        // The record is published before the first acknowledgement, so its
+        // absence means this session acknowledged nothing outside the bucket.
+        assert!(drain_proof_complete(
+            true,
+            true,
+            Some(LogSealProof::NoRecord),
+            true
+        ));
+
+        for (drained, quiesced, seal, local) in [
+            (false, true, Some(LogSealProof::Sealed), true),
+            (true, false, Some(LogSealProof::Sealed), true),
+            (true, true, Some(LogSealProof::Sealed), false),
+            (true, true, Some(LogSealProof::Open), true),
+            // A follower-only or ownerless process proves no bucket durability.
+            (true, true, None, true),
+        ] {
+            assert!(
+                !drain_proof_complete(drained, quiesced, seal, local),
+                "an incomplete stop must never satisfy the drain proof: \
+                 drained={drained} quiesced={quiesced} seal={seal:?} local={local}"
+            );
+        }
+    }
+
+    /// The incomplete status must stay distinct from success and from the
+    /// self-fence status so a supervisor can tell them apart without logs.
+    #[test]
+    fn incomplete_status_is_distinct() {
+        assert_ne!(EXIT_DRAIN_PROOF_INCOMPLETE, 0);
+        assert_ne!(EXIT_DRAIN_PROOF_INCOMPLETE, 3);
+    }
 }
 
 #[cfg(test)]

@@ -41,6 +41,10 @@ Cello reserves `probe/`, `cells/`, `nodes/`, `node-cells/`, `fleet/`, `deploy/`,
 
 Run every Cello node under a supervisor that restarts exited processes indefinitely and waits at least one lease lifetime (`CELLO_TTL_MS`, default `10000` ms) between restarts. When a node loses its lease, it fences itself and exits with code `3`.
 
+A graceful stop exits `0` whether or not its deadline cut the drain, so exit `0` alone never proves that the bucket holds every acknowledged write. A consumer that migrates a node's data — copying `cells/` to another instance — passes `--require-drain-proof` (see the [CLI reference](../reference/cli.md#stop-proof)) and gets exit `0` only when the required mode drained, the node-log record is sealed (or never published), and the local durability shutdown joined. Exit `4` means the stop did not prove that; `SIGKILL` and crashes never do.
+
+The portable state at that exit is the bucket: the per-cell objects under `cells/` and the `nodes/<node>.json` record reading `sealed`, which tells a successor (or a copy) that it does not need to fold this session's follower or bundle rows first. Local replicas and the clean-reload certificate are not portable. Both stop modes prove the same bucket fact; `POST /shutdown?handoff=preserve` keeps ownership for a same-node restart and additionally waits for every connection, while `SIGTERM` hands cells off and releases their owner records so another node can take over at once.
+
 ## Output gate (RPO=0 acknowledgement)
 
 Cello holds all externally visible output until a durability proof covers every committed write in the cell:
