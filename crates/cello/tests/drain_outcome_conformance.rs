@@ -132,6 +132,27 @@ fn bucket_after_exit(project: &Path, node: &str) -> (Option<String>, Vec<String>
     })
 }
 
+/// The state of the node-log record in the bucket, or `None` when the session
+/// published no log (per-cell acks need none).
+fn node_log_state(project: &Path, node: &str) -> Option<String> {
+    let database = project.join(".cello/dev/objects.sqlite3");
+    deploy_runtime().block_on(async {
+        let bucket = cello::dev::open_local_bucket(&database).expect("open dev bucket");
+        match bucket
+            .get(&format!("nodes/{node}.json"))
+            .await
+            .expect("lease reads")
+        {
+            Some((bytes, _)) => {
+                let lease: serde_json::Value =
+                    serde_json::from_slice(&bytes).expect("lease parses");
+                lease["log"]["state"].as_str().map(str::to_string)
+            }
+            None => None,
+        }
+    })
+}
+
 /// A booted node and its announced addresses. Kills the child on drop, so a
 /// failed assertion cannot leak a listener.
 struct Node {
@@ -365,10 +386,9 @@ fn local_only_stop_never_claims_a_bucket_proof() {
 
 /// A deployed node on the development store proves its stop in the bucket.
 /// Per-cell acks publish no session log (`NoRecord`), which is the accepted
-/// proof that nothing was acknowledged outside the bucket; a handoff whose
-/// cell cannot finish inside the budget exits `4`. A *sealed* bucket-session
-/// record needs bundling, which has no production enablement today, so the
-/// seal path is pinned by the node-log unit tests instead.
+/// proof that nothing was acknowledged outside the bucket; with bundling armed
+/// the fleet sampler opens the gate and the close must seal; a handoff whose
+/// cell cannot finish inside the budget exits `4`.
 #[test]
 fn bucket_stop_proves_no_record_and_refuses_a_cut_handoff() {
     // One deployment per node: each case must read only its own bucket state.
@@ -405,6 +425,52 @@ fn bucket_stop_proves_no_record_and_refuses_a_cut_handoff() {
     assert!(
         cells.iter().any(|key| key.contains("/ltx/")),
         "the acknowledged write must be a per-cell bucket object, got {cells:?}"
+    );
+
+    // The sealed proof, black-box. `CELLO_BUCKET_BUNDLES=1` plus the fleet
+    // sampler's gate (the node's own format-3 lease is in the sample) arms
+    // bundling, whose record-before-first-ack is the bucket session the close
+    // must seal. Keep writing until the record appears; no fixed sleep.
+    let sealed_project = copy_fixture("cello-drain-sealed-");
+    deploy_fixture(sealed_project.path());
+    let sealed_db = sealed_project
+        .path()
+        .join(".cello/dev/objects.sqlite3")
+        .to_str()
+        .expect("utf-8 path")
+        .to_string();
+    let mut sealed = Node::boot(
+        sealed_project.path(),
+        &[
+            ("CELLO_INTERNAL_DEV_STORE", sealed_db.as_str()),
+            ("CELLO_NODE", "drain-proof-node"),
+            // The sampler arms bundles only in bucket posture; the switch
+            // alone only permits the operator-selected path.
+            ("CELLO_DURABILITY", "bucket"),
+            ("CELLO_BUCKET_BUNDLES", "1"),
+            ("CELLO_REBALANCE_INTERVAL_MS", "100"),
+            ("NO_COLOR", "1"),
+        ],
+        true,
+        true,
+    );
+    poll_until("bucket-session record", Duration::from_secs(90), || {
+        assert!(
+            probe(&sealed.public, "/touch"),
+            "the bundled fixture writes and answers"
+        );
+        node_log_state(sealed_project.path(), "drain-proof-node")
+    });
+    assert_eq!(exit_code(sealed.stop(true)), 0, "a sealed stop exits zero");
+    let (sealed_state, sealed_cells) = bucket_after_exit(sealed_project.path(), "drain-proof-node");
+    assert_eq!(
+        sealed_state.as_deref(),
+        Some("sealed"),
+        "the bucket-session record must be sealed at exit 0"
+    );
+    assert!(
+        sealed_cells.iter().any(|key| key.contains("/ltx/")),
+        "the acknowledged write must be a per-cell bucket object: {sealed_cells:?}"
     );
 
     // A handler that never answers keeps its cell occupied, so a handoff with

@@ -25,6 +25,7 @@ cello --bucket s3://YOUR-BUCKET [OPTIONS]
 | `--unsafe-public-advertise` | Permit a literal public IP in `--advertise`. |
 | `--trust-forwarded-headers` | Let `X-Forwarded-Host` and `X-Forwarded-Proto` set the scheme and host in `request.url`. |
 | `--require-drain-proof` | Make the stop promise durable, portable state: exit `0` only after the required drain, a bucket-sealed (or never-published) node-log record, and a finished local durability shutdown. Anything else exits `4`. See [stop proof](#stop-proof). |
+| `--drain-proof-handoff` | With `--require-drain-proof`, accept a Handoff stop as a per-node certificate. Requires the proof flag. A migration stop should use Preserve instead. |
 | `-h, --help` | Show the help. |
 | `-V, --version` | Show the version. |
 
