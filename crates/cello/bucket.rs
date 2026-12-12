@@ -796,6 +796,27 @@ impl PaginatedListStore for UnpaginatedStore {
     }
 }
 
+/// Default `Content-Type` for internal bucket writes that do not carry an
+/// explicit caller-specified content type. S3-compatible stores such as RustFS
+/// return headerless objects when omitted, which breaks strict metadata-preserving
+/// transfer verifiers.
+fn default_content_type_for_key(key: &str) -> &'static str {
+    if key.ends_with(".json") {
+        "application/json"
+    } else {
+        "application/octet-stream"
+    }
+}
+
+fn default_content_type_attributes(key: &str) -> Attributes {
+    let mut attributes = Attributes::new();
+    attributes.insert(
+        Attribute::ContentType,
+        default_content_type_for_key(key).into(),
+    );
+    attributes
+}
+
 impl Bucket {
     /// Builds a bucket from separate ordinary and paginated stores.
     #[cfg(cello_internal_tests)]
@@ -1306,9 +1327,18 @@ impl Bucket {
     pub async fn put(&self, key: &str, body: impl Into<PutPayload>) -> anyhow::Result<()> {
         let this = self.keyed(key);
         let key = this.key(key);
-        put_with_conflict_retry(&this.store, &Path::from(key.as_str()), body.into(), None)
-            .await
-            .with_context(|| format!("write {}://{}/{key}", this.scheme(), this.name))?;
+        let options = PutOptions {
+            attributes: default_content_type_attributes(&key),
+            ..PutOptions::default()
+        };
+        put_with_conflict_retry(
+            &this.store,
+            &Path::from(key.as_str()),
+            body.into(),
+            Some(options),
+        )
+        .await
+        .with_context(|| format!("write {}://{}/{key}", this.scheme(), this.name))?;
         Ok(())
     }
 
@@ -1323,9 +1353,13 @@ impl Bucket {
         }
         let this = self.keyed(key);
         let key = this.key(key);
+        let options = PutMultipartOptions {
+            attributes: default_content_type_attributes(&key),
+            ..PutMultipartOptions::default()
+        };
         let mut upload = this
             .store
-            .put_multipart_opts(&Path::from(key.as_str()), PutMultipartOptions::default())
+            .put_multipart_opts(&Path::from(key.as_str()), options)
             .await
             .with_context(|| {
                 format!(
@@ -1405,6 +1439,7 @@ impl Bucket {
         let this = self.keyed(key);
         let key = this.key(key);
         let attributes = BlobAttributes {
+            content_type: Some(default_content_type_for_key(&key).to_string()),
             metadata: meta
                 .iter()
                 .map(|(name, value)| (name.to_string(), value.to_string()))
@@ -1465,7 +1500,11 @@ impl Bucket {
         // `CasPut` enum (upstream #239), because callers match on the
         // rejection kind and `put_cas` funnels through `into_token`.
         let body: PutPayload = body.into();
-        let options = PutOptions::from(mode);
+        let options = PutOptions {
+            mode,
+            attributes: default_content_type_attributes(&key),
+            ..PutOptions::default()
+        };
         let mut attempt = 0;
         loop {
             match this
@@ -3877,5 +3916,98 @@ mod range_error_tests {
         })
         .context("read s3://fleet/r2/bucket/key");
         assert!(is_range_not_satisfiable(&error));
+    }
+}
+
+#[cfg(test)]
+mod default_content_type_tests {
+    use super::*;
+
+    fn test_bucket() -> Bucket {
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        Bucket::with_store_for_test(store)
+    }
+
+    async fn stored_content_type(bucket: &Bucket, key: &str) -> Option<String> {
+        let resp = bucket
+            .store
+            .get(&Path::from(key))
+            .await
+            .expect("object exists");
+        resp.attributes
+            .get(&Attribute::ContentType)
+            .map(|v| v.as_ref().to_string())
+    }
+
+    #[test]
+    fn writes_set_explicit_content_type_for_binary_and_json_keys() {
+        let runtime = crate::asyncrt::shared_test_runtime();
+        runtime.block_on(async {
+            let bucket = test_bucket();
+
+            bucket
+                .put("cells/c1/ltx/00000001.ltx", b"ltx-bytes".to_vec())
+                .await
+                .unwrap();
+            assert_eq!(
+                stored_content_type(&bucket, "cells/c1/ltx/00000001.ltx")
+                    .await
+                    .as_deref(),
+                Some("application/octet-stream")
+            );
+
+            bucket
+                .put("cells/c1/meta.json", br#"{"ok":true}"#.to_vec())
+                .await
+                .unwrap();
+            assert_eq!(
+                stored_content_type(&bucket, "cells/c1/meta.json")
+                    .await
+                    .as_deref(),
+                Some("application/json")
+            );
+
+            bucket
+                .put_with_meta(
+                    "cells/c1/ltx/00000002.ltx",
+                    b"ltx-meta".to_vec(),
+                    &[("litestream-timestamp", "1700000000")],
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                stored_content_type(&bucket, "cells/c1/ltx/00000002.ltx")
+                    .await
+                    .as_deref(),
+                Some("application/octet-stream")
+            );
+
+            bucket
+                .put_multipart_bytes("deploy/images/app.tar", b"tar-bytes")
+                .await
+                .unwrap();
+            assert_eq!(
+                stored_content_type(&bucket, "deploy/images/app.tar")
+                    .await
+                    .as_deref(),
+                Some("application/octet-stream")
+            );
+
+            let cas = bucket
+                .put_cas(
+                    "cells/c1/own.json",
+                    br#"{"node":"n1","epoch":1}"#.to_vec(),
+                    None,
+                )
+                .await
+                .unwrap();
+            assert!(cas.is_some());
+            assert_eq!(
+                stored_content_type(&bucket, "cells/c1/own.json")
+                    .await
+                    .as_deref(),
+                Some("application/json")
+            );
+        });
     }
 }
