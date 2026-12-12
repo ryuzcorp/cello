@@ -104,19 +104,21 @@ pub struct Load {
 
 impl Load {
     /// The ordinary pressure measurement. A cgroup working set contains active
-    /// kernel charges that process RSS omits. Subtract the same measured
-    /// allocator slack from it, or retained pages would recreate the admission
-    /// wedge through the cgroup path. The process measurement remains the floor
-    /// because cgroup and RSS accounting can differ for shared pages.
+    /// kernel charges that process RSS omits, while `/proc/self/statm` RSS can
+    /// overstate memory when the kernel keeps uncharged `MADV_FREE` / THP
+    /// pages in `VmRSS` (ryuzcorp/cello#364). When a cgroup working set is
+    /// readable, bound the process measurement by it while still subtracting
+    /// measured allocator slack so post-eviction recovery works.
     pub fn memory_bytes(self) -> u64 {
         let allocator_slack = self.rss_bytes.saturating_sub(self.in_use_bytes);
-        let cgroup_in_use = self
-            .cgroup_working_set_bytes
-            .unwrap_or_default()
-            .saturating_sub(allocator_slack);
-        self.in_use_bytes
-            .max(cgroup_in_use)
-            .saturating_add(self.container_reserved_bytes)
+        let measured = match self.cgroup_working_set_bytes {
+            Some(ws) => self
+                .in_use_bytes
+                .min(ws)
+                .max(ws.saturating_sub(allocator_slack)),
+            None => self.in_use_bytes,
+        };
+        measured.saturating_add(self.container_reserved_bytes)
     }
 
     /// The hard pressure measurement. `memory.current` is authoritative when
@@ -308,4 +310,96 @@ pub fn may_pin_outbound(pinned_cells: usize, ceiling: Option<usize>) -> bool {
         // node rather than merely budgeted.
         pinned_cells < (cap.saturating_mul(MAX_OUTBOUND_PIN_PERCENT) / 100).max(1)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MIB: u64 = 1024 * 1024;
+
+    /// Regression for ryuzcorp/cello#364: under a 256 MiB cgroup with THP /
+    /// MADV_FREE pages, `/proc/self/statm` RSS can read >200 MiB while the
+    /// kernel's actual cgroup charge (`memory.current`) is ~26 MiB. The
+    /// uncharged phantom RSS must not override the cgroup working set and
+    /// stall `has_headroom()` / readiness at 503.
+    #[test]
+    fn cgroup_working_set_bounds_phantom_rss_for_headroom_and_pressure() {
+        let cfg = PressureConfig::from_limits(Some(256 * MIB), None);
+        let sample = Load {
+            resident_cells: 1,
+            rss_bytes: 213 * MIB,
+            in_use_bytes: 200 * MIB,
+            cgroup_working_set_bytes: Some(26 * MIB),
+            cgroup_current_bytes: Some(27 * MIB),
+            container_reserved_bytes: 0,
+        };
+        assert_eq!(sample.memory_bytes(), 26 * MIB);
+        assert!(
+            cfg.has_headroom(sample),
+            "26 MiB cgroup working set in 256 MiB leaf must have headroom"
+        );
+        let (latches, reason) = cfg.classify(sample, Latches::default());
+        assert_eq!(reason, None);
+        assert!(!latches.memory && !latches.rss_hard);
+    }
+
+    /// Even with heavy reclaimable `inactive_file` page cache pushing
+    /// `memory.current` up, `cgroup_working_set_bytes` excludes inactive file
+    /// pages and still bounds phantom THP RSS.
+    #[test]
+    fn inactive_file_cache_does_not_reexpose_phantom_rss() {
+        let sample = Load {
+            resident_cells: 1,
+            rss_bytes: 213 * MIB,
+            in_use_bytes: 200 * MIB,
+            cgroup_working_set_bytes: Some(30 * MIB),
+            cgroup_current_bytes: Some(210 * MIB),
+            container_reserved_bytes: 0,
+        };
+        assert_eq!(sample.memory_bytes(), 30 * MIB);
+    }
+
+    /// Allocator slack relief still works inside a cgroup after cell eviction,
+    /// and kernel/tmpfs working set outside RSS still trips shedding.
+    #[test]
+    fn cgroup_preserves_allocator_slack_relief_and_kernel_working_set() {
+        let cfg = PressureConfig::from_limits(Some(256 * MIB), None);
+        // Post-eviction: 130 MiB of jemalloc slack inside a 180 MiB working set.
+        let post_evict = Load {
+            resident_cells: 1,
+            rss_bytes: 180 * MIB,
+            in_use_bytes: 50 * MIB,
+            cgroup_working_set_bytes: Some(180 * MIB),
+            cgroup_current_bytes: Some(180 * MIB),
+            container_reserved_bytes: 0,
+        };
+        assert_eq!(post_evict.memory_bytes(), 50 * MIB);
+        assert!(cfg.has_headroom(post_evict));
+
+        // Kernel/tmpfs working set outside RSS must still trip memory shedding.
+        let kernel_heavy = Load {
+            resident_cells: 1,
+            rss_bytes: 50 * MIB,
+            in_use_bytes: 50 * MIB,
+            cgroup_working_set_bytes: Some(220 * MIB),
+            cgroup_current_bytes: Some(220 * MIB),
+            container_reserved_bytes: 0,
+        };
+        assert_eq!(kernel_heavy.memory_bytes(), 220 * MIB);
+        let (latches, reason) = cfg.classify(kernel_heavy, Latches::default());
+        assert!(latches.memory);
+        assert_eq!(reason, Some(SHED_MEMORY));
+
+        // Outside a Linux cgroup, process `in_use_bytes` stays authoritative.
+        let host_only = Load {
+            resident_cells: 1,
+            rss_bytes: 213 * MIB,
+            in_use_bytes: 200 * MIB,
+            cgroup_working_set_bytes: None,
+            cgroup_current_bytes: None,
+            container_reserved_bytes: 10 * MIB,
+        };
+        assert_eq!(host_only.memory_bytes(), 210 * MIB);
+    }
 }
