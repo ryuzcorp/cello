@@ -1479,6 +1479,11 @@ const __subrequestBody = async (req, absent = false) => {
       body: new Uint8Array(),
       streamId,
       expectedLength: __streamExpectedLength(req.body),
+      // A dispatch refused before it took the stream leaves this host
+      // source unread: cancel it, or its upstream connection waits for the
+      // stream sweeper. Nothing is parked on it (the wrapper reader above
+      // owns the JavaScript side), so this cannot wait on app code.
+      cancelUpload: () => { __http_stream_cancel(streamId); },
     };
   }
   return __streamingUpload(req);
@@ -1526,8 +1531,17 @@ const __streamingUpload = (req) => {
       }
     }
   });
-  const cancelProducer = async () => {
-    try { await reader.cancel(new Error("The client has disconnected")); } catch {}
+  // Cancel the producer without waiting on it. The stream's cancel
+  // algorithm is arbitrary application code: a `cancel()` that returns a
+  // promise which never settles must not keep a refused or aborted upload
+  // pending, so the request settles now and the producer's own cleanup
+  // runs detached (its rejection is still observed here).
+  const cancelProducer = () => {
+    try {
+      const cancelled = reader.cancel(new Error("The client has disconnected"));
+      if (cancelled && typeof cancelled.then === "function")
+        cancelled.then(() => {}, () => {});
+    } catch {}
     try { reader.releaseLock(); } catch {}
   };
   const endBody = async () => {
