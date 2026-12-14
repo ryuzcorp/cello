@@ -16304,8 +16304,9 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
     const reserved = wanted === 1004 || wanted === 1005 || wanted === 1006 ||
       wanted === 1015;
     if (!(wanted >= 1000 && wanted <= 4999) || reserved) {
+      const reported = Number.isFinite(wanted) ? Math.trunc(wanted) : 0;
       throw new DOMException(
-        `Invalid WebSocket close code: ${wanted}.`,
+        `Invalid WebSocket close code: ${reported}.`,
         "InvalidAccessError");
     }
     // RFC 6455 5.5: the close frame body is at most 125 bytes, two of which
@@ -16313,7 +16314,7 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
     // cap at well under 123 characters.
     if (new TextEncoder().encode(String(reason)).length > 123) {
       throw new DOMException(
-        "WebSocket close reason must not exceed 123 bytes",
+        "WebSocket close reason must not be longer than 123 bytes when UTF-8 encoded.",
         "SyntaxError");
     }
     const state = this.#s;

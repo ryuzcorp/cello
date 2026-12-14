@@ -284,9 +284,13 @@ export default {
 
       const pair = new WebSocketPair();
       const invalidCloseCodes = {};
-      for (const code of [999, 1004, 1005, 1006, 1015, 5000]) {
+      for (const code of [999, 999.9, NaN, Infinity, "abc", 1004, 1005, 1006, 1015, 5000]) {
         invalidCloseCodes[String(code)] = attemptCall(() => pair[0].close(code));
       }
+      const invalidReasons = {
+        ascii124: attemptCall(() => pair[0].close(1000, "x".repeat(124))),
+        utf8_124: attemptCall(() => pair[0].close(1000, "\u00e9".repeat(62))),
+      };
       return Response.json({
         before,
         sent,
@@ -307,6 +311,7 @@ export default {
         declinedCloseEvent,
         declinedFinalState: declined.readyState,
         invalidCloseCodes,
+        invalidReasons,
         pairClient: attempt(pair[0]),
         pairServer: attempt(pair[1]),
       });
