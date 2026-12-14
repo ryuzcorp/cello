@@ -80,8 +80,11 @@ export class Parent extends DurableObject {
       await sleep(400);
       return new Response(`state=${label(ws)}`);
     }
-    // Greet (and for overflow, flood) before this continuity accepts.
-    if (mode === 'late' || mode === 'overflow') await sleep(250);
+    // Greet (and for overflow, flood) before this continuity accepts. The
+    // flood's two paced sends and the refused frame all land inside this
+    // window.
+    if (mode === 'overflow') await sleep(1200);
+    else if (mode === 'late') await sleep(250);
     ws.accept();
     ws.accept();
     await Promise.resolve();
@@ -102,7 +105,15 @@ export default {
       server.send(new Uint8Array([42]));
       server.send('ready');
       if (mode === 'overflow') {
-        server.send(new Uint8Array(1024 * 1024));
+        // Two legal 20 MiB messages, paced so the host's read-ahead staging
+        // drains between them: the held backlog passes the 32 MiB
+        // per-message cap, and the frame behind it is refused. A single
+        // message is never refused, whatever it carries.
+        server.send(new Uint8Array(20 * 1024 * 1024));
+        setTimeout(() => {
+          server.send(new Uint8Array(20 * 1024 * 1024));
+          setTimeout(() => server.send('x'), 400);
+        }, 400);
       } else if (mode === 'echo' || mode === 'dial') {
         server.onmessage = (event) => server.send(event.data);
       } else {

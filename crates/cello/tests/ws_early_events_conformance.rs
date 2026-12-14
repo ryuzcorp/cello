@@ -16,11 +16,12 @@
 //! so an unaccepted socket lost the greeting, turned CLOSED early, and
 //! never fired the close the caller subscribed to.
 //!
-//! The queue is held to 1 MiB: past it the socket closes 1009, the
-//! application range's "message too big", instead of growing with a peer
-//! that no one reads. A Facet's background socket takes the host's
-//! delivery mode and already polled its queue at accept, so it keeps the
-//! same events without this change.
+//! The held backlog is bounded by the 32 MiB per-message cap, the same
+//! limit an oversized message closes 1009 with: a message is refused only
+//! when the backlog already holds the cap, so nothing one legal message
+//! carries is lost before accept. A Facet's background socket takes the
+//! host's delivery mode and already polled its queue at accept, so it keeps
+//! the same events without this change.
 
 mod common;
 
@@ -155,12 +156,15 @@ fn a_cell_upgrade_holds_early_messages_and_close_until_accept() {
     assert_eq!(body(&node, "/cell?mode=state"), "state=OPEN");
 }
 
-/// Past 1 MiB of held frames the socket closes with 1009 rather than
-/// growing without bound; the frames already held still arrive first.
+/// Two legal 20 MiB messages sent before the caller accepts still arrive
+/// (the backlog only passes the 32 MiB per-message cap by holding them); the
+/// frame behind them finds the cap already held and closes the socket 1009,
+/// after everything ahead of it. The two are paced so the host's read-ahead
+/// staging drains between them: a burst is bounded there first, with 1011.
 #[test]
-fn a_cell_upgrade_pre_accept_backlog_over_one_mib_closes_1009() {
+fn a_cell_upgrade_pre_accept_backlog_over_the_message_cap_closes_1009() {
     let (_dir, node) = boot();
-    assert_eq!(body(&node, "/cell?mode=overflow"), "42,ready,1009");
+    assert_eq!(body(&node, "/cell?mode=overflow"), "42,ready,0,0,1009");
 }
 
 /// A background Facet's dial takes the host's delivery mode, so the host
