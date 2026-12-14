@@ -4187,11 +4187,12 @@ async fn drive_cell_inner(
             let rejected = slot
                 .turn(|worker| worker.turn_reject_trailing_handed_ops(&mut entry))
                 .await;
-            if !rejected {
-                break;
+            if rejected {
+                // `abort_ops` abandons the entry, which closes its mailbox:
+                // another pass could only find it closed.
+                abort_ops(&mut ops, &mut entry);
             }
-            abort_ops(&mut ops, &mut entry);
-            continue;
+            break;
         }
         let next = if abort_closed {
             Next::Wake(wake_with_cross_entry_gate(&mut ops, &mut entry, budget).await)
