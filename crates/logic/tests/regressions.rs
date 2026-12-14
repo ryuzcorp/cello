@@ -57,8 +57,12 @@ struct Shell {
 
 impl Shell {
     fn new(max_resident: usize, hold: fn(&Effect) -> bool) -> Self {
+        Self::with_config(max_resident, hold, config(max_resident))
+    }
+
+    fn with_config(max_resident: usize, hold: fn(&Effect) -> bool, config: Config) -> Self {
         Self {
-            state: State::new("n0", config(max_resident)),
+            state: State::new("n0", config),
             owners: BTreeMap::new(),
             next_etag: 1,
             local_cells: Vec::new(),
@@ -1008,6 +1012,119 @@ fn a_wake_hint_waits_for_a_balancing_move() {
     assert!(
         effects.is_empty(),
         "the hint waits for the move: {effects:?}"
+    );
+    shell.state.validate().expect("state invariant");
+}
+
+/// An alarm timer reaches a dormant cell while a balancing move is releasing
+/// its record. In meln1k/cellDST the timer reactivated the cell mid-move, and
+/// the late release reply then started an owner read over the newer lifecycle
+/// (aa27bc5, seeds 477773 and 4839226). Cello already defers the timer on the
+/// cell's `handoff` mark, so nothing here may wake the cell before the move
+/// ends, and the deferred timer must still fire it afterwards.
+#[test]
+fn an_alarm_wake_waits_for_a_balancing_handoff() {
+    // No alarm is worth keeping resident here, or neither the eviction nor
+    // the balancing move would pick the cell; the due time stays inside the
+    // node lease's lifetime.
+    let mut shell = Shell::with_config(
+        2,
+        |effect| matches!(effect, Effect::ReleaseOwner { .. }),
+        Config {
+            alarm_resident_ms: 0,
+            ..config(2)
+        },
+    );
+    shell.start();
+    shell.serve(1, "a");
+    let due_ms = NOW_MS + 1_000;
+    shell.observe_alarm("a", due_ms as i64);
+    shell.send(Event::Evict { cell: "a".into() });
+    assert_eq!(
+        shell.state.phase("a"),
+        Some(&cello_logic::Phase::Dormant { epoch: 1 })
+    );
+
+    let effects = shell.send(Event::Rebalance { cells: 1 });
+    assert!(
+        effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::ReleaseOwner { cell, .. } if cell == "a")),
+        "the balancing move releases a: {effects:?}"
+    );
+
+    let alarm = shell
+        .timers
+        .iter()
+        .rev()
+        .find(|timer| matches!(timer, Timer::CellAlarm { cell, .. } if cell == "a"))
+        .cloned()
+        .expect("the armed alarm still has its timer");
+    let effects = shell.send(Event::TimerFired {
+        timer: alarm,
+        now_ms: due_ms,
+        now_mono_ms: MONO_MS + (due_ms - NOW_MS),
+    });
+    assert!(
+        !effects.iter().any(|effect| matches!(
+            effect,
+            Effect::ReadOwner { cell, .. } | Effect::Restore { cell, .. }
+                | Effect::StartRuntime { cell, .. }
+                if cell == "a"
+        )),
+        "the alarm wake waits for the move: {effects:?}"
+    );
+    let deferred = effects
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::ScheduleTimer {
+                timer: Timer::CellAlarm { cell, generation },
+                at_mono_ms,
+            } if cell == "a" => Some((
+                Timer::CellAlarm {
+                    cell: cell.clone(),
+                    generation: *generation,
+                },
+                *at_mono_ms,
+            )),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("the deferred timer is kept: {effects:?}"));
+    let deferred_wakes = shell
+        .state
+        .probes()
+        .find(|(probe, _)| *probe == Probe::AlarmTimerDeferredForDrain)
+        .map(|(_, count)| count);
+    assert_eq!(
+        deferred_wakes,
+        Some(1),
+        "the handoff defers the timer rather than dropping it"
+    );
+
+    // The release fails, so the move ends without an adoption.
+    let Some(Effect::ReleaseOwner { op, cell, .. }) = shell.held.pop() else {
+        panic!("expected a held release: {:?}", shell.held);
+    };
+    assert_eq!(cell, "a");
+    shell.send(Event::OwnerReleased {
+        op,
+        result: Err(Failure::Definite),
+    });
+    // The deferred timer fires the alarm the move held back: a wake the
+    // handoff only delayed is not a wake it lost.
+    let effects = shell.send(Event::TimerFired {
+        timer: deferred.0,
+        now_ms: due_ms,
+        now_mono_ms: deferred.1,
+    });
+    assert!(
+        effects.iter().any(|effect| matches!(
+            effect,
+            Effect::ReadOwner { cell, .. } | Effect::Restore { cell, .. }
+                | Effect::StartRuntime { cell, .. }
+                if cell == "a"
+        )),
+        "the ended move wakes the alarm it deferred: {effects:?}"
     );
     shell.state.validate().expect("state invariant");
 }
