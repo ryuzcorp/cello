@@ -68,8 +68,20 @@ use. An unsupported feature that stays silent is a defect.
 
 - `Request` and `fetch()` accept `cache: "no-store"` and `cache: "no-cache"`
   and refuse every other mode with workerd's `TypeError: Unsupported cache
-  mode: <value>`; the cache is not consulted. `redirect: "error"` is refused
-  at construction, as in workerd, because the mode is not implemented.
+  mode: <value>`; the cache is not consulted. `redirect: "error"` is accepted
+  only with the `fetch_redirect_error` compatibility flag or a compatibility
+  date on or after 2026-12-22; then `fetch()` rejects any redirect status
+  (with or without `Location`, but not `304`) with
+  `TypeError: Received a redirect response with redirect mode set to "error".`
+  and never follows it. Without the flag it is refused at construction with
+  workerd's message naming the flag.
+- A malformed HTTP response head rejects `fetch()` with
+  `Error: Server returned invalid HTTP response: The headers sent by the
+  server are not valid. (<client causes>)`; an unresolved host or failed TLS
+  handshake rejects with `Error: Network connection failed: <cause>` and a
+  connection lost before the head with `Error: Network connection lost.`
+  Under `fetch_invalid_response_type_error` the malformed-response and
+  connect-failure cases reject with `TypeError` instead of `Error`.
 - An incoming request's `redirect` is `manual` and its `headers` are
   immutable, so `fetch(request)` returns a 3xx instead of following it and a
   header rewrite throws `TypeError: Can't modify immutable headers.`
@@ -916,6 +928,14 @@ Cello honors these compatibility flags:
   `pipeThrough` pipe promise with the destination's error once the source
   cancel settles (or with the cancel's error if it fails) instead of
   resolving `done`.
+- `fetch_redirect_error`, implied for compatibility dates on or after
+  2026-12-22; `no_fetch_redirect_error` opts out. Enables
+  `redirect: "error"` on `Request` and rejects redirect statuses in
+  `fetch()`. Setting both refuses startup.
+- `fetch_invalid_response_type_error`; `fetch_invalid_response_legacy_error`
+  opts out. Malformed response heads and failed connections reject
+  `fetch()` with `TypeError` instead of `Error`. Setting both refuses
+  startup.
 - The static-assets navigation flags
 
 Cello accepts every other flag without effect.

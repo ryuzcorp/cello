@@ -422,6 +422,17 @@ export const cases = [
   { name: "file-basics", fixture: "fetchapi", path: "/file/basics" },
   { name: "fetch-self", fixture: "fetchapi", path: "/fetch/self" },
   { name: "fetch-redirect-modes", fixture: "fetchapi", path: "/fetch/redirect-modes" },
+  // #383: legacy redirect validation message; newest workerd changed the text.
+  { name: "issue-redirect-error-legacy", fixture: "fetchapi", path: "/issue/redirect-error" },
+  // #393: malformed response heads reject with the wrapped reason, legacy Error.
+  { name: "issue-fetch-errors-legacy", fixture: "fetchapi", path: "/issue/fetch-errors" },
+  // #393: malformed response heads reject with TypeError under the flag.
+  { name: "fetch-invalid-response/malformed", fixture: "fetch-invalid-response", path: "/malformed" },
+  // Newest workerd reports an unresolved host as a connect failure.
+  { name: "fetch-invalid-response/connect-failure", fixture: "fetch-invalid-response", path: "/connect" },
+  // #383: redirect: "error" behind fetch_redirect_error.
+  { name: "fetch-redirect-error/construct", fixture: "fetch-redirect-error", path: "/construct" },
+  { name: "fetch-redirect-error/modes", fixture: "fetch-redirect-error", path: "/fetch" },
   { name: "fetch-cf-option", fixture: "fetchapi", path: "/fetch/cf-option" },
   { name: "fetch-gzip", fixture: "fetchapi", path: "/fetch/gzip" },
   { name: "fetch-not-found", fixture: "fetchapi", path: "/fetch/not-found" },

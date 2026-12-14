@@ -41,6 +41,14 @@ const attempts = (table) => {
   return out;
 };
 
+const settleAsync = async (fn) => {
+  try {
+    return { ok: await fn() };
+  } catch (error) {
+    return { threw: errInfo(error) };
+  }
+};
+
 const routes = {
   // ---------------------------------------------------------------- Headers
   "/headers/basics": () => {
@@ -934,6 +942,51 @@ const routes = {
   },
 
   // ----------------------------------------------------------------- fetch
+  // #383: redirect mode validation and error-mode fetch semantics.
+  "/issue/redirect-error": async (_request, _url, env) => {
+    const attempt = async (url, init) => await settleAsync(async () => {
+      const response = await fetch(url, init);
+      return {
+        status: response.status,
+        redirected: response.redirected,
+        location: response.headers.get("location"),
+        body: await response.text(),
+      };
+    });
+    return {
+      construct: {
+        error: settle(() => new Request("https://e.com/", { redirect: "error" }).redirect),
+        upperError: settle(() => new Request("https://e.com/", { redirect: "ERROR" }).redirect),
+        follow: settle(() => new Request("https://e.com/", { redirect: "FOLLOW" }).redirect),
+        manual: settle(() => new Request("https://e.com/", { redirect: "MANUAL" }).redirect),
+        bogus: settle(() => new Request("https://e.com/", { redirect: "bogus" }).redirect),
+      },
+      fetch: {
+        errorWithLocation: await attempt(`${env.HELPER}/redirect?code=302&to=/target`, { redirect: "error" }),
+        errorWithoutLocation: await attempt(`${env.HELPER}/redirect-bare?code=302`, { redirect: "error" }),
+        errorNotModified: await attempt(`${env.HELPER}/not-modified`, { redirect: "error" }),
+        manual: await attempt(`${env.HELPER}/redirect?code=302&to=/target`, { redirect: "manual" }),
+        follow: await attempt(`${env.HELPER}/redirect?code=302&to=/target`),
+      },
+    };
+  },
+
+  // #393: malformed response heads.
+  "/issue/fetch-errors": async (_request, _url, env) => ({
+    malformedHeader: await settleAsync(async () => {
+      const response = await fetch(`${env.HELPER}/malformed-header`);
+      return response.status;
+    }),
+    malformedStatus: await settleAsync(async () => {
+      const response = await fetch(`${env.HELPER}/malformed-status`);
+      return response.status;
+    }),
+    closed: await settleAsync(async () => {
+      const response = await fetch(`${env.HELPER}/close-immediately`);
+      return response.status;
+    }),
+  }),
+
   "/fetch/self": async (_request, _url, env) => {
     const base = env.HELPER;
     const response = await fetch(`${base}/target`);

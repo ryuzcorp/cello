@@ -385,6 +385,20 @@ pub fn worker_compat(metadata: &serde_json::Value) -> js::Compat {
         } else {
             date.is_none_or(|date| date >= "2026-11-17")
         },
+        // Upstream names: `fetch_redirect_error` / `no_fetch_redirect_error`,
+        // default on for dates >= 2026-12-22.
+        fetch_redirect_error: switch(
+            "fetch_redirect_error",
+            "no_fetch_redirect_error",
+            "2026-12-22",
+        ),
+        // Upstream names: `fetch_invalid_response_type_error` /
+        // `fetch_invalid_response_legacy_error`. The feature has no enable date.
+        fetch_invalid_response_type_error: if has_flag("fetch_invalid_response_legacy_error") {
+            false
+        } else {
+            has_flag("fetch_invalid_response_type_error")
+        },
     }
 }
 
@@ -462,6 +476,41 @@ mod compat_tests {
             &["no_pipe_to_backward_propagation"]
         ));
         assert!(!backward(None, &["no_pipe_to_backward_propagation"]));
+    }
+
+    #[test]
+    fn fetch_redirect_error_follows_date_flags_and_absence() {
+        let redirect = |date: Option<&str>, flags: &[&str]| {
+            worker_compat(&metadata(date, flags)).fetch_redirect_error
+        };
+        assert!(!redirect(Some("2026-12-21"), &[]));
+        assert!(redirect(Some("2026-12-22"), &[]));
+        assert!(redirect(Some("2027-01-01"), &[]));
+        // No compatibility date keeps the legacy rejection.
+        assert!(!redirect(None, &[]));
+        assert!(redirect(Some("2026-11-01"), &["fetch_redirect_error"]));
+        assert!(!redirect(Some("2027-01-01"), &["no_fetch_redirect_error"]));
+        assert!(!redirect(None, &["no_fetch_redirect_error"]));
+    }
+
+    #[test]
+    fn fetch_invalid_response_type_error_follows_flags() {
+        let type_error = |date: Option<&str>, flags: &[&str]| {
+            worker_compat(&metadata(date, flags)).fetch_invalid_response_type_error
+        };
+        assert!(!type_error(Some("2027-01-01"), &[]));
+        assert!(!type_error(None, &[]));
+        assert!(type_error(
+            Some("2026-11-01"),
+            &["fetch_invalid_response_type_error"]
+        ));
+        assert!(!type_error(
+            None,
+            &[
+                "fetch_invalid_response_type_error",
+                "fetch_invalid_response_legacy_error"
+            ]
+        ));
     }
 
     #[test]

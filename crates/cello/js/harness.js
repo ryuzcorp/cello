@@ -1144,18 +1144,25 @@ globalThis.Request = class Request {
     // `new Request(request)` copies the distinction (#142).
     const hasBodyFlag = stream !== null ||
       (hasBody ? body !== null : prior ? priorState.hasBody : false);
-    // Workerd compares the redirect mode case-insensitively ("FOLLOW" is
-    // "follow") and accepts only the two modes it implements; `error` is
-    // refused with the message its text describes (#184).
-    const redirect = String(init.redirect === undefined
+    // Workerd compares "follow" and "manual" case-insensitively for
+    // compatibility; "error" is accepted only exact-case once
+    // fetch_redirect_error is enabled (#184, #383).
+    const rawRedirect = String(init.redirect === undefined
       ? (prior ? priorState.redirect : "follow")
-      : init.redirect).toLowerCase();
-    if (redirect !== "follow" && redirect !== "manual") {
-      // Workerd's text for an unsupported redirect value, verbatim.
+      : init.redirect);
+    const lowerRedirect = rawRedirect.toLowerCase();
+    let redirect;
+    if (lowerRedirect === "follow" || lowerRedirect === "manual") {
+      redirect = lowerRedirect;
+    } else if (__cell.compat.fetchRedirectError && rawRedirect === "error") {
+      redirect = "error";
+    } else if (__cell.compat.fetchRedirectError) {
       throw new TypeError(
-        'Invalid redirect value, must be one of "follow" or "manual" ' +
-        '("error" won\'t be implemented since it does not make sense at ' +
-        'the edge; use "manual" and check the response status code).');
+        'Invalid redirect value, must be one of "follow", "manual", or "error".');
+    } else {
+      throw new TypeError(
+        'Invalid redirect value. Use "follow" or "manual". To use "error", ' +
+        'enable the fetch_redirect_error compatibility flag.');
     }
     const signal = suppliedSignal
       ? init.signal
@@ -5739,6 +5746,14 @@ const __serviceRedirectState = (req) => ({
 const __finishServiceFetch = async (res, req, replay) => {
   const response = __wrapServiceResponse(res, req.url);
   if (!__SERVICE_REDIRECT_STATUSES.has(response.status)) return response;
+  if (req.redirect === "error") {
+    // A redirect status rejects in error mode even without Location (#383).
+    if (response.body !== null) {
+      try { await response.body.cancel(); } catch { /* the redirect still wins */ }
+    }
+    throw new TypeError(
+      'Received a redirect response with redirect mode set to "error".');
+  }
   const location = response.headers.get("location");
   if (location === null) return response;
   if (req.redirect === "manual") return response;
@@ -5748,8 +5763,6 @@ const __finishServiceFetch = async (res, req, replay) => {
   if (response.body !== null) {
     try { await response.body.cancel(); } catch { /* the redirect still wins */ }
   }
-  if (req.redirect === "error")
-    throw new TypeError("A redirect was returned for a request with redirect mode error.");
 
   const url = new URL(location, req.url).href;
   let method = replay.method;
@@ -10678,7 +10691,7 @@ const __cell = __cello.__cell = {
   namespaceKeys: {},
   node: "",
   deleteAllDeletesAlarm: false,
-  compat: { jsRpc: false, fetcherGetPutDelete: false, queueJsonMessages: false, nodejsProcessEnv: false, pipeToBackwardPropagation: false },
+  compat: { jsRpc: false, fetcherGetPutDelete: false, queueJsonMessages: false, nodejsProcessEnv: false, pipeToBackwardPropagation: false, fetchRedirectError: false },
   // The host installs the WebSocket per-message cap (32 MiB) from the same
   // constant that refuses an oversized message, so the pre-accept backlog
   // bound below cannot drift from it.

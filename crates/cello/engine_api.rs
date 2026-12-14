@@ -299,6 +299,17 @@ pub struct Compat {
     /// `done`; a failed source cancel becomes the rejection.
     /// `no_pipe_to_backward_propagation` opts out.
     pub pipe_to_backward_propagation: bool,
+    /// `fetch_redirect_error` (default on for dates >= 2026-12-22):
+    /// `Request` accepts `redirect: "error"` and `fetch()` rejects a redirect
+    /// status with a `TypeError` instead of following it. Without it, and
+    /// before the date, constructing such a Request throws. The
+    /// `no_fetch_redirect_error` flag opts out whichever date is set.
+    pub fetch_redirect_error: bool,
+    /// `fetch_invalid_response_type_error`: malformed response heads and
+    /// failed connections reject `fetch()` with a `TypeError` instead of an
+    /// `Error`. `fetch_invalid_response_legacy_error` opts back out; there is
+    /// no enable date.
+    pub fetch_invalid_response_type_error: bool,
 }
 
 impl Compat {
@@ -364,6 +375,9 @@ impl Compat {
             request_signal: self.request_signal || other.request_signal,
             pipe_to_backward_propagation: self.pipe_to_backward_propagation
                 || other.pipe_to_backward_propagation,
+            fetch_redirect_error: self.fetch_redirect_error || other.fetch_redirect_error,
+            fetch_invalid_response_type_error: self.fetch_invalid_response_type_error
+                || other.fetch_invalid_response_type_error,
         }
     }
 }

@@ -3854,6 +3854,18 @@ fn read_project(
                  pipe_to_backward_propagation vs no_pipe_to_backward_propagation"
             );
         }
+        if has("fetch_redirect_error") && has("no_fetch_redirect_error") {
+            bail!(
+                "Compatibility flags are mutually contradictory: \
+                 fetch_redirect_error vs no_fetch_redirect_error"
+            );
+        }
+        if has("fetch_invalid_response_type_error") && has("fetch_invalid_response_legacy_error") {
+            bail!(
+                "Compatibility flags are mutually contradictory: \
+                 fetch_invalid_response_type_error vs fetch_invalid_response_legacy_error"
+            );
+        }
     }
     if let Some(limits) = object.get("limits") {
         let limits = limits

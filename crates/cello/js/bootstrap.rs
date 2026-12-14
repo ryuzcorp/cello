@@ -684,6 +684,12 @@ pub(super) fn inject_compatibility_flags(scope: &mut v8::PinScope, compat: Compa
         compat.pipe_to_backward_propagation,
     );
     set_flag(scope, "sqlite_vec", compat.sqlite_vec);
+    set_flag(scope, "fetch_redirect_error", compat.fetch_redirect_error);
+    set_flag(
+        scope,
+        "fetch_invalid_response_type_error",
+        compat.fetch_invalid_response_type_error,
+    );
     set_flag(
         scope,
         "fetcher_no_get_put_delete",
@@ -1218,6 +1224,7 @@ pub(super) fn inject_storage_compatibility(scope: &mut v8::PinScope, compat: Com
          c.compat.queueJsonMessages = {};\n\
          c.compat.nodejsProcessEnv = {};\n\
          c.compat.pipeToBackwardPropagation = {};\n\
+         c.compat.fetchRedirectError = {};\n\
          c.wsMaxMessageBytes = {};",
         compat.delete_all_deletes_alarm,
         compat.js_rpc,
@@ -1226,6 +1233,7 @@ pub(super) fn inject_storage_compatibility(scope: &mut v8::PinScope, compat: Com
         compat.queue_json_messages,
         compat.nodejs_process_env,
         compat.pipe_to_backward_propagation,
+        compat.fetch_redirect_error,
         crate::ws_message::WS_MAX_MESSAGE_BYTES,
     );
     run_internal_snippet(scope, &source).ok_or_else(|| anyhow!("compatibility install failed"))?;

@@ -1011,23 +1011,6 @@ fn tenant_manual_client() -> reqwest::Client {
     .expect("build the tenant manual-redirect fetch client")
 }
 
-fn tenant_error_client() -> reqwest::Client {
-    let policy = crate::egress::EgressPolicy::global();
-    debug_assert!(
-        policy.is_open() || !policy.has_port_scoped_entries(),
-        "port-scoped policies take pinned per-request clients"
-    );
-    tenant_tls(crate::egress::apply_tenant_policy(
-        reqwest::Client::builder().redirect(reqwest::redirect::Policy::custom(|attempt| {
-            attempt.error("fetch redirect mode is error")
-        })),
-        &policy,
-        crate::egress::HopPort::unpinned(),
-    ))
-    .build()
-    .expect("build the tenant error-redirect fetch client")
-}
-
 /// The tenant `fetch()` client for one request under a port-scoped
 /// policy: the filtering resolver and the redirect policy share a pin
 /// starting at the initial request's port, so `host:port` entries match
@@ -1049,10 +1032,7 @@ fn tenant_pinned_client(
             ),
             None => crate::egress::follow_redirect_policy_pinned(Arc::clone(policy), pin.clone()),
         },
-        "manual" => reqwest::redirect::Policy::none(),
-        "error" => reqwest::redirect::Policy::custom(|attempt| {
-            attempt.error("fetch redirect mode is error")
-        }),
+        "manual" | "error" => reqwest::redirect::Policy::none(),
         _ => unreachable!("the redirect mode was validated above"),
     };
     tenant_tls(crate::egress::apply_tenant_policy(
@@ -1069,10 +1049,6 @@ thread_local! {
     // the TLS stack every call (async-op-hazards.md).
     static HTTP: reqwest::Client = tenant_follow_client();
     static HTTP_MANUAL: reqwest::Client = tenant_manual_client();
-    // A separate policy stops an `error` request before reqwest can replay it
-    // at the destination. Inspecting the final response would be too late:
-    // the method, body, and credentials could already have left the process.
-    static HTTP_ERROR: reqwest::Client = tenant_error_client();
 }
 
 #[derive(Debug)]
@@ -1086,8 +1062,86 @@ impl std::fmt::Display for RedirectSubrequestLimit {
 
 impl std::error::Error for RedirectSubrequestLimit {}
 
-fn fetch_request_error(error: &reqwest::Error) -> String {
+fn fetch_type_error(message: String, type_error: bool) -> String {
+    if type_error {
+        format!("{FETCH_TYPE_ERROR_MARKER}{message}")
+    } else {
+        message
+    }
+}
+
+/// `error` and each of its sources, separated by colons, matching workerd's
+/// kj-hyper cause text.
+fn error_causes(error: &(dyn std::error::Error + 'static)) -> String {
+    let mut message = error.to_string();
+    let mut source = error.source();
+    while let Some(next) = source {
+        message.push_str(": ");
+        message.push_str(&next.to_string());
+        source = next.source();
+    }
+    message
+}
+
+/// Whether workerd's kj-rs-io classifies this I/O error as FAILED (a connect
+/// failure reported as `Network connection failed`) rather than DISCONNECTED,
+/// OVERLOADED or UNIMPLEMENTED.
+fn io_error_is_failed(error: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    if let Some(errno) = error.raw_os_error() {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        if errno == libc::ENONET {
+            return false;
+        }
+        match errno {
+            libc::EDQUOT
+            | libc::EMFILE
+            | libc::ENFILE
+            | libc::ENOBUFS
+            | libc::ENOLCK
+            | libc::ENOMEM
+            | libc::ENOSPC
+            | libc::ETIMEDOUT
+            | libc::EUSERS => return false,
+            libc::ENOTCONN
+            | libc::ECONNABORTED
+            | libc::ECONNREFUSED
+            | libc::ECONNRESET
+            | libc::EHOSTDOWN
+            | libc::EHOSTUNREACH
+            | libc::ENETDOWN
+            | libc::ENETRESET
+            | libc::ENETUNREACH
+            | libc::EPIPE => return false,
+            libc::ENOSYS | libc::ENOTSUP | libc::ENOPROTOOPT | libc::ENOTSOCK => return false,
+            _ => return true,
+        }
+    }
+    use std::io::ErrorKind;
+    !matches!(
+        error.kind(),
+        ErrorKind::ConnectionRefused
+            | ErrorKind::ConnectionReset
+            | ErrorKind::ConnectionAborted
+            | ErrorKind::BrokenPipe
+            | ErrorKind::NotConnected
+            | ErrorKind::UnexpectedEof
+            | ErrorKind::HostUnreachable
+            | ErrorKind::NetworkUnreachable
+            | ErrorKind::NetworkDown
+            | ErrorKind::TimedOut
+            | ErrorKind::OutOfMemory
+            | ErrorKind::Unsupported
+    )
+}
+
+fn fetch_request_error(error: &reqwest::Error, type_error: bool) -> String {
+    use std::error::Error as _;
     let mut source: &(dyn std::error::Error + 'static) = error;
+    let mut legacy = None;
+    let mut parse_error = false;
+    let mut connection_lost = false;
+    let mut io_error = None;
     loop {
         if let Some(limit) = source.downcast_ref::<RedirectSubrequestLimit>() {
             return limit.0.clone();
@@ -1097,13 +1151,67 @@ fn fetch_request_error(error: &reqwest::Error) -> String {
         if let Some(refused) = source.downcast_ref::<crate::egress::FetchRefused>() {
             return refused.to_string();
         }
+        if legacy.is_none() {
+            legacy = source.downcast_ref::<hyper_util::client::legacy::Error>();
+        }
+        if let Some(hyper_error) = source.downcast_ref::<hyper::Error>() {
+            if hyper_error.is_parse() {
+                parse_error = true;
+            } else if !hyper_error.is_user() {
+                connection_lost = true;
+            }
+        }
+        if io_error.is_none() {
+            io_error = source.downcast_ref::<std::io::Error>();
+        }
         let Some(next) = source.source() else {
-            // Report the root cause, not reqwest's generic wrapper. A
-            // request body stream failure (a teed copy's skew error, for
-            // instance) surfaces only as the source of "error sending request
-            // for url (...)"; a Worker streaming a copy must see the reason
-            // the copy failed, not an error that reads like a connection
-            // failure.
+            break;
+        };
+        source = next;
+    }
+    if parse_error {
+        let causes = match legacy {
+            Some(legacy) => error_causes(legacy),
+            None => error
+                .source()
+                .map(error_causes)
+                .unwrap_or_else(|| error.to_string()),
+        };
+        let message = format!(
+            "Server returned invalid HTTP response: The headers sent by the \
+             server are not valid. ({causes})"
+        );
+        return fetch_type_error(message, type_error);
+    }
+    if let Some(io) = io_error {
+        let connecting = legacy.is_some_and(|legacy| legacy.is_connect());
+        if connecting && io_error_is_failed(io) {
+            let mut cause = io.to_string();
+            let dns_error = cause.starts_with("failed to lookup address information")
+                || cause.starts_with("dns error")
+                || cause.contains("did not resolve");
+            let tls_error = error.url().is_some_and(|url| url.scheme() == "https")
+                && io.raw_os_error().is_none()
+                && !dns_error;
+            if tls_error && !cause.starts_with("TLS handshake failed:") {
+                cause = format!("TLS handshake failed: {cause}");
+            }
+            let message = format!("Network connection failed: {cause}");
+            return fetch_type_error(message, type_error);
+        }
+        return "Network connection lost.".to_string();
+    }
+    if connection_lost {
+        return "Network connection lost.".to_string();
+    }
+    // Report the root cause, not reqwest's generic wrapper. A request body
+    // stream failure (a teed copy's skew error, for instance) surfaces only
+    // as the source of "error sending request for url (...)"; a Worker
+    // streaming a copy must see the reason the copy failed, not an error that
+    // reads like a connection failure.
+    let mut source: &(dyn std::error::Error + 'static) = error;
+    loop {
+        let Some(next) = source.source() else {
             return format!("fetch: {source}");
         };
         source = next;
@@ -1997,6 +2105,10 @@ fn promise_store(scope: &mut v8::PinScope, id: u64, r: v8::Global<v8::PromiseRes
         .insert(id, r);
 }
 
+/// Host op errors carrying this prefix reject with a JavaScript `TypeError`
+/// whose message is the suffix (#383, #393).
+const FETCH_TYPE_ERROR_MARKER: &str = "CELLO_FETCH_TYPE_ERROR:";
+
 /// Resolve or reject op `id`'s promise with its outcome.
 fn resolve_res(tc: &mut v8::PinScope, id: u64, res: Result<asyncrt::OpOut, String>) {
     let g = match actor_runtime_state(tc).promises.lock().unwrap().remove(&id) {
@@ -2029,8 +2141,13 @@ fn resolve_res(tc: &mut v8::PinScope, id: u64, res: Result<asyncrt::OpOut, Strin
             // The retiring entry drops it with the isolate.
         }
         Err(e) => {
-            let s = v8::String::new(tc, &e).unwrap();
-            let ex = v8::Exception::error(tc, s);
+            let ex = if let Some(message) = e.strip_prefix(FETCH_TYPE_ERROR_MARKER) {
+                let s = v8::String::new(tc, message).unwrap();
+                v8::Exception::type_error(tc, s)
+            } else {
+                let s = v8::String::new(tc, &e).unwrap();
+                v8::Exception::error(tc, s)
+            };
             r.reject(tc, ex);
         }
     }
@@ -12144,6 +12261,10 @@ fn op_fetch(
     if let Err(error) = context.charge_subrequest() {
         return loader_throw(scope, &error);
     }
+    let compat = scope
+        .get_slot::<Arc<BundleFs>>()
+        .map(|bundle| bundle.config.compat)
+        .unwrap_or_default();
     let egress = actor_runtime_state(scope).egress.clone();
     // A loaded worker with globalOutbound: null has no ambient egress: it must
     // reach the world through `env` capabilities. Message matches workerd.
@@ -12335,8 +12456,7 @@ fn op_fetch(
         match redirect.as_str() {
             "follow" if context.subrequest_limit.is_some() => context.redirect_counting_client(),
             "follow" => HTTP.with(|client| client.clone()),
-            "manual" => HTTP_MANUAL.with(|client| client.clone()),
-            "error" => HTTP_ERROR.with(|client| client.clone()),
+            "manual" | "error" => HTTP_MANUAL.with(|client| client.clone()),
             _ => unreachable!("the redirect mode was validated above"),
         }
     };
@@ -12520,7 +12640,10 @@ fn op_fetch(
                 .await
             {
                 Ok(Ok(response)) => Ok(response),
-                Ok(Err(error)) => Err(fetch_request_error(&error)),
+                Ok(Err(error)) => Err(fetch_request_error(
+                    &error,
+                    compat.fetch_invalid_response_type_error,
+                )),
                 Err(_) => Err(format!("fetch: no response head within {fetch_timeout} s")),
             }
         };
@@ -12553,6 +12676,16 @@ fn op_fetch(
         match sent {
             Ok(resp) => {
                 let status = resp.status().as_u16();
+                if redirect == "error" && matches!(status, 301 | 302 | 303 | 307 | 308) {
+                    drop(resp);
+                    let error = fetch_type_error(
+                        "Received a redirect response with redirect mode set to \"error\"."
+                            .to_string(),
+                        true,
+                    );
+                    finish(false, Some(status), Some(error.clone()));
+                    return Err(error);
+                }
                 let final_url = resp.url().clone();
                 let redirected = requested_url
                     .as_ref()

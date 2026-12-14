@@ -308,6 +308,57 @@ const routes = {
     },
   }),
 
+  // #383: redirect mode validation and error-mode fetch semantics.
+  "/issue/redirect-error": async () => {
+    const attempt = async (url, init) => await settleAsync(async () => {
+      const response = await fetch(url, init);
+      return {
+        status: response.status,
+        redirected: response.redirected,
+        location: response.headers.get("location"),
+        body: await response.text(),
+      };
+    });
+    return {
+      construct: {
+        error: settle(() => new Request("https://e.com/", { redirect: "error" }).redirect),
+        upperError: settle(() => new Request("https://e.com/", { redirect: "ERROR" }).redirect),
+        follow: settle(() => new Request("https://e.com/", { redirect: "FOLLOW" }).redirect),
+        manual: settle(() => new Request("https://e.com/", { redirect: "MANUAL" }).redirect),
+        bogus: settle(() => new Request("https://e.com/", { redirect: "bogus" }).redirect),
+      },
+      fetch: {
+        errorWithLocation: await attempt(`${HELPER}/redirect?code=302&to=/target`, { redirect: "error" }),
+        errorWithoutLocation: await attempt(`${HELPER}/redirect-bare?code=302`, { redirect: "error" }),
+        errorNotModified: await attempt(`${HELPER}/not-modified`, { redirect: "error" }),
+        manual: await attempt(`${HELPER}/redirect?code=302&to=/target`, { redirect: "manual" }),
+        follow: await attempt(`${HELPER}/redirect?code=302&to=/target`),
+      },
+    };
+  },
+
+  // #393: malformed response heads and failed connections.
+  "/issue/fetch-errors": async () => ({
+    malformedHeader: await settleAsync(async () => {
+      const response = await fetch(`${HELPER}/malformed-header`);
+      return response.status;
+    }),
+    malformedStatus: await settleAsync(async () => {
+      const response = await fetch(`${HELPER}/malformed-status`);
+      return response.status;
+    }),
+    closed: await settleAsync(async () => {
+      const response = await fetch(`${HELPER}/close-immediately`);
+      return response.status;
+    }),
+  }),
+  "/issue/fetch-connect": async () => ({
+    unresolved: await settleAsync(async () => {
+      const response = await fetch("http://does-not-exist.invalid/");
+      return response.status;
+    }),
+  }),
+
   // #173 a followed redirect reports its final URL; #161 the same through a
   // request copy; #180 content-length survives decompression.
   "/fetch": async (request) => {

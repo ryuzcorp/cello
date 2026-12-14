@@ -78,10 +78,21 @@ fn fixture_tempdir(prefix: &str) -> tempfile::TempDir {
     }
 }
 
-fn copy_dir(src: &Path, dst: &Path, origin_port: u16) {
+fn copy_dir(src: &Path, dst: &Path, origin_port: u16, date: Option<&str>, flags: Option<&[&str]>) {
     std::fs::create_dir_all(dst).expect("create fixture dir");
-    std::fs::copy(src.join("wrangler.json"), dst.join("wrangler.json"))
-        .expect("copy wrangler.json");
+    let config = std::fs::read_to_string(src.join("wrangler.json")).expect("read wrangler.json");
+    let mut config: Value = serde_json::from_str(&config).expect("parse wrangler.json");
+    if let Some(date) = date {
+        config["compatibility_date"] = Value::String(date.to_string());
+    }
+    if let Some(flags) = flags {
+        config["compatibility_flags"] = serde_json::json!(flags);
+    }
+    std::fs::write(
+        dst.join("wrangler.json"),
+        serde_json::to_string_pretty(&config).expect("serialize wrangler.json"),
+    )
+    .expect("write wrangler.json");
     let worker = std::fs::read_to_string(src.join("worker.js")).expect("read worker.js");
     std::fs::write(
         dst.join("worker.js"),
@@ -149,12 +160,16 @@ impl Drop for TestNode {
 
 /// Boots one fixture copy and the helper origin its `fetch()` calls reach.
 fn boot(prefix: &str) -> Booted {
+    boot_with_compat(prefix, None, None)
+}
+
+fn boot_with_compat(prefix: &str, date: Option<&str>, flags: Option<&[&str]>) -> Booted {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind origin");
     let origin_port = listener.local_addr().expect("origin addr").port();
     std::thread::spawn(move || serve_origin(listener));
     let fixture = fixture_dir();
     let project = fixture_tempdir(prefix);
-    copy_dir(&fixture, project.path(), origin_port);
+    copy_dir(&fixture, project.path(), origin_port, date, flags);
     let node = TestNode::boot(project.path());
     Booted {
         node,
@@ -191,7 +206,25 @@ fn serve_origin(listener: TcpListener) {
             let mut parts = request.split_whitespace();
             let method = parts.next().unwrap_or_default();
             let target = parts.next().unwrap_or_default();
-            if target.starts_with("/redirect") {
+            if target.starts_with("/malformed-header") {
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nX-Bad: a\0b\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                );
+            } else if target.starts_with("/malformed-status") {
+                let _ = stream.write_all(
+                    b"HTTP/1.1 !!bad\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                );
+            } else if target.starts_with("/close-immediately") {
+                let _ = stream.shutdown(std::net::Shutdown::Both);
+            } else if target.starts_with("/redirect-bare") {
+                let code = query(target, "code").unwrap_or("302");
+                respond(
+                    &mut stream,
+                    &format!("{code} Found"),
+                    &[("Content-Length", "0")],
+                    b"",
+                );
+            } else if target.starts_with("/redirect") {
                 let code = query(target, "code").unwrap_or("302");
                 let to = query(target, "to").unwrap_or("/target");
                 respond(
@@ -630,7 +663,7 @@ fn request_options_match_workerd() {
         "#178",
     );
     assert_eq!(options["integrity"]["empty"]["ok"], "", "#178");
-    let bad_redirect = "TypeError: Invalid redirect value, must be one of \"follow\" or \"manual\" (\"error\" won't be implemented since it does not make sense at the edge; use \"manual\" and check the response status code).";
+    let bad_redirect = "TypeError: Invalid redirect value. Use \"follow\" or \"manual\". To use \"error\", enable the fetch_redirect_error compatibility flag.";
     assert_outcome(&options["redirect"]["error"], bad_redirect, "#184");
     assert_eq!(
         options["redirect"]["upper"]["ok"], "follow",
@@ -854,8 +887,199 @@ fn fetch_semantics_match_workerd() {
     );
     assert_outcome(
         &fetch["fetchInit"]["redirectError"],
-        "TypeError: Invalid redirect value, must be one of \"follow\" or \"manual\" (\"error\" won't be implemented since it does not make sense at the edge; use \"manual\" and check the response status code).",
+        "TypeError: Invalid redirect value. Use \"follow\" or \"manual\". To use \"error\", enable the fetch_redirect_error compatibility flag.",
         "#184 fetch init",
+    );
+}
+
+const LEGACY_REDIRECT_ERROR: &str = "TypeError: Invalid redirect value. Use \"follow\" or \"manual\". To use \"error\", enable the fetch_redirect_error compatibility flag.";
+const ENABLED_REDIRECT_ERROR: &str =
+    "TypeError: Invalid redirect value, must be one of \"follow\", \"manual\", or \"error\".";
+const REDIRECT_RESPONSE_ERROR: &str =
+    "TypeError: Received a redirect response with redirect mode set to \"error\".";
+
+fn assert_legacy_redirect_mode(out: &Value, what: &str) {
+    for key in ["error", "upperError", "bogus"] {
+        assert_outcome(&out["construct"][key], LEGACY_REDIRECT_ERROR, what);
+    }
+    assert_outcome(&out["construct"]["follow"], "follow", what);
+    assert_outcome(&out["construct"]["manual"], "manual", what);
+    for key in [
+        "errorWithLocation",
+        "errorWithoutLocation",
+        "errorNotModified",
+    ] {
+        assert_outcome(&out["fetch"][key], LEGACY_REDIRECT_ERROR, what);
+    }
+    assert_eq!(out["fetch"]["manual"]["ok"]["status"], 302, "{what}: {out}");
+    assert_eq!(out["fetch"]["follow"]["ok"]["status"], 200, "{what}: {out}");
+}
+
+fn assert_enabled_redirect_mode(out: &Value, what: &str) {
+    assert_eq!(out["construct"]["error"]["ok"], "error", "{what}: {out}");
+    assert_outcome(
+        &out["construct"]["upperError"],
+        ENABLED_REDIRECT_ERROR,
+        what,
+    );
+    assert_outcome(&out["construct"]["bogus"], ENABLED_REDIRECT_ERROR, what);
+    assert_outcome(&out["construct"]["follow"], "follow", what);
+    assert_outcome(&out["construct"]["manual"], "manual", what);
+    assert_outcome(
+        &out["fetch"]["errorWithLocation"],
+        REDIRECT_RESPONSE_ERROR,
+        what,
+    );
+    assert_outcome(
+        &out["fetch"]["errorWithoutLocation"],
+        REDIRECT_RESPONSE_ERROR,
+        what,
+    );
+    assert_eq!(
+        out["fetch"]["errorNotModified"]["ok"]["status"], 304,
+        "{what}: a 304 is not a redirect status: {out}"
+    );
+    assert_eq!(
+        out["fetch"]["errorNotModified"]["ok"]["body"], "",
+        "{what}: {out}"
+    );
+    assert_eq!(out["fetch"]["manual"]["ok"]["status"], 302, "{what}: {out}");
+    assert_eq!(
+        out["fetch"]["manual"]["ok"]["redirected"], false,
+        "{what}: {out}"
+    );
+    assert_eq!(
+        out["fetch"]["manual"]["ok"]["location"], "/target",
+        "{what}: {out}"
+    );
+    assert_eq!(out["fetch"]["follow"]["ok"]["status"], 200, "{what}: {out}");
+    assert_eq!(
+        out["fetch"]["follow"]["ok"]["redirected"], true,
+        "{what}: {out}"
+    );
+    assert_eq!(
+        out["fetch"]["follow"]["ok"]["body"], "target-body",
+        "{what}: {out}"
+    );
+}
+
+#[test]
+fn redirect_error_flag_and_date_match_workerd() {
+    let _serial = serial();
+    let legacy = boot_with_compat("cello-fetch-api-redirect-legacy-", None, None);
+    assert_legacy_redirect_mode(&route(&legacy.node, "/issue/redirect-error"), "#383 legacy");
+
+    let flag = boot_with_compat(
+        "cello-fetch-api-redirect-flag-",
+        None,
+        Some(&["fetch_redirect_error"]),
+    );
+    assert_enabled_redirect_mode(
+        &route(&flag.node, "/issue/redirect-error"),
+        "#383 fetch_redirect_error",
+    );
+
+    let date = boot_with_compat(
+        "cello-fetch-api-redirect-date-",
+        Some("2026-12-22"),
+        Some(&[]),
+    );
+    assert_enabled_redirect_mode(
+        &route(&date.node, "/issue/redirect-error"),
+        "#383 compatibility date 2026-12-22",
+    );
+
+    let before = boot_with_compat(
+        "cello-fetch-api-redirect-before-",
+        Some("2026-12-21"),
+        Some(&[]),
+    );
+    assert_legacy_redirect_mode(
+        &route(&before.node, "/issue/redirect-error"),
+        "#383 compatibility date 2026-12-21",
+    );
+
+    let opt_out = boot_with_compat(
+        "cello-fetch-api-redirect-opt-out-",
+        Some("2026-12-22"),
+        Some(&["no_fetch_redirect_error"]),
+    );
+    assert_legacy_redirect_mode(
+        &route(&opt_out.node, "/issue/redirect-error"),
+        "#383 no_fetch_redirect_error",
+    );
+}
+
+const MALFORMED_HEADER: &str = "Server returned invalid HTTP response: The headers sent by the server are not valid. (client error (SendRequest): invalid HTTP header parsed)";
+const MALFORMED_STATUS: &str = "Server returned invalid HTTP response: The headers sent by the server are not valid. (client error (SendRequest): invalid HTTP status-code parsed)";
+
+#[test]
+fn malformed_response_errors_match_workerd() {
+    let _serial = serial();
+    let legacy = boot_with_compat("cello-fetch-api-errors-legacy-", None, None);
+    let out = route(&legacy.node, "/issue/fetch-errors");
+    assert_outcome(
+        &out["malformedHeader"],
+        &format!("Error: {MALFORMED_HEADER}"),
+        "#393 legacy malformed header",
+    );
+    assert_outcome(
+        &out["malformedStatus"],
+        &format!("Error: {MALFORMED_STATUS}"),
+        "#393 legacy malformed status",
+    );
+    assert_outcome(
+        &out["closed"],
+        "Error: Network connection lost.",
+        "#393 legacy closed connection",
+    );
+
+    let flag = boot_with_compat(
+        "cello-fetch-api-errors-flag-",
+        None,
+        Some(&["fetch_invalid_response_type_error"]),
+    );
+    let out = route(&flag.node, "/issue/fetch-errors");
+    assert_outcome(
+        &out["malformedHeader"],
+        &format!("TypeError: {MALFORMED_HEADER}"),
+        "#393 malformed header",
+    );
+    assert_outcome(
+        &out["malformedStatus"],
+        &format!("TypeError: {MALFORMED_STATUS}"),
+        "#393 malformed status",
+    );
+    assert_outcome(
+        &out["closed"],
+        "Error: Network connection lost.",
+        "#393 closed connection",
+    );
+
+    let legacy_connect = route(&legacy.node, "/issue/fetch-connect");
+    assert_eq!(
+        legacy_connect["unresolved"]["threw"]["name"], "Error",
+        "#393 legacy connect failure: {legacy_connect}"
+    );
+    let message = legacy_connect["unresolved"]["threw"]["message"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        message.starts_with("Network connection failed: "),
+        "#393 legacy connect failure message: {legacy_connect}"
+    );
+
+    let flag_connect = route(&flag.node, "/issue/fetch-connect");
+    assert_eq!(
+        flag_connect["unresolved"]["threw"]["name"], "TypeError",
+        "#393 connect failure with flag: {flag_connect}"
+    );
+    let message = flag_connect["unresolved"]["threw"]["message"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        message.starts_with("Network connection failed: "),
+        "#393 connect failure message: {flag_connect}"
     );
 }
 

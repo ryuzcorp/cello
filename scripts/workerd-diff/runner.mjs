@@ -104,6 +104,19 @@ function startHelper() {
     } else if (url.pathname === "/redirect") {
       res.writeHead(Number(url.searchParams.get("code") ?? "302"), { location: url.searchParams.get("to") ?? "/target" });
       res.end();
+    } else if (url.pathname === "/redirect-bare") {
+      res.writeHead(Number(url.searchParams.get("code") ?? "302"));
+      res.end();
+    } else if (url.pathname === "/malformed-header") {
+      req.socket.end(
+        "HTTP/1.1 200 OK\r\nX-Bad: a\0b\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+      );
+    } else if (url.pathname === "/malformed-status") {
+      req.socket.end(
+        "HTTP/1.1 !!bad\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+      );
+    } else if (url.pathname === "/close-immediately") {
+      req.socket.destroy();
     } else if (url.pathname === "/not-found") {
       res.writeHead(404, { "content-type": "text/plain" });
       res.end("missing-body");
