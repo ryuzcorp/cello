@@ -14,6 +14,7 @@ const temporalProbe = () => {
   const temporal = globalThis.Temporal;
   const entry = Date.prototype.toTemporalInstant;
   let now = null;
+  let monkeypatch = null;
   if (typeof temporal === "object") {
     const before = Date.now();
     const nowInstant = temporal.Now.instant();
@@ -63,6 +64,38 @@ const temporalProbe = () => {
       explicitUtc: temporal.Now.zonedDateTimeISO("UTC").timeZoneId,
       descriptors,
     };
+    const instant = temporal.Instant;
+    const instantProto = instant.prototype;
+    const zonedProto = temporal.ZonedDateTime.prototype;
+    const originals = [
+      [instant, "fromEpochMilliseconds", instant.fromEpochMilliseconds],
+      [instantProto, "toZonedDateTimeISO", instantProto.toZonedDateTimeISO],
+      [zonedProto, "toPlainDateTime", zonedProto.toPlainDateTime],
+      [zonedProto, "toPlainDate", zonedProto.toPlainDate],
+      [zonedProto, "toPlainTime", zonedProto.toPlainTime],
+    ];
+    const throwing = () => {
+      throw new Error("monkeypatched Temporal.Instant/ZonedDateTime");
+    };
+    try {
+      for (const [target, key] of originals) target[key] = throwing;
+      const nowInstant = temporal.Now.instant();
+      const nowZoned = temporal.Now.zonedDateTimeISO();
+      const nowDateTime = temporal.Now.plainDateTimeISO();
+      const nowDate = temporal.Now.plainDateISO();
+      const nowTime = temporal.Now.plainTimeISO();
+      monkeypatch = {
+        instant: nowInstant instanceof instant,
+        instantMatchesDate: nowInstant.epochMilliseconds === Date.now(),
+        zoned: nowZoned instanceof temporal.ZonedDateTime,
+        zonedMatchesDate: nowZoned.epochMilliseconds === Date.now(),
+        plainDateTime: nowDateTime instanceof temporal.PlainDateTime,
+        plainDate: nowDate instanceof temporal.PlainDate,
+        plainTime: nowTime instanceof temporal.PlainTime,
+      };
+    } finally {
+      for (const [target, key, value] of originals) target[key] = value;
+    }
   }
   return {
     global: typeof temporal,
@@ -79,6 +112,7 @@ const temporalProbe = () => {
       ? entry.call(new Date(0)).epochNanoseconds.toString()
       : null,
     now,
+    monkeypatch,
   };
 };
 

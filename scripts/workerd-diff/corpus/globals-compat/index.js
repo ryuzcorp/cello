@@ -21,6 +21,41 @@ const wasmFrame = () => {
   return { message: null, frame: null };
 };
 
+const temporalNowMonkeypatch = () => {
+  const instant = Temporal.Instant;
+  const instantProto = instant.prototype;
+  const zonedProto = Temporal.ZonedDateTime.prototype;
+  const originals = [
+    [instant, "fromEpochMilliseconds", instant.fromEpochMilliseconds],
+    [instantProto, "toZonedDateTimeISO", instantProto.toZonedDateTimeISO],
+    [zonedProto, "toPlainDateTime", zonedProto.toPlainDateTime],
+    [zonedProto, "toPlainDate", zonedProto.toPlainDate],
+    [zonedProto, "toPlainTime", zonedProto.toPlainTime],
+  ];
+  const throwing = () => {
+    throw new Error("monkeypatched Temporal.Instant/ZonedDateTime");
+  };
+  try {
+    for (const [target, key] of originals) target[key] = throwing;
+    const i = Temporal.Now.instant();
+    const z = Temporal.Now.zonedDateTimeISO();
+    const pdt = Temporal.Now.plainDateTimeISO();
+    const pd = Temporal.Now.plainDateISO();
+    const pt = Temporal.Now.plainTimeISO();
+    return {
+      instant: i instanceof instant,
+      zoned: z instanceof Temporal.ZonedDateTime,
+      plainDateTime: pdt instanceof Temporal.PlainDateTime,
+      plainDate: pd instanceof Temporal.PlainDate,
+      plainTime: pt instanceof Temporal.PlainTime,
+      instantWholeMs: i.epochNanoseconds % 1000000n === 0n,
+      zonedWholeMs: z.epochNanoseconds % 1000000n === 0n,
+    };
+  } finally {
+    for (const [target, key, value] of originals) target[key] = value;
+  }
+};
+
 const temporalNowProbe = () => {
   const descriptors = {};
   for (const name of [
@@ -61,6 +96,7 @@ const temporalNowProbe = () => {
       Temporal.Now.plainTimeISO() instanceof Temporal.PlainTime,
     ],
     explicitUtc: Temporal.Now.zonedDateTimeISO("UTC").timeZoneId,
+    monkeypatch: temporalNowMonkeypatch(),
   };
 };
 

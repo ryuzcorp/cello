@@ -16449,30 +16449,43 @@ globalThis.Date = __CloudflareDate;
 // JS turn and disagree with the frozen Date/performance clock. When Temporal
 // is exposed, derive every clock-reading Now method from the same
 // __ioTimestamp, preserving property attributes and each method's name and
-// length.
+// length. Capture the builtin helpers before user code can patch them.
 if (globalThis.Temporal &&
     globalThis.Cloudflare?.compatibilityFlags?.temporal) {
   const __temporalNow = globalThis.Temporal.Now;
-  const __temporal = globalThis.Temporal;
+  const __TemporalInstant = globalThis.Temporal.Instant;
+  const __instantPrototype = __TemporalInstant.prototype;
+  const __zonedDateTimePrototype = globalThis.Temporal.ZonedDateTime.prototype;
   const __timeZoneId = __temporalNow.timeZoneId;
+  const __instantFromEpochMilliseconds =
+    __TemporalInstant.fromEpochMilliseconds;
+  const __instantToZonedDateTimeISO =
+    __instantPrototype.toZonedDateTimeISO;
+  const __zonedToPlainDateTime =
+    __zonedDateTimePrototype.toPlainDateTime;
+  const __zonedToPlainDate = __zonedDateTimePrototype.toPlainDate;
+  const __zonedToPlainTime = __zonedDateTimePrototype.toPlainTime;
+  const __nowInstant = () =>
+    __instantFromEpochMilliseconds.call(__TemporalInstant, __ioTimestamp);
   const __nowZonedDateTimeISO = (timeZone) =>
-    __temporal.Instant.fromEpochMilliseconds(__ioTimestamp)
-      .toZonedDateTimeISO(timeZone);
+    __instantToZonedDateTimeISO.call(__nowInstant(), timeZone);
   const __nowMethods = {
     instant() {
-      return __temporal.Instant.fromEpochMilliseconds(__ioTimestamp);
+      return __nowInstant();
     },
     zonedDateTimeISO(timeZone = __timeZoneId.call(__temporalNow)) {
       return __nowZonedDateTimeISO(timeZone);
     },
     plainDateTimeISO(timeZone = __timeZoneId.call(__temporalNow)) {
-      return __nowZonedDateTimeISO(timeZone).toPlainDateTime();
+      return __zonedToPlainDateTime.call(
+        __nowZonedDateTimeISO(timeZone),
+      );
     },
     plainDateISO(timeZone = __timeZoneId.call(__temporalNow)) {
-      return __nowZonedDateTimeISO(timeZone).toPlainDate();
+      return __zonedToPlainDate.call(__nowZonedDateTimeISO(timeZone));
     },
     plainTimeISO(timeZone = __timeZoneId.call(__temporalNow)) {
-      return __nowZonedDateTimeISO(timeZone).toPlainTime();
+      return __zonedToPlainTime.call(__nowZonedDateTimeISO(timeZone));
     },
   };
   for (const name of Object.keys(__nowMethods)) {

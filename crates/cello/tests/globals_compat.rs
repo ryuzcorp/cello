@@ -252,11 +252,27 @@ fn assert_temporal(answer: &serde_json::Value, enabled: bool) {
                 "{name}"
             );
         }
+        for key in [
+            "instant",
+            "instantMatchesDate",
+            "zoned",
+            "zonedMatchesDate",
+            "plainDateTime",
+            "plainDate",
+            "plainTime",
+        ] {
+            assert_eq!(
+                text(temporal, &["monkeypatch", key]),
+                "true",
+                "monkeypatch.{key}"
+            );
+        }
     } else {
         assert_eq!(text(temporal, &["global"]), "undefined");
         assert_eq!(text(temporal, &["entryPoint"]), "undefined");
         assert_eq!(text(temporal, &["entryPointName"]), "null");
         assert_eq!(text(temporal, &["now"]), "null");
+        assert_eq!(text(temporal, &["monkeypatch"]), "null");
     }
 }
 
