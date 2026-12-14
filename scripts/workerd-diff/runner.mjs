@@ -281,6 +281,10 @@ function startHelper() {
   // echoes every data frame with its opcode intact.
   server.on("upgrade", (req, socket, head) => {
     const url = new URL(req.url, "http://helper.test");
+    if (url.pathname === "/ws-decline") {
+      socket.end("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+      return;
+    }
     if (url.pathname !== "/ws-url" && url.pathname !== "/ws-echo") {
       socket.write("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n");
       socket.destroy();

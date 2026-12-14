@@ -755,7 +755,10 @@ pub(super) fn op_ws_connect(
             return Err("no outbound WebSocket channel".into());
         }
         match rx.await {
-            Ok(Ok(open)) => Ok(open.protocol.unwrap_or_default()),
+            Ok(Ok(open)) => match open.declined {
+                Some(declined) => Err(format!("websocket_declined:{}", declined.status)),
+                None => Ok(open.protocol.unwrap_or_default()),
+            },
             Ok(Err(error)) => Err(format!("WebSocket connection failed: {error}")),
             Err(error) => Err(format!("WebSocket connector dropped: {error}")),
         }

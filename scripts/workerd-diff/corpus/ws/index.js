@@ -19,6 +19,47 @@ const errorInfo = (error) => ({
   isDom: error instanceof DOMException,
 });
 
+// workerd serve redacts internal C++ exceptions in error events with an
+// opaque reference, while Cello synthesizes the typed message workerd's
+// source exposes. Normalize the redacted and typed forms to the same stable
+// record; any other error text stays raw and fails the differential gate.
+const describeDialError = (event, expected) => {
+  const message = String(event.message ?? "");
+  const error = event.error;
+  const errorMessage = String(error?.message ?? error ?? "");
+  const redacted = /^Uncaught Error: internal error; reference = \S+$/.test(message)
+    && /^internal error; reference = \S+$/.test(errorMessage)
+    && error?.name === "Error";
+  if (expected === "network-lost") {
+    const typed = error instanceof Error && !(error instanceof TypeError)
+      && error.name === "Error"
+      && errorMessage === "Network connection lost."
+      && message === "Uncaught Error: Network connection lost.";
+    if (redacted || typed) {
+      return { type: "error", readyState: event.readyState, kind: "network-lost" };
+    }
+  } else {
+    const expectedMessage =
+      "Failed to establish the WebSocket connection: expected server to reply " +
+      "with HTTP status code 101 (switching protocols), but received " +
+      `${expected.status} instead.`;
+    const typed = error instanceof TypeError
+      && error.name === "TypeError"
+      && errorMessage === expectedMessage
+      && message === `Uncaught TypeError: ${expectedMessage}`;
+    if (redacted || typed) {
+      return {
+        type: "error", readyState: event.readyState,
+        kind: `upgrade-status:${expected.status}`,
+      };
+    }
+  }
+  return {
+    type: "error", readyState: event.readyState,
+    raw: { message, error: errorMessage, name: error?.name ?? null },
+  };
+};
+
 const describeMessage = (data) => typeof data === "string"
   ? { kind: "text", text: data }
   : {
@@ -210,8 +251,12 @@ export default {
       // A failed dial fires error then close with workerd's fixed reason.
       const failed = new WebSocket("ws://127.0.0.1:1/");
       let failedError = false;
+      let failedErrorEvent = null;
       const failedClose = new Promise((resolve) => {
-        failed.addEventListener("error", () => { failedError = true; });
+        failed.addEventListener("error", (event) => {
+          failedError = true;
+          failedErrorEvent = describeDialError(event, "network-lost");
+        });
         failed.addEventListener("close", (event) => resolve({
           code: event.code, reason: event.reason, wasClean: event.wasClean,
         }));
@@ -220,7 +265,28 @@ export default {
       const failedCloseEvent = await failedClose;
       const acceptAfterFailure = attemptCall(() => failed.accept());
 
+      // A non-101 dial reports the status through a TypeError.
+      const wsBase = env.HELPER.replace(/^http:/, "ws:");
+      const declined = new WebSocket(`${wsBase}/ws-decline`);
+      let declinedError = false;
+      let declinedErrorEvent = null;
+      const declinedClose = new Promise((resolve) => {
+        declined.addEventListener("error", (event) => {
+          declinedError = true;
+          declinedErrorEvent = describeDialError(event, { status: 404 });
+        });
+        declined.addEventListener("close", (event) => resolve({
+          code: event.code, reason: event.reason, wasClean: event.wasClean,
+        }));
+        setTimeout(() => resolve({ timeout: true }), 1500);
+      });
+      const declinedCloseEvent = await declinedClose;
+
       const pair = new WebSocketPair();
+      const invalidCloseCodes = {};
+      for (const code of [999, 1004, 1005, 1006, 1015, 5000]) {
+        invalidCloseCodes[String(code)] = attemptCall(() => pair[0].close(code));
+      }
       return Response.json({
         before,
         sent,
@@ -232,9 +298,15 @@ export default {
         acceptAfterSettled,
         acceptingFinalState: accepting.readyState,
         failedError,
+        failedErrorEvent,
         failedCloseEvent,
         acceptAfterFailure,
         failedFinalState: failed.readyState,
+        declinedError,
+        declinedErrorEvent,
+        declinedCloseEvent,
+        declinedFinalState: declined.readyState,
+        invalidCloseCodes,
         pairClient: attempt(pair[0]),
         pairServer: attempt(pair[1]),
       });

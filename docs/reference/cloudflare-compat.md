@@ -628,8 +628,13 @@ The `tail` and `email` handlers are unavailable.
   `close` (`1006`, reason `"Failed to establish websocket connection"`).
   A valid second `close()` in the released state is a no-op that leaves
   `readyState` reading `OPEN`; invalid code or reason validation still
-  throws first. A failed dial fires `error` then `close` with code `1006`
-  and that same connection-failure reason.
+  throws first, and an invalid close code reports
+  `InvalidAccessError: Invalid WebSocket close code: <code>.`. A failed
+  dial fires `error` then `close` with code `1006` and that same
+  connection-failure reason. A refused dial reports
+  `Error("Network connection lost.")`; a non-101 handshake response reports
+  a `TypeError` naming the expected `101` status and the received status,
+  matching workerd's error messages.
 - `accept()` on a `new WebSocket()` refuses while `CONNECTING`
   (`TypeError: Websockets obtained from the 'new WebSocket()' constructor
   cannot call accept`) and once it has been closed or settled

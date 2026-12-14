@@ -945,20 +945,29 @@ pub(crate) async fn outbound_websocket_task(
     let connected = tokio::time::timeout(timeout, cello::ws_client::connect(&url, handshake)).await;
     let connection = match connected {
         Ok(Ok(connection)) => connection,
-        Ok(Err(cello::ws_client::Error::Declined(declined))) if want_response => {
+        Ok(Err(cello::ws_client::Error::Declined(declined))) => {
+            let status = declined.status.as_u16();
+            let (headers, body) = if want_response {
+                (
+                    declined
+                        .headers
+                        .iter()
+                        .map(|(name, value)| {
+                            (
+                                name.as_str().to_string(),
+                                value.to_str().unwrap_or_default().to_string(),
+                            )
+                        })
+                        .collect(),
+                    declined.body,
+                )
+            } else {
+                (Vec::new(), Vec::new())
+            };
             let declined = cello::js::DeclinedUpgrade {
-                status: declined.status.as_u16(),
-                headers: declined
-                    .headers
-                    .iter()
-                    .map(|(name, value)| {
-                        (
-                            name.as_str().to_string(),
-                            value.to_str().unwrap_or_default().to_string(),
-                        )
-                    })
-                    .collect(),
-                body: declined.body,
+                status,
+                headers,
+                body,
             };
             let _ = reply.send(Ok(cello::js::OutboundWsOpen {
                 protocol: None,

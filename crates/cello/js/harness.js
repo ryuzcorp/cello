@@ -15841,6 +15841,28 @@ const __wsSendBytes = (data) => {
 // message and a 1006 close whose reason is the connection-failure text.
 const __WS_NETWORK_LOST = "Network connection lost.";
 const __WS_FAILED_CLOSE_REASON = "Failed to establish websocket connection";
+// Host dial failures cross the op boundary as strings. A non-101 response is
+// marked with its status; every other dial failure is workerd's Network
+// connection lost error.
+const __wsDialError = (reason) => {
+  const text = reason == null ? "" : String(reason.message ?? reason);
+  const declined = /^websocket_declined:(\d+)$/.exec(text);
+  if (declined) {
+    const error = new TypeError(
+      "Failed to establish the WebSocket connection: expected server to " +
+      "reply with HTTP status code 101 (switching protocols), but received " +
+      `${declined[1]} instead.`);
+    return { message: `Uncaught TypeError: ${error.message}`, error };
+  }
+  // A tenant-egress refusal is a cello policy decision, not a network
+  // failure: keep its detail visible instead of workerd's generic text.
+  if (text.includes("egress policy refused")) {
+    const error = new Error(text);
+    return { message: text, error };
+  }
+  const error = new Error(__WS_NETWORK_LOST);
+  return { message: `Uncaught Error: ${error.message}`, error };
+};
 const __wsSetOpenProtocol = (state, protocol) => {
   if (__cell.compat?.websocketStandardUrlAndExtensions === true) {
     state.protocol = protocol;
@@ -16046,7 +16068,7 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
         }
         state.readyState = WebSocket.READY_STATE_CLOSED;
         __sockets.delete(state.id);
-        this.dispatchEvent(new ErrorEvent("error", { message: String(error?.message || error), error }));
+        this.dispatchEvent(new ErrorEvent("error", __wsDialError(error)));
         const event = new CloseEvent("close", {
           code: 1006, reason: __WS_FAILED_CLOSE_REASON, wasClean: false,
         });
@@ -16283,7 +16305,7 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
       wanted === 1015;
     if (!(wanted >= 1000 && wanted <= 4999) || reserved) {
       throw new DOMException(
-        `WebSocket close code ${code} is not permitted`,
+        `Invalid WebSocket close code: ${wanted}.`,
         "InvalidAccessError");
     }
     // RFC 6455 5.5: the close frame body is at most 125 bytes, two of which
@@ -16437,10 +16459,7 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
     // the standard onerror never ran otherwise, which matters most for an
     // outbound socket: its peer is a remote server that can simply vanish.
     if (!wasClean) {
-      this.dispatchEvent(new ErrorEvent("error", failedConnection ? {
-        message: `Uncaught Error: ${__WS_NETWORK_LOST}`,
-        error: new Error(__WS_NETWORK_LOST),
-      } : {
+      this.dispatchEvent(new ErrorEvent("error", failedConnection ? __wsDialError() : {
         message: reason
           ? `WebSocket closed abnormally: ${reason}`
           : "WebSocket closed abnormally",
