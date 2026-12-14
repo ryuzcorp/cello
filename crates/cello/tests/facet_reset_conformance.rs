@@ -203,11 +203,7 @@ fn request(node: &TestNode, path: &str, timeout: Duration) -> (u16, String) {
 /// status is part of the answer.
 fn write(node: &TestNode, value: &str) -> (u16, String, Duration) {
     let started = Instant::now();
-    let (status, body) = request(
-        node,
-        &format!("/write?a={value}"),
-        Duration::from_secs(30),
-    );
+    let (status, body) = request(node, &format!("/write?a={value}"), Duration::from_secs(30));
     (status, body, started.elapsed())
 }
 
@@ -222,9 +218,11 @@ fn hold(node: &TestNode) -> String {
         // connection stays until the node stops or the client deadline.
         let _ = http_get(&addr, "/hold", Duration::from_secs(120));
     });
-    poll_until("a facet run holds its transaction", Duration::from_secs(30), || {
-        node.markers().get(seen).cloned()
-    })
+    poll_until(
+        "a facet run holds its transaction",
+        Duration::from_secs(30),
+        || node.markers().get(seen).cloned(),
+    )
 }
 
 /// Five writes of the replacement's run, each answered by that run at once.

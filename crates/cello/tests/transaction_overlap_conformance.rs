@@ -305,9 +305,7 @@ fn transaction_scopes_match_workerd() {
     let shared = check("shared-counter");
     assert_eq!(
         log(&shared),
-        [
-            "a read 0", "a ok", "b read 1", "b ok", "c read 2", "c ok"
-        ],
+        ["a read 0", "a ok", "b read 1", "b ok", "c read 2", "c ok"],
         "{shared}"
     );
     assert_eq!(
