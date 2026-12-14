@@ -133,3 +133,95 @@ pub fn forward_announce(stderr: std::process::ChildStderr, lines: Arc<Mutex<Vec<
         }
     });
 }
+
+/// A real `cello dev` node on an ephemeral port, killed on drop even if a
+/// test panics. For tests that only need GETs and a WebSocket client.
+#[allow(dead_code)] // Each test binary uses only the helpers it needs.
+pub struct DevServer {
+    child: std::process::Child,
+    port: u16,
+}
+
+#[allow(dead_code)] // Each test binary uses only the helpers it needs.
+impl DevServer {
+    pub fn start(project: &Path, heap_limit_mb: usize) -> Self {
+        let heap = heap_limit_mb.to_string();
+        let mut child = cello_command(
+            project,
+            [("NO_COLOR", "1"), ("CELLO_V8_HEAP_LIMIT_MB", heap.as_str())],
+        )
+        .arg("dev")
+        .arg(project)
+        .args(["--port", "0", "--no-watch", "--logs"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn cello dev");
+        let lines: Arc<Mutex<Vec<String>>> = Arc::default();
+        forward_announce(
+            child.stderr.take().expect("piped stderr"),
+            Arc::clone(&lines),
+        );
+        let mut server = Self { child, port: 0 };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        loop {
+            if let Some(status) = server.child.try_wait().expect("poll child") {
+                panic!(
+                    "cello dev exited with {status}: {:?}",
+                    lines.lock().expect("announce lock")
+                );
+            }
+            if server.port == 0 {
+                if let Some(addr) = announced(&lines, "cello listening on ") {
+                    server.port = addr
+                        .rsplit_once(':')
+                        .and_then(|(_, port)| port.parse().ok())
+                        .expect("announced address has a port");
+                }
+            }
+            if server.port != 0
+                && server
+                    .request("/.well-known/cello/health", b"Connection: close\r\n")
+                    .is_some_and(|response| response.starts_with("HTTP/1.1 200"))
+            {
+                return server;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "cello dev did not become ready"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    }
+
+    /// The port `cello dev` listens on, for a client other than [`Self::request`].
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    /// GET with raw header lines, including `Connection: close`. `None`
+    /// while the listener is not yet up.
+    pub fn request(&self, path: &str, headers: &[u8]) -> Option<String> {
+        use std::io::{Read, Write};
+        let mut stream = std::net::TcpStream::connect(("127.0.0.1", self.port)).ok()?;
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(60)))
+            .expect("a read timeout");
+        let mut head = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n").into_bytes();
+        head.extend_from_slice(headers);
+        head.extend_from_slice(b"\r\n");
+        stream.write_all(&head).expect("the request is written");
+        let mut response = Vec::new();
+        stream
+            .read_to_end(&mut response)
+            .unwrap_or_else(|error| panic!("GET {path} got no answer: {error}"));
+        Some(String::from_utf8(response).expect("a UTF-8 response"))
+    }
+}
+
+impl Drop for DevServer {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
