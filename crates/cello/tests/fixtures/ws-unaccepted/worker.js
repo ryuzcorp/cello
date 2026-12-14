@@ -5,6 +5,8 @@ import { DurableObject } from 'cloudflare:workers';
 
 // Close codes the peer observed on the dialed sockets, by code.
 const closes = {};
+// Close codes the /cross dial's own peer observed.
+const crossCloses = {};
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const label = (ws) => ['CONNECTING', 'OPEN', 'CLOSING', 'CLOSED'][ws.readyState];
@@ -27,9 +29,22 @@ export class Cell extends DurableObject {
         return new Response(`error=${error}`);
       }
     }
+    if (url.pathname === '/quiet') {
+      // A dial that greets with nothing and only closes: no bytes to bound,
+      // so only the retained-close count can.
+      try {
+        await fetch(url.origin + '/peer?quiet=1', {
+          headers: { Upgrade: 'websocket' },
+        });
+      } catch {}
+      return new Response('ok');
+    }
+    if (url.pathname === '/unaccepted') {
+      return new Response(String(__celloUnacceptedCountForTestOnly()));
+    }
     if (url.pathname === '/cross') {
       try {
-        const opened = await fetch(url.origin + '/peer', {
+        const opened = await fetch(url.origin + '/peer?tag=cross', {
           headers: { Upgrade: 'websocket' },
         });
         const ws = opened.webSocket;
@@ -64,16 +79,24 @@ export default {
       server.send(new Uint8Array(1024 * 1024));
       server.send(new Uint8Array(1024 * 1024));
       server.send(new Uint8Array(1024 * 1024));
+      const tag = url.searchParams.get('tag');
       server.onclose = (event) => {
-        closes[event.code] = (closes[event.code] ?? 0) + 1;
+        const seen = tag === 'cross' ? crossCloses : closes;
+        seen[event.code] = (seen[event.code] ?? 0) + 1;
       };
+      if (url.searchParams.get('quiet') === '1') {
+        server.close(1000, 'quiet');
+        return new Response(null, { status: 101, webSocket: client });
+      }
       if (url.searchParams.get('close') === '1') {
         setTimeout(() => server.close(1000, 'done'), 50);
       }
       return new Response(null, { status: 101, webSocket: client });
     }
-    if (url.pathname === '/codes') return new Response(JSON.stringify(closes));
-    if (['/dial', '/absorb', '/cross'].includes(url.pathname)) {
+    if (url.pathname === '/codes') {
+      return new Response(JSON.stringify({ closes, cross: crossCloses }));
+    }
+    if (['/dial', '/absorb', '/cross', '/quiet', '/unaccepted'].includes(url.pathname)) {
       return env.CELL.get(env.CELL.idFromName('one')).fetch(request);
     }
     return new Response('ok');

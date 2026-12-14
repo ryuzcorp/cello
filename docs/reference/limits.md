@@ -48,18 +48,26 @@ services, APIs, and Wrangler configuration.
 - A peer that speaks before the receiver calls `accept()` has its frames
   held on the socket, in order, until the turn after `accept()`. The bounds
   reuse the 32 MiB per-message cap that closes `1009` for an oversized
-  message:
+  message. Each held frame is charged 64 bytes plus its payload: two bytes
+  per UTF-16 code unit for text, and its byte length for binary. Empty
+  frames pay the 64 bytes too.
   - Per socket, the check runs before a frame is added, so the held backlog
     stays just under the cap plus one message: a message of up to 32 MiB
     still arrives after `accept()`, and the frame behind it ends the
     backlog with `1009`. The frames admitted ahead of it are still
     delivered first.
-  - Per cell, the same before-add check holds every unaccepted backlog
-    together to just under twice the per-message cap (64 MiB) plus one
-    message, so a socket's own worst case fits while the cell's other
-    sockets hold less than 32 MiB. This total takes precedence: the socket
-    whose frame finds it full closes with `1009` and the frames it held are
+  - Per cell, the same before-add check and the same units hold every
+    unaccepted backlog together to just under twice the per-message cap
+    (64 MiB) plus one message, so a socket's own worst case fits while the
+    cell's other sockets hold less than 32 MiB. The socket check runs
+    first: when it refuses a frame, that socket keeps what it already
+    admitted and delivers it before its `1009`. Only a frame the socket
+    check admitted reaches the cell check, and the socket whose frame finds
+    the cell total full closes with `1009` and the frames it held are
     discarded, not delivered later.
+  - A socket nobody accepts that has already seen the peer close holds only
+    its close event. A cell retains at most 256 of those; older ones are
+    forgotten and report `CLOSED` without their buffered close.
   - Releasing the cell's residency drops whatever an unaccepted socket
     still holds, and a guest `close()` drops its own held frames.
   - A burst that outruns the reader is bounded earlier, by the per-frame

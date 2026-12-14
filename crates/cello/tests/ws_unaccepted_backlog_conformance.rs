@@ -139,11 +139,16 @@ fn boot_with(
     (dir, node)
 }
 
-fn refused(node: &TestNode) -> u64 {
+fn refused_in(node: &TestNode, key: &str) -> u64 {
     codes(node)
-        .get("1009")
+        .get(key)
+        .and_then(|seen| seen.get("1009"))
         .and_then(serde_json::Value::as_u64)
         .unwrap_or(0)
+}
+
+fn refused(node: &TestNode) -> u64 {
+    refused_in(node, "closes")
 }
 
 /// One dial nobody accepts, then time for its 2 MiB to reach the backlog.
@@ -169,7 +174,7 @@ fn a_released_backlog_is_charged_back_once() {
         dial(&node);
     }
     let (status, body) = get(&node.public, "/absorb").expect("absorb");
-    assert_eq!(status, 200, "/absorb: {body}");
+    assert_eq!((status, body.as_str()), (200, "absorbed"));
     assert_eq!(refused(&node), 0, "absorb must not refuse a socket");
     // 24 MiB held; the cell's 64 MiB total is reached inside the 14th 3 MiB
     // dial after this point (its second frame crosses), so that dial is the
@@ -202,11 +207,32 @@ fn the_cell_total_closes_the_crossing_socket() {
     assert_eq!(status, 200, "/cross: {body}");
     assert_eq!(body, "state=CLOSED");
     let start = Instant::now();
-    while refused(&node) == 0 {
+    while refused_in(&node, "cross") == 0 {
         assert!(
             start.elapsed() < Duration::from_secs(10),
-            "the crossing socket never closed 1009 at the peer"
+            "the crossing socket's own peer never saw 1009: {:?}",
+            codes(&node)
         );
         std::thread::sleep(Duration::from_millis(50));
     }
+}
+
+#[test]
+fn a_cell_retains_at_most_256_closed_unaccepted_sockets() {
+    let (_dir, node) = boot_with([("NO_COLOR", "1"), ("CELLO_TEST_WAIT", "1")]);
+    // Dials that greet with nothing and close: the byte budgets hold no
+    // bytes for them, so only the retained-close count bounds the cell.
+    for _ in 0..300 {
+        let (status, body) = get(&node.public, "/quiet").expect("quiet");
+        assert_eq!(status, 200, "/quiet: {body}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let (status, body) = get(&node.public, "/unaccepted").expect("unaccepted");
+    assert_eq!(status, 200, "/unaccepted: {body}");
+    let held: u64 = body.parse().expect("count");
+    assert!(
+        held <= 256,
+        "a cell retained {held} closed unaccepted sockets"
+    );
+    assert!(held > 0, "the quiet dials held nothing to bound");
 }
