@@ -1254,7 +1254,10 @@ impl RuntimeManager {
         while let Some(result) = closes.next().await {
             result?;
         }
-        let pruned = replication.prune_stale_live(&keep)?;
+        // A restore the preserve retired can still be running. The gate waits
+        // for it to write its last page, so the prune below deletes the
+        // database it opened instead of leaving it live behind the marker.
+        let pruned = replication.prune_for_reload(&keep).await?;
         Ok(pruned)
     }
 

@@ -1674,6 +1674,11 @@ pub struct LtxRepl {
     dirty_tails: Mutex<BTreeMap<String, BTreeMap<u64, RetainedTail>>>,
     registration: Arc<Mutex<RegistrationState>>,
     stop: StopToken,
+    /// Taken for write once a clean reload prepares its prune
+    /// (`prune_for_reload`). Every activation holds the read side for its
+    /// whole run, so the write waits out the ones in flight and later ones
+    /// are refused. The process exits after preparing, so it never reopens.
+    reload_gate: tokio::sync::RwLock<bool>,
     task_owner: Mutex<Option<LtxTaskOwner>>,
     /// Background epoch trims in flight (evict hands off deletes and
     /// returns). The pair lets tests await a trim deterministically;
@@ -2021,6 +2026,7 @@ impl LtxRepl {
             dirty_tails: Mutex::new(BTreeMap::new()),
             registration,
             stop: stop.clone(),
+            reload_gate: tokio::sync::RwLock::new(false),
             task_owner: Mutex::new(Some(LtxTaskOwner {
                 tasks,
                 replica_close_tasks,
@@ -2842,6 +2848,15 @@ impl LtxRepl {
         anyhow::ensure!(
             !self.stop.is_stopped(),
             "LTX replication stopped before activation started"
+        );
+        // Held for the whole run: a clean reload's prune takes the write side
+        // and must not list the live databases until this activation has
+        // written its last page, or the file it opens lands after the prune
+        // and outlives the clean-reload marker (meln1k/cellDST 1bdbe50).
+        let reload_gate = self.reload_gate.read().await;
+        anyhow::ensure!(
+            !*reload_gate,
+            "a clean reload is preparing; no activation starts"
         );
         let ActivationOptions {
             cell,
@@ -5581,6 +5596,23 @@ impl LtxRepl {
         cells
     }
 
+    /// Shut the activation gate and prune, as a clean reload prepares. Taking
+    /// the write side waits for every activation in flight to write its last
+    /// page first, so the prune lists the database each one opened and
+    /// deletes it; a later activation is refused. The core retires a restore
+    /// when its preserve begins, but the restore still runs here, and one
+    /// that wrote its database after `prune_stale_live` listed the cell
+    /// directories left it live behind the marker, where the replacement
+    /// reused it as its exact base (a sparse one, if the restore was paged).
+    /// The process exits after preparing, so the gate never reopens.
+    pub async fn prune_for_reload(
+        &self,
+        keep: &std::collections::BTreeSet<(String, u64)>,
+    ) -> anyhow::Result<usize> {
+        *self.reload_gate.write().await = true;
+        self.prune_stale_live(keep)
+    }
+
     /// Delete stale live-named epochs after the runtime has identified and
     /// closed its exact resident set. Remote replicas remain authoritative.
     pub fn prune_stale_live(
@@ -7617,6 +7649,11 @@ mod evict_trim_tests {
         /// While set, deletes under the prefix park until `release_deletes`.
         hold_deletes: AtomicBool,
         deletes_released: Notify,
+        /// While set, GETs under the prefix park until `release_gets`, so a
+        /// restore can be held mid-flight.
+        hold_gets: AtomicBool,
+        gets_entered: Notify,
+        gets_released: Notify,
     }
 
     impl CountingStore {
@@ -7633,6 +7670,9 @@ mod evict_trim_tests {
                 fail_after: AtomicU64::new(u64::MAX),
                 hold_deletes: AtomicBool::new(false),
                 deletes_released: Notify::new(),
+                hold_gets: AtomicBool::new(false),
+                gets_entered: Notify::new(),
+                gets_released: Notify::new(),
             }
         }
 
@@ -7671,6 +7711,27 @@ mod evict_trim_tests {
         fn release_deletes(&self) {
             self.hold_deletes.store(false, Ordering::SeqCst);
             self.deletes_released.notify_waiters();
+        }
+
+        fn hold_gets(&self) {
+            self.hold_gets.store(true, Ordering::SeqCst);
+        }
+
+        /// Resolves once a GET is parked on the hold.
+        async fn wait_get_entered(&self) {
+            loop {
+                let entered = self.gets_entered.notified();
+                if self.hold_gets.load(Ordering::SeqCst) {
+                    entered.await;
+                    return;
+                }
+                tokio::task::yield_now().await;
+            }
+        }
+
+        fn release_gets(&self) {
+            self.hold_gets.store(false, Ordering::SeqCst);
+            self.gets_released.notify_waiters();
         }
 
         fn under(&self, location: &ObjPath) -> bool {
@@ -7726,6 +7787,16 @@ mod evict_trim_tests {
             location: &ObjPath,
             options: GetOptions,
         ) -> StoreResult<GetResult> {
+            if self.under(location) {
+                loop {
+                    let released = self.gets_released.notified();
+                    if !self.hold_gets.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    self.gets_entered.notify_waiters();
+                    released.await;
+                }
+            }
             self.inner.get_opts(location, options).await
         }
 
@@ -8571,6 +8642,99 @@ mod evict_trim_tests {
             }
             notified.await;
         }
+    }
+
+    /// A clean reload's prune keeps only the core's resident cells and
+    /// deletes every other live database. A restore the core retired when
+    /// the preserve began still runs in the shell, and one that wrote its
+    /// database after the prune listed the directories left a live file
+    /// behind the clean-reload marker: the replacement then resumed that
+    /// epoch as its exact base, a sparse one if the restore was paged
+    /// (meln1k/cellDST 1bdbe50). The reload's prune now closes its
+    /// activation gate first, so every restore in flight has finished and
+    /// its file is deleted, and an activation that starts later is refused.
+    #[test]
+    fn a_clean_reload_prune_waits_out_the_restores_in_flight() {
+        let runtime = asyncrt::shared_test_runtime();
+        runtime.block_on(async {
+            let _temp = test_watch();
+            let watch = _temp.path().to_path_buf();
+            let store = Arc::new(CountingStore::new("cells/c/ltx/"));
+            let repl = Arc::new(LtxRepl::start_with_store_for_test(&watch, store.clone()));
+            repl.activate(ActivationOptions {
+                cell: "c",
+                epoch: 1,
+                fresh: true,
+                took_over: false,
+                resume_local: false,
+                prior: None,
+            })
+            .await
+            .unwrap();
+            sql_write(&db_path(&watch, "c", 1));
+            assert!(matches!(
+                repl.sync_wait("c", 1, Duration::from_secs(10)).await,
+                SyncWait::Durable
+            ));
+            let keep = std::collections::BTreeSet::from([("c".to_string(), 1)]);
+
+            // The retired restore hangs on its first GET, as one does on a
+            // slow bucket, while the preserve that retired it runs the prune.
+            store.hold_gets();
+            let restoring = {
+                let repl = repl.clone();
+                tokio::spawn(async move {
+                    repl.activate(ActivationOptions {
+                        cell: "c",
+                        epoch: 2,
+                        fresh: false,
+                        took_over: false,
+                        resume_local: false,
+                        prior: None,
+                    })
+                    .await
+                })
+            };
+            store.wait_get_entered().await;
+            let pruning = {
+                let repl = repl.clone();
+                let keep = keep.clone();
+                tokio::spawn(async move { repl.prune_for_reload(&keep).await })
+            };
+            store.release_gets();
+            pruning.await.unwrap().unwrap();
+            restoring
+                .await
+                .unwrap()
+                .expect("the restore in flight completes");
+
+            let live: std::collections::BTreeSet<_> = repl
+                .local_cells()
+                .into_iter()
+                .filter(|cell| cell.live)
+                .map(|cell| (cell.id, cell.epoch))
+                .collect();
+            assert_eq!(
+                live, keep,
+                "a live database outside the resident set outlives the prune"
+            );
+            // A restore that starts after the prune is refused, so no later
+            // write can recreate a file the prune already passed.
+            assert!(
+                repl.activate(ActivationOptions {
+                    cell: "c",
+                    epoch: 3,
+                    fresh: false,
+                    took_over: false,
+                    resume_local: false,
+                    prior: None,
+                })
+                .await
+                .is_err(),
+                "the closed gate refuses an activation"
+            );
+            shutdown(Arc::into_inner(repl).unwrap()).await;
+        });
     }
 
     /// Three write+sync rounds, then eviction: the trim deletes exactly the
