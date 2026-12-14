@@ -44,7 +44,7 @@ use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use std::convert::Infallible;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use tokio::sync::{mpsc, oneshot, watch};
 
@@ -886,26 +886,101 @@ async fn arm_cron_schedule(app: AppHandle, cell: String) -> anyhow::Result<()> {
 /// node -- the same arbiter that makes an alarm fire once per fleet makes a
 /// cron trigger fire once too. Boot and adoption both come through here, so
 /// a schedule change arrives with the deployment that carries it.
-fn spawn_cron_arm(app: AppHandle) {
-    let Some(cell) = app.runtime.as_ref().and_then(|runtime| runtime.cron_cell()) else {
-        return;
-    };
-    tokio::spawn(async move {
+///
+/// The armer also records its own state: which generation's schedule this
+/// process has armed, and whether an armer is already running.
+///
+/// Arming is idempotent for one generation but not free -- it routes a
+/// request to the reserved cell -- and it can fail: the cell may not
+/// activate, or the node may hold no authority yet. A failed arm leaves the
+/// schedule silent, so every pointer-watcher round asks again, including a
+/// round that finds the deployment unchanged. That last round is the only
+/// one a healthy steady-state node runs, so without it a deploy whose arm
+/// lost one race with a busy cell would never fire `scheduled()` at all.
+#[derive(Clone, Default)]
+struct CronArmer {
+    state: Arc<Mutex<CronArmState>>,
+}
+
+#[derive(Default)]
+struct CronArmState {
+    /// The generation whose schedule is armed, or which declares none.
+    armed: Option<u64>,
+    /// An armer task is running, and it notices a newer generation itself.
+    running: bool,
+}
+
+impl CronArmer {
+    /// Ask for the current generation's schedule to be armed.
+    ///
+    /// Idempotent: one armer runs at a time, and a generation arms once.
+    fn ensure(&self, app: AppHandle) {
+        let Some(generation) = app
+            .runtime
+            .as_ref()
+            .map(|runtime| runtime.generation().id())
+        else {
+            return;
+        };
+        let Ok(mut state) = self.state.lock() else {
+            return;
+        };
+        if state.running || state.armed == Some(generation) {
+            return;
+        }
+        state.running = true;
+        drop(state);
+        let armer = self.clone();
+        tokio::spawn(async move { armer.run(app).await });
+    }
+
+    /// Arm the current generation, then any generation adopted meanwhile.
+    async fn run(&self, app: AppHandle) {
+        loop {
+            let Some(runtime) = app.runtime.as_ref() else {
+                return self.finish(None);
+            };
+            let generation = runtime.generation().id();
+            // A generation with no `triggers.crons` has nothing to arm; a
+            // deployment that adds one arrives as a new generation.
+            let armed = match runtime.cron_cell() {
+                None => true,
+                Some(cell) => self.arm_generation(app.clone(), cell).await,
+            };
+            if !armed {
+                // The next watcher round asks again; this one is spent.
+                return self.finish(None);
+            }
+            // An adoption that landed while the arm was in flight must not
+            // wait a whole poll interval for its own arm.
+            if app
+                .runtime
+                .as_ref()
+                .map(|runtime| runtime.generation().id())
+                == Some(generation)
+            {
+                return self.finish(Some(generation));
+            }
+        }
+    }
+
+    /// Arm one generation's reserved cell. `true` means the cell
+    /// acknowledged the arm.
+    async fn arm_generation(&self, app: AppHandle, cell: String) -> bool {
         // Routing needs node authority, exactly as the wake scan does.
         let deadline = Instant::now() + std::time::Duration::from_secs(30);
         while !app.healthy().await {
             if Instant::now() >= deadline {
                 tracing::warn!(cell, "cron schedule not armed: no node authority");
-                return;
+                return false;
             }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
-        // A failed arm leaves the schedule silent until the next adoption,
-        // so retry rather than log once. The backoff is bounded because a
-        // fleet that cannot route for a minute has a larger problem.
+        // Retry within one round rather than log once: a single lost race
+        // with the activation gate is common, a minute of failures is not.
         for attempt in 0..5 {
             match arm_cron_schedule(app.clone(), cell.clone()).await {
-                Ok(()) => return,
+                Ok(()) => return true,
                 Err(error) if attempt == 4 => {
                     tracing::error!(cell, %error, "cron schedule not armed");
                 }
@@ -916,7 +991,18 @@ fn spawn_cron_arm(app: AppHandle) {
                 }
             }
         }
-    });
+        false
+    }
+
+    fn finish(&self, armed: Option<u64>) {
+        let Ok(mut state) = self.state.lock() else {
+            return;
+        };
+        state.running = false;
+        if armed.is_some() {
+            state.armed = armed;
+        }
+    }
 }
 
 /// Adopt the deployment `pointer` names.
@@ -932,6 +1018,7 @@ async fn adopt_deployment(
     pointer: DeployPointer,
     force: bool,
     ownership: Option<&BucketOwnership>,
+    cron: &CronArmer,
 ) -> ReloadOutcome {
     let Some(runtime) = app.runtime.as_ref() else {
         return ReloadOutcome::Failed {
@@ -989,7 +1076,7 @@ async fn adopt_deployment(
         max_age_ms: cello::generation::max_age().as_millis() as u64,
         eager_classes: adopted.reserved_classes(),
     });
-    spawn_cron_arm(app.clone());
+    cron.ensure(app.clone());
     ReloadOutcome::Adopted {
         generation: adopted.id(),
         version: adopted.version().to_string(),
@@ -1014,6 +1101,7 @@ fn start_pointer_watcher(
     region: String,
     mut requests: cello::generation::ReloadReceiver,
     ownership: Option<Arc<BucketOwnership>>,
+    cron: CronArmer,
 ) {
     tokio::spawn(async move {
         let period = cello::generation::poll_interval();
@@ -1057,6 +1145,7 @@ fn start_pointer_watcher(
                                 pointer,
                                 request.force,
                                 ownership.as_deref(),
+                                &cron,
                             )
                             .await
                         }
@@ -1104,6 +1193,11 @@ fn start_pointer_watcher(
                     }
                 }
             }
+            // Every round is another chance to arm: a failed arm (no
+            // authority yet, a cell that could not activate) left the
+            // schedule silent, and an unchanged pointer is the normal
+            // steady state, so this round is the only retry it gets.
+            cron.ensure(app.clone());
             if let Some(reply) = request.reply {
                 let _ = reply.send(outcome);
             }
@@ -5460,9 +5554,11 @@ async fn async_main(
         .detach();
     }
 
-    // Arm the schedule, then watch the pointer. Adoption arms it again, so
-    // a cron change travels with the deployment that carries it.
-    spawn_cron_arm(app.clone());
+    // Arm the schedule, then watch the pointer. Adoption arms it again, and
+    // the watcher retries an arm that failed, so a cron change travels with
+    // the deployment that carries it.
+    let cron = CronArmer::default();
+    cron.ensure(app.clone());
     if let Some(bucket) = deploy_bucket {
         start_pointer_watcher(
             app.clone(),
@@ -5471,6 +5567,7 @@ async fn async_main(
             settings.region.clone(),
             reload_rx,
             ready_ownership.clone(),
+            cron,
         );
     }
     if let Some(client) = deploy_agent {
