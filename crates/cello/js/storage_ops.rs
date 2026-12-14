@@ -849,7 +849,8 @@ fn throw_sql_cursor_foreign(scope: &mut v8::PinScope) {
         "Cannot perform I/O on behalf of a different Durable Object. I/O objects \
          (such as streams, request/response bodies, and others) created in the context of one \
          Durable Object cannot be accessed from a different Durable Object in the same isolate. \
-         This is a limitation of Cloudflare Workers which allows us to improve overall performance.",
+         This is a limitation of Cloudflare Workers which allows us to improve overall performance. \
+         (I/O type: State)",
     )
     .unwrap();
     let exception = v8::Exception::error(scope, message);

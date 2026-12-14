@@ -365,8 +365,9 @@ fn a_facet_cannot_reach_a_sibling_facets_cells() {
     assert!(
         strings(&through_cursor["errors"])
             .iter()
-            .any(|error| error.contains("different Durable Object")),
-        "the cursor step did not refuse: {through_cursor}"
+            .any(|error| error.contains("different Durable Object")
+                && error.ends_with("(I/O type: State)")),
+        "the cursor step did not refuse with workerd's I/O type suffix: {through_cursor}"
     );
 
     // A listing iterator the victim leaves in the shared globals is the same

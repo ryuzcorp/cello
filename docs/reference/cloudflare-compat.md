@@ -309,8 +309,11 @@ service; the [KV](../services/kv.md), [R2](../services/r2.md) and
   `close()` ends the query without stepping it, returns the native statement
   to the cache, is idempotent, and preserves `rowsRead`, `rowsWritten` and
   `columnNames`; a closed cursor answers `{ done: true }` from `next()` and
-  an empty `toArray()`/`raw()`. It throws when called from another Durable
-  Object, and `using cursor = sql.exec(...)` closes it on block exit.
+  an empty `toArray()`/`raw()`. `rowsWritten` is per statement: early close
+  reports the rows this statement already wrote, and interleaved writes on
+  the connection do not change it. It throws when called from another
+  Durable Object (with workerd's `(I/O type: State)` suffix), and
+  `using cursor = sql.exec(...)` closes it on block exit.
 - **Durable Object session bookmarks are a local counter, and point-in-time
   recovery does not exist.** A local storage back-end has no PITR, exactly as
   workerd's local back end has none. `storage.getCurrentBookmark()` resolves
@@ -475,10 +478,16 @@ The `tail` and `email` handlers are unavailable.
   `no_rpc_dispose_cancels_call` opts out), disposing it while in flight
   cancels the call, rejects the promise with an `AbortError` (`The RPC call
   was canceled because its promise was disposed.`), and ends a stateless
-  callee's pending I/O; a canceled Durable Object method still runs to
-  completion, as on workerd. Without the flag disposing a pending promise
-  waits for the call and only disposes its result once it completes. A
-  `using` declaration's disposal does not produce an unhandled rejection.
+  callee's pending I/O on the cross-isolate service path; on a same-isolate
+  loopback call it cancels the callee's pending timers and owned stub
+  operations. A canceled Durable Object method still runs to completion, as
+  on workerd. Under the same flag a `Fetcher.scheduled()` promise is
+  disposable: disposing it while in flight cancels the scheduled event and
+  rejects with `The scheduled() call was canceled because its promise was
+  disposed.` Without the flag disposing a pending RPC promise waits for the
+  call and only disposes its result once it completes (and `scheduled()`
+  returns a plain promise). A `using` declaration's disposal does not
+  produce an unhandled rejection.
 - Workerd stub lifetimes differ in three cases: a stub you use only from
   `waitUntil` work after the handler settles is already disposed; a stub
   a Durable Object stores on its instance does not survive into a later
@@ -1046,8 +1055,9 @@ Cello honors these compatibility flags:
   `wasm_source_url_support` is enabled).
 - `rpc_dispose_cancels_call`, implied for compatibility dates on or after
   2027-01-12; `no_rpc_dispose_cancels_call` opts out. Disposing an in-flight
-  RPC call promise cancels the call and rejects with an `AbortError`; without
-  it disposal only disposes the result when the call completes.
+  RPC call promise or `Fetcher.scheduled()` promise cancels it and rejects
+  with an `AbortError`; without it disposal only disposes the RPC result when
+  the call completes and `scheduled()` has no `Symbol.dispose`.
 - The static-assets navigation flags
 
 Cello accepts every other flag without effect.

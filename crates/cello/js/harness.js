@@ -2653,6 +2653,7 @@ class Timeout {
   #args;
   #repeat;
   #live = false;
+  #ctxUnhook = null;
   constructor(id, callback, delay, args, repeat) {
     this.#id = id;
     this.#callback = callback;
@@ -2660,6 +2661,7 @@ class Timeout {
     this.#args = args;
     this.#repeat = repeat;
     this.#arm();
+    this.#ctxUnhook = __ctxHookAbort(() => this.#cancel());
     __timerHandles.set(id, this);
   }
   #arm() {
@@ -2693,6 +2695,7 @@ class Timeout {
         if (__timerHandles.get(this.#id) === this) {
           __timerHandles.delete(this.#id);
         }
+        this.#unhookCtx();
       }
       this.#callback(...this.#args);
     };
@@ -2732,10 +2735,17 @@ class Timeout {
     this.#id = __timer_alloc();
     __timerHandles.set(this.#id, this);
     this.#arm();
+    this.#ctxUnhook = __ctxHookAbort(() => this.#cancel());
     return this;
+  }
+  #unhookCtx() {
+    const unhook = this.#ctxUnhook;
+    this.#ctxUnhook = null;
+    if (unhook !== null) unhook();
   }
   #cancel() {
     this.#live = false;
+    this.#unhookCtx();
     if (__timerHandles.get(this.#id) === this) {
       __timerHandles.delete(this.#id);
     }
@@ -6292,30 +6302,103 @@ const __makeServiceBinding = __cello.__makeServiceBinding =
   },
   // Workerd's test-visible Fetcher.scheduled(): invoke the target's
   // scheduled handler and report the outcome.
-  async scheduled(options = {}) {
-    if (script !== __cell.script || entrypoint !== null ||
-        typeof __cell.selfScheduled !== "function")
-      throw new Error(
-        "scheduled() is only implemented for same-script service " +
-        "bindings whose target has a scheduled handler");
-    let noRetry = false;
-    const ctrl = {
-      scheduledTime: options.scheduledTime === undefined
-        ? Date.now() : Number(options.scheduledTime),
-      cron: options.cron === undefined ? "" : String(options.cron),
-      noRetry() { noRetry = true; },
+  scheduled(options = {}) {
+    let cancelScheduled = null;
+    const run = async () => {
+      if (script !== __cell.script || entrypoint !== null ||
+          typeof __cell.selfScheduled !== "function")
+        throw new Error(
+          "scheduled() is only implemented for same-script service " +
+          "bindings whose target has a scheduled handler");
+      let noRetry = false;
+      const ctrl = {
+        scheduledTime: options.scheduledTime === undefined
+          ? Date.now() : Number(options.scheduledTime),
+        cron: options.cron === undefined ? "" : String(options.cron),
+        noRetry() { noRetry = true; },
+      };
+      const ctxId = __ctxNext();
+      const ctx = __beginEvent();
+      let eventEnded = false;
+      const endEvent = () => {
+        if (eventEnded) return null;
+        eventEnded = true;
+        return __endEvent();
+      };
+      cancelScheduled = () => {
+        const error = new DOMException(
+          "The scheduled() call was canceled because its promise was disposed.",
+          "AbortError");
+        __ctxAbort(ctxId, error);
+        endEvent();
+      };
+      let result;
+      try {
+        result = __ctxRun(ctxId, () =>
+          __cell.selfScheduled(ctrl, __cell.env, ctx));
+      } catch (error) {
+        endEvent();
+        __ctxEnd(ctxId);
+        throw error;
+      }
+      try {
+        await result;
+        const drain = endEvent();
+        // scheduled() reports the event outcome, so it cannot return while the
+        // work that defines that event is still pending. Fetch replies differ:
+        // a streamed response can depend on waitUntil work and must return first.
+        if (drain !== null) await drain;
+        return { outcome: "ok", noRetry };
+      } catch (error) {
+        const drain = endEvent();
+        if (drain !== null) await drain;
+        throw error;
+      } finally {
+        __ctxEnd(ctxId);
+      }
     };
-    const ctx = __beginEvent();
-    try {
-      await __cell.selfScheduled(ctrl, __cell.env, ctx);
-      return { outcome: "ok", noRetry };
-    } finally {
-      const drain = __endEvent();
-      // scheduled() reports the event outcome, so it cannot return while the
-      // work that defines that event is still pending. Fetch replies differ:
-      // a streamed response can depend on waitUntil work and must return first.
-      if (drain !== null) await drain;
+    const raw = run();
+    if (!__rpcDisposeCancelsCall()) return raw;
+    let state = 0; // 0 pending, 1 fulfilled, 2 rejected
+    let disposed = false;
+    let resolveOuter;
+    let rejectOuter;
+    const outer = new Promise((resolve, reject) => {
+      resolveOuter = resolve;
+      rejectOuter = reject;
+    });
+    raw.then(
+      (value) => {
+        state = 1;
+        if (!disposed) resolveOuter(value);
+      },
+      (error) => {
+        state = 2;
+        if (!disposed) rejectOuter(error);
+      },
+    );
+    const dispose = () => {
+      if (disposed) return;
+      disposed = true;
+      if (state !== 0) return;
+      outer.catch(() => {});
+      const cancelNow = cancelScheduled;
+      cancelScheduled = null;
+      if (cancelNow !== null) {
+        try { cancelNow(); } catch {}
+      }
+      rejectOuter(new DOMException(
+        "The scheduled() call was canceled because its promise was disposed.",
+        "AbortError"));
+    };
+    if (typeof Symbol.dispose === "symbol") {
+      Object.defineProperty(outer, Symbol.dispose, {
+        value: dispose,
+        configurable: true,
+        writable: true,
+      });
     }
+    return outer;
   },
   };
   // An omitted entrypoint selects the module's default export, which may be a
@@ -6631,6 +6714,24 @@ const __ctxAdopt = () => {
   const now = __ctxNow();
   return now !== undefined && __ctxLive.has(now) ? now : undefined;
 };
+// ctx id -> Set of cancellation callbacks for timers and other JS-owned
+// pending I/O created in that context. Running them on abort stops the
+// native operation and leaves its awaiting continuation suspended, so a
+// disposed local loopback or scheduled event cannot leak side effects.
+const __ctxCancelHooks = new Map();
+const __ctxHookAbort = (fn) => {
+  const id = __ctxNow();
+  if (id === undefined) return null;
+  let hooks = __ctxCancelHooks.get(id);
+  if (hooks === undefined) __ctxCancelHooks.set(id, hooks = new Set());
+  hooks.add(fn);
+  return () => {
+    const live = __ctxCancelHooks.get(id);
+    if (live === undefined) return;
+    live.delete(fn);
+    if (live.size === 0) __ctxCancelHooks.delete(id);
+  };
+};
 // ctx id -> Set of reject callbacks for stub ops in flight against
 // that context. A hung callee never settles, so a context abort
 // must reject its pending callers directly.
@@ -6699,6 +6800,13 @@ const __ctxAbort = (id, reason) => {
     : reason;
   __abortedCtxs.set(id, stored);
   __ctxEnd(id);
+  const hooks = __ctxCancelHooks.get(id);
+  if (hooks !== undefined) {
+    __ctxCancelHooks.delete(id);
+    for (const hook of [...hooks]) {
+      try { hook(stored); } catch {}
+    }
+  }
   const pending = __ctxPendingOps.get(id);
   if (pending === undefined) return;
   __ctxPendingOps.delete(id);
@@ -8576,9 +8684,11 @@ const __entrypointSession = (name, local, script, makeInst, propsSc) => ({
   call: (path, args) => {
     const argsSc = __rpcOut(args, local ? true : "do");
     if (local) {
+      let cancelLocal = null;
       const raw = (async () => __rpcDes(await __entrypointOp(
-        name, path, argsSc, true, makeInst)))();
-      return __decorateRpcCall(raw, null);
+        name, path, argsSc, true, makeInst, undefined,
+        (cancelEntry) => { cancelLocal = cancelEntry; })))();
+      return __decorateRpcCall(raw, () => cancelLocal?.());
     }
     const token = __rpcNewCancelToken();
     const raw = (async () => __rpcDes(
@@ -10484,7 +10594,7 @@ __cello.__cancelPendingEvents = (ids) => {
 // `props` is the caller's per-stub props (Workerd's
 // getEntrypoint(name, { props })); undefined leaves the entrypoint's
 // default empty props.
-const __entrypointOp = (name, path, argsSc, local, makeInst, props) => {
+const __entrypointOp = (name, path, argsSc, local, makeInst, props, cancelOut) => {
   const id = __ctxNext();
   return __ctxRun(id, () => {
   const pendingId = __nextPendingEventId++;
@@ -10492,6 +10602,16 @@ const __entrypointOp = (name, path, argsSc, local, makeInst, props) => {
   const cancellation = new Promise((_, reject) => { cancel = reject; });
   __pendingEvents.set(pendingId, cancel);
   __pending_event_begin(pendingId);
+  // Disposing a local loopback call cancels the nested pending event and
+  // aborts its context, which cancels timers and stub ops owned by the
+  // callee instead of letting its work run to completion.
+  if (cancelOut !== undefined) {
+    cancelOut(() => {
+      const error = __rpcDisposedError();
+      __ctxAbort(id, error);
+      cancel(error);
+    });
+  }
   const running = (async () => {
   // Decoded inside the try: a corrupt-args throw rejects the call after
   // the outer finally ends the context (below), instead of escaping

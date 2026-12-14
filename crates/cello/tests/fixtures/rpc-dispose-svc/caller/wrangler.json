@@ -1,0 +1,15 @@
+{
+  "name": "rpc-dispose-svc-caller",
+  "main": "worker.js",
+  "compatibility_date": "2026-12-14",
+  "compatibility_flags": ["rpc_dispose_cancels_call"],
+  "no_bundle": true,
+  "services": [{ "binding": "CALLEE", "service": "rpc-dispose-svc-callee" }],
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "rpc-dispose-svc",
+      "database_id": "22222222-2222-2222-2222-222222222222"
+    }
+  ]
+}

@@ -786,6 +786,61 @@ export class Probe {
         sql.exec("DROP TABLE close_big");
         return report(out);
       },
+      async "/sql-cursor-rows-written"() {
+        // Cursor rowsWritten is per statement: early close reports the writes
+        // the statement reached, and interleaved writes on other cursors do
+        // not leak into this cursor's count.
+        const sql = this.state.storage.sql;
+        sql.exec("DROP TABLE IF EXISTS rw_cursor;");
+        sql.exec("CREATE TABLE rw_cursor (id INTEGER PRIMARY KEY)");
+        const out = {};
+        {
+          const write = sql.exec(
+            "INSERT INTO rw_cursor (id) VALUES (1), (2), (3) RETURNING id");
+          const first = write.next();
+          out.earlyFirst = first;
+          out.earlyBefore = write.rowsWritten;
+          write.close();
+          out.earlyAfter = write.rowsWritten;
+        }
+        sql.exec("DELETE FROM rw_cursor");
+        sql.exec("INSERT INTO rw_cursor (id) VALUES (10), (11)");
+        {
+          const read = sql.exec(
+            "SELECT id FROM rw_cursor WHERE id <= 11 ORDER BY id");
+          out.closeReadFirst = read.next();
+          sql.exec("INSERT INTO rw_cursor (id) VALUES (20), (21)");
+          out.closeReadBefore = read.rowsWritten;
+          read.close();
+          out.closeReadAfter = read.rowsWritten;
+        }
+        {
+          const read = sql.exec(
+            "SELECT id FROM rw_cursor WHERE id >= 20 ORDER BY id");
+          out.exhaustReadFirst = read.next();
+          sql.exec("INSERT INTO rw_cursor (id) VALUES (30)");
+          out.exhaustReadRest = read.toArray();
+          out.exhaustReadWritten = read.rowsWritten;
+          read.close();
+          out.exhaustReadAfter = read.rowsWritten;
+        }
+        {
+          sql.exec("DROP TABLE IF EXISTS rw_log");
+          sql.exec("CREATE TABLE rw_log (x INTEGER)");
+          sql.exec("DROP TRIGGER IF EXISTS rw_trig");
+          sql.exec(
+            "CREATE TRIGGER rw_trig AFTER INSERT ON rw_cursor " +
+            "BEGIN INSERT INTO rw_log VALUES (new.id); END");
+          const trig = sql.exec(
+            "INSERT INTO rw_cursor (id) VALUES (40), (41) RETURNING id");
+          out.triggerRest = trig.toArray();
+          out.triggerWritten = trig.rowsWritten;
+        }
+        sql.exec("DROP TRIGGER rw_trig");
+        sql.exec("DROP TABLE rw_log");
+        sql.exec("DROP TABLE rw_cursor");
+        return report(out);
+      },
       async "/sql-types"() {
         const sql = this.state.storage.sql;
         sql.exec("DROP TABLE IF EXISTS t2");

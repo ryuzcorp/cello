@@ -15,7 +15,7 @@
 //! db now holds exactly one cell.
 use anyhow::Context as _;
 use rusqlite::{Connection, OptionalExtension, ToSql};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString};
 use std::ops::Bound;
@@ -370,7 +370,11 @@ struct SqlCursor {
     scope: String,
     database: *mut rusqlite::ffi::sqlite3,
     statement: *mut rusqlite::ffi::sqlite3_stmt,
-    changes_before: u64,
+    /// Rows this statement wrote, counted from SQLite's update hook while
+    /// each step runs. Unlike a connection total-changes delta this is
+    /// per-statement, so interleaved writes cannot pollute it and a partial
+    /// write cursor still reports the rows it already wrote.
+    rows_written: u64,
     cache_query: Option<Arc<str>>,
     /// The instant the whole scan must abort, when the operator bounded
     /// application statements. Set at cursor creation; every step arms the
@@ -2013,6 +2017,38 @@ unsafe fn total_changes_for_handle(database: *mut rusqlite::ffi::sqlite3) -> u64
     rusqlite::ffi::sqlite3_total_changes64(database) as u64
 }
 
+thread_local! {
+    static SQL_STEP_ROWS_WRITTEN: Cell<u64> = const { Cell::new(0) };
+}
+
+unsafe extern "C" fn count_sql_step_write(
+    _user: *mut std::os::raw::c_void,
+    _op: std::os::raw::c_int,
+    _database: *const std::os::raw::c_char,
+    _table: *const std::os::raw::c_char,
+    _rowid: rusqlite::ffi::sqlite3_int64,
+) {
+    SQL_STEP_ROWS_WRITTEN.with(|writes| writes.set(writes.get().saturating_add(1)));
+}
+
+/// Step `statement` and count the rows it writes through SQLite's update
+/// hook. Called synchronously around one step, so the thread-local count
+/// belongs only to this statement even when another cursor's statement runs
+/// on the same connection before or after it. Workerd's per-query
+/// `rowsWritten` is this status counter, not the connection-wide
+/// `total_changes` position.
+unsafe fn sqlite3_step_with_writes(
+    database: *mut rusqlite::ffi::sqlite3,
+    statement: *mut rusqlite::ffi::sqlite3_stmt,
+) -> (i32, u64) {
+    SQL_STEP_ROWS_WRITTEN.with(|writes| writes.set(0));
+    rusqlite::ffi::sqlite3_update_hook(database, Some(count_sql_step_write), std::ptr::null_mut());
+    let step = rusqlite::ffi::sqlite3_step(statement);
+    rusqlite::ffi::sqlite3_update_hook(database, None, std::ptr::null_mut());
+    let writes = SQL_STEP_ROWS_WRITTEN.with(|writes| writes.replace(0));
+    (step, writes)
+}
+
 pub enum StoredValue {
     LegacyJson(String),
     V8(Vec<u8>),
@@ -2590,7 +2626,6 @@ fn sql_cursor_start_values_with_deadline(
                 }
                 let _deadline = StatementDeadline::arm(database, remaining);
                 let started_in_transaction = rusqlite::ffi::sqlite3_get_autocommit(database) == 0;
-                let changes_before = total_changes_for_handle(database);
                 let start = sql.as_ptr();
                 let mut source = start;
                 let mut saw_prefix = false;
@@ -2681,7 +2716,7 @@ fn sql_cursor_start_values_with_deadline(
                     if cache_query.is_none() && !cache_busy && !saw_prefix {
                         cache_query = register_cached_sql_statement(scope, query, statement);
                     }
-                    let step = rusqlite::ffi::sqlite3_step(statement);
+                    let (step, rows_written) = sqlite3_step_with_writes(database, statement);
                     return match step {
                         rusqlite::ffi::SQLITE_ROW => {
                             // Read metadata after the first step so SQLite has
@@ -2691,21 +2726,17 @@ fn sql_cursor_start_values_with_deadline(
                             Ok((
                                 database,
                                 statement,
-                                changes_before,
                                 columns,
                                 Some(row),
-                                0,
+                                rows_written,
                                 cache_query,
                             ))
                         }
                         rusqlite::ffi::SQLITE_DONE => {
                             let columns = sql_cursor_columns(statement);
-                            let rows_written =
-                                total_changes_for_handle(database).saturating_sub(changes_before);
                             Ok((
                                 database,
                                 statement,
-                                changes_before,
                                 columns,
                                 None,
                                 rows_written,
@@ -2738,7 +2769,7 @@ fn sql_cursor_start_values_with_deadline(
     if deadline.is_some() && statement_timed_out() && result.is_err() {
         result = Err(statement_timeout_error(timeout_ms));
     }
-    let (database, statement, changes_before, columns, row, rows_written, cache_query) = result?;
+    let (database, statement, columns, row, rows_written, cache_query) = result?;
 
     if row.is_none() {
         if let Some(query) = cache_query.as_deref() {
@@ -2762,7 +2793,7 @@ fn sql_cursor_start_values_with_deadline(
                 scope: scope.to_string(),
                 database,
                 statement,
-                changes_before,
+                rows_written,
                 cache_query,
                 deadline,
                 timeout_ms,
@@ -2822,13 +2853,13 @@ pub fn sql_cursor_next(cursor_id: u64) -> Result<(Option<Vec<SqlValue>>, u64), S
             return Err(statement_timeout_error(timeout_ms));
         }
         let _deadline = StatementDeadline::arm(cursor.database, remaining);
-        let step = unsafe { rusqlite::ffi::sqlite3_step(cursor.statement) };
+        let (step, step_written) =
+            unsafe { sqlite3_step_with_writes(cursor.database, cursor.statement) };
+        cursor.rows_written = cursor.rows_written.saturating_add(step_written);
         match step {
             rusqlite::ffi::SQLITE_ROW => Ok((Some(unsafe { sql_cursor_row(cursor.statement) }), 0)),
             rusqlite::ffi::SQLITE_DONE => {
-                let rows_written = unsafe {
-                    total_changes_for_handle(cursor.database).saturating_sub(cursor.changes_before)
-                };
+                let rows_written = cursor.rows_written;
                 cursors.remove(&cursor_id);
                 Ok((None, rows_written))
             }
@@ -2876,10 +2907,7 @@ pub fn sql_cursor_close_counts(cursor_id: u64) -> Option<u64> {
     sql_cursors(|cursors| {
         let mut cursors = cursors.borrow_mut();
         let cursor = cursors.get(&cursor_id)?;
-        // SAFETY: the cursor owns a live statement on a connection that
-        // remains live until the cursor is removed below.
-        let rows_written = unsafe { total_changes_for_handle(cursor.database) }
-            .saturating_sub(cursor.changes_before);
+        let rows_written = cursor.rows_written;
         cursors.remove(&cursor_id);
         Some(rows_written)
     })

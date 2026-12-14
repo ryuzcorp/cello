@@ -362,11 +362,20 @@ export const cases = [
   // #384: close()/Symbol.dispose landed in workerd after the pinned
   // 2026-11-21 build (commit 6bf27f0, 2026-11-23); run on wd-new 1.20261211+.
   { name: "do/sql-cursor-close", fixture: "do", path: "/sql-cursor-close", minWorkerd: "1.20261211.1" },
+  { name: "do/sql-cursor-rows-written", fixture: "do", path: "/sql-cursor-rows-written", minWorkerd: "1.20261211.1" },
   // #395: rpc_dispose_cancels_call is newer than the pinned workerd build;
   // the cases pin the flag/opt-out against wd-new 1.20261211+.
   { name: "rpc-dispose/pending", fixture: "rpc-dispose", path: "/pending?id=flag", minWorkerd: "1.20261211.1" },
   { name: "rpc-dispose/using", fixture: "rpc-dispose", path: "/using?id=flag-using", minWorkerd: "1.20261211.1" },
   { name: "rpc-dispose/after", fixture: "rpc-dispose", path: "/after?id=flag-after", minWorkerd: "1.20261211.1" },
+  { name: "rpc-dispose/entrypoint-local", fixture: "rpc-dispose", path: "/entrypoint-pending?id=ep-local&via=local", minWorkerd: "1.20261211.1" },
+  { name: "rpc-dispose/entrypoint-svc", fixture: "rpc-dispose", path: "/entrypoint-pending?id=ep-svc&via=svc", minWorkerd: "1.20261211.1" },
+  // Workerd main gates scheduled() disposal and uses the scheduled-specific
+  // AbortError message; the published 1.20261211 binary predates that change,
+  // so this compares the shared disposal/cancellation outcome while the Cello
+  // integration suite pins the exact message and flag-off behavior.
+  { name: "rpc-dispose/scheduled", fixture: "rpc-dispose", path: "/scheduled-pending?id=sched-flag", minWorkerd: "1.20261211.1" },
+  { name: "rpc-dispose/scheduled-using", fixture: "rpc-dispose", path: "/scheduled-using?id=sched-using", minWorkerd: "1.20261211.1" },
   { name: "rpc-dispose-legacy/pending", fixture: "rpc-dispose-legacy", path: "/pending?id=legacy", minWorkerd: "1.20261211.1" },
   { name: "rpc-dispose-legacy/using", fixture: "rpc-dispose-legacy", path: "/using?id=legacy-using", minWorkerd: "1.20261211.1" },
   { name: "rpc-dispose-legacy/after", fixture: "rpc-dispose-legacy", path: "/after?id=legacy-after", minWorkerd: "1.20261211.1" },

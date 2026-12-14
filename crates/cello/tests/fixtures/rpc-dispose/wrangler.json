@@ -3,6 +3,10 @@
   "main": "worker.js",
   "compatibility_date": "2026-10-08",
   "no_bundle": true,
+  "services": [
+    { "binding": "SVC", "service": "rpc-disposal", "entrypoint": "Local" },
+    { "binding": "SELF", "service": "rpc-disposal" }
+  ],
   "durable_objects": {
     "bindings": [
       {
