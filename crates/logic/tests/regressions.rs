@@ -3457,3 +3457,77 @@ fn memory_pressure_shedding_retires_parked_cells() {
     );
     assert_eq!(shell.state.parked(), 0);
 }
+
+/// L-44, second suspicion: an alarm timer that fires after the node lease
+/// lapsed must neither fire the alarm nor drop it.
+///
+/// Authority loss is not a hiccup the process survives: the fence timer
+/// halts the node at the same published expiry, and the wake entry is left
+/// where it is so the successor discovers the alarm and fires it there
+/// (once per fleet -- firing it here would overlap a takeover that is
+/// already entitled to proceed). This asserts the drop path rather than
+/// fixing it, because the state it leaves is what the successor needs: no
+/// `FireAlarm`, no wake-entry change, and a halt behind it.
+#[test]
+fn an_alarm_due_after_the_lease_lapsed_waits_for_its_successor() {
+    let mut shell = Shell::new(4, |_| false);
+    shell.start();
+    shell.serve(1, "a");
+    // An alarm one millisecond in the past: due at the next timer fire.
+    shell.observe_alarm("a", NOW_MS as i64 - 1);
+    let alarm = shell
+        .timers
+        .iter()
+        .rev()
+        .find(|timer| matches!(timer, Timer::CellAlarm { cell, .. } if cell == "a"))
+        .cloned()
+        .expect("the observed alarm arms its timer");
+    // The lease was not renewed; every peer now reads this node's record as
+    // dead and may already be seizing its cells.
+    let effects = shell.send(Event::TimerFired {
+        timer: alarm,
+        now_ms: NOW_MS + TTL_MS,
+        now_mono_ms: MONO_MS + TTL_MS,
+    });
+    assert!(
+        !shell.state.node_authoritative(),
+        "the lease lapsed, so the node holds no authority"
+    );
+    assert!(
+        !effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::FireAlarm { .. })),
+        "an alarm must not fire on a node that lost authority: {effects:?}"
+    );
+    assert!(
+        !effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::ReconcileWakeEntry { .. })),
+        "the successor's wake entry must be left untouched: {effects:?}"
+    );
+    // Dropped would mean lost: the alarm row belongs to the cell, and the
+    // node that takes it next fires this same deadline.
+    assert_eq!(
+        shell.state.alarm_deadline_for_test("a"),
+        Some(NOW_MS as i64 - 1),
+        "the alarm stays armed for its successor"
+    );
+    let fence = shell
+        .timers
+        .iter()
+        .find(|timer| matches!(timer, Timer::NodeLeaseFence { .. }))
+        .cloned()
+        .expect("the held lease armed its fence");
+    let effects = shell.send(Event::TimerFired {
+        timer: fence,
+        now_ms: NOW_MS + TTL_MS,
+        now_mono_ms: MONO_MS + TTL_MS,
+    });
+    assert!(
+        effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::Halt { .. })),
+        "the lapse ends in a halt, not a node that keeps running without authority: {effects:?}"
+    );
+    shell.state.validate().expect("state invariant");
+}
