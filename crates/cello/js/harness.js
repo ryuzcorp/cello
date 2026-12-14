@@ -4151,6 +4151,10 @@ class DurableObjectFacets {
       error: undefined,
       owner: this._owner + ":" + this._next++,
       started: null,
+      // The loaded class once the startup callback settled: an abort closes
+      // through it without waiting for a reaction, which `ctx.abort()` would
+      // never run.
+      loaded: undefined,
       stub: null,
     };
     const barrier = this._barriers.get(name);
@@ -4168,7 +4172,7 @@ class DurableObjectFacets {
         const idSc = __sc_encode(id instanceof DurableObjectId
           ? [__idClassName(id), id.toString(), id.name] : String(id));
         // Keep the load alive after the startup callback and class are gone.
-        return [loader, meta.name, idSc, meta.propsSc, meta];
+        return record.loaded = [loader, meta.name, idSc, meta.propsSc, meta];
       });
     const invoke = async (operation) => {
       if (record.aborted) throw record.error;
@@ -4238,10 +4242,14 @@ class DurableObjectFacets {
     record.aborted = true;
     record.error = reason;
     this._running.delete(name);
-    const barrier = record.started === null ? Promise.resolve() : record.started
-      .then(([loader, className]) =>
-        __facet_abort(
-          loader, className, this._state._scope, record.owner, name), () => {});
+    const close = ([loader, className]) =>
+      __facet_abort(loader, className, this._state._scope, record.owner, name);
+    // A loaded run closes now, not in a reaction: `ctx.abort()` terminates
+    // the calling event as soon as this returns. The host runs the close on
+    // its own, and the facet's next run waits for it there.
+    const barrier = record.loaded !== undefined ? close(record.loaded)
+      : record.started === null ? Promise.resolve()
+      : record.started.then(close, () => {});
     this._barriers.set(name, barrier);
     const clear = () => {
       if (this._barriers.get(name) === barrier) this._barriers.delete(name);
@@ -4251,6 +4259,13 @@ class DurableObjectFacets {
   }
   abort(name, reason) {
     this._abort(name, reason);
+  }
+  // A failed critical section reset the parent, or `ctx.abort()` stopped it.
+  // Its facets go with it, as workerd's do, so no run of the old instance
+  // keeps its timers, sockets, and database connection beside the run its
+  // replacement starts.
+  _abortAll(reason) {
+    for (const name of Array.from(this._running.keys())) this._abort(name, reason);
   }
   delete(name) {
     name = this._validName(name);
@@ -5159,6 +5174,7 @@ class DurableObjectState {
     if (this._aborted) return;
     this._aborted = true;
     this.#reconcileOpenSections(error);
+    this.facets._abortAll(error);
     // Drop this scope's queued puts, not the executing cell's: under a
     // stub-mediated caller the executing cell is the caller, whose puts
     // must survive. The host verifies this scope is a resetting cell of
@@ -5188,6 +5204,10 @@ class DurableObjectState {
     if (this._aborted) return;
     this._aborted = true;
     this.#reconcileOpenSections(reason);
+    // The abort terminates the calling event, so the close each facet
+    // registers now runs on a host task of its own; the next run of that
+    // facet waits for it before opening the database.
+    this.facets._abortAll(reason instanceof Error ? reason : new Error(String(reason)));
     // Drop this scope's queued puts, not the executing cell's: under a
     // stub-mediated caller the executing cell is the caller, whose puts
     // must survive. The host verifies this scope is a resetting cell of
