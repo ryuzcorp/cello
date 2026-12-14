@@ -4145,7 +4145,54 @@ async fn drive_cell_inner(
     let (_abort_guard, abort_receiver) = CellAbortGuard::listen(&scope);
     let mut abort_rx = Some(abort_receiver);
     let mut abort_closed = false;
-    while !entry.finished() {
+    // The exit take runs at the top of every pass, not only at the bottom of
+    // one. A cell event can retire inside the turn that answered it — the
+    // reply is released before `turn_begin_cell` or `turn_deliver` returns —
+    // so a driver can begin its first pass already finished, and it can be
+    // descheduled between that turn and its next instruction. A hand-off
+    // landing in either window is accepted by the mailbox; retiring without
+    // taking it drops the op's resolver with the entry, and whoever awaits it
+    // never settles (the woken-continuation fetch of #356). Taking here makes
+    // the mailbox's fate atomic with the exit: an empty queue closes it, so a
+    // later hand-off is refused at the source and adopted by a live same-cell
+    // event (see `js::adopt`), while anything that already landed rejoins the
+    // drive and is polled.
+    loop {
+        if entry.finished() {
+            if entry.keeps_native_ops() {
+                // Close-if-empty-else-take under one mailbox hold: a handoff
+                // landing mid-exit is taken without closing and rejoins the
+                // drive, while an empty queue closes so anything arriving
+                // after is refused loudly at the source. Cross-thread turns
+                // can no longer interleave.
+                match entry.close_handed_ops_or_take() {
+                    None => break,
+                    Some(trailing) => {
+                        #[cfg(cello_internal_tests)]
+                        adopt_cell_ops_for_test(
+                            &mut ops,
+                            trailing,
+                            &mut test_observers.native_op_dropped,
+                        );
+                        #[cfg(not(cello_internal_tests))]
+                        adopt(&mut ops, trailing);
+                        continue;
+                    }
+                }
+            }
+            // Finished with nothing keeping its native ops: nobody will poll
+            // whatever the last take finds, so reject it inside the turn
+            // instead of dropping it silently (denoland/celld#207). Same
+            // message as the refused-handoff path.
+            let rejected = slot
+                .turn(|worker| worker.turn_reject_trailing_handed_ops(&mut entry))
+                .await;
+            if !rejected {
+                break;
+            }
+            abort_ops(&mut ops, &mut entry);
+            continue;
+        }
         let next = if abort_closed {
             Next::Wake(wake_with_cross_entry_gate(&mut ops, &mut entry, budget).await)
         } else {
@@ -4274,48 +4321,6 @@ async fn drive_cell_inner(
         // waiting on, so the host hears about it now rather than when the
         // request ends.
         report_alarm_moves(&report, moves);
-        // A handoff can land after the last take but before retirement:
-        // another event's turn enqueues an op while this driver is between
-        // its wake take and its exit check. Retiring with it still queued
-        // discards accepted work with nothing logged (denoland/celld#207)
-        // or wedges a background loop whose next timer arrived just too
-        // late (denoland/celld#309). Take once more before leaving;
-        // anything found rejoins the drive instead of the mailbox.
-        if entry.finished() {
-            if entry.keeps_native_ops() {
-                // Close-if-empty-else-take under one mailbox hold: a handoff
-                // landing mid-exit is taken without closing and rejoins the
-                // drive, while an empty queue closes so anything arriving
-                // after is refused loudly at the source. Cross-thread turns
-                // can no longer interleave.
-                match entry.close_handed_ops_or_take() {
-                    None => break,
-                    Some(trailing) => {
-                        #[cfg(cello_internal_tests)]
-                        adopt_cell_ops_for_test(
-                            &mut ops,
-                            trailing,
-                            &mut test_observers.native_op_dropped,
-                        );
-                        #[cfg(not(cello_internal_tests))]
-                        adopt(&mut ops, trailing);
-                        continue;
-                    }
-                }
-            }
-            // Finished with nothing keeping its native ops: nobody will
-            // poll whatever the last take finds, so reject it inside the
-            // turn instead of dropping it silently (denoland/celld#207).
-            // Same message as the refused-handoff path.
-            let rejected = slot
-                .turn(|worker| worker.turn_reject_trailing_handed_ops(&mut entry))
-                .await;
-            if !rejected {
-                break;
-            }
-            abort_ops(&mut ops, &mut entry);
-            continue;
-        }
     }
 
     // An alarm that ended without running JS again still owes its outcome —
