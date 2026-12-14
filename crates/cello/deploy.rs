@@ -3848,6 +3848,12 @@ fn read_project(
                  sql_boolean_text vs no_sql_boolean_text"
             );
         }
+        if has("pipe_to_backward_propagation") && has("no_pipe_to_backward_propagation") {
+            bail!(
+                "Compatibility flags are mutually contradictory: \
+                 pipe_to_backward_propagation vs no_pipe_to_backward_propagation"
+            );
+        }
     }
     if let Some(limits) = object.get("limits") {
         let limits = limits

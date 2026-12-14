@@ -1,0 +1,6 @@
+{
+  "name": "streams-backward",
+  "main": "index.js",
+  "compatibility_date": "2026-11-17",
+  "no_bundle": true
+}

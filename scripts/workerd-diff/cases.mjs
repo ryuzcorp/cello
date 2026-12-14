@@ -85,6 +85,11 @@ export const cases = [
   { name: "transform-write-cancel-running", fixture: "streams", path: "/transform-write-cancel-running" },
   { name: "pipe-dest-error-completing", fixture: "streams", path: "/pipe-dest-error-completing" },
   { name: "transform-flush-cancel-drain", fixture: "streams", path: "/transform-flush-cancel-drain" },
+  // #387: pipe_to_backward_propagation from compatibility date 2026-11-17.
+  { name: "pipe-backward-cancel-idle", fixture: "streams-backward", path: "/transform-pipe-cancel-idle" },
+  { name: "pipe-backward-dest-error", fixture: "streams-backward", path: "/pipe-dest-error-completing" },
+  { name: "pipe-backward-cancel-fails", fixture: "streams-backward", path: "/pipe-dest-error-cancel-fails" },
+  { name: "pipe-backward-prevent-cancel", fixture: "streams-backward", path: "/pipe-dest-error-prevent-cancel" },
   // #272 round 2: close-error pipes skip the source cancel, invalid chunks
   // report dead-stream state errors, parked-cancel keeps ready fulfilled,
   // and internal-stream writes after close() report the closed stream.

@@ -637,6 +637,11 @@ pub(super) fn inject_compatibility_flags(scope: &mut v8::PinScope, compat: Compa
     );
     set_flag(scope, "js_rpc", compat.js_rpc);
     set_flag(scope, "enable_request_signal", compat.request_signal);
+    set_flag(
+        scope,
+        "pipe_to_backward_propagation",
+        compat.pipe_to_backward_propagation,
+    );
     set_flag(scope, "sqlite_vec", compat.sqlite_vec);
     set_flag(
         scope,
@@ -1171,6 +1176,7 @@ pub(super) fn inject_storage_compatibility(scope: &mut v8::PinScope, compat: Com
          c.compat.websocketStandardBinaryType = {};\n\
          c.compat.queueJsonMessages = {};\n\
          c.compat.nodejsProcessEnv = {};\n\
+         c.compat.pipeToBackwardPropagation = {};\n\
          c.wsMaxMessageBytes = {};",
         compat.delete_all_deletes_alarm,
         compat.js_rpc,
@@ -1178,6 +1184,7 @@ pub(super) fn inject_storage_compatibility(scope: &mut v8::PinScope, compat: Com
         compat.websocket_standard_binary_type,
         compat.queue_json_messages,
         compat.nodejs_process_env,
+        compat.pipe_to_backward_propagation,
         crate::ws_message::WS_MAX_MESSAGE_BYTES,
     );
     run_internal_snippet(scope, &source).ok_or_else(|| anyhow!("compatibility install failed"))?;

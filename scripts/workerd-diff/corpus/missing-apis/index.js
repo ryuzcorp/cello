@@ -269,11 +269,65 @@ const routes = {
       markErrors: {
         none: sync(() => performance.mark()),
         measureNone: sync(() => performance.measure()),
-        detail: sync(() => performance.mark("x", { detail: "s" })),
-        // Only undefined is the absent detail; null is not an Object.
-        detailNull: sync(() => performance.mark("x", { detail: null })),
-        measureDetailNull: sync(() => performance.measure("x", { detail: null })),
-        detailUndefined: performance.mark("x", { detail: undefined }).detail,
+        detail: sync(() => {
+          const entry = performance.mark("x", { startTime: 0, detail: "s" });
+          return { detail: entry.detail, json: JSON.stringify(entry) };
+        }),
+        detailNull: sync(() => {
+          const entry = performance.mark("x", { startTime: 0, detail: null });
+          return { detail: entry.detail, json: JSON.stringify(entry) };
+        }),
+        measureDetailNull: sync(() => {
+          const entry = performance.measure("x", { start: 0, end: 1, detail: null });
+          return { detail: entry.detail, json: JSON.stringify(entry) };
+        }),
+        // An options object with only detail still lacks start/end.
+        measureDetailNullOnly: sync(() => performance.measure("x", { detail: null })),
+        detailUndefined: performance.mark("x", { startTime: 0, detail: undefined }).detail,
+        detailPrimitives: sync(() => [0, false, "text"].map((detail) =>
+          performance.mark("x", { startTime: 0, detail }).detail)),
+        detailClone: sync(() => {
+          const detail = { a: 1, nested: { b: 2 } };
+          const mark = performance.mark("x", { startTime: 0, detail });
+          const measure = performance.measure("x", { start: 0, end: 1, detail });
+          detail.a = 2;
+          detail.nested.b = 3;
+          return {
+            mark: mark.detail,
+            markSame: mark.detail === detail,
+            markStable: mark.detail === mark.detail,
+            markJson: JSON.stringify(mark),
+            measure: measure.detail,
+            measureSame: measure.detail === detail,
+            measureJson: JSON.stringify(measure),
+          };
+        }),
+        detailUncloneable: {
+          mark: sync(() => performance.mark("uncloneable", { startTime: 0, detail: Symbol() })),
+          measure: sync(() => performance.measure("uncloneable", { start: 0, end: 1, detail: { fn() {} } })),
+          ctor: sync(() => new PerformanceMark("uncloneable", { detail: Symbol() })),
+          recorded: performance.getEntriesByName("uncloneable").length,
+        },
+        negativeStartTime: {
+          mark: sync(() => performance.mark("x", { startTime: -1 })),
+          ctor: sync(() => new PerformanceMark("x", { startTime: -1 })),
+          measureStart: sync(() => performance.measure("x", { start: -1 })),
+          measureEnd: sync(() => performance.measure("x", { end: -1 })),
+          measureDuration: sync(() => performance.measure("x", { start: 0, duration: -1 })),
+        },
+        measureOptions: {
+          noStartEnd: sync(() => performance.measure("x", { detail: "s" })),
+          startEndDuration: sync(() =>
+            performance.measure("x", { start: 0, end: 1, duration: 1 })),
+          optionsAndEndMark: sync(() =>
+            performance.measure("x", { start: 0 }, "alpha")),
+        },
+        missingMarks: {
+          both: sync(() => performance.measure("x", "nope", "nope2")),
+          start: sync(() => performance.measure("x", "nope")),
+          end: sync(() => performance.measure("x", undefined, "nope2")),
+          timing: sync(() => performance.measure("x", "navigationStart")),
+        },
       },
       // DOMString coercion: only a missing name throws.
       nameCoercion: {

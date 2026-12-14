@@ -375,6 +375,16 @@ pub fn worker_compat(metadata: &serde_json::Value) -> js::Compat {
         } else {
             date.is_none_or(|date| date >= "2026-11-17")
         },
+        // Upstream pipeToBackwardPropagation (`pipe_to_backward_propagation`
+        // / `no_pipe_to_backward_propagation`), default on for dates >=
+        // 2026-11-17; no compatibility_date behaves as workerd's newest date.
+        pipe_to_backward_propagation: if has_flag("no_pipe_to_backward_propagation") {
+            false
+        } else if has_flag("pipe_to_backward_propagation") {
+            true
+        } else {
+            date.is_none_or(|date| date >= "2026-11-17")
+        },
     }
 }
 
@@ -432,6 +442,26 @@ mod compat_tests {
         assert!(boolean_text(Some("2026-11-01"), &["sql_boolean_text"]));
         assert!(!boolean_text(Some("2027-01-01"), &["no_sql_boolean_text"]));
         assert!(!boolean_text(None, &["no_sql_boolean_text"]));
+    }
+
+    #[test]
+    fn pipe_to_backward_propagation_follows_date_flags_and_absence() {
+        let backward = |date: Option<&str>, flags: &[&str]| {
+            worker_compat(&metadata(date, flags)).pipe_to_backward_propagation
+        };
+        assert!(!backward(Some("2026-11-16"), &[]));
+        assert!(backward(Some("2026-11-17"), &[]));
+        assert!(backward(Some("2027-01-01"), &[]));
+        assert!(backward(None, &[]));
+        assert!(backward(
+            Some("2026-11-01"),
+            &["pipe_to_backward_propagation"]
+        ));
+        assert!(!backward(
+            Some("2027-01-01"),
+            &["no_pipe_to_backward_propagation"]
+        ));
+        assert!(!backward(None, &["no_pipe_to_backward_propagation"]));
     }
 
     #[test]

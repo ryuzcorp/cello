@@ -293,6 +293,12 @@ pub struct Compat {
     /// settles normally. The explicit `disable_request_signal` opts out
     /// whichever date is set.
     pub request_signal: bool,
+    /// `pipe_to_backward_propagation` (default on for dates >= 2026-11-17):
+    /// `pipeTo()`/`pipeThrough()` reject with the destination's error or
+    /// cancel reason, once the source cancel settles, instead of resolving
+    /// `done`; a failed source cancel becomes the rejection.
+    /// `no_pipe_to_backward_propagation` opts out.
+    pub pipe_to_backward_propagation: bool,
 }
 
 impl Compat {
@@ -327,6 +333,9 @@ impl Compat {
     ///   and its internal queue stubs call fetch/RPC, never the helpers.
     /// - `websocket_standard_binary_type` is read only when constructing
     ///   a `WebSocket`; the shared cells construct none.
+    /// - `pipe_to_backward_propagation` is read only by `pipeTo()` in the
+    ///   tenant isolate's stream prelude; the runtime-supplied classes the
+    ///   shared cells host never call `pipeTo()`, so the union is unread.
     /// - `sql_boolean_text` is read only by the bind conversion of a
     ///   tenant cell's `sql.exec` (`storage::json_to_sql`), which runs in
     ///   the isolate that owns that cell. The runtime isolate hosts the
@@ -353,6 +362,8 @@ impl Compat {
             queue_json_messages: self.queue_json_messages || other.queue_json_messages,
             nodejs_process_env: self.nodejs_process_env || other.nodejs_process_env,
             request_signal: self.request_signal || other.request_signal,
+            pipe_to_backward_propagation: self.pipe_to_backward_propagation
+                || other.pipe_to_backward_propagation,
         }
     }
 }

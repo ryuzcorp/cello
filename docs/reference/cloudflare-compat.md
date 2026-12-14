@@ -471,12 +471,17 @@ The `tail` and `email` handlers are unavailable.
   defaults to a highWaterMark of 0, and `writer.write()` / `writer.ready`
   stay pending until a consumer reads. A cancelled readable, `abort()`,
   `controller.error()`, and `controller.terminate()` release a parked write.
-  Cancelling the readable while a `pipeTo` is feeding the writable fulfills
-  the feeder pipe once the destination's writes have drained -- the source
-  is still cancelled with the reason -- and a `controller.error()` on an
-  otherwise idle pipe fulfills the same way, as on Workerd. When the source
-  is already done and the destination `close()` fails, the pipe rejects with
-  the close error without cancelling the source. A write the
+  With compatibility dates before 2026-11-17 (or
+  `no_pipe_to_backward_propagation`), cancelling the readable while a `pipeTo`
+  is feeding the writable fulfills the feeder pipe once the destination's
+  writes have drained -- the source is still cancelled with the reason -- and
+  a `controller.error()` on an otherwise idle pipe fulfills the same way, as
+  old Workerd did. With `pipe_to_backward_propagation` (implied from
+  2026-11-17), a destination error or cancel reason rejects the pipe once the
+  source cancel settles, or with the source cancel's own error if it fails;
+  `preventCancel` rejects with the destination's error without cancelling.
+  When the source is already done and the destination `close()` fails, the
+  pipe rejects with the close error without cancelling the source. A write the
   cancel lands on rejects with `TypeError: The readable side of this
   TransformStream is no longer readable.`, while `writer.closed` and later
   operations keep reporting the cancel reason; a write whose transform was
@@ -783,7 +788,7 @@ measures and their entry classes (`PerformanceEntry`, `PerformanceMark`,
 `setResourceTimingBufferSize`, `markResourceTiming`, `toJSON`, `timerify`,
 `eventLoopUtilization`, `eventCounts`, and `nodeTiming` (all-zero node
 timings; there is no libuv loop). `PerformanceObserver` exists with
-`supportedEntryTypes` `["measure", "mark"]`, but never delivers a callback
+`supportedEntryTypes` `["mark", "measure"]`, but never delivers a callback
 inside a request — measured on workerd 1.20261121.1, and `takeRecords()`
 returns an empty array on both.
 
@@ -791,8 +796,16 @@ A timer returns a `Timeout` object rather than a number: `refresh()`,
 `ref()`, `unref()`, `hasRef()`, `close()` (returning the handle), and a
 numeric primitive. `clearTimeout`/`clearInterval` accept either the handle or
 its numeric value. A non-function callback throws workerd's TypeError
-synchronously. Mark and measure names are coerced with `String()`, and
-`detail: null` is refused where `undefined` means absent.
+synchronously. Mark and measure names are coerced as DOM strings (a Symbol
+throws `TypeError`). `detail` accepts any value and is stored as a structured
+clone on the mark or measure: a missing or `undefined` detail reads back as
+`null` and is omitted by `toJSON()`, an explicit `null` is kept, and an
+uncloneable value throws `DataCloneError` and records no entry. `mark()` and
+`PerformanceMark` reject a negative `startTime` with `TypeError`. `measure()`
+requires `start` or `end` in an options object, rejects start/end/duration
+combinations and negative timestamps with `TypeError`, rejects
+`PerformanceTiming` mark names with `TypeError`, and throws a `SyntaxError`
+`DOMException` naming the first missing mark (end before start).
 
 ### [Node.js compatibility](https://developers.cloudflare.com/workers/runtime-apis/nodejs/)
 
@@ -896,6 +909,12 @@ Cello honors these compatibility flags:
   2026-11-17; `disable_request_signal` opts out. A client disconnect
   aborts the incoming request's `signal`; without the flag the signal
   stays silent while every other await still settles normally.
+- `pipe_to_backward_propagation`, implied for compatibility dates on or
+  after 2026-11-17; `no_pipe_to_backward_propagation` opts out. Setting both
+  refuses startup. A destination error or cancel rejects the `pipeTo`/
+  `pipeThrough` pipe promise with the destination's error once the source
+  cancel settles (or with the cancel's error if it fails) instead of
+  resolving `done`.
 - The static-assets navigation flags
 
 Cello accepts every other flag without effect.

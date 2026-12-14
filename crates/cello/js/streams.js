@@ -990,6 +990,8 @@ class ReadableStream {
     const writer = destination.getWriter();
     let shuttingDown = false;
     let currentWrite = Promise.resolve();
+    const backward =
+      __cello.__cell?.compat?.pipeToBackwardPropagation === true;
     // The first write failure the pipe saw (#272): the pipe rejects with
     // it once the destination's closed promise settles, instead of with
     // the destination's error. Undefined while every write succeeded.
@@ -1097,6 +1099,13 @@ class ReadableStream {
         // the close error without cancelling, as Workerd does.
         if (closeError !== undefined)
           shutdownWith(closeError, false, false);
+        else if (backward)
+          // pipe_to_backward_propagation: destination errors and cancels
+          // reject with the destination's stored error once the source
+          // cancel settles, or with the cancel's error (workerd's
+          // shutDown/rejectAfterCancel). The destination's stored error is
+          // `we`, even when the failing write reported a TypeError (#272).
+          shutdownBackward(we, !preventCancel);
         else if (writeError !== undefined)
           shutdownWithWrite(we, writeError, !preventCancel);
         else if (writesCompleted > 0)
@@ -1104,6 +1113,32 @@ class ReadableStream {
         else
           shutdownWith(we, false, !preventCancel);
       });
+      // With pipe_to_backward_propagation, a destination error or cancel
+      // reason rejects the pipe once the source cancel settles, and a
+      // failed source cancel becomes the rejection; without it the old
+      // #272 shape (resolve after draining, or reject ignoring the cancel
+      // outcome) applies for callers below.
+      function shutdownBackward(reason, doCancel) {
+        if (shuttingDown) return;
+        shuttingDown = true;
+        currentWrite.then(doActions, doActions);
+        function doActions() {
+          if (!doCancel) {
+            finish(true, reason);
+            return;
+          }
+          let cancel;
+          try {
+            cancel = reader.cancel(reason);
+          } catch (e) {
+            finish(true, e);
+            return;
+          }
+          Promise.resolve(cancel).then(
+            () => finish(true, reason),
+            (e) => finish(true, e));
+        }
+      }
       function waitForReady() {
         if (shuttingDown) return;
         writer.ready.then(pumpRead, () => {});
