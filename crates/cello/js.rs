@@ -1258,14 +1258,22 @@ fn live_ambient_cell(ambient: &Arc<IoContext>) -> Option<String> {
     current_cell_event(ambient).map(|frame| frame.storage)
 }
 
+/// Whether code that ran for `origin_cell` may act in `driver`'s turn: the
+/// driver is a live event of that same cell. Workerd runs every event of one
+/// instance in one context, so an instance's ended event's work is the
+/// instance's -- and a facet's work is its facet's, never its root's (exact
+/// scope equality). One predicate for all three places that ask: adoption of
+/// a retired continuation's operations, a block's gate acquisition, and a
+/// nested block riding one (`gate_parties`, `op_gate_may_ride`).
+fn rides_live_cell(origin_cell: &str, driver: &Arc<IoContext>) -> bool {
+    live_ambient_cell(driver).as_deref() == Some(origin_cell)
+}
+
 /// Adopt `origin_cell`'s work into a live same-cell ambient event.
 /// Exact scope equality, and only into a live ambient: cross-cell work
 /// and genuinely orphaned continuations keep the loud failure.
 fn adopt_same_cell(origin_cell: &str, ambient: &Arc<IoContext>) -> Option<Arc<IoContext>> {
-    if live_ambient_cell(ambient).as_deref() != Some(origin_cell) {
-        return None;
-    }
-    Some(ambient.clone())
+    rides_live_cell(origin_cell, ambient).then(|| ambient.clone())
 }
 
 /// Adopt a retired continuation into the live ambient turn, if the turn
@@ -1317,6 +1325,32 @@ mod live_ambient_adoption_tests {
         );
         let (_, ambient) = cell_context(&runtime_state, "cells:v1:test:adopt");
         assert!(live_ambient_adoption_for(dead, &ambient).is_some());
+    }
+
+    /// The one predicate behind adoption, gate acquisition and nested
+    /// riding refuses another cell's event and no-frame drivers, so a
+    /// forged or orphaned reaction cannot borrow the gate of a cell it
+    /// never ran for.
+    #[test]
+    fn rides_live_cell_refuses_another_cell_and_stateless_drivers() {
+        let runtime_state = Arc::new(ActorRuntimeState::default());
+        let (_, own) = cell_context(&runtime_state, "cells:v1:test:cell-a");
+        let (_, other) = cell_context(&runtime_state, "cells:v1:test:cell-b");
+        assert!(rides_live_cell("cells:v1:test:cell-a", &own));
+        assert!(!rides_live_cell("cells:v1:test:cell-b", &own));
+        assert!(!rides_live_cell("cells:v1:test:cell-a", &other));
+        // A facet is its own scope, never its root's.
+        assert!(!rides_live_cell(
+            "cells:v1:test:cell-a",
+            &cell_context(&runtime_state, "cells:v1:test:cell-a:child").1
+        ));
+        // A stateless driver runs no cell, so it rides nothing.
+        let bare = IoContext::tracked(&runtime_state);
+        assert!(!rides_live_cell("cells:v1:test:cell-a", &bare));
+        // A retired driver's closed mailbox refuses as well.
+        let (_, retired) = cell_context(&runtime_state, "cells:v1:test:cell-a");
+        let _ = retired.close_handed_ops();
+        assert!(!rides_live_cell("cells:v1:test:cell-a", &retired));
     }
 
     #[test]
@@ -13031,18 +13065,25 @@ fn gate_parties(scope: &mut v8::PinScope) -> Option<(Arc<IoContext>, Option<Cros
         Some(context) if Arc::ptr_eq(&context, &owner) => Some((owner, None)),
         Some(context) => match context.claim_cross_entry_gate() {
             Some(claim) => Some((owner, Some(claim))),
-            None => adopt_same_cell(&current_cell_event(&context)?.storage, &owner)
-                .map(|owner| (owner, None)),
+            None => {
+                let origin = current_cell_event(&context)?.storage;
+                rides_live_cell(&origin, &owner).then_some((owner, None))
+            }
         },
-        None => live_ambient_adoption_for(reaction_continuation_id(scope)?, &owner)
-            .map(|owner| (owner, None)),
+        None => {
+            let dead = reaction_continuation_id(scope)?;
+            rides_live_cell(&retired_cell_scope(dead)?, &owner).then_some((owner, None))
+        }
     }
 }
 
 /// `__gate_may_ride()` — whether the running reaction may ride a block its
-/// cell already holds, by the rule `gate_parties` applies to a block of its
-/// own: its driver still takes operations, and its own event still takes
-/// claims or the driver adopts it as the same cell's work.
+/// cell already holds. The delivery gate is checked under one lock before an
+/// event takes a turn (`cell_gate_wait`), so a block this scope actually
+/// holds is the thing that shut the cell; riding it is only allowed when the
+/// reaction could have taken that gate itself, by the very rule
+/// `gate_parties` applies: its driver still takes operations, and its own
+/// event still takes claims or is the driver's live cell's.
 fn op_gate_may_ride(
     scope: &mut v8::PinScope,
     _args: v8::FunctionCallbackArguments,
@@ -13056,10 +13097,11 @@ fn op_gate_may_ride(
             Arc::ptr_eq(&context, &driver)
                 || context.accepts_cross_entry_gates()
                 || current_cell_event(&context)
-                    .is_some_and(|frame| adopt_same_cell(&frame.storage, &driver).is_some())
+                    .is_some_and(|frame| rides_live_cell(&frame.storage, &driver))
         }
-        None => reaction_continuation_id(scope)
-            .is_some_and(|dead| live_ambient_adoption_for(dead, &driver).is_some()),
+        None => reaction_continuation_id(scope).is_some_and(|dead| {
+            retired_cell_scope(dead).is_some_and(|origin| rides_live_cell(&origin, &driver))
+        }),
     });
     rv.set(v8::Boolean::new(scope, may).into());
 }
@@ -13081,6 +13123,16 @@ fn op_gate_acquire(
 ) {
     let cell = args.get(0).to_rust_string_lossy(scope);
     let event = NEXT_GATE_EVENT.fetch_add(1, Ordering::Relaxed);
+    // A gate answers only for the executing cell's own scope, like the
+    // storage, alarm and container ops: a foreign scope would let one
+    // cell's code shut another cell's input gate. The check resolves a
+    // retired continuation to its same-cell adopter, so the work this op
+    // exists for keeps passing.
+    if let Err(error) = binding_policy::require_executing_cell(scope, &cell) {
+        let promise = rejected_promise(scope, &error);
+        return_gate_acquisition(scope, rv, event, None, promise);
+        return;
+    }
     let Some((owner_context, mut origin)) = gate_parties(scope) else {
         // A promise can retain user code after its event, and its cell, have
         // ended. It must not borrow the context of whichever event happens to
@@ -13276,6 +13328,33 @@ fn op_gate_release(
     _rv: v8::ReturnValue<v8::Value>,
 ) {
     let cell = args.get(0).to_rust_string_lossy(scope);
+    // Releasing is the mirror of acquiring: a forged or stale scope must
+    // not open (or fail) another cell's hold. The block's own release runs
+    // under the event that took it, or under its same-cell adopter.
+    if let Err(error) = binding_policy::require_executing_cell(scope, &cell) {
+        // A resetting context releases through `__retireInputGateContext`
+        // with no event of its own running: its frame is gone, the hold was
+        // already abandoned on the host, and the release is bookkeeping.
+        // Another cell's scope asking to release is not.
+        let executing = event_context(scope)
+            .and_then(|context| current_cell_event(&context))
+            .map(|frame| frame.storage);
+        match executing {
+            None => tracing::debug!(
+                event = "gate_release_without_event",
+                scope = %cell,
+                %error,
+                "refused a gate release outside any event context"
+            ),
+            Some(_) => tracing::warn!(
+                event = "gate_release_foreign_cell",
+                scope = %cell,
+                %error,
+                "refused a gate release for another cell"
+            ),
+        }
+        return;
+    }
     let event = args.get(1).number_value(scope).unwrap_or_default() as cello_logic::gate::EventId;
     let owner = args.get(2).to_rust_string_lossy(scope).parse::<u64>().ok();
     // A fourth argument means the block failed and the actor was reset, so

@@ -4,6 +4,11 @@
 import { DurableObject } from "cloudflare:workers";
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+// Shared by every event of this isolate's module, so a different cell's
+// event can resume work another cell's event left behind.
+let foreignResume;
+let foreignOutcome = "none";
+let foreignGate = "none";
 const abortableSleep = (ms, signal) => new Promise((resolve) => {
   if (signal.aborted) return resolve();
   const t = setTimeout(done, ms);
@@ -125,10 +130,12 @@ export class Obj extends DurableObject {
     this.work = work;
     return "armed";
   }
+  armPlain(_kind, _origin) { return this.armTransaction(); }
+  // The same work, with the transaction fetching and awaiting the arming
+  // event's timer.
+  armTransactionWithUrl(_kind, origin) { return this.armTransaction(origin); }
   // The same work, kept by the event that arms it, as an agent keeps its
   // generation: the event is idle once it answers.
-  armPlain(_kind, _origin) { return this.armTransaction(); }
-  armTransactionWithUrl(_kind, origin) { return this.armTransaction(origin); }
   armKeptTransaction(_kind, origin) {
     this.armTransaction(origin);
     this.ctx.waitUntil(this.work);
@@ -154,11 +161,43 @@ export class Obj extends DurableObject {
     return "resumed";
   }
   committedState() { return this.committed; }
+  // Work started without waitUntil, whose promise another cell's event
+  // resolves: the continuation then runs in that event's turn with a retired
+  // token and must not act for this cell.
+  armForeign() {
+    foreignOutcome = "armed";
+    const resumed = new Promise((resolve) => { foreignResume = resolve; });
+    (async () => {
+      await resumed;
+      foreignOutcome = "resumed";
+      try {
+        await fetch("http://127.0.0.1:9/unreachable");
+        foreignOutcome = "proceeded";
+      } catch (error) {
+        foreignOutcome = "refused: " + error.message;
+      }
+      // The gate answers separately: the foreign turn may not drive this
+      // cell's transaction either.
+      try {
+        await this.ctx.storage.transaction(async () => {
+          await this.ctx.storage.put("foreign", 1);
+        });
+        foreignGate = "committed";
+      } catch (error) {
+        foreignGate = "refused: " + error.message;
+      }
+    })();
+    return "armed";
+  }
+  resumeForeign() { foreignResume(); return "resumed"; }
+  foreignState() { return foreignOutcome; }
+  foreignGateState() { return foreignGate; }
 }
 
 export class Child extends Obj {}
 
 export class Parent extends DurableObject {
+  resumeForeignHere() { foreignResume(); return "resumed"; }
   call(method, kind, origin) {
     const child = this.ctx.facets.get("child", () => ({ class: this.ctx.exports.Child }));
     return child[method](kind, origin);
@@ -175,7 +214,9 @@ export default {
     if (where === "plain") return new Response("plain");
     const answer = where === "facet"
       ? env.PARENT.getByName("parent").call(method, kind, url.origin)
-      : env.OBJ.getByName("object")[method](kind, url.origin);
+      : where === "parent"
+        ? env.PARENT.getByName("parent")[method](kind, url.origin)
+        : env.OBJ.getByName("object")[method](kind, url.origin);
     return new Response(await answer);
   },
 };
