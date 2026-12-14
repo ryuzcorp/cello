@@ -75,11 +75,14 @@ async function verifyWorkerd() {
     const pinned = JSON.parse(await readFile(join(here, "package.json"), "utf8")).dependencies.workerd;
     const installed = JSON.parse(await readFile(join(here, "node_modules/workerd/package.json"), "utf8")).version;
     // The binary names its own build date: 1.YYYYMMDD.N reports YYYY-MM-DD.
-    const reported = execFileSync(workerdBin, ["--version"], { encoding: "utf8" }).trim();
+    // Recent builds print two lines (`workerd YYYY-MM-DD`, then `v8 ...`);
+    // older ones print just the date on one line.
+    const versionOutput = execFileSync(workerdBin, ["--version"], { encoding: "utf8" }).trim();
+    const reported = versionOutput.split(/\r?\n/, 1)[0].replace(/^workerd\s+/, "");
     const date = /^1\.(\d{4})(\d{2})(\d{2})\./.exec(pinned);
     const expected = date && `${date[1]}-${date[2]}-${date[3]}`;
     if (pinned !== installed || !expected || !reported.endsWith(expected)) {
-      throw new Error(`package.json pins ${pinned}, installed ${installed}, binary reports "${reported}"`);
+      throw new Error(`package.json pins ${pinned}, installed ${installed}, binary reports "${versionOutput}"`);
     }
     return installed;
   } catch (error) {
