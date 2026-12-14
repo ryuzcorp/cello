@@ -26,6 +26,12 @@ pub struct OutboundWsReq {
     pub id: u64,
     pub url: String,
     pub protocols: Vec<String>,
+    /// The runtime activation that dialed the socket, for a Durable Object's
+    /// dial. A stop and its next start reuse the cell's epoch, so this is the
+    /// only identity that tells the dialer from a replacement a late
+    /// handshake must never attach to (issue #370). `None` for a Worker's
+    /// isolate socket and for a bind of an already-upgraded one.
+    pub activation: Option<u64>,
     /// Present for an isolate-polled (Worker) socket. Created and registered
     /// on the JS thread before the request is sent, so `__ws_next` can never
     /// run ahead of its own queue.

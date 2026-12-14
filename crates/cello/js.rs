@@ -3227,6 +3227,10 @@ impl WorkerConfig {
 pub struct CellStorage<'a> {
     pub path: &'a str,
     pub epoch: u64,
+    /// The runtime activation opening this cell. The next start after a stop
+    /// reuses the cell's epoch, so this is what tells a socket dialed by a
+    /// discarded runtime from one its replacement never dialed (issue #370).
+    pub activation: u64,
     /// Fleet ownership supplies persistent writer epochs. Standalone ownership
     /// resets on restart and never publishes discovery objects.
     pub replicated_wake: bool,
@@ -7148,9 +7152,11 @@ fn begin_cell(tc: &mut v8::PinScope, job: CellJob, event_time: i64) -> Begun {
             reply,
         } => {
             // The dial fails rather than open a socket that no handler of
-            // the facet can receive.
-            if let Some(refusal) = facet_socket_refusal(&scope, facet_opening) {
-                let _ = reply.send(Err(refusal));
+            // the facet can receive. A facet that is gone is the runtime that
+            // dialed: typed so the shell answers the peer with 1012 instead of
+            // an abnormal end when its handshake finishes late (#370).
+            if facet_socket_refusal(&scope, facet_opening).is_some() {
+                let _ = reply.send(Err(anyhow::Error::new(crate::runtime::DialingRuntimeGone)));
                 return Begun::Nothing;
             }
             start_cell_event(tc, &scope, Answer::Ack(reply), None, None, false, |tc| {

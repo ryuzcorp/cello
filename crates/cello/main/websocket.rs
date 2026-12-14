@@ -380,7 +380,16 @@ enum OutboundWebSocketSink {
 }
 
 impl OutboundWebSocketSink {
-    async fn open(&self, websocket: u64, protocol: String) -> anyhow::Result<()> {
+    /// Open a dialed socket in the cell. `activation` names the runtime
+    /// instance that dialed it, which a reset's replacement must not receive
+    /// (issue #370); the runtime refuses the dispatch with
+    /// [`cello::runtime::DialingRuntimeGone`] when it is no longer current.
+    async fn open(
+        &self,
+        websocket: u64,
+        protocol: String,
+        activation: Option<u64>,
+    ) -> anyhow::Result<()> {
         match self {
             Self::Cell { app, socket } => {
                 let cell = socket.cell();
@@ -398,7 +407,9 @@ impl OutboundWebSocketSink {
                 let runtime = app.runtime.as_ref().context("no cell runtime")?;
                 let answer = match socket {
                     SocketRoute::Cell(cell) => {
-                        let answer = runtime.ws_open(cell.clone(), websocket, protocol).await;
+                        let answer = runtime
+                            .ws_open(cell.clone(), websocket, protocol, activation)
+                            .await;
                         gate_lifecycle_write(app, request, cell, &answer).await;
                         answer.map(|_| ())
                     }
@@ -406,7 +417,7 @@ impl OutboundWebSocketSink {
                     // message opens none.
                     SocketRoute::Facet { scope, facet } => {
                         runtime
-                            .facet_ws_open(scope.clone(), facet, websocket, protocol)
+                            .facet_ws_open(scope.clone(), facet, websocket, protocol, activation)
                             .await
                     }
                 };
@@ -837,6 +848,40 @@ async fn local_websocket_pipe(
     Ok(())
 }
 
+/// The close a dialed socket ends with when the runtime that dialed it is
+/// gone. 1012 is RFC 6455's "service restart", the same code a cell's own
+/// sockets end with when a reset discards their runtime (issue #370).
+const LATE_HANDSHAKE_CODE: u16 = 1012;
+
+/// What the peer is told when its late handshake has no runtime left. The
+/// dial is the application's, so the reason names the runtime that stopped.
+const LATE_HANDSHAKE_REASON: &str = "initiating runtime stopped";
+
+/// Whether the runtime that dialed this socket is gone.
+///
+/// Two witnesses, because a cell can lose its dialer two ways. `reply` is the
+/// dial's channel to the operation that awaits it: dropping that operation —
+/// an event a reset terminated, a cancelled background wait, a discarded
+/// runtime — closes it, and the socket then has no consumer at all. The
+/// activation token names the runtime instance that dialed (#370): a stop,
+/// eviction, park, or handoff removes or replaces it while the cell's epoch
+/// stays the same, so a replacement runtime must not be handed the socket
+/// even before the dead operation's channel is observed closed.
+///
+/// `activation` is `None` only for a Worker's isolate socket, which keeps
+/// `reply` as its single witness.
+fn dialer_gone(
+    app: &AppHandle,
+    dial_cell: &str,
+    activation: Option<u64>,
+    reply: &tokio::sync::oneshot::Sender<anyhow::Result<cello::js::OutboundWsOpen>>,
+) -> bool {
+    if reply.is_closed() {
+        return true;
+    }
+    activation.is_some_and(|activation| app.cell_activation(dial_cell) != Some(activation))
+}
+
 pub(crate) async fn outbound_websocket_task(
     app: AppHandle,
     request: cello::js::OutboundWsReq,
@@ -848,6 +893,7 @@ pub(crate) async fn outbound_websocket_task(
         id,
         url,
         protocols,
+        activation,
         pull,
         headers,
         want_response,
@@ -861,16 +907,12 @@ pub(crate) async fn outbound_websocket_task(
     // Read before `app` moves into the cell sink below: a draining node
     // flushes and half-closes the client socket without waiting on a drain.
     let draining = app.is_draining();
-    let sink = match pull {
-        Some(pull) => OutboundWebSocketSink::Isolate(pull),
-        None => OutboundWebSocketSink::Cell {
-            app: Box::new(app),
-            socket: match facet {
-                Some(facet) => SocketRoute::Facet { scope, facet },
-                None => SocketRoute::Cell(scope),
-            },
-        },
-    };
+    // The cell whose runtime dialed this socket: the dialing scope, or a
+    // facet's root, because the root's reset discards every facet of it.
+    let dial_cell = facet
+        .as_ref()
+        .map_or(scope.as_str(), |facet| facet.root.as_str())
+        .to_string();
     let mut handshake = HeaderMap::new();
     for (name, value) in &headers {
         if matches!(
@@ -952,6 +994,28 @@ pub(crate) async fn outbound_websocket_task(
         return Ok(());
     }
 
+    // The handshake may finish after the runtime that dialed it was reset,
+    // evicted, parked, or handed off. Register nothing then: the replacement
+    // never dialed this socket, and the application that asked for it is
+    // gone. The peer reports a clean 1012 instead of an abnormal end (#370).
+    if dialer_gone(&app, &dial_cell, activation, &reply) {
+        close_late_handshake(socket, id, draining).await;
+        let _ = reply.send(Err(anyhow::Error::new(cello::runtime::DialingRuntimeGone)));
+        return Ok(());
+    }
+
+    let sink = match pull {
+        Some(pull) => OutboundWebSocketSink::Isolate(pull),
+        None => OutboundWebSocketSink::Cell {
+            // A clone: the dialer's liveness is asked again if the open is
+            // refused, after the sink owns the socket's route.
+            app: Box::new(app.clone()),
+            socket: match facet {
+                Some(facet) => SocketRoute::Facet { scope, facet },
+                None => SocketRoute::Cell(scope),
+            },
+        },
+    };
     let (outbound, outputs) = mpsc::unbounded_channel();
     sink.register(id);
     // Admit outbound frames under the pipe's staged cap: a cell that floods
@@ -965,10 +1029,25 @@ pub(crate) async fn outbound_websocket_task(
         cello::js::WsPipeBudget::new(ISOLATE_PIPE_MAX_STAGED_BYTES),
     );
     if let Err(error) = sink
-        .open(id, protocol.as_deref().unwrap_or_default().to_string())
+        .open(
+            id,
+            protocol.as_deref().unwrap_or_default().to_string(),
+            activation,
+        )
         .await
     {
         cello::js::ws_unregister(id);
+        // The check above and the open are not one atomic step, and a refusal
+        // can hide its cause (route failed, cell moved, a handoff declined,
+        // the facet that dialed is gone). The dialer's liveness decides the
+        // close: the typed refusal, or a witness that went away while the
+        // open ran, still ends the peer with the late-handshake 1012. Nothing
+        // was registered when the open failed.
+        if error.is::<cello::runtime::DialingRuntimeGone>()
+            || dialer_gone(&app, &dial_cell, activation, &reply)
+        {
+            close_late_handshake(socket, id, draining).await;
+        }
         let _ = reply.send(Err(error));
         return Ok(());
     }
@@ -1011,6 +1090,42 @@ pub(crate) async fn outbound_websocket_task(
     writer.linger_close(!draining).await;
     cello::js::ws_unregister(id);
     Ok(())
+}
+
+/// End a handshake whose dialing runtime is gone with the close its peer
+/// deserves.
+///
+/// Dropping the transport would leave the peer with an abnormal 1006 and no
+/// name for it. The close rides the same pump as every other socket, so the
+/// frame is written behind everything already staged and a peer still writing
+/// cannot answer it with an RST that discards it. `linger_close` then flushes,
+/// half-closes, and drains the peer's reply within its bound.
+async fn close_late_handshake<S>(socket: fastwebsockets::WebSocket<S>, id: u64, draining: bool)
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let (outbound, outputs) = mpsc::unbounded_channel();
+    let _ = outbound.send(cello::js::WsOut::Close(
+        LATE_HANDSHAKE_CODE,
+        LATE_HANDSHAKE_REASON.to_string(),
+    ));
+    let budget = cello::js::ws_register_budgeted(
+        id,
+        outbound,
+        cello::js::WsPipeBudget::new(ISOLATE_PIPE_MAX_STAGED_BYTES),
+    );
+    // No cell owns this socket any more, so nothing it receives is dispatched:
+    // the peer's closing handshake is all that is left to read.
+    let (_, writer, _outputs, _budget) = pump_cell_socket(
+        socket,
+        outputs,
+        true,
+        move |_data: cello::js::WsIn| async { Ok::<(), anyhow::Error>(()) },
+        budget,
+    )
+    .await;
+    writer.linger_close(!draining).await;
+    cello::js::ws_unregister(id);
 }
 
 /// A close frame the peer sent is a clean close, as workerd reports it, even

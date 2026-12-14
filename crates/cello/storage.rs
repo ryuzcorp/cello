@@ -97,6 +97,11 @@ pub struct Cells {
 struct OpenCell {
     connection: Connection,
     epoch: u64,
+    /// The runtime activation that installed this connection. A runtime stop
+    /// keeps the cell's epoch and the next start replaces the runtime, so
+    /// this is the only value that distinguishes the runtime that dialed an
+    /// outbound WebSocket from a replacement (issue #370).
+    activation: u64,
     replicated_wake: bool,
     /// The deployment's `sql_boolean_text` switch, fixed when the cell opens
     /// (so for the life of this isolate's residency). It decides the type a
@@ -139,6 +144,9 @@ pub(crate) struct StorageIdentity {
     pub root_scope: String,
     pub facet_path: Vec<String>,
     pub epoch: u64,
+    /// The runtime activation the root cell's database was installed with. A
+    /// facet runs inside its root's activation and inherits it.
+    pub activation: u64,
     /// A committed-write position of `root_scope`, sampled in the isolate that
     /// holds the root database.
     ///
@@ -931,6 +939,7 @@ pub fn open_with_compat(scope: &str, path: &str, sqlite_vec: bool) -> anyhow::Re
         scope,
         path,
         1,
+        next_activation_token(),
         false,
         None,
         crate::engine_api::Compat {
@@ -938,6 +947,19 @@ pub fn open_with_compat(scope: &str, path: &str, sqlite_vec: bool) -> anyhow::Re
             ..crate::engine_api::Compat::default()
         },
     )
+}
+
+/// Mint a process-unique activation token.
+///
+/// An activation token names one runtime instance of a cell: it is minted
+/// when the runtime starts and installed with the cell's database. A cell's
+/// epoch survives a runtime stop (the next start reuses it), so only the
+/// token can tell a late handshake's dialer from the replacement. Tokens are
+/// only ever compared within the process that minted them.
+static ACTIVATION_TOKENS: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn next_activation_token() -> u64 {
+    ACTIVATION_TOKENS.fetch_add(1, Ordering::Relaxed) + 1
 }
 
 /// Open a production cell database with the epoch that authorized the
@@ -948,6 +970,7 @@ pub(crate) fn open_at_epoch(
     scope: &str,
     path: &str,
     epoch: u64,
+    activation: u64,
     replicated_wake: bool,
     vfs: Option<&str>,
     compat: crate::engine_api::Compat,
@@ -964,6 +987,7 @@ pub(crate) fn open_at_epoch(
         scope,
         connection,
         epoch,
+        activation,
         replicated_wake,
         compat,
         StorageBacking::File {
@@ -982,6 +1006,7 @@ pub fn open_with_fault_vfs_for_test(scope: &str, path: &str) -> anyhow::Result<(
         scope,
         connection,
         1,
+        next_activation_token(),
         true,
         crate::engine_api::Compat::default(),
         StorageBacking::File {
@@ -996,6 +1021,7 @@ fn finish_open(
     scope: &str,
     c: Connection,
     epoch: u64,
+    activation: u64,
     replicated_wake: bool,
     compat: crate::engine_api::Compat,
     backing: StorageBacking,
@@ -1053,6 +1079,7 @@ fn finish_open(
             OpenCell {
                 connection: c,
                 epoch,
+                activation,
                 replicated_wake,
                 sql_boolean_text: compat.sql_boolean_text,
                 backing,
@@ -1119,6 +1146,15 @@ pub(crate) fn activation_epoch(scope: &str) -> Option<u64> {
     dbs(|d| d.borrow().get(scope).map(|cell| cell.epoch))
 }
 
+/// Return the runtime activation that installed the active cell database.
+///
+/// Unlike [`activation_epoch`], this changes with every activation: the
+/// next start reuses the cell's epoch, so a socket dialed by a discarded
+/// runtime must be recognized by this token, not by the epoch.
+pub(crate) fn activation_token(scope: &str) -> Option<u64> {
+    dbs(|d| d.borrow().get(scope).map(|cell| cell.activation))
+}
+
 /// The identity a facet of `scope` inherits, including the root cell's gate
 /// sample. A file-backed cell samples its own connection here, which is the
 /// only place a position in the root cell's space can be read; an embedded
@@ -1162,6 +1198,7 @@ pub(crate) fn storage_identity(scope: &str) -> anyhow::Result<Option<StorageIden
                 root_scope,
                 facet_path,
                 epoch: cell.epoch,
+                activation: cell.activation,
                 root_position,
                 root_observed,
             }
@@ -1655,6 +1692,7 @@ pub(crate) fn open_embedded(
         scope,
         connection,
         parent.epoch,
+        parent.activation,
         false,
         compat,
         StorageBacking::Embedded {
@@ -8549,6 +8587,7 @@ mod legacy_import_tests {
                             root_scope: "Root:test".to_string(),
                             facet_path: vec![],
                             epoch: 1,
+                            activation: 1,
                             root_position: 0,
                             root_observed: None,
                         };
@@ -8589,6 +8628,7 @@ mod legacy_import_tests {
             root_scope: "Root:test".to_string(),
             facet_path: vec![],
             epoch: 1,
+            activation: 1,
             root_position: 0,
             root_observed: None,
         };
@@ -8623,6 +8663,7 @@ mod legacy_import_tests {
             root_scope: "Root:test".to_string(),
             facet_path: vec![],
             epoch: 1,
+            activation: 1,
             root_position: 0,
             root_observed: None,
         };
@@ -8700,6 +8741,7 @@ mod legacy_import_tests {
                             root_scope: "Root:test".to_string(),
                             facet_path: vec![],
                             epoch: 1,
+                            activation: 1,
                             root_position: 0,
                             root_observed: None,
                         };
