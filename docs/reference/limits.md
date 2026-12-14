@@ -46,13 +46,19 @@ services, APIs, and Wrangler configuration.
   reconnect.
 - A node limits the resident cells and outbound WebSockets.
 - A peer that speaks before the receiver calls `accept()` has its frames
-  held on the socket, in order, until the turn after `accept()`. The held
-  backlog is bounded by the same 32 MiB per-message cap that closes `1009`
-  for an oversized message: a message is refused only when the backlog
-  already holds the cap, so one message of up to 32 MiB still arrives after
-  `accept()`, and the frame behind it closes the socket with `1009`. A burst
-  that outruns the reader is bounded earlier by the per-frame staging limit,
-  which closes the socket with `1011`.
+  held on the socket, in order, until the turn after `accept()`. The bounds
+  use the same 32 MiB per-message cap that closes `1009` for an oversized
+  message, so no single legal message is refused:
+  - Per socket, the held backlog stays just under the cap plus one message:
+    the check runs before a frame is added, so one message of up to 32 MiB
+    still arrives after `accept()`, and the frame behind it closes the
+    socket with `1009`.
+  - Per cell, every unaccepted socket's backlog shares one total of the
+    same cap. The socket that crosses it closes with `1009` and its bytes
+    are released, so dials nobody accepts cannot add up; releasing the
+    cell's residency drops whatever is still held.
+  - A burst that outruns the reader is bounded earlier, by the per-frame
+    staging limit, which closes the socket with `1011`.
 
 ## Stream a response for as long as the client listens
 
