@@ -47,16 +47,19 @@ services, APIs, and Wrangler configuration.
 - A node limits the resident cells and outbound WebSockets.
 - A peer that speaks before the receiver calls `accept()` has its frames
   held on the socket, in order, until the turn after `accept()`. The bounds
-  use the same 32 MiB per-message cap that closes `1009` for an oversized
-  message, so no single legal message is refused:
-  - Per socket, the held backlog stays just under the cap plus one message:
-    the check runs before a frame is added, so one message of up to 32 MiB
-    still arrives after `accept()`, and the frame behind it closes the
-    socket with `1009`.
-  - Per cell, every unaccepted socket's backlog shares one total of the
-    same cap. The socket that crosses it closes with `1009` and its bytes
-    are released, so dials nobody accepts cannot add up; releasing the
-    cell's residency drops whatever is still held.
+  reuse the 32 MiB per-message cap that closes `1009` for an oversized
+  message:
+  - Per socket, the check runs before a frame is added, so the held backlog
+    stays just under the cap plus one message: a message of up to 32 MiB
+    still arrives after `accept()`, and the frame behind it ends the
+    backlog with `1009`. The frames admitted ahead of it are still
+    delivered first.
+  - Per cell, every unaccepted backlog together is held to twice the
+    per-message cap (64 MiB), so one socket's worst case always fits. This
+    total takes precedence: the socket whose frame crosses it closes with
+    `1009` and the frames it held are discarded, not delivered later.
+  - Releasing the cell's residency drops whatever an unaccepted socket
+    still holds, and a guest `close()` drops its own held frames.
   - A burst that outruns the reader is bounded earlier, by the per-frame
     staging limit, which closes the socket with `1011`.
 

@@ -44,8 +44,11 @@ struct TestNode {
 }
 
 impl TestNode {
-    fn boot(project: &Path) -> Self {
-        let mut child = cello_command(project, [("NO_COLOR", "1")])
+    fn boot_with(
+        project: &Path,
+        extra_env: impl IntoIterator<Item = (&'static str, &'static str)>,
+    ) -> Self {
+        let mut child = cello_command(project, extra_env)
             .arg("dev")
             .arg(project)
             .arg("--port")
@@ -123,11 +126,31 @@ fn get(addr: &str, path: &str) -> Result<(u16, String), String> {
 }
 
 fn boot() -> (tempfile::TempDir, TestNode) {
+    boot_with([("NO_COLOR", "1")])
+}
+
+fn boot_with(
+    extra_env: impl IntoIterator<Item = (&'static str, &'static str)>,
+) -> (tempfile::TempDir, TestNode) {
     let dir = tempfile::tempdir().expect("tempdir");
     let project = dir.path().join("app");
     copy_dir(&fixture_dir(), &project);
-    let node = TestNode::boot(&project);
+    let node = TestNode::boot_with(&project, extra_env);
     (dir, node)
+}
+
+fn refused(node: &TestNode) -> u64 {
+    codes(node)
+        .get("1009")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0)
+}
+
+/// One dial nobody accepts, then time for its 2 MiB to reach the backlog.
+fn dial(node: &TestNode) {
+    let (status, body) = get(&node.public, "/dial").expect("dial");
+    assert_eq!(status, 200, "/dial: {body}");
+    std::thread::sleep(Duration::from_millis(150));
 }
 
 fn codes(node: &TestNode) -> serde_json::Map<String, serde_json::Value> {
@@ -137,27 +160,53 @@ fn codes(node: &TestNode) -> serde_json::Map<String, serde_json::Value> {
 }
 
 #[test]
-fn unaccepted_upgrade_backlogs_are_bounded_per_cell() {
+fn a_released_backlog_is_charged_back_once() {
     let (_dir, node) = boot();
-    // Each dial holds 2 MiB for a caller that never accepts.
-    for _ in 0..30 {
-        let (status, body) = get(&node.public, "/dial").expect("dial");
-        assert_eq!(status, 200, "/dial: {body}");
+    // Eight held dials (24 MiB), then a socket whose backlog is released by
+    // accept()+close() in one turn: with the bytes given back twice the cell
+    // would admit messages it should refuse.
+    for _ in 0..8 {
+        dial(&node);
     }
-    let start = Instant::now();
-    loop {
-        let seen = codes(&node);
-        let refused = seen
-            .get("1009")
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or(0);
-        if refused > 0 {
+    let (status, body) = get(&node.public, "/absorb").expect("absorb");
+    assert_eq!(status, 200, "/absorb: {body}");
+    assert_eq!(refused(&node), 0, "absorb must not refuse a socket");
+    // 24 MiB held; the cell's 64 MiB total is reached inside the 14th 3 MiB
+    // dial after this point (its second frame crosses), so that dial is the
+    // one refused. Giving the absorbed socket's bytes back twice would push
+    // that to the 16th.
+    let mut refused_at = None;
+    for index in 1..=40 {
+        dial(&node);
+        if refused(&node) > 0 {
+            refused_at = Some(index);
             break;
         }
+    }
+    assert_eq!(
+        refused_at,
+        Some(14),
+        "the cell total must refuse the crossing dial, not one it already lent"
+    );
+}
+
+#[test]
+fn the_cell_total_closes_only_the_crossing_socket() {
+    let (_dir, node) = boot();
+    // Fill the cell's total with unaccepted backlogs (22 x 3 MiB = 66 MiB,
+    // inside the host's 32-socket cap).
+    for _ in 0..22 {
+        dial(&node);
+    }
+    let (status, body) = get(&node.public, "/cross").expect("cross");
+    assert_eq!(status, 200, "/cross: {body}");
+    assert_eq!(body, "state=CLOSED");
+    let start = Instant::now();
+    while refused(&node) == 0 {
         assert!(
-            start.elapsed() < Duration::from_secs(20),
-            "no backlog refusal at the peer within the deadline: {seen:?}"
+            start.elapsed() < Duration::from_secs(10),
+            "the crossing socket never closed 1009 at the peer"
         );
-        std::thread::sleep(Duration::from_millis(100));
+        std::thread::sleep(Duration::from_millis(50));
     }
 }

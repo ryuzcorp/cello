@@ -15947,12 +15947,12 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
         // pass the greeting. workerd holds the peer's greeting and close on
         // the socket exactly this long: an unaccepted socket stays OPEN.
         __op_timer(__timer_alloc(), 0).then(() => {
+          // A close or a cell release may have dropped this backlog first;
+          // only the socket still holding it gives its bytes back, once.
+          const held = state.beforeAccept === early;
           state.beforeAccept = null;
-          if (early.bytes) {
-            const left = (__wsUnacceptedBytes.get(state.scope) ?? 0) - early.bytes;
-            if (left > 0) __wsUnacceptedBytes.set(state.scope, left);
-            else __wsUnacceptedBytes.delete(state.scope);
-          }
+          if (!held) return;
+          __wsReleaseBytes(state, early);
           for (const data of early.messages) this.#dispatchMessage(data);
           if (early.close) this.#dispatchClose(...early.close);
         });
@@ -16041,10 +16041,11 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
     }
     const state = this.#s;
     // A close while nobody has accepted drops the greeting: a later
-    // `accept()` must not replay frames ahead of this close, and nothing is
-    // going to deliver them now. The id stays until the host reports the
-    // close, which is what ends this socket here.
-    if (state.beforeAccept) __wsDropUnaccepted(this);
+    // `accept()` must not replay frames ahead of this close. When the peer
+    // already closed too, that buffered close was the last host event this
+    // socket would ever route, so the id goes with the bytes; otherwise the
+    // host's own close is still coming and ends the socket then.
+    if (state.beforeAccept) __wsForgetUnaccepted(this);
     // Outbound sockets follow the WebSocket spec: closing a closed socket is a
     // no-op. Inbound sockets must NOT take that shortcut -- a Durable Object
     // answers a peer-initiated close from inside `webSocketClose`, by which
@@ -16110,16 +16111,24 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
     const pending = state.beforeAccept;
     if (pending) {
       if (state.readyState === WebSocket.READY_STATE_CLOSING) return;
-      // Bound the held backlog by the per-message cap, the way the pipe
+      // Bound this socket's backlog by the per-message cap, the way the pipe
       // ledgers are: a message is refused only when the backlog already
-      // holds the cap, so nothing one legal message carries is lost. The
-      // same cap bounds the whole cell, so dials nobody accepts cannot add
-      // up; the socket that crosses it closes and gives its bytes back.
+      // holds the cap, so nothing one legal message carries is lost. What it
+      // already admitted still arrives when the caller accepts, ahead of
+      // the 1009.
       const limit = __cell.wsMaxMessageBytes;
-      if (pending.bytes >= limit ||
-          (__wsUnacceptedBytes.get(state.scope) ?? 0) >= limit) {
+      if (pending.bytes >= limit) {
         state.readyState = WebSocket.READY_STATE_CLOSING;
         __ws_close(state.id, 1009, "WebSocket queue full before accept");
+        return;
+      }
+      // The cell's total bounds every unaccepted backlog together, so dials
+      // nobody accepts cannot add up. The socket that crosses it is the one
+      // closed, and the frames it was holding go with it.
+      if ((__wsUnacceptedBytes.get(state.scope) ?? 0) >=
+          __wsCellBacklogLimit()) {
+        state.readyState = WebSocket.READY_STATE_CLOSING;
+        __ws_close(state.id, 1009, "cell WebSocket backlog full before accept");
         __wsForgetUnaccepted(this);
         return;
       }
@@ -16181,11 +16190,27 @@ __webidlLength(globalThis.WebSocket);
 const __makeSocket = __cello.__makeSocket = (id) => new WebSocket(id);
 // Bytes held in unaccepted backlogs, per cell. The per-socket bound alone
 // lets a cell that never accepts accumulate one backlog per dial, and after
-// the peer closes the host's socket count no longer bounds that: 40 dials of
-// 1 MiB held 40 MiB in one cell. The total is the same per-message cap, so a
-// legal message is never refused; the socket that crosses it closes 1009 and
-// gives its bytes back.
+// the peer closes the host's socket count no longer bounds that. The cell
+// total is twice the per-message cap, so one socket's own worst case (just
+// under the cap plus one message) always fits; the socket that crosses it
+// closes 1009 and drops the frames it was holding.
 const __wsUnacceptedBytes = new Map();
+const __wsCellBacklogLimit = () => 2 * __cell.wsMaxMessageBytes;
+// Give one backlog's bytes back to the cell, exactly once. The backlog is
+// marked spent before the next step so a second release subtracts nothing.
+const __wsReleaseBytes = (state, pending) => {
+  const bytes = pending.bytes;
+  if (!bytes) return;
+  pending.bytes = 0;
+  const total = __wsUnacceptedBytes.get(state.scope) ?? 0;
+  const left = total - bytes;
+  // A ledger never goes negative. Underflowing would mean these bytes were
+  // charged or released twice, and clamping would quietly lend the
+  // difference to another socket's backlog.
+  if (left < 0) throw new Error("WebSocket backlog ledger underflow");
+  if (left > 0) __wsUnacceptedBytes.set(state.scope, left);
+  else __wsUnacceptedBytes.delete(state.scope);
+};
 // Drop one socket's held backlog and give its bytes back to the cell. True
 // when the peer had already closed, so its buffered close can no longer be
 // followed by a host event and the id may go with the bytes.
@@ -16194,11 +16219,7 @@ const __wsDropUnaccepted = (ws) => {
   const pending = state.beforeAccept;
   if (!pending) return false;
   state.beforeAccept = null;
-  if (pending.bytes) {
-    const left = (__wsUnacceptedBytes.get(state.scope) ?? 0) - pending.bytes;
-    if (left > 0) __wsUnacceptedBytes.set(state.scope, left);
-    else __wsUnacceptedBytes.delete(state.scope);
-  }
+  __wsReleaseBytes(state, pending);
   pending.messages.length = 0;
   const closedByPeer = pending.close !== null;
   pending.close = null;
