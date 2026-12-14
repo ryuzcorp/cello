@@ -127,6 +127,7 @@ pub mod version;
 pub mod wake;
 pub mod wake_entry;
 pub mod wake_format;
+pub(crate) mod wasm_builtins;
 pub mod worker_cache;
 pub mod ws_client;
 pub mod ws_message;
@@ -474,13 +475,59 @@ pub fn worker_compat(metadata: &serde_json::Value) -> js::Compat {
     }
 }
 
-/// Refuse compatibility flags Cello cannot honour instead of accepting them
-/// as no-ops. `udp_ingress` is refused because Cello has no inbound
-/// `connect()` handler or UDP ingress; the experimental flags below have no
-/// runtime surface here either. The date-gated `udp_ingress` is refused when
-/// the deployment's compatibility date enables it, unless `no_udp_ingress`
-/// opts out.
-pub fn reject_unsupported_compat(date: Option<&str>, flags: &[&str]) -> anyhow::Result<()> {
+/// Explicit compatibility flags Cello cannot honour. They are refused at
+/// deploy and worker-loader load, where the caller asked for a feature Cello
+/// cannot deliver. Stored manifests are served with them inert (fleet load
+/// warns) so upgrading does not brick existing deployments. A date-implied
+/// flag is not refused here: workerd's gates leave these features inert for
+/// Workers that never use them (for example `udp_ingress` on a fetch/DO-only
+/// Worker), and refusing the date would break ordinary deploys today.
+/// `wasm_esm_integration_builtins` is accepted as a flag; its unsupported
+/// builtins fail at Wasm compile/link only when a module imports `wasm:*`.
+const UNSUPPORTED_COMPAT_FLAGS: &[(&str, &str)] = &[
+    (
+        "import_defer",
+        "cello does not implement deferred module evaluation",
+    ),
+    (
+        "connect_handler_starttls",
+        "cello has no inbound `connect()` handler",
+    ),
+    (
+        "connect_handler_immediate_tls",
+        "cello has no inbound `connect()` handler",
+    ),
+    (
+        "udp_ingress",
+        "cello has no inbound `connect()` handler or UDP ingress",
+    ),
+];
+
+/// The explicitly listed compatibility flags Cello cannot honour.
+pub fn unsupported_compat_flags(flags: &[&str]) -> Vec<(&'static str, &'static str)> {
+    UNSUPPORTED_COMPAT_FLAGS
+        .iter()
+        .copied()
+        .filter(|(name, _)| flags.contains(name))
+        .collect()
+}
+
+/// Explicitly listed unsupported flags from metadata, for boot warnings.
+pub fn unsupported_compat_flags_metadata(
+    metadata: &serde_json::Value,
+) -> Vec<(&'static str, &'static str)> {
+    let flags: Vec<&str> = metadata
+        .get("compatibility_flags")
+        .and_then(serde_json::Value::as_array)
+        .map(|flags| flags.iter().filter_map(serde_json::Value::as_str).collect())
+        .unwrap_or_default();
+    unsupported_compat_flags(&flags)
+}
+
+/// Refuse explicitly listed compatibility flags Cello cannot honour instead of
+/// accepting them as no-ops. The date is accepted for metadata callers but
+/// does not imply a refusal: date-implied behaviour is inert in Cello.
+pub fn reject_unsupported_compat(_date: Option<&str>, flags: &[&str]) -> anyhow::Result<()> {
     let has_flag = |name: &str| flags.contains(&name);
     for (enable, disable) in [
         ("udp_ingress", "no_udp_ingress"),
@@ -493,44 +540,8 @@ pub fn reject_unsupported_compat(date: Option<&str>, flags: &[&str]) -> anyhow::
             anyhow::bail!("Compatibility flags are mutually contradictory: {enable} vs {disable}");
         }
     }
-    for (name, reason) in [
-        (
-            "import_defer",
-            "cello does not implement deferred module evaluation",
-        ),
-        (
-            "wasm_esm_integration_builtins",
-            "cello cannot compile wasm modules with the js-string builtins and imported string constants",
-        ),
-        (
-            "connect_handler_starttls",
-            "cello has no inbound `connect()` handler",
-        ),
-        (
-            "connect_handler_immediate_tls",
-            "cello has no inbound `connect()` handler",
-        ),
-    ] {
-        if has_flag(name) {
-            anyhow::bail!("compatibility flag `{name}` is not supported by cello: {reason}");
-        }
-    }
-    if has_flag("udp_ingress") {
-        anyhow::bail!(
-            "compatibility flag `udp_ingress` is not supported by cello: \
-             cello has no inbound `connect()` handler or UDP ingress"
-        );
-    }
-    if !has_flag("no_udp_ingress") && date.is_none_or(|date| date >= "2026-12-16") {
-        let trigger = match date {
-            Some(date) => format!("compatibility_date {date:?} enables it"),
-            None => "an omitted compatibility_date enables it as the newest date".to_string(),
-        };
-        anyhow::bail!(
-            "compatibility flag `udp_ingress` is not supported by cello: \
-             {trigger}, and cello has no inbound `connect()` handler or UDP \
-             ingress (set `no_udp_ingress` to opt out)"
-        );
+    if let Some((name, reason)) = unsupported_compat_flags(flags).first() {
+        anyhow::bail!("compatibility flag `{name}` is not supported by cello: {reason}");
     }
     Ok(())
 }
@@ -822,7 +833,6 @@ mod compat_tests {
     fn unsupported_compat_flags_are_refused() {
         for flag in [
             "import_defer",
-            "wasm_esm_integration_builtins",
             "connect_handler_starttls",
             "connect_handler_immediate_tls",
             "udp_ingress",
@@ -834,25 +844,28 @@ mod compat_tests {
                 "{error}"
             );
         }
-        let error = reject_unsupported_compat(Some("2026-12-16"), &[])
-            .expect_err("date-enabled udp_ingress must be refused");
-        assert!(error.to_string().contains("udp_ingress"), "{error}");
-        let error = reject_unsupported_compat(None, &[])
-            .expect_err("an omitted date behaves as the newest date");
-        assert!(error.to_string().contains("udp_ingress"), "{error}");
+        // Date-implied and omitted-date flags are inert, not refused: the
+        // date gate must not break ordinary fetch/DO Workers (P0).
+        reject_unsupported_compat(None, &[]).expect("dateless Workers are accepted");
+        reject_unsupported_compat(Some("2026-12-16"), &[])
+            .expect("the udp_ingress enable date is accepted when implied");
         reject_unsupported_compat(Some("2026-12-16"), &["no_udp_ingress"])
-            .expect("the opt-out disables the unsupported feature");
-        reject_unsupported_compat(None, &["no_udp_ingress"])
-            .expect("the opt-out disables the omitted-date default");
+            .expect("the explicit opt-out is accepted");
         reject_unsupported_compat(
             Some("2027-01-12"),
             &[
-                "no_udp_ingress",
                 "webcrypto_ed25519_spec_verify",
                 "offpeak_location_hint",
+                "wasm_esm_integration_builtins",
             ],
         )
-        .expect("implemented flags are accepted");
+        .expect("implemented and opt-in flags are accepted");
+        let error = reject_unsupported_compat(None, &["udp_ingress", "no_udp_ingress"])
+            .expect_err("contradictory udp flags are refused");
+        assert!(
+            error.to_string().contains("mutually contradictory"),
+            "{error}"
+        );
         let error = reject_unsupported_compat(
             None,
             &[

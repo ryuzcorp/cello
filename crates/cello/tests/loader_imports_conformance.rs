@@ -172,3 +172,32 @@ fn sibling_named_imports_link_against_the_union_stub() {
     );
     assert_eq!(probe.get("env").and_then(|v| v.as_str()), Some("object"));
 }
+
+#[test]
+fn loader_accepts_dateless_and_new_date_workers_but_refuses_explicit_flags() {
+    let fixture = fixture_dir();
+    let project = fixture_tempdir("cello-loader-compat-");
+    copy_dir(&fixture, project.path());
+    let node = TestNode::boot(project.path());
+
+    let (status, body) = get(&node.public, "/compat").expect("GET /compat");
+    assert_eq!(status, 200, "GET /compat: {body}");
+    let out: serde_json::Value = serde_json::from_str(&body).expect("compat JSON");
+    // workerd requires WorkerCode.compatibilityDate; the harness keeps that
+    // error. A date-implied udp_ingress (2026-12-16) is accepted as inert.
+    let dateless = out["dateless"]["error"].as_str().unwrap_or("");
+    assert!(
+        dateless.contains("Invalid compatibility date: undefined"),
+        "missing loader date keeps workerd's error: {body}"
+    );
+    assert_eq!(
+        out["new-date"],
+        serde_json::json!({ "status": 200, "body": "ok" }),
+        "{body}"
+    );
+    let error = out["explicit-udp"]["error"].as_str().unwrap_or("");
+    assert!(
+        error.contains("udp_ingress") && error.contains("not supported"),
+        "explicit unsupported loader flag must be refused: {body}"
+    );
+}

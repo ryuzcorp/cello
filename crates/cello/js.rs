@@ -8047,7 +8047,9 @@ impl Worker {
                 None => return Err(anyhow!("compile: {}", exc!(scope))),
             };
             register_stubs(scope, &config); // cloudflare:*/node:* + text modules
-            register_wasm_modules(scope, &config.modules, compat);
+            if let Err(error) = register_wasm_modules(scope, &config.modules, compat) {
+                return Err(anyhow!(error));
+            }
             register_loader_modules(scope, &config, module);
             module
                 .instantiate_module(scope, resolve_external)
@@ -9865,6 +9867,20 @@ fn op_loader_load(
             let mut bytes = vec![0u8; view.byte_length()];
             view.copy_contents(&mut bytes);
             modules.push((name, ModuleSource::Wasm(bytes.into())));
+        }
+    }
+    for (name, source) in &modules {
+        if let ModuleSource::Wasm(bytes) = source {
+            if let Some(builtin) = crate::wasm_builtins::builtin_import(bytes) {
+                return loader_throw(
+                    scope,
+                    &format!(
+                        "worker loader: wasm module {name:?} imports builtin namespace \
+                         {builtin:?}, which cello cannot compile (compatibility flag \
+                         `wasm_esm_integration_builtins`)"
+                    ),
+                );
+            }
         }
     }
     // Total module bytes, checked before compiling anything (the oversized
@@ -18188,6 +18204,41 @@ export default { fetch() { return Response.json({ ok: true }); } };
             assert_eq!(
                 errors[0], errors[1],
                 "compile paths must report the same error"
+            );
+        });
+    }
+
+    #[test]
+    fn wasm_importing_builtin_namespace_fails_at_load() {
+        on_engine_thread(|| {
+            let modules = vec![(
+                "builtin.wasm".to_string(),
+                ModuleSource::Wasm(crate::wasm_builtins::wasm_importing_builtin().into()),
+            )];
+            let config = WorkerConfig::new(WorkerConfigOptions {
+                src: "export default { fetch() { return new Response('ok'); } }".to_string(),
+                script_name: "wasm-builtin".to_string(),
+                do_classes: Vec::new(),
+                bindings: Vec::new(),
+                r2_bindings: Vec::new(),
+                d1_bindings: Vec::new(),
+                kv_bindings: Vec::new(),
+                queue_bindings: Vec::new(),
+                queue_consumers: Vec::new(),
+                workflow_bindings: Vec::new(),
+                vars: Vec::new(),
+                node: String::new(),
+                modules,
+                compat: Compat::default(),
+            });
+            let error = match Worker::load_config(Arc::new(config)) {
+                Ok(_) => panic!("wasm builtin imports must fail at compile/link"),
+                Err(error) => error,
+            };
+            let text = format!("{error:#}");
+            assert!(
+                text.contains("wasm:js-string") && text.contains("wasm_esm_integration_builtins"),
+                "{text}"
             );
         });
     }

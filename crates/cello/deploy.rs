@@ -1044,6 +1044,14 @@ fn build_inner(options: &Options, allow_missing_name: bool) -> anyhow::Result<Bu
         ),
         None => (Vec::new(), Vec::new(), None),
     };
+    for (name, bytes) in &wasm_modules {
+        if let Some(builtin) = crate::wasm_builtins::builtin_import(bytes) {
+            bail!(
+                "wasm module {name:?} imports builtin namespace {builtin:?}, which cello \
+                 cannot compile (compatibility flag `wasm_esm_integration_builtins`)"
+            );
+        }
+    }
     let wasm_names: BTreeSet<String> = wasm_modules.iter().map(|(name, _)| name.clone()).collect();
     modules.extend(wasm_modules);
     // Identity is over the exact metadata bytes the manifest retains, so the
@@ -6495,7 +6503,6 @@ fi
     fn unsupported_compatibility_flags_are_refused_at_deploy() {
         for flag in [
             "import_defer",
-            "wasm_esm_integration_builtins",
             "connect_handler_starttls",
             "connect_handler_immediate_tls",
             "udp_ingress",
@@ -6521,32 +6528,82 @@ fi
                 "the refusal must name `{flag}`: {message}"
             );
         }
+    }
+
+    #[test]
+    fn dateless_and_new_date_fetch_configs_are_accepted_at_deploy() {
+        for (extra, label) in [
+            ("", "dateless"),
+            (r#", "compatibility_date": "2026-12-16""#, "2026-12-16"),
+            (
+                r#", "compatibility_date": "2026-12-16", "compatibility_flags": ["no_udp_ingress"]"#,
+                "explicit no_udp_ingress",
+            ),
+            (
+                r#", "compatibility_flags": ["wasm_esm_integration_builtins"]"#,
+                "wasm flag without builtin imports",
+            ),
+        ] {
+            let project = tempfile::tempdir().unwrap();
+            let config = project.path().join("wrangler.json");
+            std::fs::write(
+                project.path().join("b.js"),
+                "export default { fetch() { return new Response('ok'); } };\n",
+            )
+            .unwrap();
+            std::fs::write(
+                &config,
+                format!(r#"{{"name": "b", "main": "b.js", "no_bundle": true{extra}}}"#),
+            )
+            .unwrap();
+            read_project(&config, project.path(), &VarOverrides::None, false)
+                .unwrap_or_else(|error| panic!("{label} config must be accepted: {error:?}"));
+        }
+    }
+
+    #[test]
+    fn deploy_refuses_wasm_module_importing_builtin_namespace() {
         let project = tempfile::tempdir().unwrap();
         let config = project.path().join("wrangler.json");
-        std::fs::write(project.path().join("b.js"), "export default {};\n").unwrap();
         std::fs::write(
-            &config,
-            r#"{"name": "b", "main": "b.js", "no_bundle": true,
-                "compatibility_date": "2026-12-16"}"#,
+            project.path().join("worker.js"),
+            "export default { fetch() { return new Response('ok'); } };\n",
         )
         .unwrap();
-        let error = match read_project(&config, project.path(), &VarOverrides::None, false) {
-            Ok(_) => panic!("a date enabling udp_ingress must be refused"),
+        std::fs::write(
+            &config,
+            r#"{"name": "wasm-builtin", "main": "worker.js", "no_bundle": true,
+                "compatibility_flags": ["wasm_esm_integration_builtins"]}"#,
+        )
+        .unwrap();
+        let options = Options {
+            config: Some(config),
+            bucket: None,
+            endpoint: None,
+            region: None,
+            dry_run: true,
+            json: false,
+            vars: VarOverrides::None,
+            local_images: true,
+            sourcemap: None,
+            no_activate: false,
+            read_roots: Vec::new(),
+        };
+        build(&options).expect("the flag alone must not fail the build");
+        std::fs::write(
+            project.path().join("builtin.wasm"),
+            crate::wasm_builtins::wasm_importing_builtin(),
+        )
+        .unwrap();
+        let error = match build(&options) {
+            Ok(_) => panic!("builtin import must be refused at compile"),
             Err(error) => error,
         };
+        let message = format!("{error:#}");
         assert!(
-            format!("{error:?}").contains("udp_ingress"),
-            "the date refusal must name the implied flag: {error:?}"
+            message.contains("wasm:js-string") && message.contains("wasm_esm_integration_builtins"),
+            "the refusal must name the namespace and flag: {message}"
         );
-        std::fs::write(
-            &config,
-            r#"{"name": "b", "main": "b.js", "no_bundle": true,
-                "compatibility_date": "2026-12-16",
-                "compatibility_flags": ["no_udp_ingress"]}"#,
-        )
-        .unwrap();
-        read_project(&config, project.path(), &VarOverrides::None, false)
-            .expect("no_udp_ingress opts the date out");
     }
 }
 

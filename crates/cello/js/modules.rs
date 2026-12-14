@@ -853,7 +853,7 @@ pub(super) fn register_wasm_modules(
     scope: &mut v8::PinScope,
     modules: &[(String, ModuleSource)],
     compat: Compat,
-) {
+) -> Result<(), String> {
     static COMPILED: LazyLock<Mutex<CompiledWasmCache>> = LazyLock::new(Default::default);
     let wasm = modules.iter().filter_map(|(name, source)| match source {
         ModuleSource::Wasm(bytes) => Some((name, bytes)),
@@ -862,6 +862,12 @@ pub(super) fn register_wasm_modules(
     let mut table = None;
     let cache = &*COMPILED;
     for (name, bytes) in wasm {
+        if let Some(builtin) = crate::wasm_builtins::builtin_import(bytes) {
+            return Err(format!(
+                "wasm module {name:?} imports builtin namespace {builtin:?}, which cello \
+                 cannot compile (compatibility flag `wasm_esm_integration_builtins`)"
+            ));
+        }
         let table = *table.get_or_insert_with(|| {
             let internals = internals(scope);
             let table = v8::Object::new(scope);
@@ -916,6 +922,7 @@ pub(super) fn register_wasm_modules(
         };
         register_sibling_module(scope, name, &source, true);
     }
+    Ok(())
 }
 
 /// Register a loaded worker's sibling JS modules (Worker Loader multi-module

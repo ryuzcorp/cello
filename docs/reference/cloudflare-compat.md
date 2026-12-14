@@ -1100,20 +1100,30 @@ Cello honors these compatibility flags:
   both refuses deployment/startup.
 - The static-assets navigation flags
 
-Cello accepts every other flag without effect, except the flags whose
-runtime behaviour it cannot provide. Those are refused loudly at deploy and
-boot with an error naming the flag, instead of being accepted as no-ops:
+Cello accepts every other flag without effect, except explicit flags whose
+runtime behaviour it cannot provide. Those are refused loudly at `cello
+deploy` and Worker Loader `load()` with an error naming the flag, instead of
+being accepted as no-ops:
 
 - `import_defer` (deferred module evaluation)
-- `wasm_esm_integration_builtins` (js-string builtins and imported string
-  constants when compiling Wasm)
 - `connect_handler_starttls` and `connect_handler_immediate_tls` (Cello has
   no inbound `connect()` handler)
-- `udp_ingress` (Cello has no inbound `connect()` handler or UDP ingress).
-  This flag is enabled by compatibility dates on or after 2026-12-16 (and
-  an omitted compatibility date, which behaves as the newest date), so those
-  deployments are refused too unless `no_udp_ingress` disables it. Setting
-  both flags refuses deployment/startup.
+- `udp_ingress`: refused when explicitly listed; its date-implied enablement
+  (compatibility dates on or after 2026-12-16, or an omitted date) is
+  accepted because its only effects — delivering UDP flows to a `connect()`
+  handler and `Socket.prototype.protocol` — do not apply to Cello's
+  fetch/DO-only Workers. `no_udp_ingress` opts out; setting both flags
+  refuses deployment/startup.
+- `wasm_esm_integration_builtins` is accepted as a flag. Cello fails loudly
+  at Wasm compile/link only when a deployed or Worker Loader module actually
+  imports a `wasm:*` builtin namespace (`wasm:js-string`,
+  `wasm:js/string-constants`); modules that do not import `wasm:*` are
+  unaffected.
+
+Deployments already stored by an earlier Cello with these explicit flags or
+without a `compatibility_date` are loaded with the unsupported features
+inert (a warning names the flags), so upgrading does not strand existing
+manifests.
 
 `Cloudflare.compatibilityFlags` reports only the honored flags.
 

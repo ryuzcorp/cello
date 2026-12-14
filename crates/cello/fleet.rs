@@ -1349,7 +1349,19 @@ async fn load_worker_at_pointer(
         .collect();
     let services = service_bindings(&manifest);
     let vars = worker_vars(&manifest);
-    crate::reject_unsupported_compat_metadata(&manifest.raw_metadata)?;
+    // Upgrade safety: manifests stored by older nodes may carry explicit
+    // flags Cello cannot honour (they were accepted silently before). Warn
+    // and serve with those features inert; new deploys and Worker Loader
+    // loads still refuse them loudly.
+    let unsupported = crate::unsupported_compat_flags_metadata(&manifest.raw_metadata);
+    if !unsupported.is_empty() {
+        let names: Vec<&str> = unsupported.iter().map(|(name, _)| *name).collect();
+        tracing::warn!(
+            script = %manifest.script_name,
+            flags = ?names,
+            "deployment lists compatibility flags cello cannot honour; serving with those features inert"
+        );
+    }
     let compat = crate::worker_compat(&manifest.raw_metadata);
     let assets = match &manifest.assets {
         Some(reference) => Some(
@@ -1772,5 +1784,92 @@ mod node_serving_tests {
         assert!(nodes[0].live);
         assert_eq!(nodes[0].stale, None);
         assert_eq!(nodes[0].text(), format!("node-a app@{V2} (no pointer)"));
+    }
+}
+
+#[cfg(test)]
+mod compat_load_tests {
+    use super::*;
+    use crate::protocol::{DeployPointer, Manifest, ModuleRef, Rollout};
+    use sha2::{Digest, Sha256};
+
+    /// Manifests stored by main may omit compatibility_date (deploy only
+    /// persisted a configured date) or carry explicit flags main accepted
+    /// silently. Adoption must warn and serve them after upgrade instead of
+    /// failing the whole generation (P0 review).
+    #[tokio::test]
+    async fn stored_dateless_and_legacy_flag_manifests_still_adopt() {
+        let bucket = Bucket::for_test();
+        let script = "legacy-app";
+        let src = "export default { fetch() { return new Response('ok'); } };";
+        let cases = [
+            (
+                "aaaaaaaaaaaaaaaa",
+                serde_json::json!({ "bindings": [] }),
+                "dateless manifest",
+            ),
+            (
+                "bbbbbbbbbbbbbbbb",
+                serde_json::json!({
+                    "bindings": [],
+                    "compatibility_flags": [
+                        "import_defer",
+                        "wasm_esm_integration_builtins",
+                        "connect_handler_starttls",
+                        "connect_handler_immediate_tls",
+                        "udp_ingress"
+                    ]
+                }),
+                "stored explicit flags",
+            ),
+        ];
+        for (version, raw_metadata, label) in cases {
+            let prefix = format!("deploy/{script}/{version}");
+            let manifest = Manifest {
+                schema_version: 1,
+                version: version.to_string(),
+                script_name: script.to_string(),
+                main_module: Some("index.js".to_string()),
+                do_classes: Vec::new(),
+                sqlite_classes: Vec::new(),
+                modules: vec![ModuleRef {
+                    name: "index.js".to_string(),
+                    bytes: src.len(),
+                    sha256: format!("{:x}", Sha256::digest(src.as_bytes())),
+                    kind: None,
+                }],
+                assets: None,
+                crons: Vec::new(),
+                queue_consumers: Vec::new(),
+                containers: Vec::new(),
+                fence_image: None,
+                required_features: Vec::new(),
+                raw_metadata,
+            };
+            bucket
+                .put(
+                    &format!("{prefix}/manifest.json"),
+                    serde_json::to_vec(&manifest).expect("manifest encodes"),
+                )
+                .await
+                .expect("manifest writes");
+            bucket
+                .put(&format!("{prefix}/index.js"), src.as_bytes().to_vec())
+                .await
+                .expect("module writes");
+            let pointer = DeployPointer {
+                script_name: Some(script.to_string()),
+                version: version.to_string(),
+                prefix,
+                rollout: Rollout { percent: 100 },
+                components: None,
+            };
+            let loaded =
+                load_pinned_worker(&bucket, &pointer, CURRENT_POINTER_KEY, "test-node".into())
+                    .await
+                    .unwrap_or_else(|error| panic!("{label} must still adopt: {error:#}"));
+            assert_eq!(loaded.script_name, script);
+            assert_eq!(loaded.version, version);
+        }
     }
 }
