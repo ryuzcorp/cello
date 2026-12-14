@@ -35,11 +35,85 @@ export class Cell extends DurableObject {
       await this.tx('claim-next', log);
       await this.tx('rearm', log);
       await job;
+    } else if (mode === 'shared-counter' || mode === 'sibling-rollback') {
+      // Overlapping increments inside one critical section: each transaction
+      // must read the write of the one ahead of it, and a rolled-back
+      // sibling must not take its neighbours' writes with it.
+      await this.ctx.blockConcurrencyWhile(async () => {
+        const increment = (label) =>
+          this.ctx.storage
+            .transaction(async (t) => {
+              const n = (await t.get('n')) ?? 0;
+              log.push(`${label} read ${n}`);
+              await t.put('n', n + 1);
+              await t.put(label, 1);
+              if (mode === 'sibling-rollback' && label === 'b') {
+                throw new Error('rollback b');
+              }
+            })
+            .then(
+              () => log.push(`${label} ok`),
+              () => log.push(`${label} rolled back`),
+            );
+        const a = increment('a');
+        const b = increment('b');
+        await a;
+        const c = increment('c');
+        await Promise.all([b, c]);
+      });
+    } else if (mode === 'after-callback') {
+      // A descendant that resumes after its inner callback ended, and
+      // reaches the root storage handle, starts a fresh transaction.
+      const later = async () => {
+        let resume, child;
+        const ready = new Promise((resolve) => {
+          resume = resolve;
+        });
+        await this.ctx.storage.transaction(async (t) => {
+          await t.put('n', ((await t.get('n')) ?? 0) + 1);
+          child = ready.then(() =>
+            this.ctx.storage.transaction(async (inner) => {
+              await inner.put('n', (await inner.get('n')) + 2);
+            }),
+          );
+          this.ctx.waitUntil(child);
+        });
+        resume();
+        await child;
+      };
+      await later();
+      await this.ctx.storage.transaction(later);
     } else {
       throw new Error(`unknown mode ${mode}`);
     }
     const stored = Object.fromEntries(await this.ctx.storage.list());
-    return Response.json({ mode, ms: Date.now() - t0, log, stored });
+    const n = await this.ctx.storage.get('n');
+    return Response.json({ mode, ms: Date.now() - t0, log, stored, n });
+  }
+}
+
+// Overlapping transactions in a constructor's critical section: the object is
+// not ready until both settle, and the second leg reads the first's write.
+export class InitCell extends DurableObject {
+  constructor(ctx, env) {
+    super(ctx, env);
+    this.ready = false;
+    ctx.blockConcurrencyWhile(() => {
+      ctx.storage.transaction(async (t) => {
+        await t.put('init-a', 1);
+      });
+      ctx.storage.transaction(async (t) => {
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        await t.put('init-b', 1);
+      });
+    }).then(() => {
+      this.ready = true;
+    });
+  }
+
+  async fetch() {
+    const keys = [...(await this.ctx.storage.list()).keys()].sort();
+    return Response.json({ keys, ready: Number(this.ready) });
   }
 }
 
@@ -47,8 +121,11 @@ export default {
   fetch: (request, env) => {
     const url = new URL(request.url);
     if (url.pathname === '/health') return new Response('ok');
-    // Each mode runs on its own object so the two legs cannot share state.
-    const cell = url.searchParams.get('mode') ?? 'probe';
-    return env.CELL.get(env.CELL.idFromName(cell)).fetch(request);
+    // Each mode runs on its own object so the legs cannot share state.
+    const mode = url.searchParams.get('mode') ?? 'probe';
+    if (mode === 'constructor') {
+      return env.INIT.get(env.INIT.idFromName(mode)).fetch(request);
+    }
+    return env.CELL.get(env.CELL.idFromName(mode)).fetch(request);
   },
 };
