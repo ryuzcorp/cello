@@ -106,8 +106,8 @@ impl Replication {
         self.ltx.local_cells()
     }
 
-    pub fn prune_stale_live(&self, keep: &BTreeSet<(String, u64)>) -> anyhow::Result<usize> {
-        self.ltx.prune_stale_live(keep)
+    pub async fn prune_for_reload(&self, keep: &BTreeSet<(String, u64)>) -> anyhow::Result<usize> {
+        self.ltx.prune_for_reload(keep).await
     }
 
     pub fn prune_unclean_restart(&self) -> anyhow::Result<usize> {
