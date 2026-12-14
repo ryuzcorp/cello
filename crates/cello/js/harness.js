@@ -4819,9 +4819,10 @@ class DurableObjectState {
       );
     if (this._blockDepth > 0) {
       // A stale reaction can run while an unrelated live block makes this
-      // actor's depth nonzero. It cannot ride that hold when either half of
-      // its retained [origin, driver] pair has already retired.
-      if (__io_context_id() === "" || __io_context_id(true) === "") {
+      // actor's depth nonzero. It rides that hold only when it could take
+      // the gate itself: its driver still runs, and its own event does too
+      // or the driver adopts it as its cell's work (`gate_parties`).
+      if (!__gate_may_ride()) {
         return Promise.reject(new Error(
           "the cell event ended before it could acquire an input gate",
         ));
