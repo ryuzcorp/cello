@@ -497,12 +497,48 @@ impl MintedUniqueIds {
         self.entries.insert(hex_id, now_mono_ms);
     }
 
-    fn take(&mut self, hex_id: &str, now_mono_ms: u64) -> bool {
-        let Some(minted_at) = self.entries.remove(hex_id) else {
-            return false;
-        };
-        now_mono_ms.saturating_sub(minted_at) <= MINTED_UNIQUE_TTL_MS
+    /// Consume the proof, returning the monotonic instant it was minted at
+    /// when it is still fresh.
+    fn take(&mut self, hex_id: &str, now_mono_ms: u64) -> Option<u64> {
+        let minted_at = self.entries.remove(hex_id)?;
+        (now_mono_ms.saturating_sub(minted_at) <= MINTED_UNIQUE_TTL_MS).then_some(minted_at)
     }
+}
+
+/// Cells whose pending first claim may skip the orphan-LTX `LIST`, with the
+/// monotonic instant of the `newUniqueId()` proof that earned it. Written by
+/// `read_owner_for_claim` when it consumes a fresh proof, consumed by the
+/// claim itself, and worthless once older than `MINTED_UNIQUE_TTL_MS`, so a
+/// claim that stalls between the read and the CAS pays the listing again.
+static CLAIM_LTX_SKIPS: std::sync::LazyLock<Mutex<std::collections::BTreeMap<String, u64>>> =
+    std::sync::LazyLock::new(|| Mutex::new(std::collections::BTreeMap::new()));
+
+/// Record that `cell`'s pending claim rests on a fresh minted-ID proof.
+pub(crate) fn note_claim_ltx_skip(cell: &str, minted_at: u64) {
+    let now = crate::asyncrt::mono_ms();
+    let mut skips = CLAIM_LTX_SKIPS.lock().unwrap();
+    skips.retain(|_, at| now.saturating_sub(*at) <= MINTED_UNIQUE_TTL_MS);
+    skips.insert(cell.to_string(), minted_at);
+}
+
+/// Drop any pending minted-ID proof for `cell`: its next claim must list.
+pub(crate) fn forget_claim_ltx_skip(cell: &str) {
+    CLAIM_LTX_SKIPS.lock().unwrap().remove(cell);
+}
+
+/// Whether `cell`'s claim may skip the orphan-LTX `LIST`, consuming the proof
+/// so only one claim can use it.
+pub(crate) fn claim_skips_ltx_check(cell: &str) -> bool {
+    claim_ltx_skips_check_at(cell, crate::asyncrt::mono_ms())
+}
+
+/// The same consumption at an explicit instant, so a test can age a proof past
+/// its lifetime without moving the process clock.
+fn claim_ltx_skips_check_at(cell: &str, now_mono_ms: u64) -> bool {
+    let Some(minted_at) = CLAIM_LTX_SKIPS.lock().unwrap().remove(cell) else {
+        return false;
+    };
+    now_mono_ms.saturating_sub(minted_at) <= MINTED_UNIQUE_TTL_MS
 }
 
 fn minted_unique_ids() -> &'static Mutex<MintedUniqueIds> {
@@ -523,15 +559,14 @@ pub(crate) fn note_minted_unique_id(hex_id: &str) {
     }
 }
 
-/// Consume the one-shot minted-ID proof for `cell` (`<Class>:<64-hex>`).
-/// Consumed on the first ownership read (and bounded by `MINTED_UNIQUE_TTL_MS`)
-/// so any later deletion of `own.json` still trips the orphan-LTX guard.
-pub(crate) fn take_minted_unique_cell(cell: &str) -> bool {
-    let Some((_, suffix)) = cell.rsplit_once(':') else {
-        return false;
-    };
+/// Consume the one-shot minted-ID proof for `cell` (`<Class>:<64-hex>`),
+/// returning the instant it was minted when it is still fresh. Consumed on the
+/// first ownership read (and bounded by `MINTED_UNIQUE_TTL_MS`) so any later
+/// deletion of `own.json` still trips the orphan-LTX guard.
+pub(crate) fn take_minted_unique_cell(cell: &str) -> Option<u64> {
+    let (_, suffix) = cell.rsplit_once(':')?;
     if suffix.len() != 64 {
-        return false;
+        return None;
     }
     let now = crate::asyncrt::mono_ms();
     minted_unique_ids().lock().unwrap().take(suffix, now)
@@ -1616,24 +1651,24 @@ mod serving_version_tests {
         runtime.block_on(async {
             let hex = "a".repeat(64);
             let cell = format!("Agent:{hex}");
-            assert!(!take_minted_unique_cell(&cell));
+            assert!(take_minted_unique_cell(&cell).is_none());
             note_minted_unique_id(&hex);
             assert!(
-                take_minted_unique_cell(&cell),
+                take_minted_unique_cell(&cell).is_some(),
                 "first cold claim consumes the minted-ID fast path"
             );
             assert!(
-                !take_minted_unique_cell(&cell),
+                take_minted_unique_cell(&cell).is_none(),
                 "second claim must re-enable the orphan-LTX guard"
             );
             // Malformed or non-64-hex ids are never accepted.
             note_minted_unique_id("short");
-            assert!(!take_minted_unique_cell("Agent:short"));
+            assert!(take_minted_unique_cell("Agent:short").is_none());
 
             // Expired mint proof is rejected even if never consumed.
             let mut ids = MintedUniqueIds::default();
             ids.insert(hex.clone(), 1_000);
-            assert!(!ids.take(&hex, 1_000 + MINTED_UNIQUE_TTL_MS + 1));
+            assert!(ids.take(&hex, 1_000 + MINTED_UNIQUE_TTL_MS + 1).is_none());
         });
     }
 
@@ -1707,6 +1742,127 @@ mod serving_version_tests {
                     .await
                     .is_err(),
                 "second cold claim after token consumption must check orphan LTX"
+            );
+        });
+    }
+
+    /// A minted `newUniqueId()` claim does not list the LTX prefix at claim
+    /// time: the read already consumed the proof and skipped the listing, and
+    /// paying it again would hand every minted cold create the LIST the fast
+    /// path exists to save. A fresh CSPRNG id cannot own orphaned LTX, so the
+    /// claim honours the proof even when the bucket holds some.
+    #[test]
+    fn a_minted_claim_skips_the_claim_time_list() {
+        let runtime = crate::asyncrt::shared_test_runtime();
+        runtime.block_on(async {
+            let bucket = crate::bucket::Bucket::for_test();
+            let ownership = crate::actor::Ownership::Bucket(Arc::new(BucketOwnership::new(
+                bucket.clone(),
+                bucket.clone(),
+                "n1".to_string(),
+                "probe".to_string(),
+            )));
+            let hex = "d".repeat(64);
+            let cell = format!("Agent:{hex}");
+            bucket
+                .put(
+                    &format!("cells/{cell}/ltx/e1/0000000000000001-0000000000000001.ltx"),
+                    vec![1, 2, 3],
+                )
+                .await
+                .expect("the LTX lands");
+            note_minted_unique_id(&hex);
+            assert!(
+                ownership
+                    .read_owner_for_claim(&cell)
+                    .await
+                    .expect("the read answers")
+                    .is_none(),
+                "a minted id skips the read's listing"
+            );
+            let outcome = ownership
+                .cas_owner(&cell, CasGuard::Absent, 1)
+                .await
+                .expect("the claim answers");
+            assert_eq!(outcome, CasOutcome::Applied);
+            assert!(
+                bucket
+                    .get(&format!("cells/{cell}/own.json"))
+                    .await
+                    .expect("a read")
+                    .is_some(),
+                "the minted claim landed"
+            );
+        });
+    }
+
+    /// The operator opt-out skips the claim's listing as it skips the read's.
+    #[test]
+    fn a_claim_with_the_orphan_opt_in_skips_the_list() {
+        let runtime = crate::asyncrt::shared_test_runtime();
+        runtime.block_on(async {
+            let bucket = crate::bucket::Bucket::for_test();
+            let ownership = crate::actor::Ownership::Bucket(Arc::new(
+                BucketOwnership::new(
+                    bucket.clone(),
+                    bucket.clone(),
+                    "n1".to_string(),
+                    "probe".to_string(),
+                )
+                .with_skip_orphan_ltx_check(true),
+            ));
+            bucket
+                .put(
+                    "cells/do:opt/ltx/e1/0000000000000001-0000000000000001.ltx",
+                    vec![1, 2, 3],
+                )
+                .await
+                .expect("the LTX lands");
+            let outcome = ownership
+                .cas_owner("do:opt", CasGuard::Absent, 1)
+                .await
+                .expect("the claim answers");
+            assert_eq!(outcome, CasOutcome::Applied);
+        });
+    }
+
+    /// A claim that stalled between its read and its CAS loses the minted
+    /// shortcut: the proof is stale, so the claim lists and refuses.
+    #[test]
+    fn a_stale_minted_proof_lists_before_claiming() {
+        let runtime = crate::asyncrt::shared_test_runtime();
+        runtime.block_on(async {
+            let bucket = crate::bucket::Bucket::for_test();
+            let ownership = crate::actor::Ownership::Bucket(Arc::new(BucketOwnership::new(
+                bucket.clone(),
+                bucket.clone(),
+                "n1".to_string(),
+                "probe".to_string(),
+            )));
+            let hex = "e".repeat(64);
+            let cell = format!("Agent:{hex}");
+            bucket
+                .put(
+                    &format!("cells/{cell}/ltx/e1/0000000000000001-0000000000000001.ltx"),
+                    vec![1, 2, 3],
+                )
+                .await
+                .expect("the LTX lands");
+            let minted_at = 1_000;
+            note_claim_ltx_skip(&cell, minted_at);
+            // A claim that reaches the CAS past the proof's lifetime loses it.
+            assert!(
+                !claim_ltx_skips_check_at(&cell, minted_at + MINTED_UNIQUE_TTL_MS + 1),
+                "a proof older than its lifetime is worthless"
+            );
+            let outcome = ownership
+                .cas_owner(&cell, CasGuard::Absent, 1)
+                .await
+                .expect("the claim answers");
+            assert_eq!(
+                outcome,
+                CasOutcome::Rejected,
+                "a stale minted proof pays the listing and refuses"
             );
         });
     }

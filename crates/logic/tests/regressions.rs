@@ -57,10 +57,10 @@ struct Shell {
 
 impl Shell {
     fn new(max_resident: usize, hold: fn(&Effect) -> bool) -> Self {
-        Self::with_config(max_resident, hold, config(max_resident))
+        Self::with_config(hold, config(max_resident))
     }
 
-    fn with_config(_max_resident: usize, hold: fn(&Effect) -> bool, config: Config) -> Self {
+    fn with_config(hold: fn(&Effect) -> bool, config: Config) -> Self {
         Self {
             state: State::new("n0", config),
             owners: BTreeMap::new(),
@@ -1028,7 +1028,6 @@ fn an_alarm_wake_waits_for_a_balancing_handoff() {
     // the balancing move would pick the cell; the due time stays inside the
     // node lease's lifetime.
     let mut shell = Shell::with_config(
-        2,
         |effect| matches!(effect, Effect::ReleaseOwner { .. }),
         Config {
             alarm_resident_ms: 0,
@@ -2695,7 +2694,6 @@ fn a_failed_swap_restart_closes_the_database_the_swap_left_open() {
 #[test]
 fn a_walk_down_recuts_after_a_cell_its_cut_was_taken_under_lands() {
     let mut shell = Shell::with_config(
-        5,
         |effect| matches!(effect, Effect::Restore { cell, .. } if cell == "c"),
         Config {
             max_evictions: 1,

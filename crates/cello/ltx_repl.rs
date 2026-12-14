@@ -5596,26 +5596,36 @@ impl LtxRepl {
         cells
     }
 
-    /// Shut the activation gate and prune, as a clean reload prepares. Taking
-    /// the write side waits for every activation in flight to write its last
-    /// page first, so the prune lists the database each one opened and
-    /// deletes it; a later activation is refused. The core retires a restore
-    /// when its preserve begins, but the restore still runs here, and one
-    /// that wrote its database after `prune_stale_live` listed the cell
-    /// directories left it live behind the marker, where the replacement
-    /// reused it as its exact base (a sparse one, if the restore was paged).
-    /// The process exits after preparing, so the gate never reopens.
-    pub async fn prune_for_reload(
+    /// Shut the activation gate, as a clean reload prepares before it closes
+    /// the resident set. Taking the write side waits for every activation in
+    /// flight to write its last page first, and a later activation is refused.
+    /// The core retires a restore when its preserve begins, but the restore
+    /// still runs here, and one that wrote its database after the prune listed
+    /// the cell directories left it live behind the marker, where the
+    /// replacement reused it as its exact base (a sparse one, if the restore
+    /// was paged). The process exits after preparing, so the gate never
+    /// reopens.
+    pub async fn close_activations_for_reload(&self) {
+        *self.reload_gate.write().await = true;
+    }
+
+    /// Prune as a clean reload prepares: the gate is closed first so no
+    /// activation starts during the closes or the prune next to it.
+    pub(crate) async fn prune_for_reload(
         &self,
         keep: &std::collections::BTreeSet<(String, u64)>,
     ) -> anyhow::Result<usize> {
-        *self.reload_gate.write().await = true;
+        self.close_activations_for_reload().await;
         self.prune_stale_live(keep)
     }
 
     /// Delete stale live-named epochs after the runtime has identified and
     /// closed its exact resident set. Remote replicas remain authoritative.
-    pub fn prune_stale_live(
+    ///
+    /// Boot-time only (`prune_unclean_restart`) and for the reload's
+    /// `prune_for_reload`: a clean reload must go through `prune_for_reload`,
+    /// which closes the activation gate first.
+    pub(crate) fn prune_stale_live(
         &self,
         keep: &std::collections::BTreeSet<(String, u64)>,
     ) -> anyhow::Result<usize> {
