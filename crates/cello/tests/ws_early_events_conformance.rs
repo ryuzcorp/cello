@@ -157,27 +157,14 @@ fn a_cell_upgrade_holds_early_messages_and_close_until_accept() {
 }
 
 /// Two legal 20 MiB messages sent before the caller accepts are held, and
-/// the frame behind them finds the cap already held: the socket closes 1009
-/// at the peer and the backlog it held is dropped, so the later `accept()`
-/// has nothing to deliver. The two are paced so the host's read-ahead
-/// staging drains between them: a burst is bounded there first, with 1011.
+/// the frame behind them finds the socket's own bound already held: the
+/// admitted frames still arrive after `accept()`, in wire order, and the
+/// 1009 follows them. The two are paced so the host's read-ahead staging
+/// drains between them: a burst is bounded there first, with 1011.
 #[test]
 fn a_cell_upgrade_pre_accept_backlog_over_the_message_cap_closes_1009() {
     let (_dir, node) = boot();
-    assert_eq!(body(&node, "/cell?mode=overflow"), "state=CLOSED");
-    let start = Instant::now();
-    loop {
-        let (status, codes) = get(&node.public, "/codes").expect("/codes");
-        assert_eq!(status, 200, "/codes: {codes}");
-        if codes.contains("\"1009\"") {
-            break;
-        }
-        assert!(
-            start.elapsed() < Duration::from_secs(20),
-            "no 1009 at the peer: {codes}"
-        );
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    assert_eq!(body(&node, "/cell?mode=overflow"), "42,ready,0,0,1009");
 }
 
 /// A background Facet's dial takes the host's delivery mode, so the host

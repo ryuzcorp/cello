@@ -89,9 +89,10 @@ export class Parent extends DurableObject {
     if (mode === 'overflow') {
       await sleep(1200);
       ws.accept();
-      // The backlog past the cap was refused and dropped with its socket:
-      // the later `accept()` has nothing to deliver and the socket is over.
-      return `state=${label(ws)}`;
+      await Promise.resolve();
+      // The socket's own bound refused the frame behind the cap, but what it
+      // already admitted still arrives, ahead of the 1009.
+      return drain(ws, false);
     }
     if (mode === 'late') await sleep(250);
     ws.accept();
