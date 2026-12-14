@@ -4556,10 +4556,15 @@ stamp(globalThis.WebSocket, {
   name: "WebSocket",
   props: [
     ["readyState", (v) => v.readyState],
+    ["bufferedAmount", (v) => v.bufferedAmount],
     ["url", (v) => v.url ?? null],
     ["protocol", (v) => v.protocol ?? ""],
     ["extensions", (v) => v.extensions ?? ""],
     ["binaryType", (v) => v.binaryType],
+    ["onopen", (v) => v.onopen ?? null],
+    ["onmessage", (v) => v.onmessage ?? null],
+    ["onclose", (v) => v.onclose ?? null],
+    ["onerror", (v) => v.onerror ?? null],
   ],
 });
 stamp(globalThis.MessageEvent, {

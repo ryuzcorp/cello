@@ -361,6 +361,13 @@ pub fn worker_compat(metadata: &serde_json::Value) -> js::Compat {
         } else {
             date.is_none_or(|date| date >= "2026-03-17")
         },
+        // No enable date: the standard URL/extension behavior is opt-in, and
+        // the explicit legacy flag disables it.
+        websocket_standard_url_and_extensions: if has_flag("websocket_legacy_url_and_extensions") {
+            false
+        } else {
+            has_flag("websocket_standard_url_and_extensions")
+        },
         queue_json_messages: switch("queue_json_messages", "queue_v8_messages", "2024-03-18"),
         // The release date of 0.3.0, the first version that can store the
         // text type. Workerd has no flag or date for this — it always binds
@@ -475,6 +482,32 @@ mod compat_tests {
             &["no_websocket_standard_binary_type"]
         ));
         assert!(!binary_type(None, &["no_websocket_standard_binary_type"]));
+    }
+
+    #[test]
+    fn websocket_standard_url_flag_is_opt_in_with_legacy_disable() {
+        let standard = |date: Option<&str>, flags: &[&str]| {
+            worker_compat(&metadata(date, flags)).websocket_standard_url_and_extensions
+        };
+        assert!(standard(
+            Some("2026-11-01"),
+            &["websocket_standard_url_and_extensions"]
+        ));
+        assert!(standard(None, &["websocket_standard_url_and_extensions"]));
+        assert!(!standard(Some("2026-11-01"), &[]));
+        assert!(!standard(Some("2027-01-01"), &[]));
+        assert!(!standard(None, &[]));
+        assert!(!standard(
+            Some("2026-11-01"),
+            &["websocket_legacy_url_and_extensions"]
+        ));
+        assert!(!standard(
+            Some("2027-01-01"),
+            &[
+                "websocket_standard_url_and_extensions",
+                "websocket_legacy_url_and_extensions"
+            ]
+        ));
     }
 
     #[test]

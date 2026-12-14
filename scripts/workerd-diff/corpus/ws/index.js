@@ -12,8 +12,23 @@ const describe = (socket, data) => ({
 
 const settle = () => new Promise((resolve) => setTimeout(resolve, 5));
 
+const errorInfo = (error) => ({
+  ctor: error?.constructor?.name ?? typeof error,
+  name: error?.name ?? String(error),
+  message: String(error?.message ?? error),
+  isDom: error instanceof DOMException,
+});
+
+const describeMessage = (data) => typeof data === "string"
+  ? { kind: "text", text: data }
+  : {
+    kind: "binary",
+    bytes: [...new Uint8Array(data)],
+    text: new TextDecoder().decode(data),
+  };
+
 export default {
-  async fetch(request) {
+  async fetch(request, env) {
     const path = new URL(request.url).pathname;
     if (path === "/pair") {
       const out = {};
@@ -43,6 +58,103 @@ export default {
       await settle();
       out.switched = { binaryType: switched[0].binaryType, seen: switchedSeen };
       return Response.json(out);
+    }
+    if (path === "/send-blob") {
+      // #390: WebSocket.send(Blob) sends the Blob's bytes as a binary frame,
+      // ordered with the string, view and Blob sends around it.
+      const pair = new WebSocketPair();
+      const [client, server] = Object.values(pair);
+      client.binaryType = "arraybuffer";
+      client.accept();
+      server.accept();
+      const received = [];
+      const done = new Promise((resolve) => {
+        client.addEventListener("message", (event) => {
+          received.push(describeMessage(event.data));
+          if (received.length === 8) resolve();
+        });
+      });
+      server.send("first");
+      server.send(new Blob(["second"]));
+      server.send(new TextEncoder().encode("third"));
+      server.send(new Blob(["fourth"]));
+      server.send("fifth");
+      server.send(new Blob([]));
+      server.send(new File(["file"], "a.txt", { type: "text/plain" }));
+      server.send(new Blob(["abcdef"]).slice(2, 4));
+      await done;
+      return Response.json({ received });
+    }
+    if (path === "/send-blob-peer") {
+      // The same union over a real outbound socket to a helper peer: the
+      // peer echoes each frame with its opcode, so a Blob mangled into text
+      // shows up as a text frame and "[object Blob]".
+      const url = env.HELPER.replace(/^http:/, "ws:") + "/ws-echo";
+      const ws = new WebSocket(url);
+      ws.binaryType = "arraybuffer";
+      const received = [];
+      const result = await new Promise((resolve) => {
+        ws.addEventListener("open", () => {
+          ws.send("first");
+          ws.send(new Blob(["second"]));
+          ws.send(new TextEncoder().encode("third"));
+          ws.send(new Blob(["fourth"]));
+          ws.send("fifth");
+        });
+        ws.addEventListener("message", (event) => {
+          received.push(describeMessage(event.data));
+          if (received.length === 5) resolve({ ok: true });
+        });
+        ws.addEventListener("error", (event) => {
+          resolve({
+            ok: false,
+            error: String(event.error?.message ?? event.message ?? "error"),
+          });
+        });
+        ws.addEventListener("close", (event) => {
+          if (received.length < 5) {
+            resolve({
+              ok: false,
+              close: { code: event.code, reason: event.reason, wasClean: event.wasClean },
+            });
+          }
+        });
+      });
+      if (ws.readyState === 1) {
+        const closed = new Promise((resolve) =>
+          ws.addEventListener("close", () => resolve()));
+        ws.close();
+        await closed;
+      }
+      return Response.json({ result, received });
+    }
+    if (path === "/send-connecting") {
+      // #396: send() on a CONNECTING outbound socket throws workerd's
+      // default TypeError (the accept() refusal), not InvalidStateError.
+      const attempt = (socket) => {
+        try {
+          socket.send("text");
+          return { ok: true };
+        } catch (error) {
+          return { ok: false, ...errorInfo(error) };
+        }
+      };
+      const ws = new WebSocket("ws://127.0.0.1:1/");
+      const before = ws.readyState;
+      const sent = attempt(ws);
+      const after = {
+        readyState: ws.readyState,
+        bufferedAmount: ws.bufferedAmount,
+      };
+      ws.close();
+      const pair = new WebSocketPair();
+      return Response.json({
+        before,
+        sent,
+        after,
+        pairClient: attempt(pair[0]),
+        pairServer: attempt(pair[1]),
+      });
     }
     if (path !== "/ws") return new Response("not found", { status: 404 });
     const pair = new WebSocketPair();

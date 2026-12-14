@@ -271,6 +271,12 @@ pub struct Compat {
     /// a binary message arrives as a `Blob`, per the WHATWG default. Without
     /// it cello keeps the historical `"arraybuffer"`.
     pub websocket_standard_binary_type: bool,
+    /// `websocket_standard_url_and_extensions`: the WebSocket constructor
+    /// parses its URL with the WHATWG parser, maps `http:`/`https:` to
+    /// `ws:`/`wss:`, reports the serialized URL, compares protocols
+    /// case-insensitively, and leaves unselected `protocol`/`extensions` as
+    /// `""` after open. `websocket_legacy_url_and_extensions` opts out.
+    pub websocket_standard_url_and_extensions: bool,
     /// `sql_boolean_text`: a `true`/`false` bind into Durable Object SQL is
     /// stored as the TEXT `'true'`/`'false'`, which is what workerd stores.
     /// Without it — a compatibility date before 2026-11-24, or none — the
@@ -361,8 +367,9 @@ impl Compat {
     /// - `fetcher_get_put_delete` gates helpers on stubs created in the
     ///   isolate; the runtime isolate creates no tenant-reachable stubs,
     ///   and its internal queue stubs call fetch/RPC, never the helpers.
-    /// - `websocket_standard_binary_type` is read only when constructing
-    ///   a `WebSocket`; the shared cells construct none.
+    /// - `websocket_standard_binary_type` and
+    ///   `websocket_standard_url_and_extensions` are read only when
+    ///   constructing a `WebSocket`; the shared cells construct none.
     /// - `pipe_to_backward_propagation` is read only by `pipeTo()` in the
     ///   tenant isolate's stream prelude; the runtime-supplied classes the
     ///   shared cells host never call `pipeTo()`, so the union is unread.
@@ -392,6 +399,8 @@ impl Compat {
             sqlite_vec: self.sqlite_vec || other.sqlite_vec,
             websocket_standard_binary_type: self.websocket_standard_binary_type
                 || other.websocket_standard_binary_type,
+            websocket_standard_url_and_extensions: self.websocket_standard_url_and_extensions
+                || other.websocket_standard_url_and_extensions,
             sql_boolean_text: self.sql_boolean_text || other.sql_boolean_text,
             queue_json_messages: self.queue_json_messages || other.queue_json_messages,
             nodejs_process_env: self.nodejs_process_env || other.nodejs_process_env,

@@ -1,0 +1,7 @@
+{
+  "name": "ws-url-standard",
+  "main": "index.js",
+  "compatibility_date": "2026-11-01",
+  "compatibility_flags": ["websocket_standard_url_and_extensions"],
+  "no_bundle": true
+}

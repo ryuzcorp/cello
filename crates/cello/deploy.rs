@@ -3842,6 +3842,14 @@ fn read_project(
                  websocket_standard_binary_type vs no_websocket_standard_binary_type"
             );
         }
+        if has("websocket_standard_url_and_extensions")
+            && has("websocket_legacy_url_and_extensions")
+        {
+            bail!(
+                "Compatibility flags are mutually contradictory: \
+                 websocket_standard_url_and_extensions vs websocket_legacy_url_and_extensions"
+            );
+        }
         if has("sql_boolean_text") && has("no_sql_boolean_text") {
             bail!(
                 "Compatibility flags are mutually contradictory: \
