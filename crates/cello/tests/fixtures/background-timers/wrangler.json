@@ -1,0 +1,12 @@
+{
+  "name": "background-timers",
+  "main": "worker.js",
+  "compatibility_date": "2026-01-01",
+  "durable_objects": { "bindings": [
+    { "name": "CELL", "class_name": "Cell" },
+    { "name": "OBJ", "class_name": "Obj" },
+    { "name": "OTHER", "class_name": "Other" },
+    { "name": "PARENT", "class_name": "Parent" }
+  ] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Cell", "Obj", "Other", "Parent"] }]
+}
