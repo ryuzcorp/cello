@@ -553,6 +553,10 @@ pub(super) fn op_ws_upgrade(
     // in a post-response continuation even when the host recovered the dial's
     // cell (upstream #254).
     let polled_by_isolate = pull.is_some();
+    // The recovered cell travels with the answer: the harness charges a
+    // cell-pushed socket's unaccepted backlog to it, and a post-response
+    // continuation has no actor scope to name it from.
+    let dial_scope = cell.clone();
     let (tx, rx) = tokio::sync::oneshot::channel();
     let sent = outbound_ws_tx().is_some_and(|sender| {
         sender
@@ -591,6 +595,7 @@ pub(super) fn op_ws_upgrade(
                 "upgraded": true,
                 "protocol": open.protocol.unwrap_or_default(),
                 "pull": polled_by_isolate,
+                "scope": dial_scope,
             })
             .to_string(),
         })

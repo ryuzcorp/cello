@@ -3,6 +3,9 @@
 // Apache-2.0.
 import { DurableObject } from 'cloudflare:workers';
 
+// Close codes the peer observed on the dialed sockets, by code.
+const closes = {};
+
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const label = (ws) => ['CONNECTING', 'OPEN', 'CLOSING', 'CLOSED'][ws.readyState];
 
@@ -83,8 +86,14 @@ export class Parent extends DurableObject {
     // Greet (and for overflow, flood) before this continuity accepts. The
     // flood's two paced sends and the refused frame all land inside this
     // window.
-    if (mode === 'overflow') await sleep(1200);
-    else if (mode === 'late') await sleep(250);
+    if (mode === 'overflow') {
+      await sleep(1200);
+      ws.accept();
+      // The backlog past the cap was refused and dropped with its socket:
+      // the later `accept()` has nothing to deliver and the socket is over.
+      return `state=${label(ws)}`;
+    }
+    if (mode === 'late') await sleep(250);
     ws.accept();
     ws.accept();
     await Promise.resolve();
@@ -116,11 +125,17 @@ export default {
         }, 400);
       } else if (mode === 'echo' || mode === 'dial') {
         server.onmessage = (event) => server.send(event.data);
-      } else {
+      } else if (mode !== 'overflow') {
         server.close(1000, 'done');
+      }
+      if (mode === 'overflow') {
+        server.onclose = (event) => {
+          closes[event.code] = (closes[event.code] ?? 0) + 1;
+        };
       }
       return new Response(null, { status: 101, webSocket: client });
     }
+    if (url.pathname === '/codes') return new Response(JSON.stringify(closes));
     if (['/greet', '/cell'].includes(url.pathname)) {
       return env.PARENT.get(env.PARENT.idFromName('p')).fetch(request);
     }

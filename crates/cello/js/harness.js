@@ -1893,7 +1893,12 @@ const __fetchWebSocketUpgrade = __cello.__fetchWebSocketUpgrade =
   // post-response continuation (#254). Adopt that answer instead of the
   // actor-scope guess, which is empty exactly there.
   socketState.polled = raw.pull === true;
+  // Polled sockets are never host-pushed: the host registered their pull
+  // queue, so frames and the close arrive through `__ws_next` on the pump,
+  // and the pump starts at `accept()` already holding them. Only the
+  // cell-pushed path buffers here, and its cell names the backlog budget.
   if (socketState.polled) socketState.beforeAccept = null;
+  else socketState.scope = raw.scope ?? scope;
   // The socket is already bound to the host id, so it can ride the
   // constructor: a 101 without a WebSocket (or an internal upgrade target)
   // is refused, and setting it afterwards threw there (#165).
@@ -6751,6 +6756,17 @@ const __actorBreak = (scope, reason) => {
 // Storage is not here -- `stop_cell` closes it host-side -- and sockets
 // live in the host registry, so a hibernated cell keeps them.
 const __cellRelease = (scope) => {
+  // A never-accepted socket holds the peer's frames for a residency that no
+  // longer exists. Nothing can deliver them, so drop the backlogs (and the
+  // ids they hold) before the instance goes; an accepted socket stays in the
+  // host registry, as the comment below says.
+  for (const [id, ws] of __sockets) {
+    const state = __wsState(ws);
+    if (state.scope === scope && state.beforeAccept) {
+      __wsDropUnaccepted(ws);
+      __sockets.delete(id);
+    }
+  }
   __cell.instances[scope]?.ctx?.facets?._release();
   delete __cell.instances[scope];
   delete __cell.idNames[scope];
@@ -15739,6 +15755,10 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
       tags: [],
       polled: false,
       pumping: false,
+      // The cell this socket's unaccepted backlog is charged to. Set from
+      // the host's answer on an upgrade, because a post-response
+      // continuation has no actor scope left (#254).
+      scope: "",
       readyState: outbound ? 0 : 1,
       binaryType: __cell.compat?.websocketStandardBinaryType
         ? "blob"
@@ -15928,11 +15948,16 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
         // the socket exactly this long: an unaccepted socket stays OPEN.
         __op_timer(__timer_alloc(), 0).then(() => {
           state.beforeAccept = null;
+          if (early.bytes) {
+            const left = (__wsUnacceptedBytes.get(state.scope) ?? 0) - early.bytes;
+            if (left > 0) __wsUnacceptedBytes.set(state.scope, left);
+            else __wsUnacceptedBytes.delete(state.scope);
+          }
           for (const data of early.messages) this.#dispatchMessage(data);
           if (early.close) this.#dispatchClose(...early.close);
         });
       } else {
-        state.beforeAccept = null;
+        __wsDropUnaccepted(this);
       }
     }
     if (state.outbound && state.readyState === WebSocket.READY_STATE_CONNECTING) {
@@ -16015,6 +16040,11 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
         "SyntaxError");
     }
     const state = this.#s;
+    // A close while nobody has accepted drops the greeting: a later
+    // `accept()` must not replay frames ahead of this close, and nothing is
+    // going to deliver them now. The id stays until the host reports the
+    // close, which is what ends this socket here.
+    if (state.beforeAccept) __wsDropUnaccepted(this);
     // Outbound sockets follow the WebSocket spec: closing a closed socket is a
     // no-op. Inbound sockets must NOT take that shortcut -- a Durable Object
     // answers a peer-initiated close from inside `webSocketClose`, by which
@@ -16082,15 +16112,23 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
       if (state.readyState === WebSocket.READY_STATE_CLOSING) return;
       // Bound the held backlog by the per-message cap, the way the pipe
       // ledgers are: a message is refused only when the backlog already
-      // holds the cap, so nothing one legal message carries is lost. Charge
-      // the frame wrapper like those ledgers do, empty messages included.
-      if (pending.bytes >= __cell.wsMaxMessageBytes) {
+      // holds the cap, so nothing one legal message carries is lost. The
+      // same cap bounds the whole cell, so dials nobody accepts cannot add
+      // up; the socket that crosses it closes and gives its bytes back.
+      const limit = __cell.wsMaxMessageBytes;
+      if (pending.bytes >= limit ||
+          (__wsUnacceptedBytes.get(state.scope) ?? 0) >= limit) {
         state.readyState = WebSocket.READY_STATE_CLOSING;
         __ws_close(state.id, 1009, "WebSocket queue full before accept");
+        __wsForgetUnaccepted(this);
         return;
       }
-      pending.bytes += 64 +
+      const charge = 64 +
         (typeof data === "string" ? 2 * data.length : data.byteLength);
+      pending.bytes += charge;
+      __wsUnacceptedBytes.set(
+        state.scope,
+        (__wsUnacceptedBytes.get(state.scope) ?? 0) + charge);
       pending.messages.push(data);
       return;
     }
@@ -16141,6 +16179,36 @@ __webidlTag(globalThis.WebSocket, "WebSocket");
 __webidlPrototype(globalThis.WebSocket);
 __webidlLength(globalThis.WebSocket);
 const __makeSocket = __cello.__makeSocket = (id) => new WebSocket(id);
+// Bytes held in unaccepted backlogs, per cell. The per-socket bound alone
+// lets a cell that never accepts accumulate one backlog per dial, and after
+// the peer closes the host's socket count no longer bounds that: 40 dials of
+// 1 MiB held 40 MiB in one cell. The total is the same per-message cap, so a
+// legal message is never refused; the socket that crosses it closes 1009 and
+// gives its bytes back.
+const __wsUnacceptedBytes = new Map();
+// Drop one socket's held backlog and give its bytes back to the cell. True
+// when the peer had already closed, so its buffered close can no longer be
+// followed by a host event and the id may go with the bytes.
+const __wsDropUnaccepted = (ws) => {
+  const state = __wsState(ws);
+  const pending = state.beforeAccept;
+  if (!pending) return false;
+  state.beforeAccept = null;
+  if (pending.bytes) {
+    const left = (__wsUnacceptedBytes.get(state.scope) ?? 0) - pending.bytes;
+    if (left > 0) __wsUnacceptedBytes.set(state.scope, left);
+    else __wsUnacceptedBytes.delete(state.scope);
+  }
+  pending.messages.length = 0;
+  const closedByPeer = pending.close !== null;
+  pending.close = null;
+  return closedByPeer;
+};
+// Stop holding an id whose frames can no longer be delivered: a dropped
+// backlog plus a peer that already closed leaves nothing to route here.
+const __wsForgetUnaccepted = (ws) => {
+  if (__wsDropUnaccepted(ws)) __sockets.delete(__wsState(ws).id);
+};
 const __socketFromRow = __cello.__socketFromRow = (row) => {
   let ws = __sockets.get(Number(row.id));
   if (!ws) {
