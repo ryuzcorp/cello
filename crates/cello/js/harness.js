@@ -10652,6 +10652,10 @@ const __cell = __cello.__cell = {
   node: "",
   deleteAllDeletesAlarm: false,
   compat: { jsRpc: false, fetcherGetPutDelete: false, queueJsonMessages: false, nodejsProcessEnv: false },
+  // The host installs the WebSocket per-message cap (32 MiB) from the same
+  // constant that refuses an oversized message, so the pre-accept backlog
+  // bound below cannot drift from it.
+  wsMaxMessageBytes: 0,
   makeNamespace,
   release: __cellRelease,
 };
@@ -16076,15 +16080,17 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
     const pending = state.beforeAccept;
     if (pending) {
       if (state.readyState === WebSocket.READY_STATE_CLOSING) return;
-      // Match the 1 MiB pull queue budget. Charge empty messages too. A
-      // stalled consumer must not grow the heap or block transport cleanup.
-      pending.bytes += 64 +
-        (typeof data === "string" ? 2 * data.length : data.byteLength);
-      if (pending.bytes > 1024 * 1024) {
+      // Bound the held backlog by the per-message cap, the way the pipe
+      // ledgers are: a message is refused only when the backlog already
+      // holds the cap, so nothing one legal message carries is lost. Charge
+      // the frame wrapper like those ledgers do, empty messages included.
+      if (pending.bytes >= __cell.wsMaxMessageBytes) {
         state.readyState = WebSocket.READY_STATE_CLOSING;
         __ws_close(state.id, 1009, "WebSocket queue full before accept");
         return;
       }
+      pending.bytes += 64 +
+        (typeof data === "string" ? 2 * data.length : data.byteLength);
       pending.messages.push(data);
       return;
     }
