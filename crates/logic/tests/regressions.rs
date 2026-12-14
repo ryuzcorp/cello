@@ -463,6 +463,77 @@ fn a_failed_proof_settles_an_alarm_still_running() {
     shell.state.validate().expect("state invariant");
 }
 
+/// An alarm handler fails while a request arms the cell for later, and no
+/// wake entry covers that newer alarm yet. The failure re-armed the fired
+/// alarm with its own coverage and kept the staged observation out of the
+/// cell, so the cell looked covered: shedding for a waiting cell evicted it
+/// with an alarm in its database nothing in the bucket would wake
+/// (meln1k/cellDST f9ff94e, swarm 7053222). The re-arm is now covered only
+/// if the staged state was too.
+#[test]
+fn a_failed_alarm_handler_keeps_a_newer_uncovered_alarm_from_eviction() {
+    let mut shell = Shell::new(1, |effect| matches!(effect, Effect::FireAlarm { .. }));
+    shell.start();
+    shell.serve(1, "a");
+    shell.observe_alarm("a", NOW_MS as i64 - 1);
+    let timer = shell
+        .timers
+        .iter()
+        .rev()
+        .find(|timer| matches!(timer, Timer::CellAlarm { .. }))
+        .cloned()
+        .expect("the observed alarm arms its timer");
+    shell.send(Event::TimerFired {
+        timer,
+        now_ms: NOW_MS,
+        now_mono_ms: MONO_MS,
+    });
+    let Some(Effect::FireAlarm {
+        op, cell, epoch, ..
+    }) = shell.held.pop()
+    else {
+        panic!("the due alarm fires: {:?}", shell.held);
+    };
+    // A request arms a newer alarm while the handler runs; its wake entry
+    // is not written yet.
+    let newer = AlarmSnapshot::committed(
+        Some(NOW_MS as i64 + 7_200_000),
+        AlarmSource {
+            id: PublicationId { epoch, sequence: 2 },
+            position: 2,
+        },
+    );
+    shell.send(Event::AlarmObserved {
+        cell: cell.clone(),
+        alarm: newer,
+        covered: false,
+        now_ms: NOW_MS,
+        now_mono_ms: MONO_MS,
+    });
+    shell.send(Event::AlarmFinished {
+        op,
+        cell,
+        epoch,
+        now_ms: NOW_MS,
+        now_mono_ms: MONO_MS,
+        result: Err(Failure::Definite),
+    });
+    // A cell waiting for the only slot makes the node shed.
+    let effects = shell.send(Event::RequestAt {
+        request: 2,
+        cell: "b".into(),
+        now_mono_ms: MONO_MS,
+    });
+    assert!(
+        !effects.iter().any(|effect| matches!(
+            effect,
+            Effect::EnsureDurable { cell, .. } | Effect::StopRuntime { cell, .. } if cell == "a"
+        )),
+        "a cell whose newest alarm no wake entry covers must not be evicted: {effects:?}"
+    );
+    shell.state.validate().expect("state invariant");
+}
+
 /// Upstream #239: a 409-style conflict answers against the guard just
 /// attempted, so a renewal retries with the same guard instead of spending
 /// a readback round trip on an ETag the readback would only re-learn. Two

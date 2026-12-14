@@ -84,6 +84,10 @@ probes! {
     AlarmFinishedFailed,
     /// A handler settled on an observation that arrived while it ran.
     AlarmSettledOnStagedObservation,
+    /// A handler failed, its fired alarm was re-armed, and the newest alarm
+    /// state staged behind it was not yet covered by a wake entry, so the
+    /// re-arm counts as uncovered.
+    AlarmRearmedOverUncovered,
     /// An observation arrived while the alarm was firing and was staged.
     AlarmObservationStaged,
     /// An observation from a runtime being reset was ignored.
