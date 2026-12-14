@@ -47,6 +47,12 @@ struct TestNode {
 
 impl TestNode {
     fn boot() -> Self {
+        Self::boot_with_env(NO_EXTRA_ENV)
+    }
+
+    fn boot_with_env(
+        env: impl IntoIterator<Item = (impl AsRef<std::ffi::OsStr>, impl AsRef<std::ffi::OsStr>)>,
+    ) -> Self {
         let dir = tempfile::Builder::new()
             .prefix("cello-background-timers-")
             .tempdir()
@@ -56,7 +62,7 @@ impl TestNode {
         for file in ["wrangler.json", "worker.js"] {
             std::fs::copy(fixture_dir().join(file), project.join(file)).expect("copy fixture");
         }
-        let mut child = cello_command(&project, NO_EXTRA_ENV)
+        let mut child = cello_command(&project, env)
             .arg("dev")
             .arg(&project)
             .arg("--port")
@@ -107,6 +113,22 @@ impl TestNode {
             http_get(&self.public, path, Duration::from_secs(15)).expect("cello still answers");
         assert_eq!(status, 200, "{path}: {body}");
         body
+    }
+
+    /// Poll `path` until its answer starts with `prefix`.
+    fn settles_prefix(&self, path: &str, prefix: &str, deadline: Duration) {
+        let end = Instant::now() + deadline;
+        loop {
+            let got = self.body(path);
+            if got.starts_with(prefix) {
+                return;
+            }
+            assert!(
+                Instant::now() < end,
+                "{path}: still {got:?}, want prefix {prefix:?}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     /// Poll `path` until it answers `expected`, failing with the last answer
@@ -262,4 +284,41 @@ fn background_transaction_awaits_the_ended_events_timer_inside_its_fetch() {
 #[test]
 fn background_transaction_commits_for_work_an_idle_event_kept() {
     background_transaction("armKeptTransaction", "resumeTransaction");
+}
+
+/// A stale continuation of one cell's event, resumed by a *different* cell's
+/// event, must not act for the first cell: adoption and the gate answer only
+/// for the driver's own live cell, so a facet's work never borrows its root's
+/// turn (or another cell's) for an outbound call.
+#[test]
+fn stale_continuation_resumed_by_another_cell_is_refused() {
+    let node = TestNode::boot();
+    assert_eq!(node.body("/facet/armForeign/x"), "armed");
+    // The facet's event ends; its work waits for a later event.
+    std::thread::sleep(Duration::from_millis(300));
+    // The root's own event resumes it: another cell's turn.
+    assert_eq!(node.body("/parent/resumeForeignHere/x"), "resumed");
+    // A plain module field needs no host op, so any event of the isolate can
+    // read the outcome.
+    node.settles(
+        "/facet/foreignState/x",
+        "refused: the event that issued this operation already ended",
+        Duration::from_secs(5),
+    );
+    // The gate path is refused too, by the scope check: a foreign turn may
+    // not drive this cell's transaction, and never gets as far as the gate
+    // rule for its own cell.
+    node.settles_prefix(
+        "/facet/foreignGateState/x",
+        "refused: scope ",
+        Duration::from_secs(5),
+    );
+}
+
+/// The same socket-retained context, resumed inside another event's
+/// `blockConcurrencyWhile`: a context that takes no more claims rides the
+/// block only through the same live cell's rule.
+#[test]
+fn background_transaction_commits_inside_a_block_with_a_socket_retained() {
+    background_transaction("armTransactionWithSocket", "resumeInsideBlock");
 }

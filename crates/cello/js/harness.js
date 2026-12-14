@@ -4003,6 +4003,9 @@ const __blockEnter = (scope, event, owner) => {
   __cellBlocks.set(scope, fresh);
   return { block: fresh, record };
 };
+// The host's refusal of a block whose own event ended first (RETIRED_INPUT_GATE
+// in js.rs). One copy, so the harness and the host cannot drift.
+const __RETIRED_INPUT_GATE = "the cell event ended before it could acquire an input gate";
 const __blockLeave = (scope, block, event) => {
   if (!block.events.delete(event)) return;
   if (block.holder === event) block.holder = null;
@@ -4853,13 +4856,22 @@ class DurableObjectState {
       );
     if (this._blockDepth > 0) {
       // A stale reaction can run while an unrelated live block makes this
-      // actor's depth nonzero. It rides that hold only when it could take
-      // the gate itself: its driver still runs, and its own event does too
-      // or the driver adopts it as its cell's work (`gate_parties`).
-      if (!__gate_may_ride()) {
-        return Promise.reject(new Error(
-          "the cell event ended before it could acquire an input gate",
-        ));
+      // actor's depth nonzero. The depth is only a hint, so riding needs the
+      // hold itself: this scope's block registry names a running holder --
+      // a queued block holds nothing yet -- and the object was not reset.
+      // Behind that, the host applies the same rule a block of its own
+      // would meet (`gate_parties`): the driver still takes operations, and
+      // the reaction's own event still takes claims or belongs to the
+      // driver's live cell. The delivery gate is the other half of the
+      // invariant: an event reaches a turn only when the gate was open at
+      // the check and the enqueue under one lock (js.rs `cell_gate_wait`),
+      // so a live holder here is the block that shut this cell.
+      const held = __cellBlocks.get(this._scope);
+      if (
+        held === undefined || held.holder === null || this._aborted ||
+        !__gate_may_ride()
+      ) {
+        return Promise.reject(new Error(__RETIRED_INPUT_GATE));
       }
       // A nested block rides the outer hold. One the outer body starts and
       // does not await would outlive that hold, and a `transaction()`
@@ -5059,9 +5071,15 @@ class DurableObjectState {
           rootSection.settledFlag = true;
           __maybeResolveRelease(rootSection);
           if (openRootSections.delete(rootSection)) __openSectionCount--;
+          // The event that started the callback retired while another
+          // event owned this queued acquisition (shutdown, or its budget).
+          // The owner still consumes its ticket, but the callback must not
+          // run -- and its caller must learn that it did not, or a
+          // `transaction()` that took the block's result for its own would
+          // never free its place in the object's transaction queue, and
+          // every later transaction would wait behind that place.
           __gate_release(this._scope, event, owner, null);
-          settleGuest(undefined);
-          return;
+          throw new Error(__RETIRED_INPUT_GATE);
         }
         block.holder = event;
         // A critical section that fails resets the actor, so whatever queued
