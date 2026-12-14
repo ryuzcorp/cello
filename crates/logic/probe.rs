@@ -130,6 +130,9 @@ probes! {
     StartFailedRearmsAlarm,
     /// A restore failed for a cell a clean reload was resuming.
     ResumeFailed,
+    /// A runtime start failed outside a park wake: a cleanup stop proves and
+    /// closes the database its restore opened, or its swap stop left open.
+    StartFailed,
     /// A runtime start outlived its deadline.
     StartTimedOut,
     /// A publish failed.

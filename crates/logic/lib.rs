@@ -5501,12 +5501,22 @@ impl State {
                         }
                     }
                 }
-                let fallback = if cell.parked_waking {
-                    Phase::Parked { epoch }
+                if cell.parked_waking {
+                    // A parked cell keeps its database open by design; the
+                    // next wake starts the same epoch on it again.
+                    set_phase(&mut self.occupied, &mut cell, Phase::Parked { epoch });
                 } else {
-                    Phase::Dormant { epoch }
-                };
-                set_phase(&mut self.occupied, &mut cell, fallback);
+                    // The database this start was to open is still open:
+                    // the restore opened it, or a swap stop left it open, and
+                    // the shell's failed start does not close it. Parked
+                    // dormant straight away, nothing ever closed it, and the
+                    // next activation here opened the next epoch beside it.
+                    // After a swap it is also unproven: the swap stop proved
+                    // nothing. A cleanup stop proves and closes it first, as
+                    // a failed publish does (meln1k/cellDST 544fe1a, d9ee4bf).
+                    self.probe(Probe::StartFailed);
+                    self.begin_cleanup(&id, &mut cell, epoch, effects);
+                }
                 self.finish_requests(&id, &mut cell, Err(RequestError::RuntimeFailed), effects);
                 resume_failed = cell.resume_demand;
             }
@@ -5567,24 +5577,7 @@ impl State {
             }
             Err(_) => {
                 self.probe(Probe::PublishFailed);
-                let next = self.cell_op(&id);
-                set_phase(
-                    &mut self.occupied,
-                    &mut cell,
-                    Phase::Cleaning {
-                        op: next,
-                        epoch,
-                        cause: StopCause::Cleanup,
-                        parked: false,
-                    },
-                );
-                effects.push(Effect::StopRuntime {
-                    op: next,
-                    cell: id.clone(),
-                    epoch,
-                    cause: StopCause::Cleanup,
-                    bounded: false,
-                });
+                self.begin_cleanup(&id, &mut cell, epoch, effects);
             }
         }
         self.cells.insert(id.clone(), cell);
@@ -5727,6 +5720,37 @@ impl State {
             }
         }
         self.cells.insert(id, cell);
+    }
+
+    /// Stop a cell whose runtime failed to start or publish with a cleanup
+    /// stop, which proves its database durable and closes it before the cell
+    /// parks dormant (`runtime_stopped`).
+    fn begin_cleanup(
+        &mut self,
+        id: &str,
+        cell: &mut Cell,
+        epoch: Epoch,
+        effects: &mut Vec<Effect>,
+    ) {
+        let op = self.cell_op(id);
+        let cause = StopCause::Cleanup;
+        set_phase(
+            &mut self.occupied,
+            cell,
+            Phase::Cleaning {
+                op,
+                epoch,
+                cause,
+                parked: false,
+            },
+        );
+        effects.push(Effect::StopRuntime {
+            op,
+            cell: id.to_string(),
+            epoch,
+            cause,
+            bounded: false,
+        });
     }
 
     fn runtime_stopped(&mut self, op: OpId, effects: &mut Vec<Effect>) {
