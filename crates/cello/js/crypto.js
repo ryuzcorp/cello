@@ -11,6 +11,15 @@
   const _hmacVerify = $$hmacVerify;
   const _aesEncrypt = $$aesEncrypt;
   const _aesDecrypt = $$aesDecrypt;
+  const _xofDigest = $$xofDigest;
+  const _chachaEncrypt = $$chachaEncrypt;
+  const _chachaDecrypt = $$chachaDecrypt;
+  // The harness runs before compatibility flags were injected, and now runs
+  // after them (bootstrap order), so the modern WebCrypto surface can be
+  // shaped exactly like workerd's flag-gated interface.
+  const _modern =
+    globalThis.Cloudflare?.compatibilityFlags?.webcrypto_modern_algorithms === true;
+  const _CHACHA_NAME = "ChaCha20-Poly1305";
 
   // MD5 is not in the Web Crypto spec; Cloudflare accepts it for `digest`
   // and DigestStream, and the host op has always implemented it.
@@ -21,6 +30,35 @@
   const _SECRET_KEY_ALGS = new Set(
     ["HMAC", "AES-GCM", "AES-CBC", "AES-CTR", "AES-KW"],
   );
+  if (_modern) _SECRET_KEY_ALGS.add("CHACHA20-POLY1305");
+  const _MODERN_DIGEST_ALGS = new Set(
+    _modern ? ["SHA3-256", "SHA3-384", "SHA3-512"] : [],
+  );
+  // Workerd main implements cSHAKE256 and TurboSHAKE256; the 128-bit pair is
+  // part of the same WICG modern algorithm family and the same contract.
+  const _XOF_ALGS = new Map(_modern ? [
+    ["CSHAKE128", "cSHAKE128"],
+    ["CSHAKE256", "cSHAKE256"],
+    ["TURBOSHAKE128", "TurboSHAKE128"],
+    ["TURBOSHAKE256", "TurboSHAKE256"],
+  ] : []);
+  const _MLKEM_ALGS = new Set(
+    _modern ? ["ML-KEM-512", "ML-KEM-768", "ML-KEM-1024"] : [],
+  );
+  const _MLDSA_ALGS = new Set(
+    _modern ? ["ML-DSA-44", "ML-DSA-65", "ML-DSA-87"] : [],
+  );
+  const _HYBRID_KEM = "MLKEM768-X25519";
+  const _MODERN_KEM_ALGS = new Set(
+    _modern ? ["ML-KEM-512", "ML-KEM-768", "ML-KEM-1024", _HYBRID_KEM] : [],
+  );
+  const _MODERN_ASYM_ALGS = new Set([..._MLKEM_ALGS, ..._MLDSA_ALGS]);
+  const _KEM_SIZES = {
+    "ML-KEM-512": { publicKey: 800, ciphertext: 768, seed: 64 },
+    "ML-KEM-768": { publicKey: 1184, ciphertext: 1088, seed: 64 },
+    "ML-KEM-1024": { publicKey: 1568, ciphertext: 1568, seed: 64 },
+    [_HYBRID_KEM]: { publicKey: 1216, ciphertext: 1120, seed: 32 },
+  };
   // base64url without padding, the JWK encoding. `atob`/`btoa` are the
   // binary-string pair from the prelude; the alphabet swap keeps padding
   // out, because a padded `k` still decodes but no writer emits one. The
@@ -194,10 +232,25 @@
     "NODE-ED25519": { public: ["verify"], private: ["sign"] },
     "X25519": { public: [], private: ["deriveKey", "deriveBits"] },
   };
+  if (_modern) {
+    _KEY_USAGES["CHACHA20-POLY1305"] = {
+      secret: ["encrypt", "decrypt", "wrapKey", "unwrapKey"],
+    };
+    for (const name of _MODERN_KEM_ALGS) {
+      _KEY_USAGES[name] = {
+        public: ["encapsulateKey", "encapsulateBits"],
+        private: ["decapsulateKey", "decapsulateBits"],
+      };
+    }
+    for (const name of _MLDSA_ALGS) {
+      _KEY_USAGES[name] = { public: ["verify"], private: ["sign"] };
+    }
+  }
 
   // The name a key reports and the error messages use: `RSASSA-PKCS1-v1_5`,
   // not the uppercased lookup spelling.
   function _reportedAlgorithmName(name) {
+    if (name === "CHACHA20-POLY1305") return _CHACHA_NAME;
     return _ASYM_NAMES[name] ?? name;
   }
 
@@ -316,6 +369,23 @@
     return new DOMException(message, "OperationError");
   }
 
+  // Web IDL `unsigned long` conversion as workerd's JSG applies it: NaN and
+  // Infinity are rejected as non-integers, negative values as negative, and
+  // fractional values truncate toward zero (issue #396).
+  function _webIdlUnsignedLong(value) {
+    const number = Number(value);
+    if (!Number.isFinite(number)) {
+      throw new TypeError(
+        "The value cannot be converted because it is not an integer.");
+    }
+    if (number < 0) {
+      throw new TypeError(
+        "The value cannot be converted because it is negative and this API " +
+          "expects a positive number.");
+    }
+    return Math.trunc(number);
+  }
+
   function _rsaOaepLabel(algorithm) {
     const label = _toBuf(algorithm?.label ?? new Uint8Array());
     try {
@@ -324,6 +394,78 @@
       throw _notSupported("RSA-OAEP labels must contain UTF-8 bytes");
     }
     return Array.from(label);
+  }
+
+  function _mldsaContext(algorithm) {
+    const context = algorithm?.context;
+    if (context === undefined) return new Uint8Array();
+    if (!(context instanceof ArrayBuffer) && !ArrayBuffer.isView(context)) {
+      throw new TypeError("ML-DSA context must be a buffer source.");
+    }
+    const bytes = _toBuf(context);
+    if (bytes.byteLength > 255) {
+      throw _operationError("ML-DSA context must be at most 255 bytes.");
+    }
+    return bytes;
+  }
+
+  function _chachaValidate(algorithm) {
+    if (algorithm === null || algorithm === undefined ||
+        algorithm.iv === undefined) {
+      throw new TypeError('Missing field "iv" in "algorithm".');
+    }
+    if (!(algorithm.iv instanceof ArrayBuffer) &&
+        !ArrayBuffer.isView(algorithm.iv)) {
+      throw new TypeError(
+        "Incorrect type for the 'iv' field on 'EncryptAlgorithm': " +
+          "the provided value is not of type 'BufferSource'.");
+    }
+    if (algorithm.additionalData !== undefined &&
+        !(algorithm.additionalData instanceof ArrayBuffer) &&
+        !ArrayBuffer.isView(algorithm.additionalData)) {
+      throw new TypeError(
+        "Incorrect type for the 'additionalData' field on " +
+          "'EncryptAlgorithm': the provided value is not of type " +
+          "'BufferSource'.");
+    }
+    const iv = _toBuf(algorithm.iv);
+    if (iv.byteLength !== 12) {
+      throw _operationError("ChaCha20-Poly1305 IV must be 12 bytes long.");
+    }
+    const rawTag = algorithm.tagLength === undefined
+      ? 128
+      : Number(algorithm.tagLength);
+    if (!Number.isFinite(rawTag)) {
+      throw new TypeError("ChaCha20-Poly1305 tagLength must be finite.");
+    }
+    const tagLength = Math.trunc(rawTag);
+    if (tagLength < 0 || tagLength > 255) {
+      throw new TypeError("ChaCha20-Poly1305 tagLength must be an octet.");
+    }
+    if (tagLength !== 128) {
+      throw _operationError("ChaCha20-Poly1305 tag length must be 128 bits.");
+    }
+  }
+
+  function _chacha(algorithm, key, data, encrypting) {
+    const out = (encrypting ? _chachaEncrypt : _chachaDecrypt)(
+      _keySlots(key).material.bytes,
+      _toBuf(algorithm.iv),
+      data,
+      _toBuf(algorithm.additionalData ?? new Uint8Array()),
+    );
+    if (!out) {
+      if (!encrypting && data.byteLength < 16) {
+        throw _operationError(
+          "ChaCha20-Poly1305 ciphertext is shorter than its " +
+            "authentication tag.");
+      }
+      throw _operationError(
+        encrypting
+          ? "ChaCha20-Poly1305 encryption failed."
+          : "ChaCha20-Poly1305 authentication failed.");
+    }
+    return out.buffer.slice(out.byteOffset, out.byteOffset + out.byteLength);
   }
 
   // A key's state lives only in these internal slots. The JS properties are
@@ -462,6 +604,17 @@
   function _extra(operation, input) {
     return JSON.parse(__crypto_operation(operation, JSON.stringify(input)));
   }
+  // Modern algorithms report Web Crypto DOMExceptions, while the host op
+  // transports a plain Error carrying workerd's message. Strip the host
+  // prefix and wrap it in the DOMException class the caller expects.
+  function _extraDom(operation, input, errorName = "DataError") {
+    try {
+      return _extra(operation, input);
+    } catch (error) {
+      const message = String(error?.message ?? error).replace(/^crypto: /, "");
+      throw new DOMException(message, errorName);
+    }
+  }
 
   // The AES modes the host ops accept. `encrypt` and `decrypt` both test
   // against this one set, so neither can grow a mode the other refuses.
@@ -560,6 +713,445 @@
     return out.buffer.slice(out.byteOffset, out.byteOffset + out.byteLength);
   }
 
+  // ---- SubtleCrypto.supports() (workerd main, modern flag) ---------------
+  const _SUPPORTS_ENCRYPT = new Set([
+    "AES-CTR", "AES-CBC", "AES-GCM", "RSA-OAEP",
+  ]);
+  if (_modern) _SUPPORTS_ENCRYPT.add("CHACHA20-POLY1305");
+  const _SUPPORTS_SIGN = new Set([
+    "RSASSA-PKCS1-V1_5", "RSA-PSS", "ECDSA", "NODE-ED25519", "ED25519",
+    "HMAC",
+  ]);
+  const _SUPPORTS_VERIFY = new Set([
+    "RSASSA-PKCS1-V1_5", "RSA-PSS", "ECDSA", "NODE-ED25519", "ED25519",
+    "HMAC",
+  ]);
+  for (const name of _MLDSA_ALGS) {
+    _SUPPORTS_SIGN.add(name);
+    _SUPPORTS_VERIFY.add(name);
+  }
+  const _SUPPORTS_DERIVE_BITS = new Set([
+    "PBKDF2", "HKDF", "ECDH", "X25519",
+  ]);
+  const _SUPPORTS_EXPORT = new Set([
+    "AES-CTR", "AES-CBC", "AES-GCM", "AES-KW", "HMAC",
+    "RSASSA-PKCS1-V1_5", "RSA-PSS", "RSA-OAEP", "ECDSA", "ECDH",
+    "NODE-ED25519", "ED25519", "X25519",
+  ]);
+  if (_modern) {
+    _SUPPORTS_EXPORT.add("CHACHA20-POLY1305");
+    for (const name of _MODERN_ASYM_ALGS) _SUPPORTS_EXPORT.add(name);
+    for (const name of _MODERN_KEM_ALGS) _SUPPORTS_EXPORT.add(name);
+  }
+  const _SUPPORTS_GET_PUBLIC_KEY = new Set([
+    "RSA-OAEP", "ECDH", "X25519", "ECDSA", "ED25519", "RSA-PSS",
+    "RSASSA-PKCS1-V1_5",
+  ]);
+  for (const name of _MLDSA_ALGS) _SUPPORTS_GET_PUBLIC_KEY.add(name);
+  for (const name of _MODERN_KEM_ALGS) _SUPPORTS_GET_PUBLIC_KEY.add(name);
+  const _SUPPORTS_ALL = new Set([
+    "AES-CTR", "AES-CBC", "AES-GCM", "AES-KW", "HMAC", "PBKDF2", "HKDF",
+    "RSASSA-PKCS1-V1_5", "RSA-PSS", "RSA-OAEP", "ECDSA", "ECDH",
+    "NODE-ED25519", "ED25519", "X25519",
+  ]);
+  if (_modern) {
+    _SUPPORTS_ALL.add("CHACHA20-POLY1305");
+    for (const name of _MODERN_ASYM_ALGS) _SUPPORTS_ALL.add(name);
+    for (const name of _MODERN_KEM_ALGS) _SUPPORTS_ALL.add(name);
+  }
+  const _SUPPORTS_OPERATIONS = new Set([
+    "encrypt", "decrypt", "sign", "verify", "digest", "generateKey",
+    "deriveKey", "deriveBits", "importKey", "exportKey", "wrapKey",
+    "unwrapKey", "encapsulateKey", "encapsulateBits", "decapsulateKey",
+    "decapsulateBits", "getPublicKey",
+  ]);
+
+  function _supportsAlgorithm(value) {
+    if (typeof value === "string") return { raw: value, name: value.toUpperCase() };
+    if (value === null || value === undefined || typeof value !== "object") {
+      throw new TypeError("AlgorithmIdentifier could not be converted.");
+    }
+    if (value.name === undefined) {
+      throw new TypeError("AlgorithmIdentifier could not be converted.");
+    }
+    const rawName = String(value.name);
+    return { raw: value, name: rawName.toUpperCase(), nameText: rawName };
+  }
+
+  function _supportsBufferField(value, field) {
+    if (value === undefined) return undefined;
+    if (!(value instanceof ArrayBuffer) && !ArrayBuffer.isView(value)) {
+      throw new TypeError(`Invalid ${field} buffer source.`);
+    }
+    return _toBuf(value);
+  }
+
+  function _supportsValidateEncrypt(name, alg) {
+    const raw = alg.raw;
+    if (name === "AES-GCM") {
+      const iv = _supportsBufferField(raw.iv, "iv");
+      if (iv === undefined || iv.byteLength === 0) return false;
+      _supportsBufferField(raw.additionalData, "additionalData");
+      const tagLength = raw.tagLength === undefined
+        ? 128
+        : Number(raw.tagLength);
+      if (!Number.isFinite(tagLength)) throw new TypeError("tagLength");
+      const tag = Math.trunc(tagLength);
+      if (!_AES_GCM_TAG_LENGTHS.has(tag)) return false;
+    } else if (name === "AES-CBC") {
+      const iv = _supportsBufferField(raw.iv, "iv");
+      if (iv === undefined || iv.byteLength !== 16) return false;
+    } else if (name === "AES-CTR") {
+      const counter = _supportsBufferField(raw.counter, "counter");
+      if (counter === undefined || counter.byteLength !== 16) return false;
+      if (raw.length === undefined) return false;
+      const length = Number(raw.length);
+      if (!Number.isFinite(length) || Math.trunc(length) <= 0 ||
+          Math.trunc(length) > 128) return false;
+    } else if (name === "CHACHA20-POLY1305") {
+      const iv = _supportsBufferField(raw.iv, "iv");
+      if (iv === undefined || iv.byteLength !== 12) return false;
+      _supportsBufferField(raw.additionalData, "additionalData");
+      const tagLength = raw.tagLength === undefined
+        ? 128
+        : Number(raw.tagLength);
+      if (!Number.isFinite(tagLength)) return false;
+      const tag = Math.trunc(tagLength);
+      if (tag < 0 || tag > 255) return false;
+      if (tag !== 128) return false;
+    } else if (name === "RSA-OAEP") {
+      _supportsBufferField(raw.label, "label");
+    }
+    return true;
+  }
+
+  function _supportsValidateSign(name, alg) {
+    const raw = alg.raw;
+    if (name === "ECDSA") {
+      if (raw.hash === undefined) return false;
+      const hash = _algorithmName(raw.hash);
+      if (!_DIGEST_ALGS.has(hash)) return false;
+    } else if (name === "RSA-PSS") {
+      if (raw.saltLength === undefined) return false;
+      const salt = Number(raw.saltLength);
+      if (!Number.isFinite(salt) || Math.trunc(salt) < 0) return false;
+    } else if (_MLDSA_ALGS.has(name)) {
+      const context = raw.context;
+      if (context !== undefined) {
+        if (!(context instanceof ArrayBuffer) && !ArrayBuffer.isView(context)) {
+          throw new TypeError("ML-DSA context must be a buffer source.");
+        }
+        if (_toBuf(context).byteLength > 255) return false;
+      }
+    }
+    return true;
+  }
+
+  function _supportsValidateGenerate(name, alg) {
+    const raw = alg.raw;
+    if (name.startsWith("AES-")) {
+      if (raw.length === undefined) return false;
+      const length = Number(raw.length);
+      if (!Number.isFinite(length)) return false;
+      const bits = Math.trunc(length);
+      if (bits !== 128 && bits !== 192 && bits !== 256) return false;
+    } else if (name === "HMAC") {
+      if (raw.hash === undefined) return false;
+      if (!_DIGEST_ALGS.has(_algorithmName(raw.hash))) return false;
+      if (raw.length !== undefined) {
+        const length = Number(raw.length);
+        if (!Number.isFinite(length) || Math.trunc(length) <= 0) return false;
+      }
+    } else if (name === "RSASSA-PKCS1-V1_5" || name === "RSA-PSS" ||
+               name === "RSA-OAEP") {
+      if (raw.publicExponent === undefined) return false;
+      const exp = _supportsBufferField(raw.publicExponent, "publicExponent");
+      if (raw.hash === undefined) return false;
+      if (!_DIGEST_ALGS.has(_algorithmName(raw.hash))) return false;
+      if (raw.modulusLength === undefined) return false;
+      const modulus = Number(raw.modulusLength);
+      if (!Number.isFinite(modulus) || Math.trunc(modulus) <= 0) return false;
+      let exponent = 0;
+      for (const byte of exp) exponent = exponent * 256 + byte;
+      if (exponent !== 3 && exponent !== 65537) return false;
+    } else if (name === "ECDSA" || name === "ECDH") {
+      if (raw.namedCurve === undefined) return false;
+      const curve = _canonicalEcCurve(raw.namedCurve);
+      if (curve !== "P-256" && curve !== "P-384" && curve !== "P-521") {
+        return false;
+      }
+    } else if (name === "NODE-ED25519") {
+      if (raw.namedCurve !== "NODE-ED25519") return false;
+    }
+    return true;
+  }
+
+  function _supportsValidateImport(name, alg) {
+    const raw = alg.raw;
+    if (name === "HMAC" || name === "RSASSA-PKCS1-V1_5" ||
+        name === "RSA-PSS" || name === "RSA-OAEP") {
+      if (raw.hash === undefined) return false;
+      if (!_DIGEST_ALGS.has(_algorithmName(raw.hash))) return false;
+      if (name === "HMAC" && raw.length !== undefined) {
+        const length = Number(raw.length);
+        if (!Number.isFinite(length) || Math.trunc(length) <= 0) return false;
+      }
+    } else if (name === "ECDSA" || name === "ECDH") {
+      if (raw.namedCurve === undefined) return false;
+      const curve = _canonicalEcCurve(raw.namedCurve);
+      if (curve !== "P-256" && curve !== "P-384" && curve !== "P-521") {
+        return false;
+      }
+    } else if (name === "NODE-ED25519") {
+      if (raw.namedCurve !== "NODE-ED25519") return false;
+    }
+    return true;
+  }
+
+  function _supportsValidateDeriveBits(name, alg, maybeLength) {
+    const raw = alg.raw;
+    if (name === "HKDF" || name === "PBKDF2") {
+      if (raw.hash === undefined) return false;
+      if (!_DIGEST_ALGS.has(_algorithmName(raw.hash))) return false;
+      _supportsBufferField(raw.salt, "salt");
+      if (raw.salt === undefined) return false;
+      if (maybeLength === undefined) return false;
+      if (maybeLength % 8 !== 0) return false;
+      if (name === "HKDF") {
+        if (raw.info === undefined) return false;
+        _supportsBufferField(raw.info, "info");
+      } else {
+        if (raw.iterations === undefined) return false;
+        const iterations = Number(raw.iterations);
+        if (!Number.isFinite(iterations) || Math.trunc(iterations) <= 0) {
+          return false;
+        }
+      }
+      return true;
+    }
+    if (name === "ECDH" || name === "X25519") {
+      const publicKey = raw.public;
+      if (!_KEY_SLOTS_APPLY(_KEY_SLOTS_HAS, _KEY_SLOTS, [publicKey])) {
+        return false;
+      }
+      const slots = _keySlots(publicKey);
+      if (slots.type !== "public") return false;
+      if (_canonicalAlgorithmName(slots.algorithm?.name) !== name) {
+        return false;
+      }
+      if (maybeLength !== undefined) {
+        let maxBits = 256;
+        if (name === "ECDH") {
+          const curve = _canonicalEcCurve(slots.algorithm?.namedCurve);
+          maxBits = curve === "P-384" ? 384 : curve === "P-521" ? 528 : 256;
+        }
+        if (maybeLength > maxBits) return false;
+      }
+      return true;
+    }
+    return false;
+  }
+
+  function _supportsCheck(op, alg, maybeLength) {
+    const name = alg.name;
+    if (op === "digest" && !_XOF_ALGS.has(name)) {
+      return _DIGEST_ALGS.has(name) || _MODERN_DIGEST_ALGS.has(name);
+    }
+    if (op === "digest" && _XOF_ALGS.has(name)) {
+      if (typeof alg.raw === "string") return false;
+      const raw = alg.raw;
+      if (raw.outputLength === undefined) return false;
+      const normalize = (value, maximum) => {
+        const n = Number(value);
+        const integer = Math.trunc(n);
+        if (!Number.isFinite(integer) || integer < 0 ||
+            integer > maximum) throw new TypeError("out of range");
+        return integer;
+      };
+      if (name.startsWith("TURBOSHAKE")) {
+        const domain = normalize(raw.domainSeparation ?? 0x1f, 255);
+        const bits = normalize(raw.outputLength, 0xffffffff);
+        if (bits <= 0 || bits % 8 !== 0) return false;
+        if (domain < 1 || domain > 0x7f) return false;
+        return domain === 0x1f;
+      }
+      const bits = normalize(raw.outputLength, 0xffffffff);
+      if (bits % 8 !== 0) return false;
+      if (raw.functionName !== undefined) {
+        const fn = _supportsBufferField(raw.functionName, "functionName");
+        if (fn.byteLength !== 0) return false;
+      }
+      if (raw.customization !== undefined) {
+        const cust = _supportsBufferField(
+          raw.customization, "customization");
+        if (cust.byteLength !== 0) return false;
+      }
+      return true;
+    }
+    if (!_SUPPORTS_ALL.has(name)) return false;
+    switch (op) {
+      case "encrypt":
+      case "decrypt":
+        return _SUPPORTS_ENCRYPT.has(name) &&
+          _supportsValidateEncrypt(name, alg);
+      case "sign":
+        return _SUPPORTS_SIGN.has(name) &&
+          _supportsValidateSign(name, alg);
+      case "verify":
+        return _SUPPORTS_VERIFY.has(name) &&
+          _supportsValidateSign(name, alg);
+      case "digest": {
+        if (_XOF_ALGS.has(name)) {
+          if (typeof alg.raw === "string") return false;
+          const raw = alg.raw;
+          if (raw.outputLength === undefined) return false;
+          const normalize = (value, maximum) => {
+            const n = Number(value);
+            const integer = Math.trunc(n);
+            if (!Number.isFinite(integer) || integer < 0 ||
+                integer > maximum) throw new TypeError("out of range");
+            return integer;
+          };
+          if (name.startsWith("TURBOSHAKE")) {
+            const domain = normalize(raw.domainSeparation ?? 0x1f, 255);
+            const bits = normalize(raw.outputLength, 0xffffffff);
+            if (bits <= 0 || bits % 8 !== 0) return false;
+            if (domain < 1 || domain > 0x7f) return false;
+            return domain === 0x1f;
+          }
+          const bits = normalize(raw.outputLength, 0xffffffff);
+          if (bits % 8 !== 0) return false;
+          if (raw.functionName !== undefined) {
+            const fn = _supportsBufferField(raw.functionName, "functionName");
+            if (fn.byteLength !== 0) return false;
+          }
+          if (raw.customization !== undefined) {
+            const cust = _supportsBufferField(
+              raw.customization, "customization");
+            if (cust.byteLength !== 0) return false;
+          }
+          return true;
+        }
+        return _DIGEST_ALGS.has(name) ||
+          _MODERN_DIGEST_ALGS.has(name);
+      }
+      case "generateKey":
+        if (name === "PBKDF2" || name === "HKDF") return false;
+        return _supportsValidateGenerate(name, alg);
+      case "deriveKey":
+        return false;
+      case "deriveBits":
+        if (!_SUPPORTS_DERIVE_BITS.has(name)) return false;
+        return _supportsValidateDeriveBits(name, alg, maybeLength);
+      case "importKey":
+        return _supportsValidateImport(name, alg);
+      case "exportKey":
+        return _SUPPORTS_EXPORT.has(name);
+      case "wrapKey":
+      case "unwrapKey":
+        if (name === "AES-KW") return true;
+        if (!_SUPPORTS_ENCRYPT.has(name)) return false;
+        return _supportsValidateEncrypt(name, alg);
+      case "encapsulateKey":
+      case "encapsulateBits":
+      case "decapsulateKey":
+      case "decapsulateBits":
+        return _MODERN_KEM_ALGS.has(name);
+      case "getPublicKey":
+        return _SUPPORTS_GET_PUBLIC_KEY.has(name);
+      default:
+        return false;
+    }
+  }
+
+  function _supportsStageLength(value) {
+    if (!Number.isFinite(value) || value < 0 || value > 0xffffffff ||
+        value !== Math.floor(value)) {
+      throw new TypeError("length must be an unsigned long integer.");
+    }
+    return value;
+  }
+
+  function _supports(operation, algorithmValue, thirdValue, argc) {
+    let maybeLength;
+    if (argc >= 3 && typeof thirdValue === "number") {
+      maybeLength = _supportsStageLength(thirdValue);
+    }
+    try {
+    if (typeof operation !== "string") operation = String(operation);
+    if (!_SUPPORTS_OPERATIONS.has(operation)) return false;
+    if (algorithmValue === undefined || algorithmValue === null) return false;
+    const algorithm = _supportsAlgorithm(algorithmValue);
+    let additional;
+    if (argc >= 3 && typeof thirdValue !== "number" &&
+        thirdValue !== undefined && thirdValue !== null) {
+      additional = _supportsAlgorithm(thirdValue);
+    }
+    if (additional !== undefined) {
+      if (operation === "deriveKey") {
+        if (!_supportsCheck("importKey", additional, undefined)) return false;
+        let derivedLength;
+        if (additional.name === "CHACHA20-POLY1305") {
+          derivedLength = 256;
+        } else if (additional.name.startsWith("AES-")) {
+          const raw = additional.raw;
+          const length = Number(raw.length);
+          if (!Number.isFinite(length)) return false;
+          const bits = Math.trunc(length);
+          if (bits !== 128 && bits !== 192 && bits !== 256) return false;
+          derivedLength = bits;
+        } else if (additional.name === "HMAC") {
+          const raw = additional.raw;
+          if (raw.hash === undefined) return false;
+          if (!_DIGEST_ALGS.has(_algorithmName(raw.hash))) return false;
+          if (raw.length !== undefined) {
+            const length = Number(raw.length);
+            if (!Number.isFinite(length) || Math.trunc(length) <= 0) {
+              return false;
+            }
+            derivedLength = Math.trunc(length);
+          } else {
+            const hash = _algorithmName(raw.hash);
+            derivedLength = hash === "SHA-384" || hash === "SHA-512" ? 1024 : 512;
+          }
+        } else if (additional.name === "HKDF" ||
+                   additional.name === "PBKDF2") {
+          derivedLength = undefined;
+        } else {
+          return false;
+        }
+        return _supportsCheck("deriveBits", algorithm, derivedLength);
+      }
+      if (operation === "wrapKey") {
+        if (!_supportsCheck("exportKey", additional, undefined)) return false;
+        return _supportsCheck("wrapKey", algorithm, undefined);
+      }
+      if (operation === "unwrapKey" || operation === "encapsulateKey" ||
+          operation === "decapsulateKey") {
+        if (!_supportsCheck("importKey", additional, undefined)) return false;
+        if (operation === "encapsulateKey" || operation === "decapsulateKey") {
+          const allowed = ["AES-CTR", "AES-CBC", "AES-GCM", "AES-KW",
+            "HMAC", "HKDF", "PBKDF2"];
+          if (_modern) allowed.push("CHACHA20-POLY1305");
+          if (!allowed.includes(additional.name)) return false;
+          if (additional.name === "HMAC" &&
+              additional.raw.length !== undefined) {
+            const length = Number(additional.raw.length);
+            if (!Number.isFinite(length)) return false;
+            const bits = Math.trunc(length);
+            if (bits <= 248 || bits > 256) return false;
+          }
+        }
+        return _supportsCheck(operation, algorithm, undefined);
+      }
+      return _supportsCheck(operation, algorithm, maybeLength);
+    }
+    return _supportsCheck(operation, algorithm, maybeLength);
+    } catch {
+      return false;
+    }
+  }
+
   class SubtleCrypto {
     get [Symbol.toStringTag]() { return "SubtleCrypto"; }
 
@@ -580,11 +1172,84 @@
         );
       }
       const name = _algorithmName(algorithm);
-      if (!_DIGEST_ALGS.has(name)) {
+      if (_XOF_ALGS.has(name)) {
+        const display = _XOF_ALGS.get(name);
+        if (typeof algorithm === "string" ||
+            algorithm.outputLength === undefined) {
+          throw new TypeError(
+            `${display} requires an algorithm dictionary with outputLength.`);
+        }
+        const normalize = (value, maximum, field) => {
+          const n = Number(value);
+          const integer = Math.trunc(n);
+          if (!Number.isFinite(integer) || integer < 0 ||
+              integer > maximum) {
+            throw new TypeError(
+              `${field} is outside the supported integer range.`);
+          }
+          return integer;
+        };
+        const isTurbo = name.startsWith("TURBOSHAKE");
+        let outputBits, domain;
+        if (isTurbo) {
+          domain = normalize(
+            algorithm.domainSeparation ?? 0x1f, 255, "domainSeparation");
+          outputBits = normalize(
+            algorithm.outputLength, 0xffffffff, "outputLength");
+          if (outputBits <= 0 || outputBits % 8 !== 0) {
+            throw _operationError(
+              `${display} outputLength must be a positive multiple of 8 bits.`);
+          }
+          if (domain < 1 || domain > 0x7f) {
+            throw _operationError(
+              `${display} domainSeparation must be between 1 and 127.`);
+          }
+          if (domain !== 0x1f) {
+            throw _notSupported(
+              `${display} only supports domainSeparation 31.`);
+          }
+        } else {
+          outputBits = normalize(
+            algorithm.outputLength, 0xffffffff, "outputLength");
+          if (outputBits % 8 !== 0) {
+            throw _notSupported(
+              `${display} outputLength must be a multiple of 8 bits.`);
+          }
+          const cshakeBuffer = (value, field) => {
+            if (!(value instanceof ArrayBuffer) && !ArrayBuffer.isView(value)) {
+              throw new TypeError(
+                `Incorrect type for the '${field}' field on 'CShakeParams': ` +
+                  "the provided value is not of type 'BufferSource'.");
+            }
+            return _toBuf(value);
+          };
+          if (algorithm.functionName !== undefined) {
+            const fn = cshakeBuffer(algorithm.functionName, "functionName");
+            if (fn.byteLength !== 0) {
+              throw _notSupported(
+                `${display} only supports an empty functionName.`);
+            }
+          }
+          if (algorithm.customization !== undefined) {
+            const customization = cshakeBuffer(
+              algorithm.customization, "customization");
+            if (customization.byteLength !== 0) {
+              throw _notSupported(
+                `${display} only supports an empty customization.`);
+            }
+          }
+        }
+        const dataBytes = _toBuf(
+          _requireBufferSource("digest", 2, data));
+        const out = _xofDigest(name, outputBits / 8, dataBytes);
+        return out.buffer.slice(out.byteOffset, out.byteOffset + out.byteLength);
+      }
+      if (!_DIGEST_ALGS.has(name) && !_MODERN_DIGEST_ALGS.has(name)) {
         throw _notSupported(
           "Unrecognized or unimplemented digest algorithm requested.");
       }
-      const out = _digest(name, _toBuf(_requireBufferSource("digest", 2, data)));
+      const out = _digest(
+        name, _toBuf(_requireBufferSource("digest", 2, data)));
       return out.buffer.slice(out.byteOffset, out.byteOffset + out.byteLength);
     }
 
@@ -613,7 +1278,14 @@
       _requireAlgorithm(algorithm, "ImportKeyAlgorithm");
       const name = _algorithmName(algorithm);
       const requested = _requireUsages("importKey", 5, usages);
-      if (!["raw", "spki", "pkcs8", "jwk"].includes(String(format))) {
+      const modernFormats = ["raw-public", "raw-seed", "raw-secret"];
+      if (modernFormats.includes(String(format)) && !_modern) {
+        throw _notSupported(
+          `Key format "${format}" requires the webcrypto_modern_algorithms flag.`);
+      }
+      const allowedFormats = ["raw", "spki", "pkcs8", "jwk"];
+      if (_modern) allowedFormats.push(...modernFormats);
+      if (!allowedFormats.includes(String(format))) {
         throw _notSupported(`Unrecognized key import format "${format}".`);
       }
       // Every import answer goes through this: the usages are validated
@@ -624,7 +1296,127 @@
           type, algorithmDict, extractableValue,
           _checkedUsages(name, type, requested, "import"), material,
         );
-      if (format === "raw" && (name === "HKDF" || name === "PBKDF2")) {
+      // ChaCha20-Poly1305 is a modern secret algorithm (flag-gated): it
+      // imports only raw-secret and JWK (`oct`, `alg: C20P`), never `raw`.
+      if (name === "CHACHA20-POLY1305") {
+        const keyUsages = _checkedUsages(
+          name, "secret", requested, "import");
+        if (format === "raw-secret") {
+          const raw = _toBuf(keyData).slice();
+          if (raw.byteLength !== 32) {
+            throw new DOMException(
+              "ChaCha20-Poly1305 key must be 256 bits.", "DataError");
+          }
+          return _makeKey(
+            "secret", { name: _CHACHA_NAME }, extractable, keyUsages,
+            { bytes: raw });
+        }
+        if (format === "jwk") {
+          if (keyData?.kty !== "oct") {
+            throw new DOMException(
+              "ChaCha20-Poly1305 JWK kty must be oct.", "DataError");
+          }
+          if (keyData?.alg !== undefined && keyData.alg !== "C20P") {
+            throw new DOMException(
+              "ChaCha20-Poly1305 JWK alg must be C20P.", "DataError");
+          }
+          if (keyData?.use !== undefined &&
+              (keyUsages.length === 0 || keyData.use !== "enc")) {
+            throw new DOMException(
+              'ChaCha20-Poly1305 JWK must have a use of "enc".',
+              "DataError");
+          }
+          if (keyData?.key_ops !== undefined) {
+            if (!Array.isArray(keyData.key_ops)) {
+              throw new DOMException(
+                "ChaCha20-Poly1305 JWK key_ops must be an array.",
+                "DataError");
+            }
+            const ops = keyData.key_ops.map((op) => String(op));
+            const sorted = [...ops].sort();
+            if (sorted.some((op, index) =>
+              index > 0 && op === sorted[index - 1])) {
+              throw new DOMException(
+                "ChaCha20-Poly1305 JWK key_ops contains duplicates.",
+                "DataError");
+            }
+            for (const usage of keyUsages) {
+              if (!sorted.includes(usage)) {
+                throw new DOMException(
+                  `ChaCha20-Poly1305 JWK key_ops does not contain ${usage}.`,
+                  "DataError");
+              }
+            }
+          }
+          if (keyData?.ext === false && extractable) {
+            throw new DOMException(
+              "ChaCha20-Poly1305 JWK ext is incompatible with extractability.",
+              "DataError");
+          }
+          let raw;
+          try {
+            raw = _b64urlDecode(keyData?.k ?? "");
+          } catch {
+            throw new DOMException(
+              "ChaCha20-Poly1305 JWK requires a base64url key.",
+              "DataError");
+          }
+          if (raw.byteLength !== 32) {
+            throw new DOMException(
+              "ChaCha20-Poly1305 JWK key must be 256 bits.", "DataError");
+          }
+          return _makeKey(
+            "secret", { name: _CHACHA_NAME }, extractable, keyUsages,
+            { bytes: raw });
+        }
+        throw _notSupported(`Unrecognized key import format "${format}".`);
+      }
+      // ML-KEM, ML-DSA and MLKEM768-X25519 accept the modern key formats.
+      if (_MODERN_KEM_ALGS.has(name) || _MLDSA_ALGS.has(name)) {
+        const isJwk = format === "jwk";
+        let visibility;
+        if (format === "raw-public" || format === "spki") visibility = "public";
+        else if (format === "raw-seed" || format === "pkcs8") visibility = "private";
+        else if (isJwk) {
+          visibility = keyData?.priv !== undefined && keyData?.priv !== null
+            ? "private"
+            : "public";
+        } else {
+          const kind = _MLDSA_ALGS.has(name) ? "ML-DSA" : "ML-KEM";
+          throw _notSupported(
+            `Unsupported import format "${format}" for ${kind}.`);
+        }
+        const keyUsages = _checkedUsages(
+          name, visibility, requested, "import");
+        const imported = _extraDom("modern-key-import", {
+          algorithm: name,
+          format: String(format),
+          key: isJwk ? keyData : Array.from(_toBuf(keyData)),
+          usages: keyUsages,
+          extractable: Boolean(extractable),
+        });
+        const publicBytes = Uint8Array.from(imported.publicKey);
+        const seed = imported.seed === null || imported.seed === undefined
+          ? null
+          : Uint8Array.from(imported.seed);
+        const info = _KEM_SIZES[name];
+        const modernKind = _HYBRID_KEM === name
+          ? "hybrid-kem"
+          : _MLKEM_ALGS.has(name) ? "ml-kem" : "ml-dsa";
+        return _makeKey(
+          imported.type, { name }, extractable, keyUsages,
+          {
+            bytes: publicBytes,
+            seed,
+            keyType: modernKind,
+            modern: true,
+            publicKeyLength: info?.publicKey ?? publicBytes.byteLength,
+          },
+        );
+      }
+      if ((format === "raw" ||
+           (_modern && format === "raw-secret")) &&
+          (name === "HKDF" || name === "PBKDF2")) {
         // An unusable usage is reported before the extractability rule; a
         // valid one then hits it, because the spec makes KDF secrets
         // non-extractable so the password material cannot come back out.
@@ -645,7 +1437,8 @@
           { bytes: _toBuf(keyData).slice() },
         );
       }
-      if (format === "raw" && _SECRET_KEY_ALGS.has(name)) {
+      if ((format === "raw" || (_modern && format === "raw-secret")) &&
+          _SECRET_KEY_ALGS.has(name) && name !== "CHACHA20-POLY1305") {
         const raw = _toBuf(keyData).slice();
         const normalized = name === "HMAC"
           ? { name, hash: { name: _hashName(algorithm?.hash) }, length: raw.byteLength * 8 }
@@ -657,7 +1450,8 @@
       // A symmetric key's JWK is `{"kty":"oct","k":...}`. `k` carries the
       // bytes, so the import is the raw arm above once decoded; a missing or
       // non-oct `kty` is not a symmetric key at all.
-      if (format === "jwk" && _SECRET_KEY_ALGS.has(name)) {
+      if (format === "jwk" && _SECRET_KEY_ALGS.has(name) &&
+          name !== "CHACHA20-POLY1305") {
         if (keyData?.kty !== undefined && keyData.kty !== "oct") {
           throw _notSupported("unsupported JWK kty: " + keyData.kty);
         }
@@ -717,7 +1511,9 @@
       if (format === "raw" && (name === "ECDH" || name === "ECDSA")) {
         const curve = _canonicalEcCurve(algorithm?.namedCurve);
         if (curve === undefined) {
-          throw _notSupported("unsupported curve: " + algorithm?.namedCurve);
+          throw _notSupported(
+            'Unrecognized or unimplemented EC curve "' +
+              String(algorithm?.namedCurve) + '" requested.');
         }
         const imported = _extra("asym-key-import", {
           key: Array.from(_toBuf(keyData)),
@@ -786,17 +1582,76 @@
           format === "pkcs8" || (jwk && keyData?.d !== undefined)
             ? "private"
             : "public";
-        const imported = _extra("asym-key-import", {
-          key: jwk ? keyData : Array.from(_toBuf(keyData)),
-          format: jwk ? "jwk" : "der",
-          type: jwk ? null : format,
-          visibility,
-          passphrase: null,
-        });
-        return make(
+        const checkedUsages = _checkedUsages(
+          name, visibility, requested, "import");
+        let jwkData = keyData;
+        if (jwk && (name === "ECDSA" || name === "ECDH")) {
+          const curve = _canonicalEcCurve(algorithm?.namedCurve);
+          if (curve === undefined && algorithm?.namedCurve !== undefined) {
+            throw _notSupported(
+              'Unrecognized or unimplemented EC curve "' +
+                String(algorithm.namedCurve) + '" requested.');
+          }
+          if (curve !== undefined) jwkData = { ...keyData, crv: curve };
+        }
+        let imported;
+        try {
+          imported = _extra("asym-key-import", {
+            key: jwk ? jwkData : Array.from(_toBuf(keyData)),
+            format: jwk ? "jwk" : "der",
+            type: jwk ? null : format,
+            visibility,
+            passphrase: null,
+          });
+        } catch (error) {
+          let message = String(error?.message ?? error).replace(/^crypto: /, "");
+          let errorName = "DataError";
+          if (format === "jwk") {
+            if (name === "ECDSA" || name === "ECDH") {
+              if (message.includes("JWK public point")) {
+                message =
+                  'Invalid EC key; public key coordinates "x" and "y" are ' +
+                  'invalid: Point is not on curve..';
+              } else if (message.includes("JWK private scalar")) {
+                message =
+                  'Invalid EC key; private key component "d" is invalid.';
+              } else if (message.includes("inconsistent with its public point")) {
+                message = "Invalid EC key in JSON Web Key.";
+              } else if (message.includes("JWK missing ")) {
+                const field = (message.split("JWK missing ")[1] ?? "")
+                  .split(" ")[0];
+                message =
+                  `Invalid EC key in JSON Web Key; missing "${field}".`;
+              }
+            } else if (name === "X25519" || name === "ED25519" ||
+                       name === "NODE-ED25519") {
+              if (message.includes("public key must be 32 bytes")) {
+                let length = "?";
+                try {
+                  length = _b64urlDecode(keyData?.x ?? "").byteLength;
+                } catch {}
+                message = `Invalid length ${length} for public key`;
+              } else if (message.includes("private key must be 32 bytes")) {
+                let length = "?";
+                try {
+                  length = _b64urlDecode(keyData?.d ?? "").byteLength;
+                } catch {}
+                message = `Invalid length ${length} for private key`;
+              } else if (message.includes("not implemented for this key type")) {
+                message =
+                  `Only X25519 is supported but "${keyData?.crv}" was requested.`;
+              } else if (message.includes("invalid Ed25519 JWK public key")) {
+                message = "Invalid Ed25519 public key";
+              }
+            }
+          }
+          throw new DOMException(message, errorName);
+        }
+        return _makeKey(
           visibility,
           _keyAlgorithm(name, algorithm, imported.keyType, imported.details),
           extractable,
+          checkedUsages,
           {
             bytes: Uint8Array.from(imported.der),
             keyType: imported.keyType,
@@ -812,6 +1667,98 @@
     async exportKey(format, key) {
       _requireCryptoKey("exportKey", 2, key);
       const slots = _keySlots(key);
+      // ChaCha20-Poly1305 keys export only raw-secret and JWK.
+      if (String(slots.algorithm?.name) === _CHACHA_NAME &&
+          slots.type === "secret" && !slots.material?.keyType) {
+        if (!slots.extractable) throw _notExtractable(key);
+        const bytes = slots.material.bytes;
+        if (format === "raw-secret") {
+          return bytes.buffer.slice(
+            bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+        }
+        if (format === "jwk") {
+          return {
+            kty: "oct",
+            key_ops: Array.from(slots.usages),
+            alg: "C20P",
+            ext: true,
+            k: _b64urlEncode(bytes),
+          };
+        }
+        throw _notSupported(
+          `ChaCha20-Poly1305 key only supports exporting "raw-secret" ` +
+            `and "jwk", not "${format}".`);
+      }
+      // Modern KEM/signature keys: raw-public/raw-seed, spki/pkcs8, and AKP
+      // JWKs (never the legacy `raw` form).
+      if (slots.material?.modern) {
+        if (!slots.extractable) throw _notExtractable(key);
+        const name = String(slots.algorithm?.name ?? "");
+        const publicKey = slots.material.bytes;
+        const seed = slots.material.seed;
+        const hybrid = name === _HYBRID_KEM;
+        const kind = _MLDSA_ALGS.has(name) ? "ML-DSA" : "ML-KEM";
+        if (format === "raw-public") {
+          if (slots.type !== "public") {
+            throw new DOMException(
+              "raw-public export requires a public key.",
+              "InvalidAccessError");
+          }
+          return publicKey.buffer.slice(
+            publicKey.byteOffset, publicKey.byteOffset + publicKey.byteLength);
+        }
+        if (format === "raw-seed") {
+          if (slots.type !== "private" || seed === null) {
+            throw new DOMException(
+              "raw-seed export requires a private key.",
+              "InvalidAccessError");
+          }
+          return seed.buffer.slice(
+            seed.byteOffset, seed.byteOffset + seed.byteLength);
+        }
+        if (format === "spki" && !hybrid) {
+          if (slots.type !== "public") {
+            throw new DOMException(
+              "SPKI export requires a public key.", "InvalidAccessError");
+          }
+          const out = _extraDom("modern-key-export", {
+            algorithm: name,
+            format: "spki",
+            publicKey: Array.from(publicKey),
+            seed: [],
+          }).bytes;
+          return Uint8Array.from(out).buffer;
+        }
+        if (format === "pkcs8" && !hybrid) {
+          if (slots.type !== "private" || seed === null) {
+            throw new DOMException(
+              "PKCS8 export requires a private key.", "InvalidAccessError");
+          }
+          const out = _extraDom("modern-key-export", {
+            algorithm: name,
+            format: "pkcs8",
+            publicKey: [],
+            seed: Array.from(seed),
+          }, "OperationError").bytes;
+          return Uint8Array.from(out).buffer;
+        }
+        if (format === "jwk") {
+          const jwk = {
+            kty: "AKP",
+            key_ops: Array.from(slots.usages),
+            alg: name,
+            ext: true,
+            pub: _b64urlEncode(publicKey),
+          };
+          if (slots.type === "private" && seed !== null) {
+            jwk.priv = _b64urlEncode(seed);
+          }
+          return jwk;
+        }
+        throw _notSupported(hybrid
+          ? `Unrecognized export format "${format}" for MLKEM768-X25519.`
+          : `Unrecognized export format "${format}" for ${kind}.`);
+      }
       // The `raw` form of a Secure Curves public key is its 32-byte point,
       // and of an EC public key its uncompressed SEC1 point. The branch
       // below answers every `raw` request from the stored bytes, which for
@@ -829,7 +1776,9 @@
           der: Array.from(slots.material.bytes),
         }).bytes).buffer;
       }
-      if (format === "raw" && slots.material?.bytes) {
+      if ((format === "raw" ||
+           (_modern && format === "raw-secret" && key?.type === "secret")) &&
+          slots.material?.bytes && !slots.material?.modern) {
         if (!slots.extractable) {
           throw _notExtractable(key);
         }
@@ -919,6 +1868,9 @@
     // `deriveBits` on the same base key (workerd does not either).
     async #deriveBits(algorithm, baseKey, length) {
       const name = _algorithmName(algorithm);
+      if (length !== null && length !== undefined) {
+        length = _webIdlUnsignedLong(length);
+      }
       if (name === "HKDF" || name === "PBKDF2") {
         const bits = Number(length);
         if (!Number.isInteger(bits) || bits <= 0 || bits % 8 !== 0) {
@@ -971,11 +1923,20 @@
           public: Array.from(_toBuf(_keySlots(publicKey).material.bytes)),
         }).bytes);
       if (length === null || length === undefined) return shared.buffer;
-      const bytes = Number(length) / 8;
-      if (!Number.isInteger(bytes) || bytes < 0 || bytes > shared.byteLength) {
-        throw _operationError("requested length exceeds the derived secret");
+      const maxBits = shared.byteLength * 8;
+      if (length > maxBits) {
+        throw _operationError(
+          `Derived key length (${length} bits) is too long ` +
+            `(should be at most ${maxBits} bits).`);
       }
-      return shared.slice(0, bytes).buffer;
+      const bytes = Math.ceil(length / 8);
+      if (bytes === 0) return new ArrayBuffer(0);
+      const out = shared.slice(0, bytes);
+      const remainder = length % 8;
+      if (remainder !== 0) {
+        out[bytes - 1] &= (0xff << (8 - remainder)) & 0xff;
+      }
+      return out.buffer;
     }
 
     async deriveKey(algorithm, baseKey, derived, extractable, usages) {
@@ -984,19 +1945,31 @@
       _requireCryptoKey("deriveKey", 2, baseKey);
       _checkKeyUsage(baseKey, requested, "deriveKey");
       const name = _algorithmName(derived);
+      const derivedKnown =
+        ["AES-GCM", "AES-CBC", "AES-CTR", "AES-KW", "HMAC", "HKDF", "PBKDF2"]
+          .includes(name) ||
+        (_modern && name === "CHACHA20-POLY1305");
+      if (!derivedKnown) {
+        throw _notSupported(
+          `Unrecognized derived key type ` +
+            `"${_requestedAlgorithmName(derived)}" requested.`);
+      }
       // An HMAC key with no stated length defaults to its hash's block
       // size, which is what the spec's getKeyLength returns.
-      const length = derived?.length ??
-        (name === "AES-GCM" || name === "AES-CBC" || name === "AES-CTR" ||
-          name === "AES-KW"
-          ? 256
-          : name === "HMAC"
-            ? ({ "SHA-384": 1024, "SHA-512": 1024 }[
-              _hashName(derived?.hash)] ?? 512)
-            : null);
+      const length = name === "CHACHA20-POLY1305"
+        ? 256
+        : derived?.length ??
+          (name === "AES-GCM" || name === "AES-CBC" || name === "AES-CTR" ||
+            name === "AES-KW"
+            ? 256
+            : name === "HMAC"
+              ? ({ "SHA-384": 1024, "SHA-512": 1024 }[
+                _hashName(derived?.hash)] ?? 512)
+              : null);
       const bits = await this.#deriveBits(algorithm, baseKey, length);
       return this.importKey(
-        "raw", bits, derived, extractable, usages);
+        name === "CHACHA20-POLY1305" ? "raw-secret" : "raw",
+        bits, derived, extractable, usages);
     }
 
     async generateKey(algorithm, extractable, usages) {
@@ -1027,6 +2000,13 @@
             keyUsages,
             { bytes: raw },
           );
+        }
+        if (name === "CHACHA20-POLY1305") {
+          const raw = new Uint8Array(32);
+          crypto.getRandomValues(raw);
+          return _makeKey(
+            "secret", { name: _CHACHA_NAME }, extractable, keyUsages,
+            { bytes: raw });
         }
         byteLength = Number(algorithm?.length || 256) / 8;
         if (name === "AES-KW") {
@@ -1060,10 +2040,44 @@
         "ECDSA": "ec",
         "ECDH": "ec",
       };
+      if (_modern) {
+        for (const modernName of _MODERN_KEM_ALGS) {
+          ASYM_GENERATE[modernName] = "modern-kem";
+        }
+        for (const modernName of _MLDSA_ALGS) {
+          ASYM_GENERATE[modernName] = "modern-mldsa";
+        }
+      }
       const kind = ASYM_GENERATE[name];
       if (kind !== undefined) {
         const { publicUsages, privateUsages } =
           _generateAsymmetricUsages(name, requested);
+        if (kind === "modern-kem" || kind === "modern-mldsa") {
+          const generated = _extraDom("modern-key-generate", {
+            algorithm: name,
+          }, "OperationError");
+          const publicBytes = Uint8Array.from(generated.publicKey);
+          const seed = Uint8Array.from(generated.seed);
+          const modernKind = kind === "modern-mldsa" ? "ml-dsa" : "ml-kem";
+          return {
+            publicKey: _makeKey(
+              "public", { name }, true, publicUsages,
+              {
+                bytes: publicBytes,
+                seed: null,
+                keyType: modernKind,
+                modern: true,
+              }),
+            privateKey: _makeKey(
+              "private", { name }, extractable, privateUsages,
+              {
+                bytes: publicBytes,
+                seed,
+                keyType: modernKind,
+                modern: true,
+              }),
+          };
+        }
         const options = { type: kind };
         if (kind === "rsa") {
           // Only 3 and 65537 are legal exponents, and cello generates with
@@ -1101,8 +2115,11 @@
         }
         if (kind === "ec") {
           const curve = _canonicalEcCurve(algorithm?.namedCurve);
-          if (curve === undefined)
-            throw _notSupported("unsupported curve: " + algorithm?.namedCurve);
+          if (curve === undefined) {
+            throw _notSupported(
+              'Unrecognized or unimplemented EC curve "' +
+                String(algorithm?.namedCurve) + '" requested.');
+          }
           options.namedCurve = curve;
         }
         const pair = _extra("asym-key-generate", options);
@@ -1136,6 +2153,21 @@
       const bytes = _toBuf(_requireBufferSource("sign", 3, data));
       const name = _algorithmName(algorithm);
       _checkKeyUsage(key, requested, "sign");
+      if (_MLDSA_ALGS.has(name)) {
+        const context = _mldsaContext(algorithm);
+        const material = _keySlots(key).material;
+        if (!material?.modern || material.seed === null) {
+          throw new DOMException(
+            "Signing requires a private key.", "InvalidAccessError");
+        }
+        const result = _extraDom("ml-dsa-sign", {
+          algorithm: name,
+          seed: Array.from(material.seed),
+          data: Array.from(bytes),
+          context: Array.from(context),
+        }, "OperationError");
+        return Uint8Array.from(result.bytes).buffer;
+      }
       // Web Crypto makes the RSA-PSS salt an explicit parameter on both
       // halves; workerd refuses to sign or verify without it.
       if (name === "RSA-PSS" && algorithm?.saltLength === undefined) {
@@ -1188,6 +2220,21 @@
       const dataBytes = _toBuf(_requireBufferSource("verify", 4, data));
       const name = _algorithmName(algorithm);
       _checkKeyUsage(key, requested, "verify");
+      if (_MLDSA_ALGS.has(name)) {
+        const context = _mldsaContext(algorithm);
+        const material = _keySlots(key).material;
+        if (!material?.modern || material.seed !== null) {
+          throw new DOMException(
+            "Verification requires a public key.", "InvalidAccessError");
+        }
+        return _extraDom("ml-dsa-verify", {
+          algorithm: name,
+          publicKey: Array.from(material.bytes),
+          signature: Array.from(signatureBytes),
+          data: Array.from(dataBytes),
+          context: Array.from(context),
+        }).ok;
+      }
       if (name === "RSA-PSS" && algorithm?.saltLength === undefined) {
         throw new TypeError(
           "Failed to provide salt for RSA-PSS key operation which requires " +
@@ -1251,6 +2298,7 @@
       const name = _algorithmName(algorithm);
       _checkKeyUsage(key, requested, "encrypt");
       if (_AES_MODES.has(name)) _aesValidate(name, algorithm, true);
+      else if (name === "CHACHA20-POLY1305") _chachaValidate(algorithm);
       return this.#encrypt(algorithm, key, bytes);
     }
 
@@ -1261,6 +2309,10 @@
       const name = _algorithmName(algorithm);
       if (_AES_MODES.has(name)) {
         return _aes(name, algorithm, key, bytes, true);
+      }
+      if (name === "CHACHA20-POLY1305") {
+        _chachaValidate(algorithm);
+        return _chacha(algorithm, key, bytes, true);
       }
       if (name === "RSA-OAEP") {
         const hash = _hashName(_keySlots(key).algorithm?.hash);
@@ -1294,6 +2346,9 @@
       const name = _algorithmName(wrapAlgorithm);
       _checkKeyUsage(wrappingKey, requested, "wrapKey");
       if (_AES_MODES.has(name)) _aesValidate(name, wrapAlgorithm, true);
+      else if (name === "CHACHA20-POLY1305") {
+        _chachaValidate(wrapAlgorithm);
+      }
       const exported = await this.exportKey(format, key);
       const raw = _toBuf(
         format === "jwk"
@@ -1329,6 +2384,9 @@
       const name = _algorithmName(unwrapAlgorithm);
       _checkKeyUsage(unwrappingKey, requested, "unwrapKey");
       if (_AES_MODES.has(name)) _aesValidate(name, unwrapAlgorithm, false);
+      else if (name === "CHACHA20-POLY1305") {
+        _chachaValidate(unwrapAlgorithm);
+      }
       if (name === "AES-KW") {
         if (_keySlots(unwrappingKey).type !== "secret") {
           throw new DOMException(
@@ -1365,6 +2423,7 @@
       const name = _algorithmName(algorithm);
       _checkKeyUsage(key, requested, "decrypt");
       if (_AES_MODES.has(name)) _aesValidate(name, algorithm, false);
+      else if (name === "CHACHA20-POLY1305") _chachaValidate(algorithm);
       return this.#decrypt(algorithm, key, bytes);
     }
 
@@ -1372,6 +2431,10 @@
       const name = _algorithmName(algorithm);
       if (_AES_MODES.has(name)) {
         return _aes(name, algorithm, key, bytes, false);
+      }
+      if (name === "CHACHA20-POLY1305") {
+        _chachaValidate(algorithm);
+        return _chacha(algorithm, key, bytes, false);
       }
       if (name === "RSA-OAEP") {
         const hash = _hashName(_keySlots(key).algorithm?.hash);
@@ -1387,6 +2450,207 @@
         return Uint8Array.from(result.bytes).buffer;
       }
       throw _notSupported("unsupported decrypt algorithm: " + name);
+    }
+
+    // ---- WICG Modern Algorithms: KEM encapsulation/decapsulation ---------
+    async encapsulateBits(algorithm, encapsulationKey) {
+      _requireAlgorithm(algorithm, "ImportKeyAlgorithm");
+      const requested = _requestedAlgorithmName(algorithm);
+      _requireCryptoKey("encapsulateBits", 2, encapsulationKey);
+      const name = _algorithmName(algorithm);
+      if (!_MODERN_KEM_ALGS.has(name)) {
+        throw _notSupported(
+          `Unrecognized or unimplemented algorithm "${requested}" requested.`);
+      }
+      _checkKeyUsage(encapsulationKey, requested, "encapsulateBits");
+      const slots = _keySlots(encapsulationKey);
+      if (!slots.material?.modern || slots.type !== "public") {
+        throw new DOMException(
+          "Encapsulation requires a public key.", "InvalidAccessError");
+      }
+      const result = _extraDom("ml-kem-encapsulate", {
+        algorithm: name,
+        publicKey: Array.from(slots.material.bytes),
+      }, "OperationError");
+      return {
+        sharedKey: Uint8Array.from(result.sharedKey).buffer,
+        ciphertext: Uint8Array.from(result.ciphertext).buffer,
+      };
+    }
+
+    async encapsulateKey(
+      algorithm, encapsulationKey, sharedKeyAlgorithm, extractable, keyUsages,
+    ) {
+      _requireAlgorithm(algorithm, "ImportKeyAlgorithm");
+      _requireAlgorithm(sharedKeyAlgorithm, "ImportKeyAlgorithm");
+      const requested = _requestedAlgorithmName(algorithm);
+      _requireCryptoKey("encapsulateKey", 2, encapsulationKey);
+      const usages = _requireUsages("encapsulateKey", 5, keyUsages);
+      const name = _algorithmName(algorithm);
+      if (!_MODERN_KEM_ALGS.has(name)) {
+        throw _notSupported(
+          `Unrecognized or unimplemented algorithm "${requested}" requested.`);
+      }
+      _checkKeyUsage(encapsulationKey, requested, "encapsulateKey");
+      const slots = _keySlots(encapsulationKey);
+      if (!slots.material?.modern || slots.type !== "public") {
+        throw new DOMException(
+          "Encapsulation requires a public key.", "InvalidAccessError");
+      }
+      const result = _extraDom("ml-kem-encapsulate", {
+        algorithm: name,
+        publicKey: Array.from(slots.material.bytes),
+      }, "OperationError");
+      const sharedSecret = Uint8Array.from(result.sharedKey);
+      const sharedKey = await this.importKey(
+        "raw-secret", sharedSecret, sharedKeyAlgorithm, extractable, usages);
+      return {
+        sharedKey,
+        ciphertext: Uint8Array.from(result.ciphertext).buffer,
+      };
+    }
+
+    async decapsulateBits(algorithm, decapsulationKey, ciphertext) {
+      _requireAlgorithm(algorithm, "ImportKeyAlgorithm");
+      const requested = _requestedAlgorithmName(algorithm);
+      _requireCryptoKey("decapsulateBits", 2, decapsulationKey);
+      const cipherBytes = _toBuf(
+        _requireBufferSource("decapsulateBits", 3, ciphertext));
+      const name = _algorithmName(algorithm);
+      if (!_MODERN_KEM_ALGS.has(name)) {
+        throw _notSupported(
+          `Unrecognized or unimplemented algorithm "${requested}" requested.`);
+      }
+      _checkKeyUsage(decapsulationKey, requested, "decapsulateBits");
+      const slots = _keySlots(decapsulationKey);
+      if (!slots.material?.modern || slots.type !== "private" ||
+          slots.material.seed === null) {
+        throw new DOMException(
+          "Decapsulation requires a private key.", "InvalidAccessError");
+      }
+      const result = _extraDom("ml-kem-decapsulate", {
+        algorithm: name,
+        seed: Array.from(slots.material.seed),
+        ciphertext: Array.from(cipherBytes),
+      }, "OperationError");
+      return Uint8Array.from(result.sharedKey).buffer;
+    }
+
+    async decapsulateKey(
+      algorithm, decapsulationKey, ciphertext, sharedKeyAlgorithm,
+      extractable, keyUsages,
+    ) {
+      _requireAlgorithm(algorithm, "ImportKeyAlgorithm");
+      _requireAlgorithm(sharedKeyAlgorithm, "ImportKeyAlgorithm");
+      const requested = _requestedAlgorithmName(algorithm);
+      _requireCryptoKey("decapsulateKey", 2, decapsulationKey);
+      const cipherBytes = _toBuf(
+        _requireBufferSource("decapsulateKey", 3, ciphertext));
+      const usages = _requireUsages("decapsulateKey", 6, keyUsages);
+      const name = _algorithmName(algorithm);
+      if (!_MODERN_KEM_ALGS.has(name)) {
+        throw _notSupported(
+          `Unrecognized or unimplemented algorithm "${requested}" requested.`);
+      }
+      _checkKeyUsage(decapsulationKey, requested, "decapsulateKey");
+      const slots = _keySlots(decapsulationKey);
+      if (!slots.material?.modern || slots.type !== "private" ||
+          slots.material.seed === null) {
+        throw new DOMException(
+          "Decapsulation requires a private key.", "InvalidAccessError");
+      }
+      const result = _extraDom("ml-kem-decapsulate", {
+        algorithm: name,
+        seed: Array.from(slots.material.seed),
+        ciphertext: Array.from(cipherBytes),
+      }, "OperationError");
+      const sharedSecret = Uint8Array.from(result.sharedKey);
+      return this.importKey(
+        "raw-secret", sharedSecret, sharedKeyAlgorithm, extractable, usages);
+    }
+
+    async getPublicKey(key, keyUsages) {
+      _requireCryptoKey("getPublicKey", 1, key);
+      const requestedUsages = _requireUsages("getPublicKey", 2, keyUsages);
+      const slots = _keySlots(key);
+      if (slots.type === "secret") {
+        throw _notSupported(
+          "The getPublicKey operation is not supported for symmetric keys.");
+      }
+      if (slots.type !== "private") {
+        throw new DOMException(
+          "The getPublicKey operation requires a private key.",
+          "InvalidAccessError");
+      }
+      const algorithmName = String(slots.algorithm?.name ?? "");
+      const algorithmKey = _algorithmName(algorithmName);
+      let allowed;
+      if (algorithmKey === "RSA-OAEP") allowed = ["encrypt", "wrapKey"];
+      else if (algorithmKey === "ECDH" || algorithmKey === "X25519") allowed = [];
+      else if (_MODERN_KEM_ALGS.has(algorithmKey)) {
+        allowed = ["encapsulateKey", "encapsulateBits"];
+      } else if (algorithmKey === "ECDSA" || algorithmKey === "ED25519" ||
+               algorithmKey === "RSA-PSS" ||
+               algorithmKey === "RSASSA-PKCS1-V1_5" ||
+               _MLDSA_ALGS.has(algorithmKey)) {
+        allowed = ["verify"];
+      } else {
+        throw _notSupported(
+          `The getPublicKey operation is not supported for ` +
+            `"${algorithmName}".`);
+      }
+      for (const usage of requestedUsages) {
+        if (!allowed.includes(usage)) {
+          throw new DOMException(
+            `Attempt to import public ${algorithmName} key with invalid ` +
+              `usage "${usage}".`,
+            "SyntaxError");
+        }
+      }
+      const usages = allowed.filter((usage) =>
+        requestedUsages.includes(usage));
+      const material = slots.material;
+      if (material?.modern) {
+        return _makeKey(
+          "public", { name: algorithmName }, true, usages,
+          {
+            bytes: material.bytes,
+            seed: null,
+            keyType: material.keyType,
+            modern: true,
+          });
+      }
+      const imported = _extra("asym-key-public-from-private", {
+        der: Array.from(material.bytes),
+      });
+      return _makeKey(
+        "public",
+        _keyAlgorithm(algorithmKey, slots.algorithm, imported.keyType,
+          imported.details),
+        true,
+        usages,
+        {
+          bytes: Uint8Array.from(imported.der),
+          keyType: imported.keyType,
+          details: imported.details,
+        });
+    }
+
+    static supports(
+      operation, algorithm, lengthOrAdditionalAlgorithm,
+    ) {
+      if (arguments.length < 1 || operation === undefined) {
+        throw new TypeError(
+          "Failed to execute 'supports' on 'SubtleCrypto': parameter 1 is " +
+            "not of type 'string'.");
+      }
+      if (arguments.length < 2 || algorithm === undefined) {
+        throw new TypeError(
+          "Failed to execute 'supports' on 'SubtleCrypto': parameter 2 is " +
+            "not of type 'Value'.");
+      }
+      return _supports(
+        operation, algorithm, lengthOrAdditionalAlgorithm, arguments.length);
     }
   }
 
@@ -1526,6 +2790,15 @@
   globalThis.DigestStream = DigestStream;
   globalThis.CryptoKey = CryptoKey;
   globalThis.SubtleCrypto = SubtleCrypto;
+  if (!_modern) {
+    for (const key of [
+      "encapsulateKey", "encapsulateBits", "decapsulateKey",
+      "decapsulateBits", "getPublicKey",
+    ]) {
+      delete SubtleCrypto.prototype[key];
+    }
+    delete SubtleCrypto.supports;
+  }
   for (const ctor of [CryptoKey, SubtleCrypto]) {
     for (const key of Object.getOwnPropertyNames(ctor.prototype)) {
       if (key === "constructor") continue;

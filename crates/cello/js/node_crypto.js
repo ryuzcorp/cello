@@ -1396,6 +1396,33 @@
     }
     return crypto.randomUUID();
   }
+  // RFC 9562 version 7 UUID: 48-bit big-endian Unix milliseconds followed by
+  // random bits (workerd v1.20261213.1).
+  function randomUUIDv7(options) {
+    if (options !== undefined) {
+      validateObject(options, "options");
+      if (options.disableEntropyCache !== undefined) {
+        validateBoolean(
+          options.disableEntropyCache, "options.disableEntropyCache");
+      }
+    }
+    const bytes = crypto.getRandomValues(new Uint8Array(16));
+    const now = Date.now();
+    bytes[0] = Math.floor(now / 0x10000000000) & 0xff;
+    bytes[1] = Math.floor(now / 0x100000000) & 0xff;
+    bytes[2] = Math.floor(now / 0x1000000) & 0xff;
+    bytes[3] = Math.floor(now / 0x10000) & 0xff;
+    bytes[4] = Math.floor(now / 0x100) & 0xff;
+    bytes[5] = now & 0xff;
+    bytes[6] = (bytes[6] & 0x0f) | 0x70;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    let hex = "";
+    for (let i = 0; i < 16; i++) {
+      hex += bytes[i].toString(16).padStart(2, "0");
+    }
+    return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-` +
+      `${hex.slice(16, 20)}-${hex.slice(20)}`;
+  }
 
   // ---- primes (BigInt port of Workerd's prime.c++) ------------------------
   const kMaxPrimeBits = 8192;
@@ -1693,6 +1720,7 @@
     getRandomValues: webcrypto.getRandomValues.bind(webcrypto),
     pseudoRandomBytes: randomBytes,
     randomBytes, randomFillSync, randomFill, randomInt, randomUUID,
+    randomUUIDv7,
     generatePrime, generatePrimeSync, checkPrime, checkPrimeSync,
     // Hash and Hmac
     Hash, Hmac, createHash, createHmac, getHashes, hash,

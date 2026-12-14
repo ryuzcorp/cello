@@ -531,11 +531,19 @@ fn key_from_jwk(jwk: &serde_json::Value, want_private: bool) -> Result<Vec<u8>> 
         }
         ("EC", Some(crv)) => {
             // x and y are checked even for a private key, and before d,
-            // because that is the order Node reports missing parameters in.
+            // because that is the order Web Crypto reports an invalid JWK in:
+            // the point is validated before the private scalar so a JWK with
+            // both broken reports the coordinates (workerd #8770).
             let x = jwk_bytes(jwk, "EC", "x")?;
             let y = jwk_bytes(jwk, "EC", "y")?;
             macro_rules! import {
                 ($c:ident) => {{
+                    let mut sec1 = Vec::with_capacity(1 + x.len() + y.len());
+                    sec1.push(0x04); // uncompressed point
+                    sec1.extend_from_slice(&x);
+                    sec1.extend_from_slice(&y);
+                    let public = $c::PublicKey::from_sec1_bytes(&sec1)
+                        .map_err(|_| anyhow!("invalid {} JWK public point", crv))?;
                     if want_private {
                         let d = jwk_bytes(jwk, "EC", "d")?;
                         let key = $c::SecretKey::from_slice(&d)
@@ -559,13 +567,7 @@ fn key_from_jwk(jwk: &serde_json::Value, want_private: bool) -> Result<Vec<u8>> 
                             .as_bytes()
                             .to_vec()
                     } else {
-                        let mut sec1 = Vec::with_capacity(1 + x.len() + y.len());
-                        sec1.push(0x04); // uncompressed point
-                        sec1.extend_from_slice(&x);
-                        sec1.extend_from_slice(&y);
-                        let key = $c::PublicKey::from_sec1_bytes(&sec1)
-                            .map_err(|_| anyhow!("invalid {} JWK public point", crv))?;
-                        $c::pkcs8::EncodePublicKey::to_public_key_der(&key)?
+                        $c::pkcs8::EncodePublicKey::to_public_key_der(&public)?
                             .as_bytes()
                             .to_vec()
                     }
@@ -1485,7 +1487,7 @@ fn crypto_operation(operation: &str, args: &serde_json::Value) -> Result<serde_j
                 "details": parsed.details,
             }))
         }
-        _ => Err(anyhow!("unsupported crypto operation")),
+        other => super::crypto_modern::operation(other, args),
     }
 }
 
@@ -1583,6 +1585,12 @@ pub(super) fn op_webcrypto_digest(
         "SHA-256" => sha2::Sha256::digest(&bytes).to_vec(),
         "SHA-384" => sha2::Sha384::digest(&bytes).to_vec(),
         "SHA-512" => sha2::Sha512::digest(&bytes).to_vec(),
+        "SHA3-256" | "SHA3-384" | "SHA3-512" => {
+            let Some(out) = super::crypto_modern::digest(&algorithm, &bytes) else {
+                return;
+            };
+            out
+        }
         _ => return,
     };
     webcrypto_return_bytes(scope, rv, &digest);

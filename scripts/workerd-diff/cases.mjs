@@ -241,6 +241,9 @@ export const cases = [
   { name: "crypto-values", fixture: "crypto", path: "/values" },
   { name: "crypto-key-isolation", fixture: "crypto", path: "/isolation" },
   { name: "clone-genuine-host-objects", fixture: "crypto", path: "/clone-genuine" },
+  // #391: flag-gated modern WebCrypto algorithms (pinned-compatible set).
+  { name: "crypto-modern", fixture: "crypto-modern", path: "/" },
+  { name: "crypto-modern-off", fixture: "crypto-modern-off", path: "/" },
   // Durable Objects and WebSockets: the bindings-sweep probes that agree, plus
   // the behaviour each fixed divergence pins.
   ...["/ids", "/alarm-handler", "/thrower", "/stub-errors", "/storage-basics",

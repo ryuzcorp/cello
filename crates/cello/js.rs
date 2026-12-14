@@ -8024,6 +8024,11 @@ impl Worker {
             // bundles read Cloudflare.compatibilityFlags at module scope.
             inject_compatibility_flags(scope, compat)?;
             install_prelude(scope, &arguments)?; // Web Platform APIs
+                                                 // A global, so it must exist before the module evaluates: bundles
+                                                 // read Cloudflare.compatibilityFlags at module scope. Installed
+                                                 // before the harness too, because crypto.js shapes its interface
+                                                 // (modern WebCrypto methods and supports()) from the flags.
+            inject_compatibility_flags(scope, compat)?;
             install_harness(scope, &arguments)?; // DO object model + minimal Response
             install_lazy_globals(scope)?;
             inject_storage_compatibility(scope, compat)?;
@@ -9143,6 +9148,9 @@ ops! { OP_NAMES, install_op_functions,
         "$$hmacVerify" => crypto::op_webcrypto_hmac_verify,
         "$$aesEncrypt" => crypto::op_webcrypto_aes_encrypt,
         "$$aesDecrypt" => crypto::op_webcrypto_aes_decrypt,
+        "$$xofDigest" => crypto_modern::op_webcrypto_xof_digest,
+        "$$chachaEncrypt" => crypto_modern::op_webcrypto_chacha_encrypt,
+        "$$chachaDecrypt" => crypto_modern::op_webcrypto_chacha_decrypt,
         "$$pbkdf2" => crypto::op_node_pbkdf2,
         "$$hkdf" => crypto::op_node_hkdf,
         "$$scrypt" => crypto::op_node_scrypt,
@@ -13794,6 +13802,7 @@ mod array_buffer_budget;
 mod binding_policy;
 mod container;
 mod crypto;
+mod crypto_modern;
 mod html_rewriter;
 mod tcp;
 #[cfg(cello_internal_tests)]

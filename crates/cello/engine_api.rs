@@ -335,6 +335,12 @@ pub struct Compat {
     /// named by percent-encoded `file:///bundle/...` URLs instead of bare
     /// module names when `wasm_source_url_support` is active.
     pub new_module_registry: bool,
+    /// `webcrypto_modern_algorithms` (or `experimental`): exposes the
+    /// WICG Modern Algorithms subset workerd implements behind this flag:
+    /// SHA-3, cSHAKE/TurboSHAKE, ChaCha20-Poly1305, ML-KEM, ML-DSA,
+    /// MLKEM768-X25519, AKP JWKs, `getPublicKey()`, and
+    /// `SubtleCrypto.supports()`.
+    pub webcrypto_modern_algorithms: bool,
 }
 
 impl Compat {
@@ -415,6 +421,8 @@ impl Compat {
                 || other.nodejs_process_version_24,
             wasm_source_url_support: self.wasm_source_url_support || other.wasm_source_url_support,
             new_module_registry: self.new_module_registry || other.new_module_registry,
+            webcrypto_modern_algorithms: self.webcrypto_modern_algorithms
+                || other.webcrypto_modern_algorithms,
         }
     }
 }

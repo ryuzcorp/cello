@@ -1,0 +1,7 @@
+{
+  "name": "crypto-modern",
+  "main": "worker.js",
+  "compatibility_date": "2026-12-14",
+  "compatibility_flags": ["webcrypto_modern_algorithms"],
+  "no_bundle": true
+}

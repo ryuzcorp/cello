@@ -704,6 +704,11 @@ pub(super) fn inject_compatibility_flags(scope: &mut v8::PinScope, compat: Compa
     set_flag(scope, "new_module_registry", compat.new_module_registry);
     set_flag(
         scope,
+        "webcrypto_modern_algorithms",
+        compat.webcrypto_modern_algorithms,
+    );
+    set_flag(
+        scope,
         "fetcher_no_get_put_delete",
         !compat.fetcher_get_put_delete,
     );

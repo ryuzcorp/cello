@@ -755,6 +755,12 @@ The `tail` and `email` handlers are unavailable.
 
 ### [Web Crypto](https://developers.cloudflare.com/workers/runtime-apis/web-crypto/)
 
+- `webcrypto_modern_algorithms` (also enabled by `experimental`) exposes
+  the modern WebCrypto set: SHA3-256/384/512 digests; cSHAKE128/256 and
+  TurboSHAKE128/256 dictionaries; ChaCha20-Poly1305; ML-KEM-512/768/1024,
+  ML-DSA-44/65/87, and MLKEM768-X25519; `getPublicKey()`; AKP JWKs; and
+  static `SubtleCrypto.supports()`. Without the flag those methods are absent
+  and the algorithms report `NotSupportedError`.
 - HMAC accepts MD5, SHA-1, SHA-224, SHA-256, SHA-384, and SHA-512.
 - ECDSA supports only the P-256 curve with SHA-256, so a request that
   names a different curve or hash for a P-256 key is refused with
@@ -778,6 +784,9 @@ The `tail` and `email` handlers are unavailable.
 - An Ed25519 or X25519 public key uses its 32-byte point for the `raw`
   format, so `importKey()` and `exportKey()` both carry the point alone.
 - An EC public key imports and exports the uncompressed point as `raw`.
+- An invalid EC or OKP JWK point is a `DataError` `DOMException`, and
+  `deriveBits()` converts a fractional bit length with WebIDL unsigned-long
+  truncation (`2.5` -> 2 bits).
 
 ### [Web standards](https://developers.cloudflare.com/workers/runtime-apis/web-standards/)
 
@@ -889,6 +898,8 @@ together; negative `start`, `end`, or `duration` throw `TypeError`,
 - `node:crypto` implements `scrypt`/`scryptSync` with Node's parameters
   and defaults (`N`/`cost` 16384, `r`/`blockSize` 8,
   `p`/`parallelization` 1, `maxmem` 32 MiB).
+- `node:crypto.randomUUIDv7()` returns an RFC 9562 version 7 UUID and
+  validates `options` (including `disableEntropyCache`) like Node.
 - `KeyObject.toCryptoKey()` applies the requested algorithm,
   extractability, and usages to an asymmetric key.
 - `KeyObject.export()` refuses a non-extractable key
@@ -982,6 +993,8 @@ Cello honors these compatibility flags:
   startup.
 - `sql_boolean_text`, implied for compatibility dates on or after
   2026-11-24; `no_sql_boolean_text` opts out. Setting both refuses startup.
+- `webcrypto_modern_algorithms` exposes the modern WebCrypto algorithms and
+  helpers listed under Web Crypto; `experimental` also enables it.
 - `enable_request_signal`, implied for compatibility dates on or after
   2026-11-17; `disable_request_signal` opts out. A client disconnect
   aborts the incoming request's `signal`; without the flag the signal

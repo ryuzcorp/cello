@@ -1,0 +1,7 @@
+{
+  "name": "crypto-modern",
+  "main": "index.js",
+  "compatibility_date": "2026-11-01",
+  "no_bundle": true,
+  "compatibility_flags": ["webcrypto_modern_algorithms"]
+}

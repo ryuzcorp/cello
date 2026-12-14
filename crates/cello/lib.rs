@@ -443,6 +443,11 @@ pub fn worker_compat(metadata: &serde_json::Value) -> js::Compat {
             "legacy_module_registry",
             "2026-11-17",
         ),
+        // Workerd's `webcrypto_modern_algorithms` has no enable date, only
+        // the explicit flag; its `experimental` catch-all turns on every
+        // opt-in flag too.
+        webcrypto_modern_algorithms: has_flag("webcrypto_modern_algorithms")
+            || has_flag("experimental"),
     }
 }
 
