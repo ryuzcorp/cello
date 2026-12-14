@@ -45,7 +45,7 @@ use hyper_util::rt::TokioIo;
 use std::convert::Infallible;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot, watch};
 
 // glibc's malloc serializes its arenas behind futexes, and under load the
@@ -845,10 +845,10 @@ async fn send_peer_abort(
     Ok(())
 }
 
-/// Call the reserved cron cell's arm endpoint, through the ordinary Durable
-/// Object routing path so ownership resolution and remote forwarding are the
-/// ones every other call gets.
-async fn arm_cron_schedule(app: AppHandle, cell: String) -> anyhow::Result<()> {
+/// Call the reserved cron cell, through the ordinary Durable Object routing
+/// path so ownership resolution and remote forwarding are the ones every
+/// other call gets. `route` selects the cell's own arm/disarm endpoint.
+async fn call_cron_cell(app: AppHandle, cell: String, route: &str) -> anyhow::Result<()> {
     let (reply, receive) = tokio::sync::oneshot::channel();
     let body = cello::js::RequestBody::Bytes(Bytes::new());
     dispatch_do_call(
@@ -859,7 +859,7 @@ async fn arm_cron_schedule(app: AppHandle, cell: String) -> anyhow::Result<()> {
             deliver_abort_to_handler: false,
             scope: cell,
             name: None,
-            url: "https://cron.cello.internal/arm".to_string(),
+            url: format!("https://cron.cello.internal{route}"),
             method: "POST".to_string(),
             body_guard: cello::js::RequestBodyGuard::of(&body),
             body,
@@ -871,14 +871,31 @@ async fn arm_cron_schedule(app: AppHandle, cell: String) -> anyhow::Result<()> {
         },
     )
     .await;
-    let response = receive.await.context("cron arm dispatch dropped")??;
+    let response = receive.await.context("cron dispatch dropped")??;
     if !(200..300).contains(&response.status) {
-        anyhow::bail!("cron arm returned status {}", response.status);
+        anyhow::bail!("cron {route} returned status {}", response.status);
     }
     Ok(())
 }
 
-/// Arm the current deployment's cron schedule, if it declares one.
+/// Ask the reserved cell to compute the next occurrence and arm it.
+async fn arm_cron_schedule(app: AppHandle, cell: String) -> anyhow::Result<()> {
+    call_cron_cell(app, cell, "/arm").await
+}
+
+/// Ask the reserved cell to drop its alarm and any owed retry.
+///
+/// A deployment that removes `triggers.crons` leaves the previous schedule's
+/// alarm behind: the class it belongs to is gone from the new generation, so
+/// nothing can re-arm or fire it, and the resident cell keeps running the old
+/// script until its swap deadline. Disarm reaches that cell while it is still
+/// resident; the host-side retirement in the actor covers a missed window.
+async fn disarm_cron_schedule(app: AppHandle, cell: String) -> anyhow::Result<()> {
+    call_cron_cell(app, cell, "/disarm").await
+}
+
+/// Arm the current deployment's cron schedule, if it declares one, and
+/// disarm the one a deployment removed.
 ///
 /// A cron cell has no client to wake it, so somebody has to make the first
 /// call; every node makes it, and ownership CAS decides which one keeps the
@@ -887,9 +904,6 @@ async fn arm_cron_schedule(app: AppHandle, cell: String) -> anyhow::Result<()> {
 /// cron trigger fire once too. Boot and adoption both come through here, so
 /// a schedule change arrives with the deployment that carries it.
 ///
-/// The armer also records its own state: which generation's schedule this
-/// process has armed, and whether an armer is already running.
-///
 /// Arming is idempotent for one generation but not free -- it routes a
 /// request to the reserved cell -- and it can fail: the cell may not
 /// activate, or the node may hold no authority yet. A failed arm leaves the
@@ -897,6 +911,13 @@ async fn arm_cron_schedule(app: AppHandle, cell: String) -> anyhow::Result<()> {
 /// round that finds the deployment unchanged. That last round is the only
 /// one a healthy steady-state node runs, so without it a deploy whose arm
 /// lost one race with a busy cell would never fire `scheduled()` at all.
+///
+/// The same round disarms. A deployment that drops `triggers.crons` removes
+/// the reserved class but leaves the alarm the previous schedule armed: the
+/// still-resident cell would keep running the old script and firing it, and
+/// once it moved to the new generation its wake entry would re-activate a
+/// class that cannot start. So the armer remembers which cell it armed and
+/// asks it to dispose before recording the cron-less generation as settled.
 #[derive(Clone, Default)]
 struct CronArmer {
     state: Arc<Mutex<CronArmState>>,
@@ -904,16 +925,30 @@ struct CronArmer {
 
 #[derive(Default)]
 struct CronArmState {
-    /// The generation whose schedule is armed, or which declares none.
+    /// The generation fully reconciled: armed, or disarmed and cron-less.
     armed: Option<u64>,
+    /// The reserved cell this process armed last, which still owns an alarm
+    /// until a later generation without `triggers.crons` disarms it.
+    armed_cell: Option<String>,
     /// An armer task is running, and it notices a newer generation itself.
     running: bool,
+    /// Another arm was asked for while a round was running, or after that
+    /// round had already recorded its generation.
+    stale: bool,
 }
 
 impl CronArmer {
-    /// Ask for the current generation's schedule to be armed.
+    fn state(&self) -> std::sync::MutexGuard<'_, CronArmState> {
+        // The armer's state is a few options: a panic elsewhere must not
+        // stop the node from ever arming again.
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Ask for the current generation's schedule to be reconciled.
     ///
-    /// Idempotent: one armer runs at a time, and a generation arms once.
+    /// Idempotent: one armer runs at a time, and a generation settles once.
     fn ensure(&self, app: AppHandle) {
         let Some(generation) = app
             .runtime
@@ -922,87 +957,243 @@ impl CronArmer {
         else {
             return;
         };
-        let Ok(mut state) = self.state.lock() else {
-            return;
-        };
-        if state.running || state.armed == Some(generation) {
-            return;
+        {
+            let mut state = self.state();
+            if state.running {
+                return;
+            }
+            if state.armed == Some(generation) && !std::mem::take(&mut state.stale) {
+                return;
+            }
+            state.running = true;
         }
-        state.running = true;
-        drop(state);
         let armer = self.clone();
         tokio::spawn(async move { armer.run(app).await });
     }
 
-    /// Arm the current generation, then any generation adopted meanwhile.
+    /// Reconcile the current generation, then any generation adopted
+    /// meanwhile.
     async fn run(&self, app: AppHandle) {
+        let _running = Arming(self);
         loop {
-            let Some(runtime) = app.runtime.as_ref() else {
-                return self.finish(None);
+            // One snapshot per round: the cell and the generation it belongs
+            // to must be read together, or a flip between the two reads names
+            // a cell from one generation under the id of another.
+            let Some(generation) = app.runtime.as_ref().map(|runtime| runtime.generation()) else {
+                return;
             };
-            let generation = runtime.generation().id();
-            // A generation with no `triggers.crons` has nothing to arm; a
-            // deployment that adds one arrives as a new generation.
-            let armed = match runtime.cron_cell() {
-                None => true,
-                Some(cell) => self.arm_generation(app.clone(), cell).await,
-            };
-            if !armed {
-                // The next watcher round asks again; this one is spent.
-                return self.finish(None);
+            let id = generation.id();
+            let target = generation.cron_cell();
+            if let Some(cell) = target.clone() {
+                if !self.arm_generation(app.clone(), cell).await {
+                    // The next watcher round asks again; this one is spent.
+                    return;
+                }
             }
+            // A schedule this deployment removed was disarmed before the
+            // flip, while its cell still existed; there is nothing to carry
+            // forward here.
+            self.record(id, target);
             // An adoption that landed while the arm was in flight must not
-            // wait a whole poll interval for its own arm.
-            if app
-                .runtime
-                .as_ref()
-                .map(|runtime| runtime.generation().id())
-                == Some(generation)
-            {
-                return self.finish(Some(generation));
+            // wait a whole poll interval for its own arm, and a forced re-arm
+            // request is covered by another round rather than dropped.
+            let repeat = {
+                let mut state = self.state();
+                let stale = std::mem::take(&mut state.stale);
+                stale
+                    || app
+                        .runtime
+                        .as_ref()
+                        .map(|runtime| runtime.generation().id())
+                        != Some(id)
+            };
+            if !repeat {
+                return;
             }
         }
+    }
+
+    /// Arm the current generation again even though it was already
+    /// reconciled: a retirement walk can delete the wake entry a fresh arm
+    /// published, and only the shell can ask for the arm.
+    fn rearm(&self, app: AppHandle) {
+        {
+            let mut state = self.state();
+            state.armed = None;
+            state.stale = true;
+        }
+        self.ensure(app);
+    }
+
+    /// The reserved cell this process armed last, if any.
+    fn armed_cell(&self) -> Option<String> {
+        self.state().armed_cell.clone()
+    }
+
+    /// Dispose a schedule the new generation removes, before the flip.
+    ///
+    /// After the flip the class is gone and no request can reach the old
+    /// cell, so this is the last moment it is still the current runtime. A
+    /// failure is not fatal: the resident cell is swapped to the new
+    /// generation anyway, and the actor retires its wake entry when the
+    /// missing class proves the alarm can never fire.
+    async fn disarm_removed(&self, app: AppHandle, next: &cello::generation::Generation) {
+        let Some(armed) = self.armed_cell() else {
+            return;
+        };
+        if next.cron_cell().as_deref() == Some(armed.as_str()) {
+            return;
+        }
+        let cell = armed;
+        if !self.disarm_generation(app.clone(), cell.clone()).await {
+            return;
+        }
+        let mut state = self.state();
+        if state.armed_cell.as_deref() == Some(cell.as_str()) {
+            state.armed_cell = None;
+        }
+    }
+
+    /// Record `generation` as reconciled with `cell` armed (or with no
+    /// schedule), so the next round does not repeat the work.
+    fn record(&self, generation: u64, cell: Option<String>) {
+        let mut state = self.state();
+        state.armed = Some(generation);
+        state.armed_cell = cell;
     }
 
     /// Arm one generation's reserved cell. `true` means the cell
     /// acknowledged the arm.
     async fn arm_generation(&self, app: AppHandle, cell: String) -> bool {
+        // Boot waits as long as it always has for the first lease: a slow
+        // store must not cost the node its first schedule.
+        self.cron_call(
+            app,
+            cell,
+            arm_cron_schedule,
+            "arm",
+            Duration::from_secs(30),
+            None,
+        )
+        .await
+    }
+
+    /// Ask one retired cell to drop its alarm. `true` means it acknowledged.
+    async fn disarm_generation(&self, app: AppHandle, cell: String) -> bool {
+        // Short: a pending disarm reaches the predecessor only while it is
+        // still the current runtime, which the flip below ends. Each attempt
+        // is bounded by the same budget, so a stuck cell cannot hold the
+        // adoption for the core's operation deadline twice over.
+        let disarmed = self
+            .cron_call(
+                app,
+                cell.clone(),
+                disarm_cron_schedule,
+                "disarm",
+                Duration::from_secs(5),
+                Some(DisarmAttempt::BUDGET),
+            )
+            .await;
+        if disarmed {
+            tracing::info!(cell, "cron schedule disarmed");
+        }
+        disarmed
+    }
+
+    /// One bounded call round: at most two attempts, one error line per
+    /// round either way.
+    ///
+    /// A single lost race with the activation gate is common, so an attempt
+    /// is retried once; a cell that cannot activate at all is the next
+    /// round's problem, not this one's, and must not hold the round (and
+    /// with it the pointer watcher's next round) for the whole deadline.
+    async fn cron_call<F, Fut>(
+        &self,
+        app: AppHandle,
+        cell: String,
+        call: F,
+        action: &'static str,
+        authority_wait: Duration,
+        attempt_budget: Option<Duration>,
+    ) -> bool
+    where
+        F: Fn(AppHandle, String) -> Fut,
+        Fut: std::future::Future<Output = anyhow::Result<()>>,
+    {
         // Routing needs node authority, exactly as the wake scan does.
-        let deadline = Instant::now() + std::time::Duration::from_secs(30);
+        let deadline = Instant::now() + authority_wait;
         while !app.healthy().await {
             if Instant::now() >= deadline {
-                tracing::warn!(cell, "cron schedule not armed: no node authority");
+                tracing::warn!(
+                    cell,
+                    action,
+                    "cron schedule not reconciled: no node authority"
+                );
                 return false;
             }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
-        // Retry within one round rather than log once: a single lost race
-        // with the activation gate is common, a minute of failures is not.
-        for attempt in 0..5 {
-            match arm_cron_schedule(app.clone(), cell.clone()).await {
+        let mut error = None;
+        for attempt in 0..2 {
+            let call = call(app.clone(), cell.clone());
+            let result = match attempt_budget {
+                Some(budget) => match cello::asyncrt::timeout(budget, call).await {
+                    Ok(result) => result,
+                    Err(_) => Err(anyhow::anyhow!(
+                        "cron {action} did not answer within {} ms",
+                        budget.as_millis()
+                    )),
+                },
+                None => call.await,
+            };
+            match result {
                 Ok(()) => return true,
-                Err(error) if attempt == 4 => {
-                    tracing::error!(cell, %error, "cron schedule not armed");
-                }
-                Err(error) => {
-                    tracing::warn!(cell, %error, attempt, "cron arm failed, retrying");
-                    tokio::time::sleep(std::time::Duration::from_millis(500 << attempt.min(5)))
-                        .await;
+                Err(failure) => {
+                    tracing::debug!(cell, action, attempt, %failure, "cron cell call failed");
+                    error = Some(failure);
+                    if attempt == 0 {
+                        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                    }
                 }
             }
         }
+        tracing::error!(
+            cell,
+            action,
+            error = %error.map(|error| format!("{error:#}")).unwrap_or_default(),
+            "cron schedule not reconciled"
+        );
         false
     }
+}
 
-    fn finish(&self, armed: Option<u64>) {
-        let Ok(mut state) = self.state.lock() else {
-            return;
-        };
-        state.running = false;
-        if armed.is_some() {
-            state.armed = armed;
-        }
+/// One disarm attempt's budget: the stated 5 s, so a removal or rename
+/// adoption cannot stall for the core's operation deadline twice over.
+struct DisarmAttempt;
+
+impl DisarmAttempt {
+    const BUDGET: Duration = Duration::from_secs(5);
+}
+
+/// Clears the armer's running flag however the task ends, so a panic cannot
+/// leave the schedule permanently unreconciled.
+struct Arming<'a>(&'a CronArmer);
+
+impl Drop for Arming<'_> {
+    fn drop(&mut self) {
+        self.0.state().running = false;
     }
+}
+
+/// What one adoption needs beyond the deployment it adopts: the node's
+/// identity, its lease writer, and the cron armer the flip hands the new
+/// generation to.
+struct Adoption<'a> {
+    bucket: &'a Bucket,
+    node: &'a str,
+    region: &'a str,
+    ownership: Option<&'a BucketOwnership>,
+    cron: &'a CronArmer,
 }
 
 /// Adopt the deployment `pointer` names.
@@ -1012,13 +1203,15 @@ impl CronArmer {
 /// leaves the current generation serving; nothing has changed until `adopt`.
 async fn adopt_deployment(
     app: &AppHandle,
-    bucket: &Bucket,
-    node: &str,
-    region: &str,
+    Adoption {
+        bucket,
+        node,
+        region,
+        ownership,
+        cron,
+    }: Adoption<'_>,
     pointer: DeployPointer,
     force: bool,
-    ownership: Option<&BucketOwnership>,
-    cron: &CronArmer,
 ) -> ReloadOutcome {
     let Some(runtime) = app.runtime.as_ref() else {
         return ReloadOutcome::Failed {
@@ -1058,6 +1251,10 @@ async fn adopt_deployment(
         Ok(Err(error)) => return failed(format!("{error:#}")),
         Err(error) => return failed(format!("generation build panicked: {error}")),
     };
+    // A deployment can remove `triggers.crons`, which removes the reserved
+    // class but not the alarm the last schedule armed. Dispose it now: the
+    // old cell is the current runtime only until the flip below.
+    cron.disarm_removed(app.clone(), &generation).await;
     let adopted = runtime.adopt(generation);
     drop(reservation);
     // The lease names what this node adopted, not the pointer: a build that
@@ -1139,13 +1336,15 @@ fn start_pointer_watcher(
                         _ => {
                             adopt_deployment(
                                 &app,
-                                &bucket,
-                                &node,
-                                &region,
+                                Adoption {
+                                    bucket: &bucket,
+                                    node: &node,
+                                    region: &region,
+                                    ownership: ownership.as_deref(),
+                                    cron: &cron,
+                                },
                                 pointer,
                                 request.force,
-                                ownership.as_deref(),
-                                &cron,
                             )
                             .await
                         }
@@ -4547,6 +4746,10 @@ async fn async_main(
                 session_token: storage.session_token.clone(),
             });
     let (tx, rx) = mpsc::unbounded_channel();
+    // The actor's only handle on the cron armer: a retirement walk that
+    // deleted the wake entry of a schedule a later deployment re-added asks
+    // the shell for another arm.
+    let (rearm_tx, mut rearm_rx) = mpsc::unbounded_channel::<()>();
     let sample_tx = tx.clone();
     let alarm_tx = tx.clone();
     let alarm_observer: cello::runtime::AlarmObserver = Arc::new(move |cell, alarm, coverage| {
@@ -4996,6 +5199,7 @@ async fn async_main(
             ownership,
             peer_http: peer_http.clone(),
             peer_auth: peer_auth.clone(),
+            rearm: Some(rearm_tx),
         },
         ActorIdentity {
             node: node.clone(),
@@ -5559,6 +5763,15 @@ async fn async_main(
     // the deployment that carries it.
     let cron = CronArmer::default();
     cron.ensure(app.clone());
+    {
+        let cron = cron.clone();
+        let app = app.clone();
+        tokio::spawn(async move {
+            while rearm_rx.recv().await.is_some() {
+                cron.rearm(app.clone());
+            }
+        });
+    }
     if let Some(bucket) = deploy_bucket {
         start_pointer_watcher(
             app.clone(),
