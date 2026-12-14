@@ -126,6 +126,102 @@ export default {
     client4.close(1000, "done");
     const closeCode = await closeEvent;
 
+    // A listener cleared mid-dispatch must not run from the dispatch snapshot.
+    const [client5, server5] = acceptedPair();
+    const clearMid = [];
+    await new Promise((resolve) => {
+      server5.addEventListener("message", () => {
+        clearMid.push("L1");
+        server5.onmessage = null;
+      });
+      server5.onmessage = () => clearMid.push("H");
+      server5.addEventListener("message", () => {
+        clearMid.push("L2");
+        resolve();
+      });
+      client5.send("hi");
+    });
+
+    // Replacing the handler mid-dispatch runs the new handler at its position.
+    const [client6, server6] = acceptedPair();
+    const swapMid = [];
+    await new Promise((resolve) => {
+      server6.addEventListener("message", () => {
+        swapMid.push("L1");
+        server6.onmessage = () => swapMid.push("H2");
+      });
+      server6.onmessage = () => swapMid.push("H1");
+      server6.addEventListener("message", () => {
+        swapMid.push("L2");
+        resolve();
+      });
+      client6.send("hi");
+    });
+
+    // A listener removed mid-dispatch is skipped.
+    const [client7, server7] = acceptedPair();
+    const removeMid = [];
+    await new Promise((resolve) => {
+      const later = () => removeMid.push("later");
+      server7.addEventListener("message", () => {
+        removeMid.push("L1");
+        server7.removeEventListener("message", later);
+      });
+      server7.addEventListener("message", later);
+      server7.addEventListener("message", () => {
+        removeMid.push("L2");
+        resolve();
+      });
+      client7.send("hi");
+    });
+
+    // An own on<type> data property runs ahead of regular listeners.
+    const [client8, server8] = acceptedPair();
+    const ownProp = [];
+    await new Promise((resolve) => {
+      Object.defineProperty(server8, "onmessage", {
+        value: () => ownProp.push("own"),
+        configurable: true,
+        writable: true,
+      });
+      server8.addEventListener("message", () => {
+        ownProp.push("L");
+        resolve();
+      });
+      client8.send("hi");
+    });
+
+    // The handler receiver is the global object, as workerd's C++ handler
+    // attributes invoke their callable (not the socket).
+    const [client9, server9] = acceptedPair();
+    let handlerReceiver = "unset";
+    await new Promise((resolve) => {
+      server9.onmessage = function () {
+        handlerReceiver = this === globalThis ? "global"
+          : this === server9 ? "socket" : "other";
+      };
+      server9.addEventListener("message", () => resolve());
+      client9.send("hi");
+    });
+
+    // The same event-handler machinery backs AbortSignal.onabort.
+    const controller = new AbortController();
+    const abortLog = [];
+    controller.signal.addEventListener("abort", () => {
+      abortLog.push("L1");
+      controller.signal.onabort = null;
+    });
+    controller.signal.onabort = () => abortLog.push("H");
+    controller.signal.addEventListener("abort", () => abortLog.push("L2"));
+    controller.abort();
+    const controller2 = new AbortController();
+    let abortReceiver = "unset";
+    controller2.signal.onabort = function () {
+      abortReceiver = this === globalThis ? "global"
+        : this === controller2.signal ? "signal" : "other";
+    };
+    controller2.abort();
+
     const { inspect } = await import("node:util");
     const inspectSocket = new WebSocketPair()[0];
     const inspectLines = inspect(inspectSocket)
@@ -141,6 +237,13 @@ export default {
       handlerPosition: order,
       clearedFreshPosition: freshOrder,
       closeHandler: { code: closeCode, calls: closeCalls },
+      clearMid,
+      swapMid,
+      removeMid,
+      ownProp,
+      handlerReceiver,
+      abortClear: abortLog,
+      abortReceiver,
       inspectLines,
     });
   },

@@ -14893,7 +14893,12 @@ const __setEventHandler = (target, type, value) => {
   const isObject = (typeof value === "object" && value !== null) ||
     typeof value === "function";
   if (!isObject) {
-    if (index >= 0) list.splice(index, 1);
+    if (index >= 0) {
+      // A dispatch snapshot may still hold this entry; clear its value so
+      // clearing the handler mid-dispatch does not invoke the old function.
+      list[index].value = null;
+      list.splice(index, 1);
+    }
     return;
   }
   if (index >= 0) {
@@ -14909,7 +14914,7 @@ const __setEventHandler = (target, type, value) => {
   // match it, and reassignment only swaps `value`.
   entry.callback = function (event) {
     if (typeof entry.value === "function")
-      return entry.value.call(this, event);
+      return entry.value.call(globalThis, event);
   };
   list.push(entry);
 };
@@ -14966,21 +14971,26 @@ if (!globalThis.EventTarget) {
           "The event is already being dispatched.",
           "InvalidStateError");
       __eventHooks.begin(event, this);
+      const current = this.#listeners.get(event.type) || [];
+      const hasEventHandler = current.some((item) => item[__eventHandlerEntry]);
+      // An unmanaged own/prototype on<type> property is workerd's legacy
+      // event handler: it runs ahead of regular listeners, received with the
+      // global object as `this`.
+      const handler = hasEventHandler ? null : this["on" + event.type];
       // Copy: a listener may add or remove listeners mid-dispatch.
-      for (const item of (this.#listeners.get(event.type) || []).slice()) {
+      const snapshot = (this.#listeners.get(event.type) || []).slice();
+      if (typeof handler === "function" && !__eventHooks.stopImmediate(event))
+        handler.call(globalThis, event);
+      for (const item of snapshot) {
         if (__eventHooks.stopImmediate(event)) break;
+        // A listener removed earlier in this dispatch does not run.
+        if (!(this.#listeners.get(event.type) || []).includes(item)) continue;
         if (item.once)
           this.removeEventListener(event.type, item.callback);
         if (typeof item.callback === "function")
           item.callback.call(this, event);
         else item.callback.handleEvent(event);
       }
-      const handler = this["on" + event.type];
-      const hasEventHandler = (this.#listeners.get(event.type) || [])
-        .some((item) => item[__eventHandlerEntry]);
-      if (!hasEventHandler && !__eventHooks.stopImmediate(event) &&
-          typeof handler === "function")
-        handler.call(this, event);
       __eventHooks.end(event);
       return !event.defaultPrevented;
     }
@@ -15284,12 +15294,12 @@ if (!globalThis.AbortSignal) {
     enumerable: true,
     get() {
       if (!(this instanceof globalThis.AbortSignal))
-        throw new TypeError("Illegal invocation");
+        throw __illegalInvocation();
       return __getEventHandler(this, "abort");
     },
     set(value) {
       if (!(this instanceof globalThis.AbortSignal))
-        throw new TypeError("Illegal invocation");
+        throw __illegalInvocation();
       __setEventHandler(this, "abort", value);
     },
   });
@@ -15764,6 +15774,54 @@ const __sockets = __cello.__sockets = new Map();
 // host helper and no host field is a guest-visible member (#206).
 let __wsHooks;
 const __wsState = (ws) => __wsHooks.state(ws);
+// Workerd's legacy constructor validates with kj::Url::tryParse(... REMOTE_HREF,
+// {percentDecode: false, allowEmpty: true}) before checking ws/wss. Match its
+// scheme-qualified `scheme://authority` form and host character set.
+const __wsLegacyUrl = (raw) => {
+  const colon = raw.indexOf(":");
+  if (colon < 0) return null;
+  const scheme = raw.slice(0, colon);
+  if (scheme.length === 0) return null;
+  const isAlpha = (code) =>
+    (code >= 0x41 && code <= 0x5a) || (code >= 0x61 && code <= 0x7a);
+  const first = scheme.charCodeAt(0);
+  if (!isAlpha(first)) return null;
+  for (let i = 1; i < scheme.length; i++) {
+    const code = scheme.charCodeAt(i);
+    if (!isAlpha(code) && !(code >= 0x30 && code <= 0x39) &&
+        code !== 0x2b && code !== 0x2d && code !== 0x2e) return null;
+  }
+  let rest = raw.slice(colon + 1);
+  if (!rest.startsWith("//")) return null;
+  rest = rest.slice(2);
+  let authorityEnd = rest.length;
+  for (let i = 0; i < rest.length; i++) {
+    const code = rest.charCodeAt(i);
+    if (code === 0x2f || code === 0x3f || code === 0x23) {
+      authorityEnd = i;
+      break;
+    }
+  }
+  let authority = rest.slice(0, authorityEnd);
+  const at = authority.indexOf("@");
+  if (at >= 0) authority = authority.slice(at + 1);
+  for (let i = 0; i < authority.length; i++) {
+    const code = authority.charCodeAt(i);
+    const alpha = isAlpha(code);
+    const digit = code >= 0x30 && code <= 0x39;
+    const hostPunct = code === 0x2e || code === 0x2d || code === 0x3a ||
+      code === 0x5b || code === 0x5d || code === 0x5f;
+    if (!alpha && !digit && !hostPunct) return null;
+  }
+  return { scheme: scheme.toLowerCase(), fragment: raw.includes("#") };
+};
+const __wsSendBytes = (data) => {
+  const blob = __cello.__isBlobInstance(data);
+  return blob
+    ? __cello.$$blobBytes(data)
+    : __hostChunk(
+      data, "WebSocket.send accepts a string, ArrayBuffer, or view");
+};
 const __wsSetOpenProtocol = (state, protocol) => {
   if (__cell.compat?.websocketStandardUrlAndExtensions === true) {
     state.protocol = protocol;
@@ -15799,7 +15857,8 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
   static READY_STATE_CLOSED = 3;
   constructor(id, protocols = [], boundTarget = null) {
     super();
-    const dialed = typeof id === "string";
+    const dialed = boundTarget === null && typeof id !== "number";
+    const inputUrl = dialed ? `${id}` : null;
     // A socket bound to a Durable Object's socket behaves like a dialed one
     // in every way that matters here: the host carries its frames, so every
     // operation goes out through `__ws_*` on this id rather than to a peer
@@ -15807,9 +15866,11 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
     const outbound = dialed || boundTarget !== null;
     this.#s = {
       outbound,
+      dialed,
       boundTarget,
       bound: false,
-      pendingClose: null,
+      released: false,
+      discardedBytes: 0,
       id: outbound ? __ws_alloc() : Number(id),
       attachment: undefined,
       pendingAttachment: undefined,
@@ -15840,7 +15901,7 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
       // empty string -- workerd's inspect output pins this. A socket that
       // came back from an upgrade has none either: nothing in this isolate
       // dialed it.
-      url: dialed ? id : null,
+      url: dialed ? inputUrl : null,
       protocol: "",
       extensions: "",
     };
@@ -15857,16 +15918,16 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
       // workerd validates the URL in the constructor and throws
       // synchronously; letting the connector reject later would surface a
       // scheme mistake as a network failure instead of a TypeError.
-      let parsed;
-      try {
-        parsed = new URL(id);
-      } catch {
-        throw new DOMException(
-          "WebSocket Constructor: The url is invalid.",
-          "SyntaxError");
-      }
-      let requestedUrl = id;
+      let requestedUrl = inputUrl;
       if (standard) {
+        let parsed;
+        try {
+          parsed = new URL(inputUrl);
+        } catch {
+          throw new DOMException(
+            "WebSocket Constructor: The url is invalid.",
+            "SyntaxError");
+        }
         const scheme = parsed.protocol;
         if (scheme !== "ws:" && scheme !== "wss:" &&
             scheme !== "http:" && scheme !== "https:") {
@@ -15883,12 +15944,18 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
         else if (scheme === "https:") parsed.protocol = "wss:";
         requestedUrl = parsed.href;
       } else {
-        if (parsed.protocol !== "ws:" && parsed.protocol !== "wss:") {
+        const parsed = __wsLegacyUrl(inputUrl);
+        if (parsed === null) {
+          throw new DOMException(
+            "WebSocket Constructor: The url is invalid.",
+            "SyntaxError");
+        }
+        if (parsed.scheme !== "ws" && parsed.scheme !== "wss") {
           throw new DOMException(
             "WebSocket Constructor: The url scheme must be ws or wss.",
             "SyntaxError");
         }
-        if (parsed.href.includes("#")) {
+        if (parsed.fragment) {
           throw new DOMException(
             "WebSocket Constructor: The url fragment must be empty.",
             "SyntaxError");
@@ -15941,11 +16008,11 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
       __registerWaitUntil(connection);
       if (state.polled) this.#startPump();
       connection.then(held((protocol) => {
-        if (state.readyState === WebSocket.READY_STATE_CLOSING) {
-          if (state.pendingClose) {
-            const [code, reason] = state.pendingClose;
-            __ws_close(state.id, code, reason);
-          }
+        if (state.released) {
+          __sockets.delete(state.id);
+          __ws_close(state.id, 1000, "");
+          state.readyState = WebSocket.READY_STATE_CLOSING;
+          this.#dispatchClose(1006, "", false);
           return;
         }
         if (state.readyState !== WebSocket.READY_STATE_CONNECTING) return;
@@ -15956,15 +16023,20 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
         state.readyState = WebSocket.READY_STATE_CLOSED;
         __sockets.delete(state.id);
         this.dispatchEvent(new ErrorEvent("error", { message: String(error?.message || error), error }));
-        this.#dispatchClose(1006, "", false);
+        if (state.released) {
+          const event = new CloseEvent("close", { code: 1006, reason: "", wasClean: false });
+          __cello.$$trustEvent(event);
+          this.dispatchEvent(event);
+        } else {
+          this.#dispatchClose(1006, "", false);
+        }
       }));
     }
   }
   get readyState() { return this.#s.readyState; }
-  // No frame is buffered across the host op: send() either reaches the host
-  // synchronously or queues on an unbound pair, so workerd's always-zero
-  // answer is the honest one.
-  get bufferedAmount() { return 0; }
+  // Frames sent while a dial was cancelled before it connected are counted
+  // like workerd's released adapter; ordinary sends report zero.
+  get bufferedAmount() { return this.#s.discardedBytes; }
   get url() { return this.#s.url; }
   get protocol() { return this.#s.protocol; }
   get extensions() { return this.#s.extensions; }
@@ -16104,6 +16176,14 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
   }
   send(data) {
     const state = this.#s;
+    if (state.released) {
+      const bytes = __wsSendBytes(data);
+      const size = bytes !== null
+        ? bytes.byteLength
+        : new TextEncoder().encode(String(data)).byteLength;
+      state.discardedBytes += size;
+      return;
+    }
     if (state.readyState !== WebSocket.READY_STATE_OPEN) {
       // workerd's default (without pedantic_wpt) reaches the accept check
       // for a CONNECTING outbound socket and throws this TypeError.
@@ -16127,12 +16207,7 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
     // Bytes come from the internal slots (#130); a Blob sends its bytes as a
     // binary frame (workerd send()'s union includes Blob), anything else is
     // text.
-    const blob = typeof __cello.__isBlobInstance === "function" &&
-      __cello.__isBlobInstance(data);
-    const bytes = blob
-      ? __cello.$$blobBytes(data)
-      : __hostChunk(
-        data, "WebSocket.send accepts a string, ArrayBuffer, or view");
+    const bytes = __wsSendBytes(data);
     const binary = bytes !== null;
     const text = binary ? null : String(data);
     if (state.loopback) {
@@ -16203,12 +16278,20 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
     if (state.outbound && state.readyState === WebSocket.READY_STATE_CLOSED) {
       return;
     }
-    const connecting = state.readyState === WebSocket.READY_STATE_CONNECTING;
-    state.readyState = WebSocket.READY_STATE_CLOSING;
-    if (state.outbound && connecting) {
-      state.pendingClose = [code, reason];
+    if (state.outbound &&
+        state.readyState === WebSocket.READY_STATE_CONNECTING) {
+      if (state.dialed) {
+        // workerd cancels the handshake and keeps its adapter's Released
+        // state, whose readyState reads OPEN until the cancelled connection
+        // settles with error/close.
+        state.released = true;
+        state.readyState = WebSocket.READY_STATE_OPEN;
+        return;
+      }
+      state.readyState = WebSocket.READY_STATE_CLOSING;
       return;
     }
+    state.readyState = WebSocket.READY_STATE_CLOSING;
     if (state.outbound) {
       __ws_close(state.id, code, reason);
       return;
@@ -16342,7 +16425,7 @@ for (const type of ["open", "message", "close", "error"]) {
       try {
         __wsState(this);
       } catch {
-        throw new TypeError("Illegal invocation");
+        throw __illegalInvocation();
       }
       return __getEventHandler(this, type);
     },
@@ -16350,7 +16433,7 @@ for (const type of ["open", "message", "close", "error"]) {
       try {
         __wsState(this);
       } catch {
-        throw new TypeError("Illegal invocation");
+        throw __illegalInvocation();
       }
       __setEventHandler(this, type, value);
     },

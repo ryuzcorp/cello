@@ -87,11 +87,20 @@ export default {
       relative: "test",
       absolutePath: "/path",
       queryOnly: "?",
+      colonNoSlashes: "ws:127.0.0.1:1/",
+      idnHost: "ws://h\u00e9.test:1/",
+      surroundedWhitespace: "  ws://127.0.0.1:1/ ",
+      dataUrl: "data:,x",
+      fileUrl: "file:///x",
+      noHost: "ws://",
+      tabPath: "ws://127.0.0.1:1/\t",
+      spacePath: "ws://127.0.0.1:1/a b",
     };
     const urlResults = {};
     for (const [name, url] of Object.entries(urls)) {
       urlResults[name] = constructAndClose(url);
     }
+    urlResults.urlObject = constructAndClose(new URL("ws://127.0.0.1:1/x"));
     return report({
       urlResults,
       httpOpen: await openConnection(`${env.HELPER}/ws-url`),

@@ -147,11 +147,46 @@ export default {
         bufferedAmount: ws.bufferedAmount,
       };
       ws.close();
+
+      // close() while CONNECTING puts workerd's adapter in its Released
+      // state: readyState reads OPEN, send() drops and counts discarded
+      // bytes, until the cancelled handshake settles.
+      const closing = new WebSocket("ws://127.0.0.1:1/");
+      let sawError = false;
+      const settled = new Promise((resolve) => {
+        closing.addEventListener("error", () => {
+          sawError = true;
+          resolve();
+        });
+        closing.addEventListener("open", () => resolve());
+      });
+      const closingBefore = closing.readyState;
+      closing.close();
+      const closeDuringConnecting = {
+        before: closingBefore,
+        afterClose: closing.readyState,
+        sendText: attempt(closing),
+        bufferedAfterText: closing.bufferedAmount,
+        sendBlob: (() => {
+          try {
+            closing.send(new Blob(["yz"]));
+            return { ok: true };
+          } catch (error) {
+            return { ok: false, ...errorInfo(error) };
+          }
+        })(),
+        bufferedAfterBlob: closing.bufferedAmount,
+      };
+      await settled;
+      closeDuringConnecting.sawError = sawError;
+      closeDuringConnecting.finalReadyState = closing.readyState;
+
       const pair = new WebSocketPair();
       return Response.json({
         before,
         sent,
         after,
+        closeDuringConnecting,
         pairClient: attempt(pair[0]),
         pairServer: attempt(pair[1]),
       });

@@ -622,7 +622,10 @@ The `tail` and `email` handlers are unavailable.
   `state.acceptWebSocket()` claimed throws, instead of dropping the frame.
   Calling `send()` on a `new WebSocket()` still in `CONNECTING` throws
   workerd's default `TypeError` (the same accept refusal), not
-  `InvalidStateError`.
+  `InvalidStateError`. `close()` while `CONNECTING` enters workerd's
+  released state: `readyState` reads `OPEN` and `send()` drops payloads into
+  `bufferedAmount` until the cancelled handshake settles with `error` and
+  `close` (`1006`).
 - `send(Blob)` sends the Blob's bytes as a binary frame, in order with the
   string and buffer sends around it, instead of sending `"[object Blob]"`.
 - `onopen`, `onmessage`, `onclose` and `onerror` are enumerable accessor
@@ -630,16 +633,21 @@ The `tail` and `email` handlers are unavailable.
   they read `null` before assignment, retain a non-callable object without
   invoking it, deactivate on primitive assignment, and occupy one
   listener-list position across reassignment so handlers run in
-  registration order with `addEventListener()`.
+  registration order with `addEventListener()`. Handlers run with the global
+  object as `this` (workerd's JSG attribute receiver); a listener removed or
+  a handler cleared mid-dispatch does not run from the dispatch snapshot;
+  an unmanaged own `on<type>` data property runs before regular listeners.
 - `websocket_standard_url_and_extensions` parses the constructor URL with
   the WHATWG URL parser, maps `http:`/`https:` to `ws:`/`wss:`, reports the
   serialized URL from `url`, compares offered protocols
   case-insensitively, rejects fragments, and reports unselected `protocol`
   and `extensions` as `""` after the connection opens;
   `websocket_legacy_url_and_extensions` opts out. Without the flag the
-  legacy constructor keeps the input URL and reports `null` for an
-  unselected `protocol`/`extensions` after open. Setting both flags refuses
-  startup.
+  legacy constructor keeps the input URL, validates with workerd's
+  `scheme://authority` rules (rejecting relative/whitespace/case-mangled
+  forms and non-ASCII hosts that the WHATWG parser accepts), and reports
+  `null` for an unselected `protocol`/`extensions` after open. Setting both
+  flags refuses startup.
 - Accepting an already accepted socket with `acceptWebSocket()` throws, and
   `setWebSocketAutoResponse(null)` throws; call it with no argument to
   clear the pair. A `new WebSocketPair()` has no own `length`.
