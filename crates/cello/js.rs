@@ -10764,8 +10764,7 @@ type FacetClose = tokio::sync::watch::Receiver<Option<Result<(), String>>>;
 
 /// The facet closes still running, by the database each one releases. The
 /// next run of a facet opens its database only once its close has ended.
-static FACET_CLOSES: LazyLock<Mutex<HashMap<FacetKey, FacetClose>>> =
-    LazyLock::new(Mutex::default);
+static FACET_CLOSES: LazyLock<Mutex<HashMap<FacetKey, FacetClose>>> = LazyLock::new(Mutex::default);
 
 fn facet_closes() -> std::sync::MutexGuard<'static, HashMap<FacetKey, FacetClose>> {
     FACET_CLOSES.lock().expect("facet closes poisoned")
