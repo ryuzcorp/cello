@@ -1898,7 +1898,7 @@ const __fetchWebSocketUpgrade = __cello.__fetchWebSocketUpgrade =
   // and the pump starts at `accept()` already holding them. Only the
   // cell-pushed path buffers here, and its cell names the backlog budget.
   if (socketState.polled) socketState.beforeAccept = null;
-  else socketState.scope = raw.scope ?? scope;
+  else __wsRebindScope(socketState, raw.scope ?? scope);
   // The socket is already bound to the host id, so it can ride the
   // constructor: a 101 without a WebSocket (or an internal upgrade target)
   // is refused, and setting it afterwards threw there (#165).
@@ -9936,6 +9936,16 @@ if (__test_wait_enabled())
 // CELLO_TEST_WAIT=1; production isolates never define it.
 if (__test_wait_enabled())
   globalThis.__celloSocketIdForTestOnly = (socket) => __wsState(socket).id;
+// Test-only: how many sockets still hold an unaccepted backlog. Bounds that
+// only the harness knows (the retained-close count) are observed this way.
+if (__test_wait_enabled())
+  globalThis.__celloUnacceptedCountForTestOnly = () => {
+    let count = 0;
+    for (const ws of __sockets.values()) {
+      if (__wsState(ws).beforeAccept) count += 1;
+    }
+    return count;
+  };
 // Test-only retained waits: `makeWait` holds one native unrefed wait
 // across native-event retirements (standing in for a container exec
 // wait, which needs an engine the test environment has not got), and
@@ -15953,8 +15963,24 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
           state.beforeAccept = null;
           if (!held) return;
           __wsReleaseBytes(state, early);
-          for (const data of early.messages) this.#dispatchMessage(data);
-          if (early.close) this.#dispatchClose(...early.close);
+          __wsReleaseRetained(this);
+          // A throwing listener must not swallow the frames behind it or the
+          // close: report it the way an uncaught listener error is reported,
+          // and keep the batch in order.
+          for (const data of early.messages) {
+            try {
+              this.#dispatchMessage(data);
+            } catch (error) {
+              reportError(error);
+            }
+          }
+          if (early.close) {
+            try {
+              this.#dispatchClose(...early.close);
+            } catch (error) {
+              reportError(error);
+            }
+          }
         });
       } else {
         __wsDropUnaccepted(this);
@@ -16043,9 +16069,17 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
     // A close while nobody has accepted drops the greeting: a later
     // `accept()` must not replay frames ahead of this close. When the peer
     // already closed too, that buffered close was the last host event this
-    // socket would ever route, so the id goes with the bytes; otherwise the
-    // host's own close is still coming and ends the socket then.
-    if (state.beforeAccept) __wsForgetUnaccepted(this);
+    // socket would ever route: no host event can end it now, so forget the id
+    // and complete the close here. Otherwise the host's own close is still
+    // coming and ends the socket then.
+    if (state.beforeAccept) {
+      const peerClose = state.beforeAccept.close;
+      __wsForgetUnaccepted(this);
+      if (peerClose) {
+        this.#dispatchClose(...peerClose);
+        return;
+      }
+    }
     // Outbound sockets follow the WebSocket spec: closing a closed socket is a
     // no-op. Inbound sockets must NOT take that shortcut -- a Durable Object
     // answers a peer-initiated close from inside `webSocketClose`, by which
@@ -16154,6 +16188,7 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
     const pending = state.beforeAccept;
     if (pending) {
       pending.close = [code, reason, wasClean];
+      if (!pending.messages.length) __wsRetainClosed(this);
       return;
     }
     state.readyState = WebSocket.READY_STATE_CLOSED;
@@ -16196,6 +16231,61 @@ const __makeSocket = __cello.__makeSocket = (id) => new WebSocket(id);
 // closes 1009 and drops the frames it was holding.
 const __wsUnacceptedBytes = new Map();
 const __wsCellBacklogLimit = () => 2 * __cell.wsMaxMessageBytes;
+// Move a socket's existing charge when its cell becomes known. An upgrade
+// reply names the cell, and a greeting can arrive (and be charged to the
+// placeholder scope) before that reply resolves; releasing under the new key
+// would then subtract bytes the cell never held there.
+const __wsRebindScope = (state, next) => {
+  if (state.scope === next) return;
+  const pending = state.beforeAccept;
+  if (pending && pending.bytes) {
+    const from = __wsUnacceptedBytes.get(state.scope) ?? 0;
+    const left = from - pending.bytes;
+    if (left < 0) {
+      console.error("WebSocket backlog scope rebind underflow", {
+        from: state.scope, to: next, total: from, bytes: pending.bytes,
+      });
+    } else if (left > 0) {
+      __wsUnacceptedBytes.set(state.scope, left);
+    } else {
+      __wsUnacceptedBytes.delete(state.scope);
+    }
+    __wsUnacceptedBytes.set(
+      next,
+      (__wsUnacceptedBytes.get(next) ?? 0) + pending.bytes);
+  }
+  state.scope = next;
+};
+// Close-only sockets a cell keeps for a late `accept()`: they hold no bytes,
+// so the byte budgets do not bound their count. A cell that never accepts may
+// retain this many, oldest forgotten first (its buffered close goes with it
+// and the socket reports CLOSED).
+const WS_RETAINED_CLOSED_LIMIT = 256;
+const __wsClosedUnaccepted = new Map();
+const __wsReleaseRetained = (ws) => {
+  const state = __wsState(ws);
+  const held = __wsClosedUnaccepted.get(state.scope);
+  if (!held) return;
+  held.delete(ws);
+  if (held.size === 0) __wsClosedUnaccepted.delete(state.scope);
+};
+const __wsRetainClosed = (ws) => {
+  const state = __wsState(ws);
+  let held = __wsClosedUnaccepted.get(state.scope);
+  if (!held) {
+    held = new Set();
+    __wsClosedUnaccepted.set(state.scope, held);
+  }
+  held.add(ws);
+  while (held.size > WS_RETAINED_CLOSED_LIMIT) {
+    const oldest = held.values().next().value;
+    held.delete(oldest);
+    const oldState = __wsState(oldest);
+    __wsDropUnaccepted(oldest);
+    __sockets.delete(oldState.id);
+    oldState.readyState = WebSocket.READY_STATE_CLOSED;
+  }
+};
 // Give one backlog's bytes back to the cell, exactly once. The backlog is
 // marked spent before the next step so a second release subtracts nothing.
 const __wsReleaseBytes = (state, pending) => {
@@ -16226,6 +16316,7 @@ const __wsDropUnaccepted = (ws) => {
   state.beforeAccept = null;
   __wsReleaseBytes(state, pending);
   pending.messages.length = 0;
+  __wsReleaseRetained(ws);
   const closedByPeer = pending.close !== null;
   pending.close = null;
   return closedByPeer;
