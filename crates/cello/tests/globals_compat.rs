@@ -215,10 +215,48 @@ fn assert_temporal(answer: &serde_json::Value, enabled: bool) {
             names.iter().any(|name| name == "ZonedDateTime"),
             "{names:?}"
         );
+        // Temporal.Now shares Cello's frozen turn clock instead of reading the
+        // native system clock.
+        let now = &temporal["now"];
+        for key in [
+            "matchesDateNow",
+            "wholeMs",
+            "stable",
+            "dateStable",
+            "zonedMatchesInstant",
+            "zonedTimeZoneDefault",
+            "plainDateTimeMatches",
+            "plainDateMatches",
+            "plainTimeMatches",
+        ] {
+            assert_eq!(text(now, &[key]), "true", "now.{key}");
+        }
+        assert_eq!(text(now, &["explicitUtc"]), "UTC");
+        for name in [
+            "instant",
+            "zonedDateTimeISO",
+            "plainDateTimeISO",
+            "plainDateISO",
+            "plainTimeISO",
+            "timeZoneId",
+        ] {
+            let descriptor = &now["descriptors"][name];
+            assert_eq!(text(descriptor, &["writable"]), "true", "{name}");
+            assert_eq!(text(descriptor, &["enumerable"]), "false", "{name}");
+            assert_eq!(text(descriptor, &["configurable"]), "true", "{name}");
+            assert_eq!(text(descriptor, &["name"]), name, "{name}");
+            assert_eq!(text(descriptor, &["length"]), "0", "{name}");
+            assert_eq!(
+                descriptor["own"],
+                serde_json::json!(["length", "name"]),
+                "{name}"
+            );
+        }
     } else {
         assert_eq!(text(temporal, &["global"]), "undefined");
         assert_eq!(text(temporal, &["entryPoint"]), "undefined");
         assert_eq!(text(temporal, &["entryPointName"]), "null");
+        assert_eq!(text(temporal, &["now"]), "null");
     }
 }
 
@@ -237,22 +275,18 @@ fn assert_process(answer: &serde_json::Value, node24: bool) {
     );
 }
 
-fn assert_wasm(answer: &serde_json::Value, source_url: bool, module: &str) {
+fn assert_wasm(answer: &serde_json::Value, expected_source_url: Option<&str>) {
     let frame = answer["wasmFrame"].as_str().unwrap_or_else(|| {
         panic!("no wasm frame in {answer}");
     });
     assert_eq!(answer["wasmMessage"], "unreachable");
-    if source_url {
-        assert!(
-            frame.contains(&format!("{module}:wasm-function[0]:0x21")),
-            "{frame}"
-        );
+    if let Some(source_url) = expected_source_url {
+        let expected = format!("at {source_url}:wasm-function[0]:0x21");
+        assert!(frame.contains(&expected), "{frame}");
+        assert!(!frame.contains("wasm://wasm/"), "{frame}");
     } else {
         assert!(frame.contains("wasm://wasm/"), "{frame}");
-        assert!(
-            !frame.contains(&format!("{module}:wasm-function")),
-            "{frame}"
-        );
+        assert!(!frame.contains("trap.wasm:wasm-function"), "{frame}");
     }
 }
 
@@ -264,13 +298,14 @@ fn globals_follow_the_compatibility_date() {
     let answer = route(&legacy.public, "/compat");
     assert_temporal(&answer, false);
     assert_process(&answer, false);
-    assert_wasm(&answer, false, "trap.wasm");
+    assert_wasm(&answer, None);
     assert_eq!(
         answer["flags"],
         serde_json::json!({
             "temporal": false,
             "nodejs_process_version_24": false,
             "wasm_source_url_support": false,
+            "new_module_registry": true,
         })
     );
     drop(legacy);
@@ -281,7 +316,16 @@ fn globals_follow_the_compatibility_date() {
     let answer = route(&node24.public, "/compat");
     assert_temporal(&answer, false);
     assert_process(&answer, true);
-    assert_wasm(&answer, false, "trap.wasm");
+    assert_wasm(&answer, None);
+    assert_eq!(
+        answer["flags"],
+        serde_json::json!({
+            "temporal": false,
+            "nodejs_process_version_24": true,
+            "wasm_source_url_support": false,
+            "new_module_registry": true,
+        })
+    );
     drop(node24);
 
     let eve_project = fixture_tempdir("cello-globals-eve-");
@@ -289,22 +333,24 @@ fn globals_follow_the_compatibility_date() {
     let answer = route(&eve.public, "/compat");
     assert_temporal(&answer, false);
     assert_process(&answer, true);
-    assert_wasm(&answer, false, "trap.wasm");
+    assert_wasm(&answer, None);
     drop(eve);
 
-    // 2026-12-01 enables Temporal and Wasm source URLs.
+    // 2026-12-01 enables Temporal and Wasm source URLs; the new module
+    // registry names the frame by its file:///bundle URL.
     let current_project = fixture_tempdir("cello-globals-current-");
     let current = boot_with(current_project.path(), Some("2026-12-01"), &[]);
     let answer = route(&current.public, "/compat");
     assert_temporal(&answer, true);
     assert_process(&answer, true);
-    assert_wasm(&answer, true, "trap.wasm");
+    assert_wasm(&answer, Some("file:///bundle/trap.wasm"));
     assert_eq!(
         answer["flags"],
         serde_json::json!({
             "temporal": true,
             "nodejs_process_version_24": true,
             "wasm_source_url_support": true,
+            "new_module_registry": true,
         })
     );
 }
@@ -325,13 +371,14 @@ fn globals_flags_override_the_date() {
     let answer = route(&enable.public, "/compat");
     assert_temporal(&answer, true);
     assert_process(&answer, true);
-    assert_wasm(&answer, true, "trap.wasm");
+    assert_wasm(&answer, Some("trap.wasm"));
     assert_eq!(
         answer["flags"],
         serde_json::json!({
             "temporal": true,
             "nodejs_process_version_24": true,
             "wasm_source_url_support": true,
+            "new_module_registry": false,
         })
     );
     drop(enable);
@@ -350,13 +397,14 @@ fn globals_flags_override_the_date() {
     let answer = route(&disable.public, "/compat");
     assert_temporal(&answer, false);
     assert_process(&answer, false);
-    assert_wasm(&answer, false, "trap.wasm");
+    assert_wasm(&answer, None);
     assert_eq!(
         answer["flags"],
         serde_json::json!({
             "temporal": false,
             "nodejs_process_version_24": false,
             "wasm_source_url_support": false,
+            "new_module_registry": true,
         })
     );
 }
@@ -368,7 +416,60 @@ fn absent_compatibility_date_defaults_newest() {
     let answer = route(&node.public, "/compat");
     assert_temporal(&answer, true);
     assert_process(&answer, true);
-    assert_wasm(&answer, true, "trap.wasm");
+    assert_wasm(&answer, Some("file:///bundle/trap.wasm"));
+}
+
+#[test]
+fn new_module_registry_follows_date_and_flags() {
+    let cases: [(&str, &str, &[&str], &str, bool); 5] = [
+        // 2026-11-16 is before new_module_registry; 2026-11-17 turns it on.
+        (
+            "cello-globals-reg-before-",
+            "2026-11-16",
+            &["wasm_source_url_support"],
+            "trap.wasm",
+            false,
+        ),
+        (
+            "cello-globals-reg-at-",
+            "2026-11-17",
+            &["wasm_source_url_support"],
+            "file:///bundle/trap.wasm",
+            true,
+        ),
+        (
+            "cello-globals-reg-date-",
+            "2026-12-14",
+            &[],
+            "file:///bundle/trap.wasm",
+            true,
+        ),
+        (
+            "cello-globals-reg-legacy-",
+            "2026-12-14",
+            &["legacy_module_registry"],
+            "trap.wasm",
+            false,
+        ),
+        (
+            "cello-globals-reg-flag-",
+            "2026-11-01",
+            &["wasm_source_url_support", "new_module_registry"],
+            "file:///bundle/trap.wasm",
+            true,
+        ),
+    ];
+    for (prefix, date, flags, expected_url, new_registry) in cases {
+        let project = fixture_tempdir(prefix);
+        let node = boot_with(project.path(), Some(date), flags);
+        let answer = route(&node.public, "/compat");
+        assert_wasm(&answer, Some(expected_url));
+        assert_eq!(
+            text(&answer, &["flags", "new_module_registry"]),
+            new_registry.to_string(),
+            "{date} {flags:?}"
+        );
+    }
 }
 
 #[test]
@@ -388,6 +489,7 @@ fn worker_loader_follows_loaded_compatibility() {
             "temporal": false,
             "nodejs_process_version_24": false,
             "wasm_source_url_support": false,
+            "new_module_registry": true,
         })
     );
     let frame = legacy["wasmFrame"].as_str().expect("legacy frame");
@@ -395,12 +497,21 @@ fn worker_loader_follows_loaded_compatibility() {
     assert!(!frame.contains("lib/trap.wasm:wasm-function"), "{frame}");
 
     // The same bytes/module name loaded with the flag on must recompile with
-    // the module name as source URL, not reuse the disabled cache entry.
-    for key in ["flagOn", "dateOn", "flagOnAgain"] {
+    // the loaded Worker's own source-URL form, not reuse the disabled cache
+    // entry (and the legacy and URL forms must not collide either).
+    let enabled = [
+        ("flagOn", "lib/trap.wasm", false),
+        ("dateOn", "file:///bundle/lib/trap.wasm", true),
+        ("dateOnLegacy", "lib/trap.wasm", false),
+        ("newRegFlag", "file:///bundle/lib/trap.wasm", true),
+        ("flagOnAgain", "lib/trap.wasm", false),
+    ];
+    for (key, source_url, new_registry) in enabled {
         let child = &answer[key];
         assert_eq!(text(child, &["temporal"]), "object", "{key}");
         assert_eq!(text(child, &["instant"]), "0", "{key}");
         assert_eq!(text(child, &["entryPoint"]), "function", "{key}");
+        assert_eq!(text(child, &["temporalNowMatchesDate"]), "true", "{key}");
         assert_eq!(text(child, &["version"]), "v24.22.2", "{key}");
         assert_eq!(text(child, &["versionsNode"]), "24.22.2", "{key}");
         assert_eq!(
@@ -409,14 +520,13 @@ fn worker_loader_follows_loaded_compatibility() {
                 "temporal": true,
                 "nodejs_process_version_24": true,
                 "wasm_source_url_support": true,
+                "new_module_registry": new_registry,
             }),
             "{key}"
         );
         let frame = child["wasmFrame"].as_str().expect("enabled frame");
-        assert!(
-            frame.contains("lib/trap.wasm:wasm-function[0]:0x21"),
-            "{key}: {frame}"
-        );
+        let expected = format!("at {source_url}:wasm-function[0]:0x21");
+        assert!(frame.contains(&expected), "{key}: {frame}");
     }
 
     // And loading the compiled bytes with the opt-out returns to the hash;
@@ -426,6 +536,15 @@ fn worker_loader_follows_loaded_compatibility() {
     assert_eq!(text(off, &["entryPoint"]), "undefined");
     assert_eq!(text(off, &["version"]), "v22.23.4");
     assert_eq!(text(off, &["versionsNode"]), "22.23.4");
+    assert_eq!(
+        off["flags"],
+        serde_json::json!({
+            "temporal": false,
+            "nodejs_process_version_24": false,
+            "wasm_source_url_support": false,
+            "new_module_registry": true,
+        })
+    );
     let frame = off["wasmFrame"].as_str().expect("disabled frame");
     assert!(frame.contains("wasm://wasm/"), "{frame}");
     assert!(!frame.contains("lib/trap.wasm:wasm-function"), "{frame}");
@@ -437,6 +556,7 @@ fn contradictory_flags_refuse_startup() {
         ("temporal", "no_temporal"),
         ("nodejs_process_version_24", "no_nodejs_process_version_24"),
         ("wasm_source_url_support", "no_wasm_source_url_support"),
+        ("new_module_registry", "legacy_module_registry"),
     ];
     for (enable, disable) in pairs {
         let project = fixture_tempdir("cello-globals-bad-flags-");

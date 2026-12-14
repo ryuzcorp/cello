@@ -701,6 +701,7 @@ pub(super) fn inject_compatibility_flags(scope: &mut v8::PinScope, compat: Compa
         "wasm_source_url_support",
         compat.wasm_source_url_support,
     );
+    set_flag(scope, "new_module_registry", compat.new_module_registry);
     set_flag(
         scope,
         "fetcher_no_get_put_delete",

@@ -81,11 +81,24 @@ async function verifyWorkerd() {
     if (pinned !== installed || !expected || !reported.endsWith(expected)) {
       throw new Error(`package.json pins ${pinned}, installed ${installed}, binary reports "${reported}"`);
     }
+    return installed;
   } catch (error) {
     console.error(`workerd install is not the pinned one: ${error.message}`);
     console.error("run: npm --prefix scripts/workerd-diff ci --ignore-scripts");
     process.exit(2);
   }
+}
+
+/** Numeric `1.YYYYMMDD.N` comparison for cases requiring a newer workerd. */
+function versionAtLeast(installed, minimum) {
+  const have = installed.split(".").map(Number);
+  const need = minimum.split(".").map(Number);
+  for (let index = 0; index < Math.max(have.length, need.length); index += 1) {
+    const left = have[index] ?? 0;
+    const right = need[index] ?? 0;
+    if (left !== right) return left > right;
+  }
+  return true;
 }
 
 /** A second origin the Worker can fetch: the fixture itself cannot serve as one. */
@@ -744,11 +757,25 @@ for (const item of run) {
   }
 }
 
-await verifyWorkerd();
+const workerdVersion = await verifyWorkerd();
+const skipped = [];
+const runnable = [];
+for (const item of run) {
+  if (item.minWorkerd && !versionAtLeast(workerdVersion, item.minWorkerd)) {
+    console.log(`${item.name} ... skipped (needs workerd >= ${item.minWorkerd}, have ${workerdVersion})`);
+    skipped.push(item.name);
+  } else {
+    runnable.push(item);
+  }
+}
+if (runnable.length === 0) {
+  console.log(`\nall ${run.length} selected case(s) skipped: workerd ${workerdVersion} is too old`);
+  process.exit(0);
+}
 helperServer = await startHelper();
 helperOrigin = `http://127.0.0.1:${helperServer.address().port}`;
 const byFixture = new Map();
-for (const item of run) byFixture.set(item.fixture, [...(byFixture.get(item.fixture) ?? []), item]);
+for (const item of runnable) byFixture.set(item.fixture, [...(byFixture.get(item.fixture) ?? []), item]);
 
 const failures = [];
 let executed = 0;
@@ -796,8 +823,8 @@ for (const [fixture, items] of byFixture) {
   }
 }
 await cleanUp();
-if (executed !== run.length) {
-  console.log(`\nran ${executed} of ${run.length} case(s)`);
+if (executed !== runnable.length) {
+  console.log(`\nran ${executed} of ${runnable.length} case(s)`);
   process.exit(1);
 }
 if (failures.length > 0) {
@@ -805,3 +832,6 @@ if (failures.length > 0) {
   process.exit(1);
 }
 console.log(`\nall ${executed} cases agree`);
+if (skipped.length > 0) {
+  console.log(`${skipped.length} case(s) skipped (workerd ${workerdVersion}): ${skipped.join(", ")}`);
+}

@@ -763,7 +763,9 @@ internal `DurableObjectRoutingError`. `Temporal` and
 `Date.prototype.toTemporalInstant` come from V8's temporal implementation
 behind the `temporal` compatibility flag, on by default for compatibility
 dates on or after 2026-12-01; without the flag both are deleted before user
-code runs. `MessageEvent` is constructible with workerd's
+code runs. `Temporal.Now` reads the same I/O-frozen clock as `Date.now()` and
+`performance.now()` inside a turn instead of advancing with V8's native wall
+clock. `MessageEvent` is constructible with workerd's
 `data`/`origin`/`lastEventId`/`source`/`ports` and its own non-writable
 properties. A `CompressionStream`/`DecompressionStream` accepts `brotli`
 (byte-identical to workerd's output), stringifies a present format argument,
@@ -788,11 +790,15 @@ A `.wasm` file imported by the bundle is compiled ahead of time (Wrangler's
 `CompiledWasm` rule, or the `no_bundle` sibling scan), so its default export
 is a `WebAssembly.Module` and a wasm-bindgen or workers-rs bundle runs
 unchanged. With `wasm_source_url_support`, on by default for compatibility
-dates on or after 2026-12-01, each bundled Wasm module compiles with its
-module name as its source URL, so stack frames read
-`<module>:wasm-function[...]`; without the flag V8 names the module
+dates on or after 2026-12-01, each bundled Wasm module compiles with a source
+URL, so stack frames read `<source URL>:wasm-function[...]`: under the new
+module registry (`new_module_registry`, on by default for compatibility dates
+on or after 2026-11-17) the source URL is a percent-encoded
+`file:///bundle/<module>` URL, while `legacy_module_registry` uses the bare
+module name. Without `wasm_source_url_support` V8 names the module
 `wasm://wasm/<hash>`. A Worker Loader loaded Worker follows its own
-compatibility setting and recompiles the module when that setting differs.
+compatibility setting (including its module registry flag) and recompiles the
+module when that setting differs.
 See [WebAssembly](wasm.md).
 
 ### [Performance and timers](https://developers.cloudflare.com/workers/runtime-apis/performance/)
@@ -956,7 +962,12 @@ Cello honors these compatibility flags:
   instead of `v22.23.4`/`22.23.4`.
 - `wasm_source_url_support`, implied for compatibility dates on or after
   2026-12-01; `no_wasm_source_url_support` opts out. Bundled Wasm stack
-  frames use the module name instead of `wasm://wasm/<hash>`.
+  frames use the module's source URL instead of `wasm://wasm/<hash>`.
+- `new_module_registry`, implied for compatibility dates on or after
+  2026-11-17; `legacy_module_registry` opts out. Bundled Wasm source URLs
+  are percent-encoded `file:///bundle/...` URLs under the new registry and
+  bare module names under the legacy registry (when
+  `wasm_source_url_support` is enabled).
 - The static-assets navigation flags
 
 Cello accepts every other flag without effect.

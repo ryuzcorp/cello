@@ -55,6 +55,7 @@ export default {
         temporal: flags.temporal,
         nodejs_process_version_24: flags.nodejs_process_version_24,
         wasm_source_url_support: flags.wasm_source_url_support,
+        new_module_registry: flags.new_module_registry,
       },
     });
   },

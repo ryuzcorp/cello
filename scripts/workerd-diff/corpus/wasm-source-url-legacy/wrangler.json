@@ -1,0 +1,7 @@
+{
+  "name": "wasm-source-url-legacy",
+  "main": "index.js",
+  "compatibility_date": "2026-12-14",
+  "compatibility_flags": ["legacy_module_registry"],
+  "no_bundle": true
+}

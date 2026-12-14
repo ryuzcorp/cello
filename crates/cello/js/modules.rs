@@ -739,6 +739,30 @@ impl CompiledWasmCache {
     }
 }
 
+static BUNDLE_BASE_URL: LazyLock<url::Url> =
+    LazyLock::new(|| url::Url::parse("file:///bundle/").expect("bundle base URL is valid"));
+
+/// The source URL workerd's new module registry assigns to a bundle module:
+/// the module name resolved relative to `file:///bundle/`, with path
+/// normalization and percent-encoding (query and fragment dropped, matching
+/// workerd's `processModuleName`). Leading slashes cannot escape the bundle.
+fn bundle_module_url(name: &str) -> String {
+    let mut url = BUNDLE_BASE_URL
+        .join(name)
+        .unwrap_or_else(|_| (*BUNDLE_BASE_URL).clone());
+    url.set_query(None);
+    url.set_fragment(None);
+    if !url.path().starts_with("/bundle/") {
+        let path = url.path().trim_start_matches('/');
+        url = BUNDLE_BASE_URL
+            .join(path)
+            .unwrap_or_else(|_| (*BUNDLE_BASE_URL).clone());
+        url.set_query(None);
+        url.set_fragment(None);
+    }
+    url.into()
+}
+
 /// Compile a module whose stack frames must name `source_url`. V8's
 /// synchronous embedder compile has no source-URL option in 15.2; the
 /// streaming/async compilation API does (`SetUrl`), and its resolution
@@ -774,7 +798,19 @@ fn compile_wasm_with_url<'s>(
         .expect("wasm compilation result");
     match recorded {
         Ok(module) => Ok(module),
-        Err(error) => Err(v8::Local::new(scope, &error).to_rust_string_lossy(scope)),
+        Err(error) => {
+            let message = v8::Local::new(scope, &error).to_rust_string_lossy(scope);
+            // V8's async compilation API uses its own embedder name in the
+            // CompileError prefix; the sync WasmModuleObject::Compile() path
+            // uses the public API name, which is what workerd surfaces.
+            let normalized = match message.split_once(": WasmModuleCompilation: ") {
+                Some((name, rest)) => {
+                    format!("{name}: WasmModuleObject::Compile(): {rest}")
+                }
+                None => message,
+            };
+            Err(normalized)
+        }
     }
 }
 
@@ -835,10 +871,14 @@ pub(super) fn register_wasm_modules(
         });
         use sha2::Digest;
         let hash: [u8; 32] = sha2::Sha256::digest(bytes).into();
-        let key = (
-            hash,
-            compat.wasm_source_url_support.then(|| name.to_string()),
-        );
+        let source_url = compat.wasm_source_url_support.then(|| {
+            if compat.new_module_registry {
+                bundle_module_url(name)
+            } else {
+                name.to_string()
+            }
+        });
+        let key = (hash, source_url);
         // `CompiledWasmModule` is not Clone, so the rehydrate reads the cache
         // entry in place; `from_compiled_module` shares the compiled code
         // rather than recompiling, so the lock is held only briefly.
@@ -1171,4 +1211,35 @@ pub(super) fn host_import_module_dynamically<'s>(
         }
     }
     Some(promise)
+}
+
+#[cfg(test)]
+mod bundle_url_tests {
+    use super::bundle_module_url;
+
+    #[test]
+    fn bundle_module_url_matches_workerd_new_registry() {
+        assert_eq!(bundle_module_url("trap.wasm"), "file:///bundle/trap.wasm");
+        assert_eq!(
+            bundle_module_url("lib/trap.wasm"),
+            "file:///bundle/lib/trap.wasm"
+        );
+        assert_eq!(
+            bundle_module_url("with space.wasm"),
+            "file:///bundle/with%20space.wasm"
+        );
+        assert_eq!(
+            bundle_module_url("café.wasm"),
+            "file:///bundle/caf%C3%A9.wasm"
+        );
+        assert_eq!(bundle_module_url("a%20b.wasm"), "file:///bundle/a%20b.wasm");
+        assert_eq!(
+            bundle_module_url("./lib/../lib/trap.wasm"),
+            "file:///bundle/lib/trap.wasm"
+        );
+        assert_eq!(
+            bundle_module_url("/lib/trap.wasm"),
+            "file:///bundle/lib/trap.wasm"
+        );
+    }
 }

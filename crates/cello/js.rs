@@ -2780,7 +2780,13 @@ fn rejection_value(
 /// rest of the helper family -- `Iterator.from`, `map`, `take`, `drop` --
 /// already ships without a flag. Without these, a bundle written against
 /// workerd sees `undefined` here.
-const V8_COMPAT_FLAGS: &str = "--js-iterator-includes --js-iterator-join --js-joint-iteration";
+// V8's native-module cache deduplicates Wasm by wire bytes alone and keeps one
+// script (and source URL) per NativeModule in each isolate. Two bundled modules
+// with identical bytes but different names must get different stack-frame
+// URLs; Cello's own process-wide CompiledWasmCache already deduplicates by
+// bytes + source URL across isolates, so leave V8's cache off.
+const V8_COMPAT_FLAGS: &str =
+    "--js-iterator-includes --js-iterator-join --js-joint-iteration --no-wasm-native-module-cache";
 
 pub struct Engine;
 impl Engine {
@@ -17909,6 +17915,56 @@ export default {
 };
 "#;
 
+    const TWO_WASM_PROBE: &str = r#"
+import a from "./a.wasm";
+import b from "./b.wasm";
+const frame = (module) => {
+  try {
+    new WebAssembly.Instance(module, {}).exports.boom();
+  } catch (error) {
+    return String(error.stack).split("\n").find((line) => line.includes("wasm-function"));
+  }
+  return null;
+};
+export default { fetch() { return Response.json({ a: frame(a), b: frame(b) }); } };
+"#;
+
+    #[test]
+    fn bundled_wasm_frames_use_each_module_name_for_same_bytes() {
+        on_engine_thread(|| {
+            // Identical wire bytes under two module names compile to separate
+            // scripts; V8's bytes-only native-module cache would otherwise give
+            // both the first module's source URL.
+            let modules = vec![
+                (
+                    "a.wasm".to_string(),
+                    ModuleSource::Wasm(TRAP_WASM.to_vec().into()),
+                ),
+                (
+                    "b.wasm".to_string(),
+                    ModuleSource::Wasm(TRAP_WASM.to_vec().into()),
+                ),
+            ];
+            let enabled = Compat {
+                wasm_source_url_support: true,
+                new_module_registry: true,
+                ..Compat::default()
+            };
+            let mut worker = load_with(TWO_WASM_PROBE, modules, enabled);
+            let answer = fetch(&mut worker, "/");
+            let a = answer["a"].as_str().expect("a frame");
+            let b = answer["b"].as_str().expect("b frame");
+            assert!(
+                a.contains("at file:///bundle/a.wasm:wasm-function[0]:"),
+                "{a}"
+            );
+            assert!(
+                b.contains("at file:///bundle/b.wasm:wasm-function[0]:"),
+                "{b}"
+            );
+        });
+    }
+
     #[test]
     fn bundled_wasm_frames_follow_source_url_flag() {
         on_engine_thread(|| {
@@ -17953,6 +18009,7 @@ export default { fetch() { return Response.json({ ok: true }); } };
     #[test]
     fn invalid_bundled_wasm_fails_with_source_url_support() {
         on_engine_thread(|| {
+            let mut errors = Vec::new();
             for enabled in [false, true] {
                 let modules = vec![(
                     "bad.wasm".to_string(),
@@ -17969,7 +18026,16 @@ export default { fetch() { return Response.json({ ok: true }); } };
                     error.contains("bad.wasm failed to compile"),
                     "enabled={enabled}: {error}"
                 );
+                assert!(
+                    error.contains("CompileError: WasmModuleObject::Compile(): "),
+                    "enabled={enabled}: {error}"
+                );
+                errors.push(error);
             }
+            assert_eq!(
+                errors[0], errors[1],
+                "compile paths must report the same error"
+            );
         });
     }
 }

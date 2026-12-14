@@ -3870,6 +3870,7 @@ fn read_project(
             ("temporal", "no_temporal"),
             ("nodejs_process_version_24", "no_nodejs_process_version_24"),
             ("wasm_source_url_support", "no_wasm_source_url_support"),
+            ("new_module_registry", "legacy_module_registry"),
         ] {
             if has(enable) && has(disable) {
                 bail!(

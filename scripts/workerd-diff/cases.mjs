@@ -517,7 +517,23 @@ export const cases = [
   // still-off Temporal/Wasm surfaces. (pinned workerd caps dates at
   // 2026-11-28, so the 2026-12-01 defaults are covered in Cello tests.)
   { name: "globals-compat", fixture: "globals-compat", path: "/compat" },
+  { name: "temporal-now", fixture: "globals-compat", path: "/temporal-now" },
   { name: "globals-compat-date", fixture: "globals-compat-date", path: "/compat" },
+  // The 2026-12-14 fixtures need a workerd build that knows that date (and
+  // its new_module_registry default); pinned 1.20261121.1 supports only
+  // dates up to 2026-11-28, so these are skipped on the pinned binary.
+  {
+    name: "wasm-source-url-new",
+    fixture: "wasm-source-url-new",
+    path: "/wasm",
+    minWorkerd: "1.20261211.1",
+  },
+  {
+    name: "wasm-source-url-legacy",
+    fixture: "wasm-source-url-legacy",
+    path: "/wasm",
+    minWorkerd: "1.20261211.1",
+  },
   // #233: storage refuses a URL/URLSearchParams instead of storing `{}`.
   { name: "do-storage-refusals", fixture: "do", path: "/storage-refusals" },
 ];

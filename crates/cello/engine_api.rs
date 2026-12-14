@@ -324,6 +324,11 @@ pub struct Compat {
     /// frames read `<module>:wasm-function[...]` instead of
     /// `wasm://wasm/<hash>`. Runtime compilation stays refused.
     pub wasm_source_url_support: bool,
+    /// `new_module_registry` (default on for dates >= 2026-11-17, or no
+    /// date; `legacy_module_registry` opts out): bundled Wasm modules are
+    /// named by percent-encoded `file:///bundle/...` URLs instead of bare
+    /// module names when `wasm_source_url_support` is active.
+    pub new_module_registry: bool,
 }
 
 impl Compat {
@@ -368,10 +373,10 @@ impl Compat {
     ///   binds through its own adapter, and the queue, workflow and wake
     ///   tables bind typed values in Rust — so the union never changes
     ///   the type a script's own rows were written with.
-    /// - `temporal`, `nodejs_process_version_24` and `wasm_source_url_support`
-    ///   shape the isolate's JS surface (globals, `process` identity, Wasm
-    ///   script names); no tenant code runs in the runtime isolate, and
-    ///   shared-cell host ops never read them.
+    /// - `temporal`, `nodejs_process_version_24`, `wasm_source_url_support` and
+    ///   `new_module_registry` shape the isolate's JS surface (globals,
+    ///   `process` identity, Wasm script names); no tenant code runs in the
+    ///   runtime isolate, and shared-cell host ops never read them.
     ///
     /// No tenant code runs in the runtime isolate, so the reflected
     /// `Cloudflare.compatibilityFlags` there is unread too. A future
@@ -400,6 +405,7 @@ impl Compat {
             nodejs_process_version_24: self.nodejs_process_version_24
                 || other.nodejs_process_version_24,
             wasm_source_url_support: self.wasm_source_url_support || other.wasm_source_url_support,
+            new_module_registry: self.new_module_registry || other.new_module_registry,
         }
     }
 }

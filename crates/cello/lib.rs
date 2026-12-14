@@ -429,6 +429,13 @@ pub fn worker_compat(metadata: &serde_json::Value) -> js::Compat {
             "no_wasm_source_url_support",
             "2026-12-01",
         ),
+        // Upstream `new_module_registry` / `legacy_module_registry`, default
+        // on for dates >= 2026-11-17 (and an absent date).
+        new_module_registry: switch_newest(
+            "new_module_registry",
+            "legacy_module_registry",
+            "2026-11-17",
+        ),
     }
 }
 
@@ -607,5 +614,22 @@ mod compat_tests {
             &["no_wasm_source_url_support"]
         ));
         assert!(!wasm_url(None, &["no_wasm_source_url_support"]));
+    }
+
+    #[test]
+    fn new_module_registry_follows_date_flags_and_absence() {
+        let new_registry = |date: Option<&str>, flags: &[&str]| {
+            worker_compat(&metadata(date, flags)).new_module_registry
+        };
+        assert!(!new_registry(Some("2026-11-16"), &[]));
+        assert!(new_registry(Some("2026-11-17"), &[]));
+        assert!(new_registry(Some("2027-01-01"), &[]));
+        assert!(new_registry(None, &[]));
+        assert!(new_registry(Some("2026-11-01"), &["new_module_registry"]));
+        assert!(!new_registry(
+            Some("2027-01-01"),
+            &["legacy_module_registry"]
+        ));
+        assert!(!new_registry(None, &["legacy_module_registry"]));
     }
 }

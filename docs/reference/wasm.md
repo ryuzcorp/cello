@@ -35,13 +35,16 @@ disallowed by embedder`. An imported `.wasm` module is compiled ahead of time
 and instantiates normally, as does `WebAssembly.instantiate()` of a module
 you already have. `WebAssembly.validate()` still answers.
 
-Cello caches each compiled wasm module per process (keyed by its bytes and
-source-URL setting), so later isolates and cell activations reuse it. From
-compatibility date 2026-12-01 — or with the `wasm_source_url_support`
-compatibility flag — a bundled module compiles with its module name as its
-source URL, so a trap stack frame reads
-`<module>:wasm-function[<index>]:<offset>`. Earlier dates or
-`no_wasm_source_url_support` keep V8's `wasm://wasm/<hash>` name.
+Cello caches each compiled wasm module per process (keyed by its bytes,
+registry setting and source URL), so later isolates and cell activations
+reuse it. From compatibility date 2026-12-01 — or with the
+`wasm_source_url_support` compatibility flag — a bundled module compiles with
+a source URL, so a trap stack frame reads
+`<source URL>:wasm-function[<index>]:<offset>`. From compatibility date
+2026-11-17 (or with `new_module_registry`), that URL is the percent-encoded
+`file:///bundle/<module>` form; `legacy_module_registry` keeps the bare
+module name instead. Earlier dates or `no_wasm_source_url_support` keep
+V8's `wasm://wasm/<hash>` name.
 
 ## Run the example
 

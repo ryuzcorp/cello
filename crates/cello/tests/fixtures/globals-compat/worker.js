@@ -13,6 +13,57 @@ const TRAP_BYTES = new Uint8Array([
 const temporalProbe = () => {
   const temporal = globalThis.Temporal;
   const entry = Date.prototype.toTemporalInstant;
+  let now = null;
+  if (typeof temporal === "object") {
+    const before = Date.now();
+    const nowInstant = temporal.Now.instant();
+    const after = Date.now();
+    const zoned = temporal.Now.zonedDateTimeISO();
+    const pdt = temporal.Now.plainDateTimeISO();
+    const pd = temporal.Now.plainDateISO();
+    const pt = temporal.Now.plainTimeISO();
+    const descriptors = {};
+    for (const name of [
+      "instant", "zonedDateTimeISO", "plainDateTimeISO", "plainDateISO",
+      "plainTimeISO", "timeZoneId",
+    ]) {
+      const d = Object.getOwnPropertyDescriptor(temporal.Now, name);
+      descriptors[name] = {
+        writable: d?.writable,
+        enumerable: d?.enumerable,
+        configurable: d?.configurable,
+        name: d?.value?.name,
+        length: d?.value?.length,
+        own: d?.value ? Object.getOwnPropertyNames(d.value) : null,
+      };
+    }
+    const base = temporal.Now.instant().epochNanoseconds;
+    let stable = true;
+    for (let i = 0; i < 10000; i++) {
+      if (temporal.Now.instant().epochNanoseconds !== base) {
+        stable = false;
+        break;
+      }
+    }
+    now = {
+      instantMs: nowInstant.epochMilliseconds,
+      before,
+      after,
+      matchesDateNow: nowInstant.epochMilliseconds === Date.now() &&
+        nowInstant.epochMilliseconds >= before &&
+        nowInstant.epochMilliseconds <= after,
+      wholeMs: nowInstant.epochNanoseconds % 1000000n === 0n,
+      stable,
+      dateStable: Date.now() === after,
+      zonedMatchesInstant: zoned.epochMilliseconds === nowInstant.epochMilliseconds,
+      zonedTimeZoneDefault: zoned.timeZoneId === temporal.Now.timeZoneId(),
+      plainDateTimeMatches: pdt.toString() === zoned.toPlainDateTime().toString(),
+      plainDateMatches: pd.toString() === zoned.toPlainDate().toString(),
+      plainTimeMatches: pt.toString() === zoned.toPlainTime().toString(),
+      explicitUtc: temporal.Now.zonedDateTimeISO("UTC").timeZoneId,
+      descriptors,
+    };
+  }
   return {
     global: typeof temporal,
     names: typeof temporal === "object"
@@ -27,6 +78,7 @@ const temporalProbe = () => {
     entryPointValue: typeof entry === "function"
       ? entry.call(new Date(0)).epochNanoseconds.toString()
       : null,
+    now,
   };
 };
 
@@ -58,6 +110,7 @@ const flagsProbe = () => {
     temporal: flags.temporal,
     nodejs_process_version_24: flags.nodejs_process_version_24,
     wasm_source_url_support: flags.wasm_source_url_support,
+    new_module_registry: flags.new_module_registry,
   };
 };
 
@@ -95,6 +148,9 @@ export default {
         ? new temporal.Instant(0n).epochNanoseconds.toString()
         : null,
       entryPoint: typeof Date.prototype.toTemporalInstant,
+      temporalNowMatchesDate: typeof temporal === "object"
+        ? temporal.Now.instant().epochMilliseconds === Date.now()
+        : null,
       version: process.version,
       versionsNode: process.versions.node,
       wasmFrame: wasmFrame(),
@@ -102,6 +158,7 @@ export default {
         temporal: flags.temporal,
         nodejs_process_version_24: flags.nodejs_process_version_24,
         wasm_source_url_support: flags.wasm_source_url_support,
+        new_module_registry: flags.new_module_registry,
       },
     });
   },
@@ -120,6 +177,19 @@ const loaderProbe = async (env) => {
       ],
     },
     dateOn: { date: "2026-12-14" },
+    dateOnLegacy: {
+      date: "2026-12-14",
+      flags: ["legacy_module_registry"],
+    },
+    newRegFlag: {
+      date: "2026-11-01",
+      flags: [
+        "temporal",
+        "nodejs_process_version_24",
+        "wasm_source_url_support",
+        "new_module_registry",
+      ],
+    },
     flagOff: {
       date: "2026-12-14",
       flags: [

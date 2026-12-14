@@ -1,0 +1,6 @@
+{
+  "name": "wasm-source-url-new",
+  "main": "index.js",
+  "compatibility_date": "2026-12-14",
+  "no_bundle": true
+}

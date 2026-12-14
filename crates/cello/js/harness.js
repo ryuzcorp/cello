@@ -16445,6 +16445,46 @@ Object.defineProperty(__NativeDate.prototype, "constructor", {
   configurable: true,
 });
 globalThis.Date = __CloudflareDate;
+// Temporal.Now reads the system clock natively, so it would advance inside a
+// JS turn and disagree with the frozen Date/performance clock. When Temporal
+// is exposed, derive every clock-reading Now method from the same
+// __ioTimestamp, preserving property attributes and each method's name and
+// length.
+if (globalThis.Temporal &&
+    globalThis.Cloudflare?.compatibilityFlags?.temporal) {
+  const __temporalNow = globalThis.Temporal.Now;
+  const __temporal = globalThis.Temporal;
+  const __timeZoneId = __temporalNow.timeZoneId;
+  const __nowZonedDateTimeISO = (timeZone) =>
+    __temporal.Instant.fromEpochMilliseconds(__ioTimestamp)
+      .toZonedDateTimeISO(timeZone);
+  const __nowMethods = {
+    instant() {
+      return __temporal.Instant.fromEpochMilliseconds(__ioTimestamp);
+    },
+    zonedDateTimeISO(timeZone = __timeZoneId.call(__temporalNow)) {
+      return __nowZonedDateTimeISO(timeZone);
+    },
+    plainDateTimeISO(timeZone = __timeZoneId.call(__temporalNow)) {
+      return __nowZonedDateTimeISO(timeZone).toPlainDateTime();
+    },
+    plainDateISO(timeZone = __timeZoneId.call(__temporalNow)) {
+      return __nowZonedDateTimeISO(timeZone).toPlainDate();
+    },
+    plainTimeISO(timeZone = __timeZoneId.call(__temporalNow)) {
+      return __nowZonedDateTimeISO(timeZone).toPlainTime();
+    },
+  };
+  for (const name of Object.keys(__nowMethods)) {
+    const descriptor = Object.getOwnPropertyDescriptor(__temporalNow, name);
+    Object.defineProperty(__temporalNow, name, {
+      value: __nowMethods[name],
+      writable: descriptor?.writable ?? true,
+      enumerable: descriptor?.enumerable ?? false,
+      configurable: descriptor?.configurable ?? true,
+    });
+  }
+}
 // ---- Performance ---------------------------------------------------------
 // Workerd's clock is I/O-bound: `Date.now()` and `performance.now()` both
 // read the turn's last-I/O timestamp, so neither advances while JavaScript
