@@ -2,6 +2,7 @@
   "name": "d1-concurrency",
   "main": "worker.js",
   "compatibility_date": "2026-01-01",
+  "compatibility_flags": ["service_binding_extra_handlers"],
   "no_bundle": true,
   "d1_databases": [
     {

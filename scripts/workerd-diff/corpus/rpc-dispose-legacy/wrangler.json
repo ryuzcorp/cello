@@ -4,6 +4,9 @@
   "compatibility_date": "2026-12-14",
   "compatibility_flags": ["no_rpc_dispose_cancels_call"],
   "no_bundle": true,
+  "services": [
+    { "binding": "SELF", "service": "rpc-dispose-legacy" }
+  ],
   "durable_objects": {
     "bindings": [{ "name": "OBJ", "class_name": "Obj" }]
   },

@@ -6300,9 +6300,13 @@ const __makeServiceBinding = __cello.__makeServiceBinding =
       }),
       req, redirectState);
   },
+  };
   // Workerd's test-visible Fetcher.scheduled(): invoke the target's
-  // scheduled handler and report the outcome.
-  scheduled(options = {}) {
+  // scheduled handler and report the outcome. It is installed only when the
+  // experimental service_binding_extra_handlers flag is set; otherwise the
+  // binding's wildcard RPC node supplies the method surface, as workerd does.
+  if (__cell.compat?.serviceBindingExtraHandlers) {
+  target.scheduled = function scheduled(options = {}) {
     let cancelScheduled = null;
     const run = async () => {
       if (script !== __cell.script || entrypoint !== null ||
@@ -6399,8 +6403,8 @@ const __makeServiceBinding = __cello.__makeServiceBinding =
       });
     }
     return outer;
-  },
   };
+  }
   // An omitted entrypoint selects the module's default export, which may be a
   // WorkerEntrypoint or an object handler. `entrypoint = "Name"` selects that
   // named class. Any property other than a reserved Fetcher method is an
@@ -10971,6 +10975,7 @@ const __cell = __cello.__cell = {
     pipeToBackwardPropagation: false,
     fetchRedirectError: false,
     rpcDisposeCancelsCall: false,
+    serviceBindingExtraHandlers: false,
   },
   // The host installs the WebSocket per-message cap (32 MiB) from the same
   // constant that refuses an oversized message, so the pre-accept backlog

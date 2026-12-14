@@ -481,13 +481,25 @@ The `tail` and `email` handlers are unavailable.
   callee's pending I/O on the cross-isolate service path; on a same-isolate
   loopback call it cancels the callee's pending timers and owned stub
   operations. A canceled Durable Object method still runs to completion, as
-  on workerd. Under the same flag a `Fetcher.scheduled()` promise is
-  disposable: disposing it while in flight cancels the scheduled event and
-  rejects with `The scheduled() call was canceled because its promise was
-  disposed.` Without the flag disposing a pending RPC promise waits for the
-  call and only disposes its result once it completes (and `scheduled()`
-  returns a plain promise). A `using` declaration's disposal does not
-  produce an unhandled rejection.
+  on workerd. A canceled same-isolate loopback or scheduled call leaves its
+  awaiting continuation suspended: its timers stop, but `finally` blocks do
+  not run, whereas workerd rejects the await. Without the flag disposing a
+  pending RPC promise waits for the call and only disposes its result once
+  it completes. A `using` declaration's disposal does not produce an
+  unhandled rejection.
+- With `service_binding_extra_handlers` unset (the default), service
+  bindings do not install `Fetcher.scheduled()`: `env.SVC.scheduled(...)`
+  resolves through the binding's RPC wildcard. Its promise is always
+  disposable; with `rpc_dispose_cancels_call` disposing it cancels the call
+  and rejects with the generic RPC `AbortError` (`The RPC call was canceled
+  because its promise was disposed.`), and without the flag disposal waits
+  and the call resolves to RPC `undefined`. With
+  `service_binding_extra_handlers` set, the proper `scheduled()` handler is
+  installed: its promise is disposable only under
+  `rpc_dispose_cancels_call`, disposing it in flight cancels the scheduled
+  event and rejects with `The scheduled() call was canceled because its
+  promise was disposed.`, and without the flag it is a plain promise
+  resolving `{ outcome, noRetry }`.
 - Workerd stub lifetimes differ in three cases: a stub you use only from
   `waitUntil` work after the handler settles is already disposed; a stub
   a Durable Object stores on its instance does not survive into a later
@@ -1055,9 +1067,13 @@ Cello honors these compatibility flags:
   `wasm_source_url_support` is enabled).
 - `rpc_dispose_cancels_call`, implied for compatibility dates on or after
   2027-01-12; `no_rpc_dispose_cancels_call` opts out. Disposing an in-flight
-  RPC call promise or `Fetcher.scheduled()` promise cancels it and rejects
-  with an `AbortError`; without it disposal only disposes the RPC result when
-  the call completes and `scheduled()` has no `Symbol.dispose`.
+  RPC call promise (and `Fetcher.scheduled()` when installed) cancels it and
+  rejects with an `AbortError`; without it disposal only disposes the RPC
+  result when the call completes and an installed `scheduled()` has no
+  `Symbol.dispose`.
+- `service_binding_extra_handlers`, experimental and off by default: installs
+  `Fetcher.scheduled()` on service bindings; without it `scheduled()`
+  resolves through the RPC wildcard with RPC disposal semantics.
 - The static-assets navigation flags
 
 Cello accepts every other flag without effect.

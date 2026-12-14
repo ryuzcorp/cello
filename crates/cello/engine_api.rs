@@ -346,6 +346,11 @@ pub struct Compat {
     /// with an `AbortError`. Without it disposing a pending promise only
     /// disposes its result once the call completes (Workerd worker-rpc.c++).
     pub rpc_dispose_cancels_call: bool,
+    /// `service_binding_extra_handlers` (experimental, default off): install
+    /// the Fetcher.scheduled()/queue() handlers on service bindings. Without
+    /// it, workerd's binding wildcard exposes those names as ordinary RPC
+    /// methods whose promises follow the RPC disposal rules.
+    pub service_binding_extra_handlers: bool,
 }
 
 impl Compat {
@@ -430,6 +435,8 @@ impl Compat {
                 || other.webcrypto_modern_algorithms,
             rpc_dispose_cancels_call: self.rpc_dispose_cancels_call
                 || other.rpc_dispose_cancels_call,
+            service_binding_extra_handlers: self.service_binding_extra_handlers
+                || other.service_binding_extra_handlers,
         }
     }
 }

@@ -460,6 +460,7 @@ pub fn worker_compat(metadata: &serde_json::Value) -> js::Compat {
         } else {
             date.is_none_or(|date| date >= "2027-01-12")
         },
+        service_binding_extra_handlers: has_flag("service_binding_extra_handlers"),
     }
 }
 
@@ -681,6 +682,16 @@ mod compat_tests {
             &["legacy_module_registry"]
         ));
         assert!(!new_registry(None, &["legacy_module_registry"]));
+    }
+
+    #[test]
+    fn service_binding_extra_handlers_is_explicit_and_default_off() {
+        let extra = |flags: &[&str]| {
+            worker_compat(&metadata(Some("2027-02-01"), flags)).service_binding_extra_handlers
+        };
+        assert!(!extra(&[]));
+        assert!(!extra(&["rpc_dispose_cancels_call"]));
+        assert!(extra(&["service_binding_extra_handlers"]));
     }
 
     #[test]

@@ -717,6 +717,11 @@ pub(super) fn inject_compatibility_flags(scope: &mut v8::PinScope, compat: Compa
         "rpc_dispose_cancels_call",
         compat.rpc_dispose_cancels_call,
     );
+    set_flag(
+        scope,
+        "service_binding_extra_handlers",
+        compat.service_binding_extra_handlers,
+    );
     let cloudflare = v8::Object::new(scope);
     let key = v8::String::new(scope, "compatibilityFlags").unwrap();
     cloudflare.set(scope, key.into(), flags.into());
@@ -1249,6 +1254,7 @@ pub(super) fn inject_storage_compatibility(scope: &mut v8::PinScope, compat: Com
          c.compat.pipeToBackwardPropagation = {};\n\
          c.compat.fetchRedirectError = {};\n\
          c.compat.rpcDisposeCancelsCall = {};\n\
+         c.compat.serviceBindingExtraHandlers = {};\n\
          c.wsMaxMessageBytes = {};",
         compat.delete_all_deletes_alarm,
         compat.js_rpc,
@@ -1260,6 +1266,7 @@ pub(super) fn inject_storage_compatibility(scope: &mut v8::PinScope, compat: Com
         compat.pipe_to_backward_propagation,
         compat.fetch_redirect_error,
         compat.rpc_dispose_cancels_call,
+        compat.service_binding_extra_handlers,
         crate::ws_message::WS_MAX_MESSAGE_BYTES,
     );
     run_internal_snippet(scope, &source).ok_or_else(|| anyhow!("compatibility install failed"))?;

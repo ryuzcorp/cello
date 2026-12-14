@@ -1,0 +1,14 @@
+{
+  "name": "rpc-dispose-extra-legacy",
+  "main": "index.js",
+  "compatibility_date": "2026-12-14",
+  "compatibility_flags": ["no_rpc_dispose_cancels_call", "service_binding_extra_handlers"],
+  "no_bundle": true,
+  "services": [
+    { "binding": "SELF", "service": "rpc-dispose-extra-legacy" }
+  ],
+  "durable_objects": {
+    "bindings": [{ "name": "OBJ", "class_name": "Obj" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Obj"] }]
+}

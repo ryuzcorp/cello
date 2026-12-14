@@ -195,13 +195,17 @@ fn poll_until(
 }
 
 fn set_rpc_dispose_flag(project: &Path, flag: &str) {
+    set_compat_flags(project, &[flag]);
+}
+
+fn set_compat_flags(project: &Path, flags: &[&str]) {
     let path = project.join("wrangler.json");
     let mut config: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
     config
         .as_object_mut()
         .unwrap()
-        .insert("compatibility_flags".into(), serde_json::json!([flag]));
+        .insert("compatibility_flags".into(), serde_json::json!(flags));
     std::fs::write(path, serde_json::to_string_pretty(&config).unwrap()).unwrap();
 }
 
@@ -282,7 +286,7 @@ fn plain_rpc_results_support_using() {
 }
 
 #[test]
-fn local_entrypoint_and_scheduled_disposal_match_flag() {
+fn local_entrypoint_disposal_matches_rpc_flag() {
     for (flag, expects_cancel) in [(None, false), (Some("rpc_dispose_cancels_call"), true)] {
         let fixture = fixture_dir();
         let project = fixture_tempdir("cello-rpc-local-scheduled-");
@@ -332,14 +336,104 @@ fn local_entrypoint_and_scheduled_disposal_match_flag() {
                 );
             }
         }
+    }
+}
 
-        let id = format!("{}-scheduled", flag.unwrap_or("legacy"));
+/// Default column (`service_binding_extra_handlers` unset): `scheduled()`
+/// resolves through the service binding's RPC wildcard, so its promise is
+/// always disposable and follows the RPC disposal rules/message.
+#[test]
+fn default_scheduled_disposal_uses_rpc_surface() {
+    for (flag, expects_cancel) in [(None, false), (Some("rpc_dispose_cancels_call"), true)] {
+        let fixture = fixture_dir();
+        let project = fixture_tempdir("cello-rpc-scheduled-default-");
+        copy_dir(&fixture, project.path());
+        if let Some(flag) = flag {
+            set_compat_flags(project.path(), &[flag]);
+        }
+        let node = TestNode::boot(project.path());
+        let id = format!("{}-scheduled-default", flag.unwrap_or("legacy"));
+        let out = body_json(&node.public, &format!("/scheduled-pending?id={id}"));
+        assert_eq!(
+            out.get("disposeType").and_then(|v| v.as_str()),
+            Some("function"),
+            "{flag:?} default scheduled disposeType: {out}"
+        );
+        if expects_cancel {
+            assert_eq!(
+                out.get("after"),
+                Some(&serde_json::json!({
+                    "error": {
+                        "name": "AbortError",
+                        "message": "The RPC call was canceled because its promise was disposed."
+                    }
+                })),
+                "{flag:?} default scheduled after dispose: {out}"
+            );
+            assert_eq!(
+                out.get("probe").and_then(|v| v.as_str()),
+                Some("absent"),
+                "{flag:?} default canceled scheduled handler must not finish: {out}"
+            );
+            let using_out = body_json(&node.public, &format!("/scheduled-using?id={id}-using"));
+            assert_eq!(
+                using_out.get("disposeType").and_then(|v| v.as_str()),
+                Some("function"),
+                "{flag:?} default scheduled using disposeType: {using_out}"
+            );
+            assert_eq!(
+                using_out.get("events"),
+                Some(&serde_json::json!([])),
+                "{flag:?} default scheduled using unhandled rejection: {using_out}"
+            );
+            assert_eq!(
+                using_out.get("probe").and_then(|v| v.as_str()),
+                Some("absent"),
+                "{flag:?} default scheduled using cancellation must not finish: {using_out}"
+            );
+        } else {
+            assert_eq!(
+                out.get("after"),
+                Some(&serde_json::json!({})),
+                "{flag:?} default legacy scheduled result is RPC undefined: {out}"
+            );
+            assert_eq!(
+                out.get("probe").and_then(|v| v.as_str()),
+                Some("finished"),
+                "{flag:?} default legacy scheduled handler still finishes: {out}"
+            );
+        }
+    }
+}
+
+/// Extra-handlers column (`service_binding_extra_handlers` set): the proper
+/// Fetcher.scheduled() controller is installed, including its gated disposal
+/// surface and scheduled-specific AbortError message.
+#[test]
+fn extra_scheduled_disposal_matches_extra_flag() {
+    for (flags, expects_cancel) in [
+        (vec!["service_binding_extra_handlers"], false),
+        (
+            vec!["service_binding_extra_handlers", "rpc_dispose_cancels_call"],
+            true,
+        ),
+    ] {
+        let fixture = fixture_dir();
+        let project = fixture_tempdir("cello-rpc-scheduled-extra-");
+        copy_dir(&fixture, project.path());
+        set_compat_flags(project.path(), &flags);
+        let node = TestNode::boot(project.path());
+        let id = if expects_cancel {
+            "extra-scheduled-flag"
+        } else {
+            "extra-scheduled-legacy"
+        };
         let out = body_json(&node.public, &format!("/scheduled-pending?id={id}"));
         if expects_cancel {
             assert_eq!(
                 out.get("disposeType").and_then(|v| v.as_str()),
                 Some("function"),
-                "{flag:?} scheduled disposeType: {out}"
+                "{flags:?} extra scheduled disposeType: {out}"
             );
             assert_eq!(
                 out.get("after"),
@@ -349,44 +443,44 @@ fn local_entrypoint_and_scheduled_disposal_match_flag() {
                         "message": "The scheduled() call was canceled because its promise was disposed."
                     }
                 })),
-                "{flag:?} scheduled after dispose: {out}"
+                "{flags:?} extra scheduled after dispose: {out}"
             );
             assert_eq!(
                 out.get("probe").and_then(|v| v.as_str()),
                 Some("absent"),
-                "{flag:?} canceled scheduled handler must not finish: {out}"
+                "{flags:?} extra canceled scheduled handler must not finish: {out}"
             );
             let using_out = body_json(&node.public, &format!("/scheduled-using?id={id}-using"));
             assert_eq!(
                 using_out.get("disposeType").and_then(|v| v.as_str()),
                 Some("function"),
-                "{flag:?} scheduled using disposeType: {using_out}"
+                "{flags:?} extra scheduled using disposeType: {using_out}"
             );
             assert_eq!(
                 using_out.get("events"),
                 Some(&serde_json::json!([])),
-                "{flag:?} scheduled using must not report unhandled rejection: {using_out}"
+                "{flags:?} extra scheduled using unhandled rejection: {using_out}"
             );
             assert_eq!(
                 using_out.get("probe").and_then(|v| v.as_str()),
                 Some("absent"),
-                "{flag:?} scheduled using cancellation must not finish: {using_out}"
+                "{flags:?} extra scheduled using cancellation must not finish: {using_out}"
             );
         } else {
             assert_eq!(
                 out.get("disposeType").and_then(|v| v.as_str()),
                 Some("undefined"),
-                "{flag:?} legacy scheduled disposeType: {out}"
+                "{flags:?} extra legacy scheduled disposeType: {out}"
             );
             assert_eq!(
                 out.get("after"),
                 Some(&serde_json::json!({ "ok": { "outcome": "ok", "noRetry": false } })),
-                "{flag:?} legacy scheduled result: {out}"
+                "{flags:?} extra legacy scheduled result: {out}"
             );
             assert_eq!(
                 out.get("probe").and_then(|v| v.as_str()),
                 Some("finished"),
-                "{flag:?} legacy scheduled handler still finishes: {out}"
+                "{flags:?} extra legacy scheduled handler still finishes: {out}"
             );
         }
     }

@@ -111,11 +111,7 @@ export default {
         out.disposed = true;
         promise[Symbol.dispose]();
       }
-      const outcome = await attempt(() => promise);
-      out.after = {
-        ok: "ok" in outcome,
-        name: outcome.error?.name ?? null,
-      };
+      out.after = await attempt(() => promise);
       await new Promise((resolve) => setTimeout(resolve, 150));
       out.probe = await env.OBJ.getByName("rpc-probe").probe(id);
       return Response.json(out);
