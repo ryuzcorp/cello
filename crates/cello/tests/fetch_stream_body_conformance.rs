@@ -433,6 +433,22 @@ fn refused_stream_uploads_cancel_their_producers() {
             json["cancelled"], 3,
             "{mode}: every refused upload must cancel its producer: {json}"
         );
+        // Every cancelled body stays locked, as workerd leaves it: releasing
+        // the reader would hand the app a fresh reader over a cancelled
+        // stream. The third producer stalls in pull(), so its refusal
+        // resumes the pump's parked read as done — the path that used to
+        // release the lock on the way out.
+        assert_eq!(
+            json["locked"],
+            serde_json::json!([true, true, true]),
+            "{mode}: {json}"
+        );
+        assert_eq!(json["stalledLocked"], true, "{mode}: {json}");
+        assert_eq!(
+            json["regrab"],
+            serde_json::json!(["locked", "locked", "locked"]),
+            "{mode}: {json}"
+        );
     }
 }
 
