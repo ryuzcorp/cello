@@ -238,10 +238,13 @@ class InternalController {
   // reason, and reject the writer's pending write and close with it.
   _cancel(reason) {
     const s = __rsState(this._stream);
+    // ReadableStreamCancel marks the stream disturbed before it branches on
+    // state, so a cancel of an already-closed readable still makes it
+    // unusable as a Request body (#371).
+    s.disturbed = true;
     if (s.errored) return Promise.reject(s.error);
     if (!s.closed) {
       const e = toError(reason);
-      s.disturbed = true;
       __cello.$$finishCloseStream(this._stream);
       const r = this._readReq;
       if (r !== null) {

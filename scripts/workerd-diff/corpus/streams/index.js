@@ -89,6 +89,105 @@ const routes = {
     return report({ seen, locked: rs.locked, end: await reader.read() });
   },
 
+  async "/readable-cancel-states"() {
+    // Issue #371: ReadableStreamCancel on a closed stream resolves without
+    // running the source's cancel() again, an errored stream rejects with its
+    // stored error, and a released reader refuses a cancel.
+    const settle = (promise) => promise.then(
+      (value) => ["ok", value === undefined ? null : value],
+      (error) => ["error", errorInfo(error)]);
+    // A cancel settles the stream as disturbed even when it was closed or
+    // errored, so a Request body extraction refuses it either way.
+    const bodyOf = (stream) => {
+      try {
+        new Request("http://test/", { body: stream, method: "POST" });
+        return "accepted";
+      } catch (error) {
+        return errorInfo(error);
+      }
+    };
+
+    const closedRead = await (async () => {
+      let cancels = 0;
+      const rs = new ReadableStream({
+        start: (c) => { c.enqueue("only"); c.close(); },
+        cancel: () => { cancels += 1; return "source-value"; },
+      });
+      const reader = rs.getReader();
+      const first = await reader.read();
+      const end = await reader.read();
+      reader.releaseLock();
+      const one = await settle(rs.cancel("after-close"));
+      const two = await settle(rs.cancel("again"));
+      return { chunk: first.value, end: end.done, one, two, cancels };
+    })();
+
+    const closed = await (async () => {
+      const rs = new ReadableStream({ start: (c) => c.close() });
+      const cancel = await settle(rs.cancel("closed"));
+      return { cancel, body: bodyOf(rs) };
+    })();
+
+    const twice = await (async () => {
+      let cancels = 0;
+      let release;
+      const rs = new ReadableStream({
+        cancel: () => {
+          cancels += 1;
+          return new Promise((resolve) => (release = resolve));
+        },
+      });
+      const first = rs.cancel("first");
+      const second = await settle(rs.cancel("second"));
+      const before = cancels;
+      release();
+      return { second, before, first: await settle(first), cancels };
+    })();
+
+    const errored = await (async () => {
+      let cancels = 0;
+      let controller;
+      const rs = new ReadableStream({
+        start: (c) => (controller = c),
+        cancel: () => { cancels += 1; },
+      });
+      const stored = new Error("boom");
+      controller.error(stored);
+      const first = await rs.cancel("one").then(() => "resolved", (e) => (e === stored ? "same" : errorInfo(e)));
+      const second = await rs.cancel("two").then(() => "resolved", (e) => (e === stored ? "same" : errorInfo(e)));
+      return { first, second, cancels, body: bodyOf(rs) };
+    })();
+
+    const bytes = await (async () => {
+      const rs = new ReadableStream({ type: "bytes", start: (c) => c.close() });
+      const cancel = await settle(rs.cancel("bytes"));
+      return { cancel, body: bodyOf(rs) };
+    })();
+
+    const identity = await (async () => {
+      const ts = new IdentityTransformStream();
+      await ts.writable.getWriter().close();
+      const cancel = await settle(ts.readable.cancel("identity"));
+      return { cancel, body: bodyOf(ts.readable) };
+    })();
+
+    const released = await (async () => {
+      let cancels = 0;
+      const rs = new ReadableStream({
+        start: (c) => c.enqueue("chunk"),
+        cancel: (reason) => { cancels += 1; return `source:${reason}`; },
+      });
+      const reader = rs.getReader();
+      await reader.read();
+      reader.releaseLock();
+      const refused = await settle(reader.cancel("reader"));
+      const stream = await settle(rs.cancel("stream"));
+      return { refused, stream, cancels, locked: rs.locked };
+    })();
+
+    return report({ closed: closedRead, closedUnread: closed, twice, errored, bytes, identity, released });
+  },
+
   async "/readable-pull-order"() {
     // Issue #113: a pull source runs one pull per read request, and the tee/
     // enqueue pull chain advances in microtasks. Cello used to refill after
