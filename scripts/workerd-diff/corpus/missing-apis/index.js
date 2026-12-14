@@ -236,6 +236,21 @@ const routes = {
         tag: String(observer[Symbol.toStringTag]),
         proto: protoNames(PerformanceObserver.prototype),
         own: Object.getOwnPropertyNames(PerformanceObserver),
+        supportedFresh: PerformanceObserver.supportedEntryTypes !==
+          PerformanceObserver.supportedEntryTypes,
+        supportedDescriptor: (() => {
+          const descriptor = Object.getOwnPropertyDescriptor(
+            PerformanceObserver, "supportedEntryTypes");
+          return descriptor ? {
+            value: "value" in descriptor,
+            get: typeof descriptor.get,
+            writable: descriptor.writable,
+            enumerable: descriptor.enumerable,
+            configurable: descriptor.configurable,
+          } : null;
+        })(),
+        isProxy: process.getBuiltinModule("node:util").types.isProxy(
+          PerformanceObserver),
         takeRecords: observer.takeRecords().length,
         constructsNonFunction: sync(() => typeof new PerformanceObserver(1)),
       },
@@ -346,6 +361,26 @@ const routes = {
         any.disconnect();
         return "ok";
       }),
+      observerFrozen: (() => {
+        const result = sync(() => Object.freeze(PerformanceObserver) ===
+          PerformanceObserver);
+        const after = PerformanceObserver.supportedEntryTypes;
+        const descriptor = Object.getOwnPropertyDescriptor(
+          PerformanceObserver, "supportedEntryTypes");
+        return {
+          result,
+          frozen: Object.isFrozen(PerformanceObserver),
+          types: after,
+          includesMark: after.includes("mark"),
+          fresh: after !== PerformanceObserver.supportedEntryTypes,
+          descriptor: descriptor ? {
+            value: "value" in descriptor,
+            writable: descriptor.writable,
+            enumerable: descriptor.enumerable,
+            configurable: descriptor.configurable,
+          } : null,
+        };
+      })(),
     });
   },
 

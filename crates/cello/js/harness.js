@@ -16656,6 +16656,9 @@ class PerformanceObserverEntryList {
 // (measured: a mark, a real timer turn and a takeRecords all leave the
 // callback unrun), so this one records nothing and hands back an empty
 // array. Feature detection and construction are what code exercises.
+// supportedEntryTypes is installed natively by the bootstrap as a
+// non-writable accessor returning a fresh array, matching workerd's JSG
+// static property without a user-detectable wrapper.
 class PerformanceObserver {
   #callback;
   constructor(...args) { this.#callback = args[0]; }
@@ -16664,41 +16667,6 @@ class PerformanceObserver {
   takeRecords() { return []; }
   get [Symbol.toStringTag]() { return "PerformanceObserver"; }
 }
-// Workerd exposes supportedEntryTypes as a non-writable, enumerable own
-// property whose read returns a fresh array each time (a V8 lazy data
-// property), so identity and Object.getOwnPropertyDescriptor match that shape.
-const __perfObserverGetOwnPropertyDescriptor =
-  Object.getOwnPropertyDescriptor;
-const __perfObserverSupportedEntryTypes = () => ["mark", "measure"];
-Object.defineProperty(PerformanceObserver, "supportedEntryTypes", {
-  get: __perfObserverSupportedEntryTypes,
-  enumerable: true,
-  configurable: true,
-});
-const __perfObserverProxy = new Proxy(PerformanceObserver, {
-  getOwnPropertyDescriptor(target, prop) {
-    if (prop === "supportedEntryTypes" && __primHasOwn(target, prop)) {
-      const descriptor = __perfObserverGetOwnPropertyDescriptor(target, prop);
-      if (descriptor && typeof descriptor.get === "function" &&
-          descriptor.configurable) {
-        return {
-          value: __perfObserverSupportedEntryTypes(),
-          writable: false,
-          enumerable: descriptor.enumerable,
-          configurable: true,
-        };
-      }
-      return descriptor;
-    }
-    return __perfObserverGetOwnPropertyDescriptor(target, prop);
-  },
-});
-Object.defineProperty(PerformanceObserver.prototype, "constructor", {
-  value: __perfObserverProxy,
-  writable: true,
-  enumerable: false,
-  configurable: true,
-});
 
 class Performance extends EventTarget {
   #nodeTiming;
@@ -16859,7 +16827,7 @@ globalThis.PerformanceMark = PerformanceMark;
 globalThis.PerformanceMeasure = PerformanceMeasure;
 globalThis.PerformanceResourceTiming = PerformanceResourceTiming;
 globalThis.PerformanceObserverEntryList = PerformanceObserverEntryList;
-globalThis.PerformanceObserver = __perfObserverProxy;
+globalThis.PerformanceObserver = PerformanceObserver;
 globalThis.Performance = Performance;
 globalThis.performance = new Performance(__perfToken);
 __cello.__advanceIoTime = (timestamp) => {

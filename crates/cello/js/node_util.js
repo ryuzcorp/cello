@@ -4420,6 +4420,13 @@ globalThis.Buffer.prototype.inspect = function bufferInspect(
   }
   return "<Buffer " + str + ">";
 };
+// Workerd's inspect function is named `inspect`, matching the native Buffer
+// method this replaces; the local declaration keeps `bufferInspect` only to
+// avoid shadowing the module-level `inspect` this body calls.
+Object.defineProperty(globalThis.Buffer.prototype.inspect, "name", {
+  value: "inspect",
+  configurable: true,
+});
 globalThis.Buffer.prototype[customInspectSymbol] =
   globalThis.Buffer.prototype.inspect;
 

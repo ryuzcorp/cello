@@ -328,11 +328,52 @@ pub(super) fn install_harness<'s>(
     // Last: the crypto instance and the globals every earlier script installed
     // get their final shape (see finalize.js).
     run_bootstrap_static_script(scope, &FINALIZE, arguments)?;
+    install_performance_observer_property(scope)?;
     // Resolving the event hooks belongs to installing the harness, not to the
     // first event: the harness is what defines them, and a caller that
     // installed the harness without them would silently fall back to nothing
     // at all. `harness.js` has just run, so all four globals exist here.
     install_event_hooks(scope)
+}
+
+/// Workerd exposes PerformanceObserver.supportedEntryTypes as a JSG static
+/// property: a non-writable, enumerable own property returning a fresh
+/// `["mark", "measure"]` array on every read. Install the native accessor
+/// directly so there is no JS Proxy to detect and freeze preserves it.
+fn performance_observer_supported_entry_types(
+    scope: &mut v8::PinScope,
+    _name: v8::Local<v8::Name>,
+    _args: v8::PropertyCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let mark = v8::String::new(scope, "mark").unwrap();
+    let measure = v8::String::new(scope, "measure").unwrap();
+    let types = v8::Array::new_with_elements(scope, &[mark.into(), measure.into()]);
+    rv.set(types.into());
+}
+
+fn install_performance_observer_property(scope: &mut v8::PinScope) -> Result<()> {
+    let global = scope.get_current_context().global(scope);
+    let key = v8::String::new(scope, "PerformanceObserver").unwrap();
+    let constructor = global
+        .get(scope, key.into())
+        .and_then(|value| value.to_object(scope))
+        .ok_or_else(|| anyhow!("PerformanceObserver global is missing"))?;
+    let name = v8::String::new(scope, "supportedEntryTypes").unwrap();
+    let installed = constructor
+        .set_accessor_with_configuration(
+            scope,
+            name.into(),
+            v8::AccessorConfiguration::new(performance_observer_supported_entry_types)
+                .property_attribute(v8::PropertyAttribute::READ_ONLY),
+        )
+        .unwrap_or(false);
+    if !installed {
+        return Err(anyhow!(
+            "failed to install PerformanceObserver.supportedEntryTypes"
+        ));
+    }
+    Ok(())
 }
 
 /// Resolve the per-event harness hooks once and hold them for the isolate.
