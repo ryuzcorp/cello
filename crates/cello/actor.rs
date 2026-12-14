@@ -2077,6 +2077,14 @@ pub struct Actor {
     /// The node-log manager, filled at boot once the log tier exists:
     /// the executor's RecoverNodeLog effect runs through it directly.
     pub node_log: Arc<std::sync::Mutex<Option<Arc<crate::node_log::NodeLogManager>>>>,
+    /// Reserved `.cron` cells whose wake entries were retired because the
+    /// serving generation no longer exports their class, by `(generation,
+    /// cell)`. A failed start repeats while the entry is hinted, and only the
+    /// first one needs the walk.
+    removed_cron_retired: std::sync::Arc<std::sync::Mutex<BTreeSet<(u64, String)>>>,
+    /// Asks the shell to arm the current cron schedule again, for a
+    /// deployment that re-adds one while a retirement walk is running.
+    rearm: Option<tokio::sync::mpsc::UnboundedSender<()>>,
     region: String,
     pending: BTreeMap<u64, oneshot::Sender<Result<Routed, RequestError>>>,
     request_cells: BTreeMap<u64, String>,
@@ -2375,6 +2383,10 @@ pub struct ActorServices {
     pub ownership: Option<Ownership>,
     pub peer_http: reqwest::Client,
     pub peer_auth: Arc<PeerAuth>,
+    /// Asks the shell to arm the current cron schedule again. The retirement
+    /// walk can outlive the deployment that replaced the cron-less one, and
+    /// only the shell owns the armer.
+    pub rearm: Option<tokio::sync::mpsc::UnboundedSender<()>>,
 }
 
 struct ActorHostServices {
@@ -2383,9 +2395,93 @@ struct ActorHostServices {
     ownership: Option<Ownership>,
     peer_http: reqwest::Client,
     peer_auth: Arc<PeerAuth>,
+    rearm: Option<tokio::sync::mpsc::UnboundedSender<()>>,
 }
 
 impl Actor {
+    /// A reserved `.cron` cell whose class the serving generation no longer
+    /// exports can never run, here or on any peer: restore and start both
+    /// fail before an alarm is reached, so every wake entry still naming the
+    /// cell re-activates it on each scan, forever. Retire those entries once
+    /// per generation; the alarm they name is unreachable by definition.
+    ///
+    /// A deployment that re-adds the schedule during the walk would publish a
+    /// fresh entry the walk cannot tell apart, so the walk brackets itself
+    /// with the serving generation: it skips when the class is back before it
+    /// starts, and asks the shell to arm again when it changed underneath.
+    fn retire_removed_cron(&self, cell: &str) {
+        let Some((class, _)) = cell.split_once(':') else {
+            return;
+        };
+        if class != cello_logic::cron::RESERVED_CLASS {
+            return;
+        }
+        let Some(CellHost::Engine(runtime)) = self.host.as_ref() else {
+            return;
+        };
+        let generation = runtime.generation();
+        let generation_id = generation.id();
+        // The class is present: this is an ordinary start failure with a
+        // retry path, not a removed schedule.
+        if generation.cron_cell().is_some() {
+            return;
+        }
+        let Ownership::Bucket(ownership) = &self.ownership else {
+            return;
+        };
+        let bucket = ownership.bucket_client();
+        let key = (generation_id, cell.to_string());
+        if !self
+            .removed_cron_retired
+            .lock()
+            .expect("removed cron lock")
+            .insert(key.clone())
+        {
+            return;
+        }
+        let retired = std::sync::Arc::clone(&self.removed_cron_retired);
+        let rearm = self.rearm.clone();
+        let host = self.host.clone();
+        let cell = cell.to_string();
+        crate::asyncrt::spawn(async move {
+            // The deployment can come back between the start failure and this
+            // task: arming the class it re-added is the shell's job, and the
+            // walk is not.
+            if let Some(CellHost::Engine(runtime)) = host.as_ref() {
+                if runtime.generation().cron_cell().as_deref() == Some(cell.as_str()) {
+                    retired.lock().expect("removed cron lock").remove(&key);
+                    return;
+                }
+            }
+            match crate::wake::retire_cell(&bucket, &cell).await {
+                Ok(deleted) => tracing::info!(
+                    %cell,
+                    deleted,
+                    "retired wake entries for a `.cron` class this deployment removed"
+                ),
+                Err(error) => {
+                    // A later start of the same cell tries again: the entry
+                    // is still there, or nothing hints it any more.
+                    retired.lock().expect("removed cron lock").remove(&key);
+                    tracing::warn!(%cell, %error, "cron wake retirement failed");
+                    return;
+                }
+            }
+            // A deployment that re-added the schedule while this walk ran may
+            // have armed a fresh entry this walk deleted. Ask for that arm
+            // again rather than leave the alarm undiscoverable.
+            if let Some(CellHost::Engine(runtime)) = host.as_ref() {
+                let now = runtime.generation();
+                if now.id() != generation_id && now.cron_cell().as_deref() == Some(cell.as_str()) {
+                    if let Some(rearm) = rearm.as_ref() {
+                        let _ = rearm.send(());
+                    }
+                }
+            }
+        })
+        .detach();
+    }
+
     fn schedule_wake_maintenance(&self, cell: String, alarm: cello_logic::wake::AlarmSnapshot) {
         let Some(host) = self.host.clone() else {
             return;
@@ -2432,6 +2528,7 @@ impl Actor {
                 ownership,
                 peer_http: reqwest::Client::new(),
                 peer_auth,
+                rearm: None,
             },
             identity,
             resume_generation,
@@ -2453,6 +2550,7 @@ impl Actor {
             ownership,
             peer_http,
             peer_auth,
+            rearm,
         } = services;
         Self::from_environment_with_cell_host(
             limits,
@@ -2464,6 +2562,7 @@ impl Actor {
                 ownership,
                 peer_http,
                 peer_auth,
+                rearm,
             },
             identity,
             resume_generation,
@@ -2579,6 +2678,7 @@ impl Actor {
             ownership,
             peer_http,
             peer_auth,
+            rearm,
         } = services;
         let ActorIdentity {
             node,
@@ -2627,6 +2727,8 @@ impl Actor {
         };
         Ok(Self {
             node_log: Arc::new(std::sync::Mutex::new(None)),
+            removed_cron_retired: std::sync::Arc::default(),
+            rearm,
             state: ActorState::from(State::new(
                 node,
                 Config {
@@ -2837,6 +2939,14 @@ impl Actor {
                 let route_cell = completed.timing.as_ref().map(|timing| timing.cell.clone());
                 if let Some(timing) = completed.timing {
                     self.record_effect_timing(timing);
+                }
+                let failed_cell = match &completed.event {
+                    Event::RestoreCompleted { result: Err(_), .. }
+                    | Event::RuntimeStarted { result: Err(_), .. } => route_cell.clone(),
+                    _ => None,
+                };
+                if let Some(cell) = failed_cell {
+                    self.retire_removed_cron(&cell);
                 }
                 self.drive(completed.event, out);
                 if let Some(cell) = route_cell {

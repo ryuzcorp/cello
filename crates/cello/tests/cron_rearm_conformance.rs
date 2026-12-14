@@ -293,7 +293,7 @@ fn a_failed_cron_arm_is_retried_once_the_cell_can_activate() {
 
     // Every arm attempt waits behind the held slot until the arm gives up.
     poll_until("the cron arm gives up", Duration::from_secs(120), || {
-        (node.count("cron schedule not armed") > 0).then(String::new)
+        (node.count("cron schedule not reconciled") > 0).then(String::new)
     });
     // Nothing is redeployed from here on: a retry can only come from the
     // pointer watcher asking again on a round that found no change.

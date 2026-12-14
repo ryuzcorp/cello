@@ -105,6 +105,42 @@ pub async fn due_scan(bucket: &Bucket, now_ms: i64) -> (Vec<(String, i64)>, Opti
     (due, upcoming_ms)
 }
 
+/// Delete every wake entry naming `cell`.
+///
+/// Only for a reserved cell whose class the serving generation no longer
+/// exports: no node can restore or start it, so the alarm it names can never
+/// fire and every entry left behind re-activates a class that does not exist
+/// on every scan. One bounded walk of the entry space, and the entries it
+/// removes are exactly the ones still to be hinted.
+pub async fn retire_cell(bucket: &Bucket, cell: &str) -> anyhow::Result<usize> {
+    const PAGE_SIZE: usize = 256;
+    let mut cursor = None;
+    let mut deleted = 0;
+    loop {
+        let page = bucket
+            .objects_page(ENTRY_PREFIX, cursor.clone(), PAGE_SIZE)
+            .await?;
+        let pending: Vec<String> = page
+            .objects
+            .iter()
+            .filter_map(|object| {
+                let key = object.location.to_string();
+                parse_entry_key(&key)
+                    .is_some_and(|entry| entry.cell == cell)
+                    .then_some(key)
+            })
+            .collect();
+        for key in pending {
+            bucket.delete(&key).await?;
+            deleted += 1;
+        }
+        match page.page_token {
+            Some(token) => cursor = Some(token),
+            None => return Ok(deleted),
+        }
+    }
+}
+
 /// Owner records the elected waker reads at once while it sorts the fleet's
 /// due entries. These reads are deliberately outside the activation queue:
 /// they hold no permit, so the node's own alarm wakes and cold requests never
