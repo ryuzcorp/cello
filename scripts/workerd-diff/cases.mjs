@@ -90,6 +90,11 @@ export const cases = [
   { name: "pipe-backward-dest-error", fixture: "streams-backward", path: "/pipe-dest-error-completing" },
   { name: "pipe-backward-cancel-fails", fixture: "streams-backward", path: "/pipe-dest-error-cancel-fails" },
   { name: "pipe-backward-prevent-cancel", fixture: "streams-backward", path: "/pipe-dest-error-prevent-cancel" },
+  { name: "pipe-backward-dest-closing-idle", fixture: "streams-backward", path: "/pipe-dest-closing-idle" },
+  { name: "pipe-backward-dest-closing-write", fixture: "streams-backward", path: "/pipe-dest-closing-write" },
+  // #387: the same destination close-in-flight shapes on the old date.
+  { name: "pipe-dest-closing-idle", fixture: "streams", path: "/pipe-dest-closing-idle" },
+  { name: "pipe-dest-closing-write", fixture: "streams", path: "/pipe-dest-closing-write" },
   // #272 round 2: close-error pipes skip the source cancel, invalid chunks
   // report dead-stream state errors, parked-cancel keeps ready fulfilled,
   // and internal-stream writes after close() report the closed stream.

@@ -802,10 +802,11 @@ clone on the mark or measure: a missing or `undefined` detail reads back as
 `null` and is omitted by `toJSON()`, an explicit `null` is kept, and an
 uncloneable value throws `DataCloneError` and records no entry. `mark()` and
 `PerformanceMark` reject a negative `startTime` with `TypeError`. `measure()`
-requires `start` or `end` in an options object, rejects start/end/duration
-combinations and negative timestamps with `TypeError`, rejects
-`PerformanceTiming` mark names with `TypeError`, and throws a `SyntaxError`
-`DOMException` naming the first missing mark (end before start).
+validates options like workerd: an options object carrying any field must
+include `start` or `end`, and may not include `start`, `end` and `duration`
+together; negative `start`, `end`, or `duration` throw `TypeError`,
+`PerformanceTiming` mark names throw `TypeError`, and a missing mark throws a
+`SyntaxError` `DOMException` naming the first missing mark (end before start).
 
 ### [Node.js compatibility](https://developers.cloudflare.com/workers/runtime-apis/nodejs/)
 

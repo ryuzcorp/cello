@@ -16448,8 +16448,9 @@ const __perfCloneDetail = (detail) =>
   detail === undefined ? undefined : __internalStructuredClone(detail);
 const __perfMarkFields = (options) => {
   const detail = options.detail;
-  const startTime = options.startTime === undefined
-    ? __ioTimestamp : __perfToNumber(options.startTime);
+  const startRaw = options.startTime;
+  const startTime = startRaw === undefined
+    ? __ioTimestamp : __perfToNumber(startRaw);
   __perfRequireTimestamp(startTime, "startTime");
   return { startTime, detail: __perfCloneDetail(detail) };
 };
@@ -16656,7 +16657,6 @@ class PerformanceObserverEntryList {
 // callback unrun), so this one records nothing and hands back an empty
 // array. Feature detection and construction are what code exercises.
 class PerformanceObserver {
-  static supportedEntryTypes = ["mark", "measure"];
   #callback;
   constructor(...args) { this.#callback = args[0]; }
   observe() {}
@@ -16664,6 +16664,41 @@ class PerformanceObserver {
   takeRecords() { return []; }
   get [Symbol.toStringTag]() { return "PerformanceObserver"; }
 }
+// Workerd exposes supportedEntryTypes as a non-writable, enumerable own
+// property whose read returns a fresh array each time (a V8 lazy data
+// property), so identity and Object.getOwnPropertyDescriptor match that shape.
+const __perfObserverGetOwnPropertyDescriptor =
+  Object.getOwnPropertyDescriptor;
+const __perfObserverSupportedEntryTypes = () => ["mark", "measure"];
+Object.defineProperty(PerformanceObserver, "supportedEntryTypes", {
+  get: __perfObserverSupportedEntryTypes,
+  enumerable: true,
+  configurable: true,
+});
+const __perfObserverProxy = new Proxy(PerformanceObserver, {
+  getOwnPropertyDescriptor(target, prop) {
+    if (prop === "supportedEntryTypes" && __primHasOwn(target, prop)) {
+      const descriptor = __perfObserverGetOwnPropertyDescriptor(target, prop);
+      if (descriptor && typeof descriptor.get === "function" &&
+          descriptor.configurable) {
+        return {
+          value: __perfObserverSupportedEntryTypes(),
+          writable: false,
+          enumerable: descriptor.enumerable,
+          configurable: true,
+        };
+      }
+      return descriptor;
+    }
+    return __perfObserverGetOwnPropertyDescriptor(target, prop);
+  },
+});
+Object.defineProperty(PerformanceObserver.prototype, "constructor", {
+  value: __perfObserverProxy,
+  writable: true,
+  enumerable: false,
+  configurable: true,
+});
 
 class Performance extends EventTarget {
   #nodeTiming;
@@ -16721,7 +16756,6 @@ class Performance extends EventTarget {
         "not of type 'string'.");
     const name = __jsString(args[0]);
     const second = args[1];
-    const endMark = args[2] === undefined ? undefined : __jsString(args[2]);
     let options = null;
     let startMark;
     if (second === undefined || second === null) {
@@ -16748,26 +16782,27 @@ class Performance extends EventTarget {
       hasStart = startRaw !== undefined;
       hasEnd = endRaw !== undefined;
       hasDuration = durationRaw !== undefined;
-      if (hasStart || hasEnd || hasDuration || hasDetail) {
-        if (endMark !== undefined)
-          throw new TypeError(
-            "measure() cannot take both an options object and an end mark.");
-        if (!hasStart && !hasEnd)
-          throw new TypeError(
-            "The measure options must include start or end.");
-        if (hasStart && hasEnd && hasDuration)
-          throw new TypeError(
-            "The measure options cannot include start, end and duration " +
-            "together.");
-      }
-      if (hasStart)
-        startVal = __perfRequireTimestamp(__perfToNumber(startRaw), "start");
-      if (hasEnd)
-        endVal = __perfRequireTimestamp(__perfToNumber(endRaw), "end");
-      if (hasDuration)
-        durationVal = __perfRequireTimestamp(
-          __perfToNumber(durationRaw), "duration");
+      if (hasStart) startVal = __perfToNumber(startRaw);
+      if (hasEnd) endVal = __perfToNumber(endRaw);
+      if (hasDuration) durationVal = __perfToNumber(durationRaw);
     }
+    // Workerd converts the options dictionary before the end-mark argument.
+    const endMark = args[2] === undefined ? undefined : __jsString(args[2]);
+    if (options !== null && (hasStart || hasEnd || hasDuration || hasDetail)) {
+      if (endMark !== undefined)
+        throw new TypeError(
+          "measure() cannot take both an options object and an end mark.");
+      if (!hasStart && !hasEnd)
+        throw new TypeError(
+          "The measure options must include start or end.");
+      if (hasStart && hasEnd && hasDuration)
+        throw new TypeError(
+          "The measure options cannot include start, end and duration " +
+          "together.");
+    }
+    if (hasStart) __perfRequireTimestamp(startVal, "start");
+    if (hasEnd) __perfRequireTimestamp(endVal, "end");
+    if (hasDuration) __perfRequireTimestamp(durationVal, "duration");
     let endTime;
     if (endMark !== undefined) endTime = __perfConvertMark(endMark);
     else if (hasEnd) endTime = endVal;
@@ -16824,7 +16859,7 @@ globalThis.PerformanceMark = PerformanceMark;
 globalThis.PerformanceMeasure = PerformanceMeasure;
 globalThis.PerformanceResourceTiming = PerformanceResourceTiming;
 globalThis.PerformanceObserverEntryList = PerformanceObserverEntryList;
-globalThis.PerformanceObserver = PerformanceObserver;
+globalThis.PerformanceObserver = __perfObserverProxy;
 globalThis.Performance = Performance;
 globalThis.performance = new Performance(__perfToken);
 __cello.__advanceIoTime = (timestamp) => {

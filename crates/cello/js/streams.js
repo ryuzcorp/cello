@@ -999,6 +999,10 @@ class ReadableStream {
     // The pipe's own close failure on source-done (#272): the closed
     // watcher below turns it into the pipe's rejection.
     let closeError;
+    // Whether this pipe started the destination's close, and whether the
+    // pipe promise has settled.
+    let ownClose = false;
+    let finished = false;
     // Writes that ran to completion. A destination that errors before the
     // pipe completed any write -- piping onto an already-errored
     // destination, for example -- rejects with the destination's error
@@ -1019,6 +1023,7 @@ class ReadableStream {
           'abort', abortListener);
       }
       function finish(isError, error) {
+        finished = true;
         reader.releaseLock();
         writer.releaseLock();
         if (signal && abortListener)
@@ -1091,9 +1096,21 @@ class ReadableStream {
         if (shuttingDown) return;
         shutdownWith(re, !preventAbort, false);
       });
-      // Watch for dest error.
-      writer.closed.catch(we => {
-        if (shuttingDown) return;
+      // Watch for dest close (a close already in flight when the pipe
+      // started, or one the destination completes while the pipe waits on a
+      // read) and for dest error.
+      writer.closed.then(() => {
+        if (shuttingDown || finished || ownClose) return;
+        // Workerd's doClose shuts an active pipe down with this error even
+        // when its own writer close was the one that was in flight.
+        const reason = new TypeError(
+          "This destination writable stream is closed.");
+        if (backward)
+          shutdownBackward(reason, !preventCancel);
+        else
+          shutdownFulfill(reason, !preventCancel);
+      }, we => {
+        if (shuttingDown || finished) return;
         // The close path only runs after the source is done, so cancelling
         // it would only fire its cancel hook with the close error: report
         // the close error without cancelling, as Workerd does.
@@ -1149,6 +1166,7 @@ class ReadableStream {
           if (shuttingDown) return;
           if (done) {
             if (!preventClose) {
+              ownClose = true;
               // A failed close rejects the pipe with the close's own
               // error; the destination's closed promise always settles
               // after it, and its watcher above does the shutdown.
@@ -1167,7 +1185,21 @@ class ReadableStream {
           // destination failed first.
           const writeP = writer.write(value).then(
             () => { writesCompleted += 1; },
-            e => { if (writeError === undefined) writeError = e; });
+            e => {
+              if (writeError === undefined) writeError = e;
+              // A stream that stays writable after rejecting the write -- a
+              // close already in flight, or a refused chunk -- never rejects
+              // writer.closed, so workerd's write-failure path has to settle
+              // the pipe here instead of waiting for a rejection that never
+              // comes.
+              if (__cello.$$writableStreamState(destination).state ===
+                  'writable') {
+                if (backward)
+                  shutdownBackward(e, !preventCancel);
+                else
+                  shutdownWithWrite(e, e, !preventCancel);
+              }
+            });
           currentWrite = writeP;
           writeP.then(() => {
             if (shuttingDown) return;

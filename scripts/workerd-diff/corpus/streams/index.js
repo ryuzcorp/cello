@@ -2281,6 +2281,61 @@ const routes = {
     });
   },
 
+
+  async "/pipe-dest-closing-idle"() {
+    const log = [];
+    let release;
+    let closeStartedResolve;
+    const closeStarted = new Promise((resolve) => (closeStartedResolve = resolve));
+    const dest = new WritableStream({
+      close() {
+        closeStartedResolve();
+        return new Promise((resolve) => (release = resolve));
+      },
+    });
+    const writer = dest.getWriter();
+    const closeP = writer.close();
+    writer.releaseLock();
+    const source = new ReadableStream({
+      cancel: (reason) => log.push("cancel:" + errorInfo(reason).message),
+    });
+    const pipe = source.pipeTo(dest).then(() => "done", errorInfo);
+    await closeStarted;
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    release();
+    await closeP.catch(() => {});
+    const outcome = await pipe;
+    return report({ outcome, log, sourceLocked: source.locked });
+  },
+
+  async "/pipe-dest-closing-write"() {
+    const log = [];
+    let release;
+    let closeStartedResolve;
+    const closeStarted = new Promise((resolve) => (closeStartedResolve = resolve));
+    const dest = new WritableStream({
+      close() {
+        log.push("sink-close");
+        closeStartedResolve();
+        return new Promise((resolve) => (release = resolve));
+      },
+    });
+    const writer = dest.getWriter();
+    const closeP = writer.close();
+    writer.releaseLock();
+    const source = new ReadableStream({
+      start: (c) => c.enqueue("a"),
+      cancel: (reason) => log.push("cancel:" + errorInfo(reason).message),
+    });
+    const pipe = source.pipeTo(dest).then(() => "done", errorInfo);
+    await closeStarted;
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    release();
+    await closeP.catch(() => {});
+    const outcome = await pipe;
+    return report({ outcome, log, sourceLocked: source.locked });
+  },
+
   async "/transform-flush-cancel-drain"() {
     // A readable cancel from inside the writable's own flush, while a
     // reader drains: the chunk arrives, the pipe fulfills, and the source
