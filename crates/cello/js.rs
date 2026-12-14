@@ -10498,6 +10498,16 @@ fn forget_root_facet(root: &str, epoch: u64, slot: &Arc<crate::pool::Slot>, scop
 }
 
 async fn prepare_facet(host: FacetHost, start: FacetStart) -> Result<LoadedFacet, String> {
+    let mut names = start.parent.facet_path.clone();
+    names.push(start.name.clone());
+    // An aborted run of this facet may still hold its database. A close that
+    // failed has already been logged, and leaves nothing to wait for.
+    let closing = facet_closes()
+        .get(&(start.parent.root_scope.clone(), names.clone()))
+        .cloned();
+    if let Some(close) = closing {
+        let _ = close_ended(close).await;
+    }
     let pending = if host.is_loaded_worker() {
         Some(PendingFacet::begin(
             &start.parent.root_scope,
@@ -10508,8 +10518,6 @@ async fn prepare_facet(host: FacetHost, start: FacetStart) -> Result<LoadedFacet
     };
     let slot = host.slot().await?;
     let file = open_facet_file(&start.parent, &start.name).await?;
-    let mut names = start.parent.facet_path.clone();
-    names.push(start.name.clone());
     let stream = crate::engine_api::facet_cell(&start.parent.root_scope, &names);
     let epoch = start.parent.epoch;
     let scope = facet_scope(
@@ -10749,6 +10757,32 @@ fn op_facet_fetch(
     rv.set(promise_for(scope, async_id));
 }
 
+/// A facet's database: its root and its path below it.
+type FacetKey = (String, Vec<String>);
+/// The close of an aborted facet run; `None` until it ends.
+type FacetClose = tokio::sync::watch::Receiver<Option<Result<(), String>>>;
+
+/// The facet closes still running, by the database each one releases. The
+/// next run of a facet opens its database only once its close has ended.
+static FACET_CLOSES: LazyLock<Mutex<HashMap<FacetKey, FacetClose>>> =
+    LazyLock::new(Mutex::default);
+
+fn facet_closes() -> std::sync::MutexGuard<'static, HashMap<FacetKey, FacetClose>> {
+    FACET_CLOSES.lock().expect("facet closes poisoned")
+}
+
+async fn close_ended(mut close: FacetClose) -> Result<(), String> {
+    match close.wait_for(Option::is_some).await {
+        Ok(ended) => ended.clone().expect("an ended close has an outcome"),
+        Err(_) => Err("the facet close task ended".to_string()),
+    }
+}
+
+/// `__facet_abort(loader, className, parentScope, owner, name)`.
+///
+/// The close runs on a task of its own, not as an op of the calling event:
+/// `ctx.abort()` terminates that event, and `ctx.facets.abort()` lets it end,
+/// either of which would drop the op. The op only waits for the close.
 fn op_facet_abort(
     scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
@@ -10774,7 +10808,10 @@ fn op_facet_abort(
             path.push(name.clone());
             (parent.root_scope, parent.epoch, path)
         });
-    let async_id = asyncrt::enqueue(async move {
+    let key = root
+        .as_ref()
+        .map(|(root, _, path)| (root.clone(), path.clone()));
+    let close = async move {
         let host = host?;
         let recorded = host.is_loaded_worker();
         let slot = host.slot().await?;
@@ -10812,9 +10849,31 @@ fn op_facet_abort(
         if let (true, Some((root, epoch, _))) = (recorded, &root) {
             forget_root_facet(root, *epoch, &slot, &facet_scope);
         }
-        outcome.map_err(|error| format!("abort facet: {error}"))?;
-        Ok(Vec::new())
-    });
+        outcome.map_err(|error| format!("abort facet: {error}"))
+    };
+    let (ended, closing) = tokio::sync::watch::channel(None);
+    if let Some(key) = &key {
+        facet_closes().insert(key.clone(), closing.clone());
+    }
+    let registered = closing.clone();
+    asyncrt::spawn(async move {
+        let outcome = close.await;
+        if let Err(error) = &outcome {
+            tracing::warn!(%error, "an aborted facet did not close");
+        }
+        let _ = ended.send(Some(outcome));
+        if let Some(key) = key {
+            let mut closes = facet_closes();
+            if closes
+                .get(&key)
+                .is_some_and(|close| close.same_channel(&registered))
+            {
+                closes.remove(&key);
+            }
+        }
+    })
+    .detach();
+    let async_id = asyncrt::enqueue(async move { close_ended(closing).await.map(|()| Vec::new()) });
     rv.set(promise_for(scope, async_id));
 }
 
