@@ -991,6 +991,9 @@ pub struct ServiceFetch {
     pub method: String,
     pub body: RequestBody,
     pub headers: Vec<(String, String)>,
+    /// The caller's redirect mode for a globalOutbound fetch; `"manual"` for
+    /// a service-binding call whose harness applies redirect handling.
+    pub redirect: String,
     pub cancel: Option<tokio::sync::oneshot::Receiver<()>>,
 }
 

@@ -433,6 +433,12 @@ export const cases = [
   // #383: redirect: "error" behind fetch_redirect_error.
   { name: "fetch-redirect-error/construct", fixture: "fetch-redirect-error", path: "/construct" },
   { name: "fetch-redirect-error/modes", fixture: "fetch-redirect-error", path: "/fetch" },
+  // #383: redirect: "error" on DO-stub, loader-entrypoint and globalOutbound fetches.
+  { name: "fetch-redirect-error-targets/stub", fixture: "fetch-redirect-error-targets", path: "/stub" },
+  { name: "fetch-redirect-error-targets/loader-entry", fixture: "fetch-redirect-error-targets", path: "/loader-entry" },
+  { name: "fetch-redirect-error-targets/loader-global", fixture: "fetch-redirect-error-targets", path: "/loader-global" },
+  { name: "fetch-redirect-error-targets/facet", fixture: "fetch-redirect-error-targets", path: "/facet" },
+  { name: "fetch-redirect-error-targets/service", fixture: "fetch-redirect-error-targets", path: "/service" },
   { name: "fetch-cf-option", fixture: "fetchapi", path: "/fetch/cf-option" },
   { name: "fetch-gzip", fixture: "fetchapi", path: "/fetch/gzip" },
   { name: "fetch-not-found", fixture: "fetchapi", path: "/fetch/not-found" },

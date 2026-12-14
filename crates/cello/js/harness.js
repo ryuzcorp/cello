@@ -1698,6 +1698,8 @@ const __dataUrlResponse = (url) => {
 };
 // Must match the host's `egress::FETCH_REFUSAL_MARKER` exactly.
 const __EGRESS_REFUSAL_MARKER = "CELLO_EGRESS_REFUSED:";
+// Must match the host's `js::FETCH_TYPE_ERROR_MARKER` exactly.
+const __FETCH_TYPE_ERROR_MARKER = "CELLO_FETCH_TYPE_ERROR:";
 // `fetch(request)` consumes the request's body: workerd's Request copy steals
 // it, so the input reports `bodyUsed` afterwards and a second fetch is
 // refused with Request's reconstruction error. The Request constructor itself
@@ -1830,6 +1832,10 @@ globalThis.fetch = async (input, init) => {
     if (typeof refusal === "string" && refusal.startsWith(__EGRESS_REFUSAL_MARKER)) {
       throw new TypeError(refusal.slice(__EGRESS_REFUSAL_MARKER.length));
     }
+    // Fetch-scoped host TypeError marker (#383, #393).
+    if (typeof refusal === "string" && refusal.startsWith(__FETCH_TYPE_ERROR_MARKER)) {
+      throw new TypeError(refusal.slice(__FETCH_TYPE_ERROR_MARKER.length));
+    }
     throw error;
   }
   const r = JSON.parse(raw);
@@ -1848,7 +1854,7 @@ globalThis.fetch = async (input, init) => {
   __cello.$$responseState(response).url =
     r.url !== undefined ? r.url : __requestState(req).url;
   __cello.$$responseState(response).redirected = r.redirected === true;
-  return response;
+  return await __rejectRedirectError(response, req);
 };
 const __fetchWebSocketUpgrade = __cello.__fetchWebSocketUpgrade =
   async (req) => {
@@ -4278,11 +4284,12 @@ class DurableObjectFacets {
         // The facet's socket lives in the facet's isolate. The target lets
         // the root return the upgrade, or accept the client end that the
         // wrapper binds to the facet's socket.
-        return __wrapServiceResponse(new Response(responseBody, {
+        const wrapped = __wrapServiceResponse(new Response(responseBody, {
           status: response.status,
           headers: response.headers,
           __wsTarget: response.wsTarget,
         }), req.url);
+        return await __rejectRedirectError(wrapped, req);
       });
     };
     record.stub = new Proxy(target, {
@@ -5724,6 +5731,17 @@ const __wrapServiceResponse = (res, url) => {
   return wrapped;
 };
 const __SERVICE_REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+// Every Fetcher fetch surface rejects a redirect status in error mode, with
+// or without Location (#383). The response body is released before the throw.
+const __rejectRedirectError = async (response, req) => {
+  if (req.redirect !== "error" || !__SERVICE_REDIRECT_STATUSES.has(response.status))
+    return response;
+  if (response.body !== null) {
+    try { await response.body.cancel(); } catch { /* the redirect still wins */ }
+  }
+  throw new TypeError(
+    'Received a redirect response with redirect mode set to "error".');
+};
 const __REQUEST_BODY_HEADERS = [
   "content-encoding", "content-language", "content-length",
   "content-location", "content-type", "transfer-encoding",
@@ -5746,14 +5764,7 @@ const __serviceRedirectState = (req) => ({
 const __finishServiceFetch = async (res, req, replay) => {
   const response = __wrapServiceResponse(res, req.url);
   if (!__SERVICE_REDIRECT_STATUSES.has(response.status)) return response;
-  if (req.redirect === "error") {
-    // A redirect status rejects in error mode even without Location (#383).
-    if (response.body !== null) {
-      try { await response.body.cancel(); } catch { /* the redirect still wins */ }
-    }
-    throw new TypeError(
-      'Received a redirect response with redirect mode set to "error".');
-  }
+  if (req.redirect === "error") return __rejectRedirectError(response, req);
   const location = response.headers.get("location");
   if (location === null) return response;
   if (req.redirect === "manual") return response;
@@ -5896,11 +5907,12 @@ __cello.__makeLoader = () => {
         // A 101 from the loaded worker carries its socket as a join target;
         // `__wrapServiceResponse` binds the caller end to it, as for a
         // Durable Object upgrade.
-        return __wrapServiceResponse(
+        const wrapped = __wrapServiceResponse(
           new Response(responseBody, {
             status: r.status, headers: r.headers, __wsTarget: r.wsTarget,
           }),
           req.url);
+        return await __rejectRedirectError(wrapped, req);
       },
     };
     // Both the default and named entrypoints expose RPC: property access is a
@@ -6182,8 +6194,10 @@ const __makeServiceBinding = __cello.__makeServiceBinding =
           signal: requestController.signal,
           __celloIncomingSignal: true,
           // The target's view of a service-binding call is an incoming
-          // request: its headers are immutable, as on HTTP ingress (#169).
+          // request: its headers are immutable, as on HTTP ingress (#169),
+          // and it always redirects manually regardless of the caller's mode.
           [__INCOMING]: true,
+          redirect: "manual",
         }));
       const response = signal
         ? await __raceCallerAbort(dispatch, signal, () =>
@@ -6210,7 +6224,9 @@ const __makeServiceBinding = __cello.__makeServiceBinding =
       try {
         return __finishServiceFetch(
           await __ctxRun(callerCtx,
-            () => __cell.selfFetch(req, __cell.env, ctx)),
+            () => __cell.selfFetch(
+              new Request(req, { redirect: "manual", [__INCOMING]: true }),
+              __cell.env, ctx)),
           req, redirectState);
       } finally {
         __cell.svcDepth--;
@@ -9454,7 +9470,7 @@ class DurableObjectNamespace {
         // socket the host joins to the cell's on `accept()`. A caller that
         // returns this response instead of accepting keeps the direct route
         // `__wsTarget` already describes, and binds nothing.
-        return new Response(body, {
+        const response = new Response(body, {
           status: r.status,
           headers: r.headers,
           __wsTarget: r.wsTarget,
@@ -9462,6 +9478,7 @@ class DurableObjectNamespace {
             ? new WebSocket(undefined, [], r.wsTarget)
             : undefined,
         });
+        return await __rejectRedirectError(response, req);
     };
     const stub = new Proxy(target, { get: (_target, prop) => {
       if (prop === "then") return undefined;

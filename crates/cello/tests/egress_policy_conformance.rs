@@ -435,6 +435,25 @@ fn egress_policy_conformance() {
     assert_eq!(public["result"]["name"], "Error", "{public}");
     assert_eq!(public["result"]["policed"], false, "{public}");
 
+    // Under public egress the resolver wraps a DNS failure; the wrapper must
+    // not leak into the cause and an https URL must not gain a TLS prefix.
+    for path in ["/fetch-dns-http", "/fetch-dns-https"] {
+        let dns = get_json(&node, path);
+        assert_eq!(dns["ok"], true, "{dns}");
+        assert_eq!(dns["result"]["refused"], true, "{dns}");
+        assert_eq!(dns["result"]["name"], "Error", "{dns}");
+        let message = dns["result"]["message"].as_str().unwrap_or("");
+        assert!(
+            message.starts_with("Network connection failed: failed to lookup address information"),
+            "{path}: {dns}"
+        );
+        assert!(
+            !message.contains("resolve does-not-exist.invalid"),
+            "{path}: {dns}"
+        );
+        assert!(!message.contains("TLS handshake failed"), "{path}: {dns}");
+    }
+
     // `connect()` refuses a private address and dials the allowlisted one.
     let refused = get_json(&node, "/connect-private");
     assert_eq!(refused["ok"], true, "{refused}");

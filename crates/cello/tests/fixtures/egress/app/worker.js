@@ -48,6 +48,10 @@ export default {
           // The echo server answers a redirect to a non-allowlisted
           // loopback port; the hop must re-check.
           return await refused(() => fetch(`http://127.0.0.1:${echo}/redir`));
+        case 'fetch-dns-http':
+          return await refused(() => fetch('http://does-not-exist.invalid/'));
+        case 'fetch-dns-https':
+          return await refused(() => fetch('https://does-not-exist.invalid/'));
         case 'fetch-public-unreachable': {
           // TEST-NET-1 never routes: the policy passes it and the dial
           // fails, bounded by the node's short fetch timeout.

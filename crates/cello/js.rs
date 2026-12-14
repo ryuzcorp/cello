@@ -1187,9 +1187,15 @@ fn fetch_request_error(error: &reqwest::Error, type_error: bool) -> String {
         let connecting = legacy.is_some_and(|legacy| legacy.is_connect());
         if connecting && io_error_is_failed(io) {
             let mut cause = io.to_string();
-            let dns_error = cause.starts_with("failed to lookup address information")
-                || cause.starts_with("dns error")
-                || cause.contains("did not resolve");
+            if let Some(host) = error.url().and_then(|url| url.host_str()) {
+                if let Some(inner) = cause.strip_prefix(&format!("resolve {host}: ")) {
+                    cause = inner.to_string();
+                }
+            }
+            let dns_error = cause.contains("failed to lookup address information")
+                || cause.contains("dns error")
+                || cause.contains("did not resolve")
+                || cause.contains("no addresses");
             let tls_error = error.url().is_some_and(|url| url.scheme() == "https")
                 && io.raw_os_error().is_none()
                 && !dns_error;
@@ -2105,9 +2111,9 @@ fn promise_store(scope: &mut v8::PinScope, id: u64, r: v8::Global<v8::PromiseRes
         .insert(id, r);
 }
 
-/// Host op errors carrying this prefix reject with a JavaScript `TypeError`
-/// whose message is the suffix (#383, #393).
-const FETCH_TYPE_ERROR_MARKER: &str = "CELLO_FETCH_TYPE_ERROR:";
+/// Host op errors carrying this prefix become a JavaScript `TypeError` whose
+/// message is the suffix. Only the fetch wrapper translates it (#383, #393).
+pub(crate) const FETCH_TYPE_ERROR_MARKER: &str = "CELLO_FETCH_TYPE_ERROR:";
 
 /// Resolve or reject op `id`'s promise with its outcome.
 fn resolve_res(tc: &mut v8::PinScope, id: u64, res: Result<asyncrt::OpOut, String>) {
@@ -2141,13 +2147,8 @@ fn resolve_res(tc: &mut v8::PinScope, id: u64, res: Result<asyncrt::OpOut, Strin
             // The retiring entry drops it with the isolate.
         }
         Err(e) => {
-            let ex = if let Some(message) = e.strip_prefix(FETCH_TYPE_ERROR_MARKER) {
-                let s = v8::String::new(tc, message).unwrap();
-                v8::Exception::type_error(tc, s)
-            } else {
-                let s = v8::String::new(tc, &e).unwrap();
-                v8::Exception::error(tc, s)
-            };
+            let s = v8::String::new(tc, &e).unwrap();
+            let ex = v8::Exception::error(tc, s);
             r.reject(tc, ex);
         }
     }
@@ -9506,6 +9507,9 @@ fn op_svc_call_impl(
         body,
         body_guard,
         headers,
+        // The service harness applies the caller's redirect mode after the
+        // target answers.
+        redirect: "manual".to_string(),
         reply: tx,
     };
     let stream_service = http_stream_service();
@@ -12381,6 +12385,7 @@ fn op_fetch(
             body: body.unwrap_or(RequestBody::Absent),
             body_guard,
             headers,
+            redirect: redirect.clone(),
             reply: tx,
         };
         let stream_service = http_stream_service();
@@ -12526,7 +12531,12 @@ fn op_fetch(
                 span.duration_us = crate::telemetry::now_unix_us() - span.start_unix_us;
                 span.ok = ok;
                 span.http_status = status;
-                span.error = error;
+                span.error = error.map(|error| {
+                    error
+                        .strip_prefix(FETCH_TYPE_ERROR_MARKER)
+                        .map(str::to_string)
+                        .unwrap_or(error)
+                });
                 crate::telemetry::record(span);
             }
         };

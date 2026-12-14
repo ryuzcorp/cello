@@ -1106,6 +1106,7 @@ impl RuntimeManager {
             method,
             body,
             headers,
+            redirect,
             cancel,
         } = call;
         let generation = self.generation_by_id(generation);
@@ -1127,7 +1128,14 @@ impl RuntimeManager {
             headers,
             Some(cancellation.clone()),
         );
-        receive_service_fetch_response(response, cancellation, cancel).await
+        let response = receive_service_fetch_response(response, cancellation, cancel).await?;
+        if redirect == "error" && matches!(response.status, 301 | 302 | 303 | 307 | 308) {
+            return Err(anyhow::anyhow!(
+                "{}Received a redirect response with redirect mode set to \"error\".",
+                crate::js::FETCH_TYPE_ERROR_MARKER
+            ));
+        }
+        Ok(response)
     }
 
     pub async fn rpc_service(

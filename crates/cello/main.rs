@@ -3205,6 +3205,7 @@ async fn dispatch_service_call(app: AppHandle, call: SvcCallReq) {
                     method: call.method,
                     body: call.body,
                     headers: call.headers,
+                    redirect: call.redirect,
                     cancel: call.cancel,
                 })
                 .await
