@@ -191,7 +191,7 @@ fn a_released_backlog_is_charged_back_once() {
 }
 
 #[test]
-fn the_cell_total_closes_only_the_crossing_socket() {
+fn the_cell_total_closes_the_crossing_socket() {
     let (_dir, node) = boot();
     // Fill the cell's total with unaccepted backlogs (22 x 3 MiB = 66 MiB,
     // inside the host's 32-socket cap).

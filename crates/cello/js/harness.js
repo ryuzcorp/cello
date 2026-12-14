@@ -16205,9 +16205,14 @@ const __wsReleaseBytes = (state, pending) => {
   const total = __wsUnacceptedBytes.get(state.scope) ?? 0;
   const left = total - bytes;
   // A ledger never goes negative. Underflowing would mean these bytes were
-  // charged or released twice, and clamping would quietly lend the
-  // difference to another socket's backlog.
-  if (left < 0) throw new Error("WebSocket backlog ledger underflow");
+  // charged or released twice. Say so loudly, but don't throw: from a flush
+  // timer, a guest close() or a cell release a throw would break that path
+  // instead. Leave the cell's total as it is: over-counting only refuses
+  // earlier, while clearing it would lend the neighbours' bytes back.
+  if (left < 0) {
+    console.error("WebSocket backlog ledger underflow", { scope: state.scope, total, bytes });
+    return;
+  }
   if (left > 0) __wsUnacceptedBytes.set(state.scope, left);
   else __wsUnacceptedBytes.delete(state.scope);
 };
