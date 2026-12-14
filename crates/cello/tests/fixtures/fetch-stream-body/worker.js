@@ -6,25 +6,43 @@ const encoder = new TextEncoder();
 
 // The loaded worker's three uploads must each be refused before dispatch and
 // each cancel its producer. The second producer's cancel never settles: the
-// refusal must not wait on arbitrary producer cleanup.
+// refusal must not wait on arbitrary producer cleanup. The third producer
+// stalls in pull(), so its refusal resumes the pump's parked read as done —
+// that path must not unlock the body either. A cancelled body stays locked,
+// as workerd leaves it, so a later getReader() is a TypeError.
 const REFUSED = `
+const STALLED = 2;
 export default {
   async fetch() {
     let cancelled = 0;
     const errors = [];
+    const bodies = [];
     for (let i = 0; i < 3; i++) {
       const body = new ReadableStream({
-        pull(c) { c.enqueue(new Uint8Array(65536)); },
+        pull(c) {
+          if (i === STALLED) return new Promise(() => {});
+          c.enqueue(new Uint8Array(65536));
+        },
         cancel() {
           cancelled++;
           if (i === 1) return new Promise(() => {});
         }
       });
+      bodies.push(body);
       try { await fetch('https://blocked.invalid/', {method: 'POST', body}); }
       catch (e) { errors.push(String(e)); }
     }
     await new Promise(resolve => setTimeout(resolve, 20));
-    return Response.json({cancelled, errors});
+    return Response.json({
+      cancelled,
+      errors,
+      locked: bodies.map((body) => body.locked === true),
+      stalledLocked: bodies[STALLED].locked === true,
+      regrab: bodies.map((body) => {
+        try { body.getReader(); return "unlocked"; }
+        catch (e) { return e instanceof TypeError ? "locked" : String(e); }
+      }),
+    });
   }
 };`;
 

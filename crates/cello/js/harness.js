@@ -1520,6 +1520,27 @@ const __streamingUpload = (req) => {
   // releases the producer instead of parking on a stream nobody reads.
   let reading = false;
   let gone = false;
+  // Cancel the producer without waiting on it. The stream's cancel
+  // algorithm is arbitrary application code: a `cancel()` that returns a
+  // promise which never settles must not keep a refused or aborted upload
+  // pending, so the caller settles now and the producer's own cleanup runs
+  // detached, its rejection observed here so it is never unhandled. The
+  // reader stays locked, as workerd leaves a body that was cancelled: a
+  // later `getReader()` on it is a TypeError, not a fresh reader.
+  //
+  // At most one cancel: the receiver-gone watch and the pump's own exit can
+  // both reach here, and the stream runtime runs the source's `cancel()`
+  // again on a second call instead of treating a closed stream as a no-op.
+  let producerCancelled = false;
+  const cancelReaderDetached = (reason) => {
+    if (producerCancelled) return;
+    producerCancelled = true;
+    try {
+      const cancelled = reader.cancel(reason);
+      if (cancelled && typeof cancelled.then === "function")
+        cancelled.then(() => {}, () => {});
+    } catch {}
+  };
   __response_stream_closed(streamId).then(
     (status) => status === "cancelled" ? { gone: true } : new Promise(() => {}),
     () => ({ gone: true }),
@@ -1527,31 +1548,30 @@ const __streamingUpload = (req) => {
     if (outcome?.gone === true) {
       gone = true;
       if (reading) {
-        try { reader.cancel(new Error("The client has disconnected")); } catch {}
+        cancelReaderDetached(new Error("The client has disconnected"));
       }
     }
   });
-  // Cancel the producer without waiting on it. The stream's cancel
-  // algorithm is arbitrary application code: a `cancel()` that returns a
-  // promise which never settles must not keep a refused or aborted upload
-  // pending, so the request settles now and the producer's own cleanup
-  // runs detached (its rejection is still observed here).
-  const cancelProducer = () => {
-    try {
-      const cancelled = reader.cancel(new Error("The client has disconnected"));
-      if (cancelled && typeof cancelled.then === "function")
-        cancelled.then(() => {}, () => {});
-    } catch {}
-    try { reader.releaseLock(); } catch {}
-  };
+  const cancelProducer = () =>
+    cancelReaderDetached(new Error("The client has disconnected"));
   const endBody = async () => {
     const short = expectedLength !== undefined && sentBytes < expectedLength;
     try { await __response_stream_close(streamId, short ? "fetch: the request body ended before its advertised length" : ""); } catch {}
-    try { reader.releaseLock(); } catch {}
+    // A cancelled producer stays locked, so a refused upload whose parked
+    // read resumes `{done}` settles into `endBody` without unlocking the
+    // app's body. Only a producer this pump never cancelled is released.
+    try { if (!producerCancelled) reader.releaseLock(); } catch {}
   };
   (async () => {
     try {
       for (;;) {
+        // The gone watch is one-shot: a receiver that went away while the
+        // pump was writing may have let that write succeed, so check again
+        // before a read parks on a producer nobody will consume.
+        if (gone) {
+          cancelProducer();
+          return;
+        }
         // One direct read, not a race: the receiver watch above cancels a
         // parked read, and a cancelled read fails instead of hanging.
         let value;
