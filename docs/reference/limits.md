@@ -54,10 +54,12 @@ services, APIs, and Wrangler configuration.
     still arrives after `accept()`, and the frame behind it ends the
     backlog with `1009`. The frames admitted ahead of it are still
     delivered first.
-  - Per cell, every unaccepted backlog together is held to twice the
-    per-message cap (64 MiB), so one socket's worst case always fits. This
-    total takes precedence: the socket whose frame crosses it closes with
-    `1009` and the frames it held are discarded, not delivered later.
+  - Per cell, the same before-add check holds every unaccepted backlog
+    together to just under twice the per-message cap (64 MiB) plus one
+    message, so a socket's own worst case fits while the cell's other
+    sockets hold less than 32 MiB. This total takes precedence: the socket
+    whose frame finds it full closes with `1009` and the frames it held are
+    discarded, not delivered later.
   - Releasing the cell's residency drops whatever an unaccepted socket
     still holds, and a guest `close()` drops its own held frames.
   - A burst that outruns the reader is bounded earlier, by the per-frame

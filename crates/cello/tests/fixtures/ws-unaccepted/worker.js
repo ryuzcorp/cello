@@ -12,14 +12,6 @@ const label = (ws) => ['CONNECTING', 'OPEN', 'CLOSING', 'CLOSED'][ws.readyState]
 export class Cell extends DurableObject {
   async fetch(request) {
     const url = new URL(request.url);
-    if (url.pathname === '/reset') {
-      // Past CELLO_TEST_BLOCK_LIMIT_MS: the object resets and its runtime,
-      // with every unaccepted backlog it holds, is released.
-      this.ctx.blockConcurrencyWhile(async () => {
-        await sleep(600);
-      });
-      return new Response('blocking');
-    }
     if (url.pathname === '/absorb') {
       // The reviewer's shape: frames arrive, then accept() and close() run in
       // the same turn, so the flush turn and the close both see the backlog.
@@ -81,7 +73,7 @@ export default {
       return new Response(null, { status: 101, webSocket: client });
     }
     if (url.pathname === '/codes') return new Response(JSON.stringify(closes));
-    if (['/dial', '/reset', '/absorb', '/cross'].includes(url.pathname)) {
+    if (['/dial', '/absorb', '/cross'].includes(url.pathname)) {
       return env.CELL.get(env.CELL.idFromName('one')).fetch(request);
     }
     return new Response('ok');
