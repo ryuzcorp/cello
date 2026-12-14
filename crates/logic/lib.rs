@@ -1113,6 +1113,20 @@ impl State {
         self.cells.get(cell).map(|cell| &cell.phase)
     }
 
+    /// The deadline `cell`'s alarm is armed (or firing) for, if it has one.
+    ///
+    /// Observation only: a start that failed and a lease that lapsed both
+    /// leave the alarm alone on purpose, so a test outside the crate can see
+    /// that the deadline survived for the cell's successor.
+    pub fn alarm_deadline_for_test(&self, cell: &str) -> Option<i64> {
+        match self.cells.get(cell)?.alarm {
+            Some(AlarmState::Armed { at_ms, .. }) | Some(AlarmState::Firing { at_ms, .. }) => {
+                Some(at_ms)
+            }
+            None => None,
+        }
+    }
+
     /// Return every cell phase for an opt-in transition observer.
     ///
     /// An observer joins these snapshots by cell before it discards each cell
