@@ -10501,12 +10501,22 @@ async fn prepare_facet(host: FacetHost, start: FacetStart) -> Result<LoadedFacet
     let mut names = start.parent.facet_path.clone();
     names.push(start.name.clone());
     // An aborted run of this facet may still hold its database. A close that
-    // failed has already been logged, and leaves nothing to wait for.
+    // failed has already been logged, and leaves nothing to wait for; one
+    // that hangs must not wedge every later run of the facet, so the wait is
+    // bounded and the open proceeds.
     let closing = facet_closes()
         .get(&(start.parent.root_scope.clone(), names.clone()))
         .cloned();
     if let Some(close) = closing {
-        let _ = close_ended(close).await;
+        if crate::asyncrt::timeout(FACET_CLOSE_WAIT, close_ended(close))
+            .await
+            .is_err()
+        {
+            tracing::warn!(
+                facet = %crate::engine_api::facet_cell(&start.parent.root_scope, &names),
+                "an aborted facet's close did not end; opening its database anyway"
+            );
+        }
     }
     let pending = if host.is_loaded_worker() {
         Some(PendingFacet::begin(
@@ -10766,6 +10776,32 @@ type FacetClose = tokio::sync::watch::Receiver<Option<Result<(), String>>>;
 /// next run of a facet opens its database only once its close has ended.
 static FACET_CLOSES: LazyLock<Mutex<HashMap<FacetKey, FacetClose>>> = LazyLock::new(Mutex::default);
 
+/// How long a facet's next run waits for an aborted run's close before
+/// opening anyway. The close is a turn on the facet's isolate; a close that
+/// has not finished by now is stuck, and waiting on it forever would wedge
+/// the facet.
+const FACET_CLOSE_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Removes a close from [`FACET_CLOSES`] when its task ends, however it
+/// ends: a dropped or panicking task must not leave a later run of the facet
+/// waiting on a close that can no longer report.
+struct FacetCloseRegistration {
+    key: FacetKey,
+    channel: FacetClose,
+}
+
+impl Drop for FacetCloseRegistration {
+    fn drop(&mut self) {
+        let mut closes = facet_closes();
+        if closes
+            .get(&self.key)
+            .is_some_and(|close| close.same_channel(&self.channel))
+        {
+            closes.remove(&self.key);
+        }
+    }
+}
+
 fn facet_closes() -> std::sync::MutexGuard<'static, HashMap<FacetKey, FacetClose>> {
     FACET_CLOSES.lock().expect("facet closes poisoned")
 }
@@ -10851,25 +10887,23 @@ fn op_facet_abort(
         outcome.map_err(|error| format!("abort facet: {error}"))
     };
     let (ended, closing) = tokio::sync::watch::channel(None);
-    if let Some(key) = &key {
+    let registered = key.map(|key| {
         facet_closes().insert(key.clone(), closing.clone());
-    }
-    let registered = closing.clone();
+        // Created beside the insert, so every path out of the task removes
+        // the entry.
+        FacetCloseRegistration {
+            key,
+            channel: closing.clone(),
+        }
+    });
     asyncrt::spawn(async move {
+        // Dropped with the task, after the close has reported.
+        let _registered = registered;
         let outcome = close.await;
         if let Err(error) = &outcome {
             tracing::warn!(%error, "an aborted facet did not close");
         }
         let _ = ended.send(Some(outcome));
-        if let Some(key) = key {
-            let mut closes = facet_closes();
-            if closes
-                .get(&key)
-                .is_some_and(|close| close.same_channel(&registered))
-            {
-                closes.remove(&key);
-            }
-        }
     })
     .detach();
     let async_id = asyncrt::enqueue(async move { close_ended(closing).await.map(|()| Vec::new()) });

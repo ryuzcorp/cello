@@ -783,15 +783,20 @@ impl Pool {
     /// and, until this existed, the reason it was dead code hiding a leak.
     ///
     /// Retire at most one isolate, and never the last live one (`retire`'s
-    /// `keep_live`). Stateless pools use this paced maintenance so a quiet
-    /// interval does not discard every warm compiled Worker.
+    /// `keep_live`) -- unless the node is shedding. Stateless pools use this
+    /// paced maintenance so a quiet interval does not discard every warm
+    /// compiled Worker; a node over a memory ceiling is the exception, where
+    /// the heap is worth more than the load a later request pays.
     pub fn reap(&self) {
         // Maintenance runs on a Tokio worker. Skip this pass when a blocking
         // cell start is compiling an isolate instead of blocking the worker.
         let Ok(_maintenance) = self.maintenance.try_write() else {
             return;
         };
-        self.retire_one(1);
+        // The latch admission reads, so retirement and admission agree on
+        // whether this node is giving resources back.
+        let keep_live = usize::from(!crate::ownership_store::node_is_shedding());
+        self.retire_one(keep_live);
         self.free_retired();
     }
 
@@ -1011,6 +1016,10 @@ mod tests {
     use super::*;
     use crate::js::{Compat, Worker, WorkerConfig, WorkerConfigOptions};
 
+    /// `node_is_shedding` is one process-wide latch, so the two reap tests
+    /// must not observe each other's pressure state.
+    static SHED_LATCH: Mutex<()> = Mutex::new(());
+
     fn test_config() -> Arc<WorkerConfig> {
         Arc::new(WorkerConfig::new(WorkerConfigOptions {
             src: "export default { fetch() { return new Response('ok'); } };".to_string(),
@@ -1030,29 +1039,39 @@ mod tests {
         }))
     }
 
+    /// A pool of `count` idle isolates built from one test script.
+    fn idle_pool(count: usize) -> Pool {
+        let config = test_config();
+        let pool = Pool::new(
+            cello_logic::isolate::PoolLimits {
+                grow_at: 2,
+                shrink_under: 1,
+                max_stateless: 4,
+                max_requests: None,
+                max_cells: 32,
+            },
+            std::time::Duration::from_millis(10),
+            Box::new(move || Worker::load_config(config.clone())),
+        );
+        for _ in 0..count {
+            pool.warm().expect("an idle isolate");
+        }
+        pool
+    }
+
     /// A quiet stateless pool keeps its last isolate: `warm` exists so the
     /// next request does not reload the script (over a second for a large
     /// one), and the paced reap used to hand it exactly that cost.
     #[test]
     fn a_quiet_reap_keeps_the_last_live_isolate() {
+        let _latch = SHED_LATCH
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let runtime = crate::asyncrt::shared_test_runtime();
         crate::runtime::init_engine();
         runtime.block_on(async {
-            let config = test_config();
-            let pool = Pool::new(
-                cello_logic::isolate::PoolLimits {
-                    grow_at: 2,
-                    shrink_under: 1,
-                    max_stateless: 4,
-                    max_requests: None,
-                    max_cells: 32,
-                },
-                std::time::Duration::from_millis(10),
-                Box::new(move || Worker::load_config(config.clone())),
-            );
             // A burst grew the pool to two isolates, and both are idle.
-            pool.warm().expect("first isolate");
-            pool.warm().expect("second isolate");
+            let pool = idle_pool(2);
             assert_eq!(pool.live(), 2);
             // A quiet pass gives the burst's isolate back; no later one takes
             // the last, which the next request would rebuild.
@@ -1060,6 +1079,39 @@ mod tests {
                 pool.reap();
                 assert_eq!(pool.live(), 1);
             }
+        });
+    }
+
+    /// The exemption above is only for a node with memory to spare. A node
+    /// over its ceiling is shedding (`node_is_shedding`, the latch admission
+    /// reads), and it gives the last warm isolate back rather than hold a
+    /// heap it needs -- the next request pays the load, which is the point.
+    #[test]
+    fn a_shedding_reap_gives_the_last_isolate_back() {
+        let _latch = SHED_LATCH
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let runtime = crate::asyncrt::shared_test_runtime();
+        crate::runtime::init_engine();
+        runtime.block_on(async {
+            let load = Arc::new(crate::ownership_store::LiveLoad::default());
+            crate::ownership_store::set_node_load(load.clone());
+            assert!(
+                crate::asyncrt::services()
+                    .node_load()
+                    .is_some_and(|current| Arc::ptr_eq(&current, &load)),
+                "the test's load latch is the one the node reads"
+            );
+            let pool = idle_pool(2);
+            pool.reap();
+            assert_eq!(pool.live(), 1, "no pressure: the warm isolate stays");
+            load.pressured
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            assert!(crate::ownership_store::node_is_shedding());
+            pool.reap();
+            assert_eq!(pool.live(), 0, "shedding: the last isolate goes back");
+            load.pressured
+                .store(false, std::sync::atomic::Ordering::Relaxed);
         });
     }
 }

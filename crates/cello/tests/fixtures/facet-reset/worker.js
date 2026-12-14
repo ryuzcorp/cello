@@ -10,21 +10,32 @@ export class Child extends DurableObject {
     this.born = `${Date.now()}:${Math.random()}`;
   }
 
-  // Opens a write transaction and keeps it open. Until the run that holds it
-  // stops, its database is locked: another run of this facet cannot open it
-  // for writing. The marker line is the only signal that reaches the caller
-  // while the transaction is open, since the reply waits on its write.
-  hold() {
+  // Keeps a write transaction open most of the time, so the facet's database
+  // is locked against any other run of it, and commits `churn` every so
+  // often, so a later caller can see whether this run is still writing. The
+  // marker line is the only signal that reaches the caller while the first
+  // transaction is open, since the reply waits on that transaction's write.
+  churn() {
+    const born = this.born;
     this.ctx.waitUntil(
-      this.ctx.storage
-        .transaction(async () => {
-          this.ctx.storage.kv.put('held', this.born);
-          console.log(`facet-reset held ${this.born}`);
-          await sleep(600_000);
-        })
-        .catch(() => {}),
+      (async () => {
+        for (let round = 1; round < 1000; round++) {
+          try {
+            await this.ctx.storage.transaction(async () => {
+              this.ctx.storage.kv.put('churn', `${born}:${round}`);
+              if (round === 1) console.log(`facet-reset held ${born}`);
+              await sleep(1500);
+            });
+          } catch {}
+          await sleep(50);
+        }
+      })(),
     );
-    return this.born;
+    return born;
+  }
+
+  churned() {
+    return this.ctx.storage.kv.get('churn') ?? null;
   }
 
   async write(value) {
@@ -44,8 +55,10 @@ export class Parent extends DurableObject {
     const url = new URL(request.url);
     try {
       switch (url.pathname) {
-        case '/hold':
-          return new Response(await this.facet().hold());
+        case '/churn':
+          return new Response(await this.facet().churn());
+        case '/churned':
+          return new Response(String(await this.facet().churned()));
         case '/write':
           return new Response(await this.facet().write(url.searchParams.get('a')));
         case '/throw':
@@ -54,6 +67,20 @@ export class Parent extends DurableObject {
             throw new Error('the block failed');
           });
           return new Response('unreachable');
+        case '/stale':
+          // The same reset from a reaction the event no longer owns: by the
+          // time the block fails, `ctx` is not the executing cell.
+          this.ctx.waitUntil(
+            (async () => {
+              await sleep(50);
+              try {
+                await this.ctx.blockConcurrencyWhile(async () => {
+                  throw new Error('the stale block failed');
+                });
+              } catch {}
+            })(),
+          );
+          return new Response('scheduled');
         case '/abort':
           this.ctx.abort(new Error('the parent stopped'));
           return new Response('unreachable');

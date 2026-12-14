@@ -4176,7 +4176,14 @@ class DurableObjectFacets {
       });
     const invoke = async (operation) => {
       if (record.aborted) throw record.error;
-      return operation(await start());
+      const loaded = await start();
+      // An abort while the startup callback was settling: the facet never
+      // opened its database (only `operation` opens it), and it must not
+      // now. That is why `_abort` has nothing to close for an unsettled
+      // start, and why this check, not a deferred close, is what stops a
+      // run that would otherwise open after its abort.
+      if (record.aborted) throw record.error;
+      return operation(loaded);
     };
     const target = {};
     // Methods share the loaded-worker RPC transport. A facet stub is not
@@ -4247,9 +4254,22 @@ class DurableObjectFacets {
     // A loaded run closes now, not in a reaction: `ctx.abort()` terminates
     // the calling event as soon as this returns. The host runs the close on
     // its own, and the facet's next run waits for it there.
-    const barrier = record.loaded !== undefined ? close(record.loaded)
-      : record.started === null ? Promise.resolve()
-      : record.started.then(close, () => {});
+    //
+    // An unsettled start has opened nothing to close: the database opens
+    // with the call that follows `start()`, and `invoke` refuses that call
+    // once the record is aborted. Closing it here would also name a scope
+    // a replacement run may already share, so a failure is contained in a
+    // rejected barrier rather than thrown at the caller.
+    let barrier;
+    if (record.loaded === undefined) {
+      barrier = Promise.resolve();
+    } else {
+      try {
+        barrier = close(record.loaded);
+      } catch (error) {
+        barrier = Promise.reject(error);
+      }
+    }
     this._barriers.set(name, barrier);
     const clear = () => {
       if (this._barriers.get(name) === barrier) this._barriers.delete(name);
@@ -4265,7 +4285,19 @@ class DurableObjectFacets {
   // keeps its timers, sockets, and database connection beside the run its
   // replacement starts.
   _abortAll(reason) {
-    for (const name of Array.from(this._running.keys())) this._abort(name, reason);
+    // `#resetAfterConcurrencyFailure` and `abort()` call this before they
+    // terminate the event, so a throw here would leave the object neither
+    // reset nor terminated. A facet the host refuses (a stale reaction) is
+    // logged and dropped; the reset below is what breaks the object.
+    for (const name of Array.from(this._running.keys())) {
+      try {
+        this._abort(name, reason);
+      } catch (error) {
+        try {
+          console.error(`a facet did not abort: ${name}`, error);
+        } catch {}
+      }
+    }
   }
   delete(name) {
     name = this._validName(name);
