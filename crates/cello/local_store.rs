@@ -164,11 +164,13 @@ fn prefix_upper(prefix: &str) -> Option<Vec<u8>> {
     Some(bound)
 }
 
-/// The listing statement `metadata()` prepares, shared with the plan
-/// test: the test EXPLAINs exactly this string, so a regression to the
+/// The listing statement [`LocalStore::scan`] prepares, shared with the
+/// plan test: the test EXPLAINs exactly this string, so a regression to the
 /// unprefixable full scan fails there instead of passing against a
-/// hand-copied query. `bounded` selects the prefix-range form; the
-/// empty-prefix form needs only the lower bound.
+/// hand-copied query. `?1` is where the seek starts, the later of the
+/// prefix and a page cursor; `?2` is the cursor itself, excluded, or NULL.
+/// `bounded` selects the prefix-range form, whose `?3` is the prefix's
+/// upper bound; the empty-prefix form needs only the lower bound.
 fn listing_sql(bounded: bool) -> &'static str {
     if bounded {
         // The upper bound is bytes, not necessarily UTF-8, so it
@@ -178,11 +180,13 @@ fn listing_sql(bounded: bool) -> &'static str {
         // compares byte-wise under BINARY collation.
         "SELECT key, CAST(X'' AS BLOB), etag, etag_md5, version, modified_ms,
                 attributes, length(body)
-         FROM objects WHERE key >= ?1 AND key < CAST(?2 AS TEXT) ORDER BY key"
+         FROM objects
+         WHERE key >= ?1 AND (?2 IS NULL OR key <> ?2) AND key < CAST(?3 AS TEXT)
+         ORDER BY key"
     } else {
         "SELECT key, CAST(X'' AS BLOB), etag, etag_md5, version, modified_ms,
                 attributes, length(body)
-         FROM objects WHERE key >= ?1 ORDER BY key"
+         FROM objects WHERE key >= ?1 AND (?2 IS NULL OR key <> ?2) ORDER BY key"
     }
 }
 
@@ -252,20 +256,43 @@ impl LocalStore {
     /// prefix check in each caller stays, so the SQL bound only ever
     /// narrows what the filter would keep anyway.
     fn metadata(&self, prefix: &str) -> object_store::Result<Vec<StoredObject>> {
+        let mut objects = Vec::new();
+        self.scan(prefix, None, |object| {
+            objects.push(object);
+            Ok(true)
+        })?;
+        Ok(objects)
+    }
+
+    /// Visit, in key order and without reading any body, the rows under one
+    /// byte-prefix that sort after `after`, until `visit` returns false.
+    /// The seek starts at the later of the prefix and the cursor, so a late
+    /// page does not re-read every earlier page's index entries, and the
+    /// rows are stepped one at a time, so a page stops reading at its limit
+    /// instead of collecting the rest of the prefix first.
+    fn scan(
+        &self,
+        prefix: &str,
+        after: Option<&str>,
+        mut visit: impl FnMut(StoredObject) -> object_store::Result<bool>,
+    ) -> object_store::Result<()> {
         let connection = self.connect()?;
         let upper = prefix_upper(prefix);
+        let start = after.map_or(prefix, |after| after.max(prefix));
         let mut statement = connection
             .prepare(listing_sql(upper.is_some()))
             .map_err(db_error)?;
-        let rows = match upper {
-            Some(upper) => statement.query_map(
-                params![prefix, upper.as_slice()],
-                StoredObject::from_listing_row,
-            ),
-            None => statement.query_map(params![prefix], StoredObject::from_listing_row),
+        let mut rows = match &upper {
+            Some(upper) => statement.query(params![start, after, upper.as_slice()]),
+            None => statement.query(params![start, after]),
         }
         .map_err(db_error)?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(db_error)
+        while let Some(row) = rows.next().map_err(db_error)? {
+            if !visit(StoredObject::from_listing_row(row).map_err(db_error)?)? {
+                break;
+            }
+        }
+        Ok(())
     }
 
     fn put_sync(
@@ -826,13 +853,13 @@ impl PaginatedListStore for LocalStore {
         let delimiter = options.delimiter.as_deref();
         let limit = options.max_keys.unwrap_or(usize::MAX);
         let mut entries: Vec<(String, Option<Path>, Option<ObjectMeta>)> = Vec::new();
-        for object in self.metadata(prefix)? {
+        // The scan starts past the cursor and stops at the first entry past
+        // the limit: that entry only tells the page is truncated, and the
+        // delimiter group before it is complete because a new entry began.
+        self.scan(prefix, after, |object| {
             let Some(remainder) = object.key.strip_prefix(prefix) else {
-                continue;
+                return Ok(true);
             };
-            if after.is_some_and(|after| object.key.as_str() <= after) {
-                continue;
-            }
             let common = delimiter.and_then(|delimiter| {
                 remainder.find(delimiter).map(|index| {
                     stored_location(&format!("{prefix}{}{}", &remainder[..index], delimiter))
@@ -843,14 +870,15 @@ impl PaginatedListStore for LocalStore {
                 if let Some((last, Some(previous), _)) = entries.last_mut() {
                     if *previous == common {
                         *last = object.key;
-                        continue;
+                        return Ok(true);
                     }
                 }
                 entries.push((object.key, Some(common), None));
             } else {
                 entries.push((object.key.clone(), None, Some(object_meta(&object)?)));
             }
-        }
+            Ok(entries.len() <= limit)
+        })?;
         let truncated = entries.len() > limit;
         entries.truncate(limit);
         let page_token = truncated
@@ -1322,7 +1350,9 @@ mod tests {
             .prepare(&format!("EXPLAIN QUERY PLAN {}", listing_sql(true)))
             .unwrap();
         let plan: Vec<String> = statement
-            .query_map(params!["a/", b"a0".as_slice()], |row| row.get(3))
+            .query_map(params!["a/", None::<&str>, b"a0".as_slice()], |row| {
+                row.get(3)
+            })
             .unwrap()
             .collect::<Result<_, _>>()
             .unwrap();
@@ -1339,7 +1369,7 @@ mod tests {
             .prepare(&format!("EXPLAIN QUERY PLAN {}", listing_sql(false)))
             .unwrap();
         let plan: Vec<String> = statement
-            .query_map(params![""], |row| row.get(3))
+            .query_map(params!["", None::<&str>], |row| row.get(3))
             .unwrap()
             .collect::<Result<_, _>>()
             .unwrap();
@@ -1348,6 +1378,169 @@ mod tests {
                 .any(|step| step.contains("SEARCH") && step.contains("objects_listing")),
             "the empty-prefix listing must seek the covering index too: {plan:?}"
         );
+    }
+
+    /// Bytes this thread has read through system calls so far. The caller
+    /// asserts the counter moved, so a kernel that stopped accounting for
+    /// this thread cannot make its budget assertion vacuous.
+    #[cfg(target_os = "linux")]
+    #[allow(clippy::disallowed_methods)] // the kernel's counter, not node storage
+    fn read_bytes() -> u64 {
+        let io = std::fs::read_to_string("/proc/thread-self/io")
+            .expect("/proc/thread-self/io is readable");
+        io.lines()
+            .find_map(|line| line.strip_prefix("rchar: "))
+            .expect("/proc/thread-self/io carries rchar")
+            .trim()
+            .parse()
+            .expect("rchar is a byte count")
+    }
+
+    /// A paginated listing reads its own page, not the prefix it pages
+    /// through: the seek starts at the cursor and the scan stops one entry
+    /// past the limit. Collecting the whole prefix per page made a `list()`
+    /// over N keys cost N reads per page.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_page_reads_its_own_keys_not_the_whole_prefix() {
+        let (_dir, store) = open_store();
+        // Small rows: the metadata scan a page used to repeat is visible
+        // even when no body is ever read.
+        store
+            .connect()
+            .unwrap()
+            .execute_batch(
+                "WITH RECURSIVE n(i) AS (
+                   VALUES(0) UNION ALL SELECT i + 1 FROM n WHERE i < 99999
+                 ) INSERT INTO objects(key, body, etag, etag_md5, version, modified_ms, attributes)
+                   SELECT printf('bulk/%06d', i), X'01', i, printf('%d', i),
+                          CAST(i AS TEXT), 1000, '[]' FROM n;",
+            )
+            .unwrap();
+        let runtime = crate::asyncrt::shared_test_runtime();
+        runtime.block_on(async {
+            // Both page ends: without the limit the first page scans the
+            // rest of the prefix, and without the cursor seek a late page
+            // re-reads every earlier page.
+            for (after, expected) in [
+                (None, "bulk/000000"),
+                (Some("bulk/099997"), "bulk/099998"),
+                (Some("bulk/099998"), "bulk/099999"),
+            ] {
+                let before = read_bytes();
+                let page = store
+                    .list_paginated(
+                        Some("bulk/"),
+                        PaginatedListOptions {
+                            max_keys: Some(1),
+                            page_token: after.map(str::to_owned),
+                            // The page token wins over the offset, so the
+                            // offset rides only the cursorless first page,
+                            // where it must not move the seek behind the
+                            // prefix.
+                            offset: after.is_none().then(|| "a".to_string()),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .unwrap();
+                let read = read_bytes() - before;
+                assert_eq!(page.result.objects.len(), 1, "{after:?}");
+                assert_eq!(
+                    page.result.objects[0].location.as_ref(),
+                    expected,
+                    "{after:?}"
+                );
+                assert_eq!(
+                    page.page_token.as_deref(),
+                    (expected != "bulk/099999").then_some(expected),
+                    "{after:?}"
+                );
+                assert!(
+                    read > 0 && read < 256 * 1024,
+                    "the page after {after:?} read {read} bytes; the thread's \
+                     read counter must move and stay within the page budget"
+                );
+            }
+        });
+    }
+
+    /// A delimiter page walk resumes exactly where the previous page stopped:
+    /// a group split by the page limit neither repeats nor skips its keys,
+    /// and the walk's concatenation is the unpaginated listing.
+    #[test]
+    fn delimiter_pages_resume_without_repeating_a_group() {
+        let (_dir, store) = open_store();
+        for key in ["a/1", "a/2", "b/1", "b/2"] {
+            put(&store, key, 1);
+        }
+        let runtime = crate::asyncrt::shared_test_runtime();
+        runtime.block_on(async {
+            let unpaginated = store
+                .list_with_delimiter(Some(&Path::from("")))
+                .await
+                .unwrap();
+            let mut common_prefixes = Vec::new();
+            let mut objects = Vec::new();
+            let mut token: Option<String> = None;
+            let mut pages = 0;
+            loop {
+                let page = store
+                    .list_paginated(
+                        Some(""),
+                        PaginatedListOptions {
+                            max_keys: Some(1),
+                            delimiter: Some(std::borrow::Cow::Borrowed("/")),
+                            page_token: token.clone(),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    page.result.objects.len() + page.result.common_prefixes.len(),
+                    1,
+                    "a one-key page: {page:?}"
+                );
+                objects.extend(
+                    page.result
+                        .objects
+                        .iter()
+                        .map(|object| object.location.to_string()),
+                );
+                common_prefixes.extend(
+                    page.result
+                        .common_prefixes
+                        .iter()
+                        .map(|prefix| prefix.to_string()),
+                );
+                pages += 1;
+                token = page.page_token;
+                if token.is_none() {
+                    break;
+                }
+                assert!(pages < 8, "a walk over two groups terminates: {token:?}");
+            }
+            assert_eq!(pages, 2, "one page per group");
+            // A common prefix parses as the directory key, its separator
+            // dropped by `object_store::path::Path`, as `list_with_delimiter`
+            // reports it. The walk resumes at the group's last key, so each
+            // group appears once and no key is split across pages.
+            assert_eq!(
+                common_prefixes,
+                ["a", "b"],
+                "every group is resumed exactly once"
+            );
+            assert_eq!(
+                objects,
+                unpaginated
+                    .objects
+                    .iter()
+                    .map(|object| object.location.to_string())
+                    .collect::<Vec<_>>(),
+                "a walk's objects are the unpaginated listing's"
+            );
+        });
     }
 
     /// R2's `etag` is the object's content hash and its `version` is a
