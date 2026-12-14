@@ -1710,4 +1710,44 @@ mod serving_version_tests {
             );
         });
     }
+
+    /// A first claim does not land over a lost owner record. The core claims
+    /// from an owner read that found neither a record nor LTX, and it may act
+    /// on that read long after it: by then another node may have claimed the
+    /// cell, shipped LTX and lost the record. The claim must be refused and
+    /// leave the record missing (meln1k/cellDST ce9f84c).
+    #[test]
+    fn a_first_claim_does_not_land_over_a_lost_record() {
+        let runtime = crate::asyncrt::shared_test_runtime();
+        runtime.block_on(async {
+            let bucket = crate::bucket::Bucket::for_test();
+            let ownership = crate::actor::Ownership::Bucket(Arc::new(BucketOwnership::new(
+                bucket.clone(),
+                bucket.clone(),
+                "n1".to_string(),
+                "probe".to_string(),
+            )));
+            // What another node's epoch left once its record was lost.
+            bucket
+                .put(
+                    "cells/do:c0/ltx/e1/0000000000000001-0000000000000001.ltx",
+                    vec![1, 2, 3],
+                )
+                .await
+                .expect("the LTX lands");
+            let outcome = ownership
+                .cas_owner("do:c0", CasGuard::Absent, 1)
+                .await
+                .expect("the claim check answers");
+            assert_eq!(outcome, CasOutcome::Rejected);
+            assert!(
+                bucket
+                    .get("cells/do:c0/own.json")
+                    .await
+                    .expect("a read")
+                    .is_none(),
+                "the claim wrote a record over a lost one"
+            );
+        });
+    }
 }
