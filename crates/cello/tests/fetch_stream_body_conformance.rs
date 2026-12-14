@@ -299,16 +299,23 @@ impl TestNode {
             child.stderr.take().expect("piped stderr"),
             Arc::clone(&lines),
         );
+        // The kill-on-drop guard exists before the readiness poll, so a boot
+        // timeout or an early child exit cannot leak a running server.
+        let mut node = Self {
+            child,
+            public: String::new(),
+        };
         let deadline = Instant::now() + Duration::from_secs(120);
         loop {
-            if let Some(status) = child.try_wait().expect("poll child") {
+            if let Some(status) = node.child.try_wait().expect("poll child") {
                 panic!("cello dev exited during boot: {status}");
             }
             if let Some(public) = announced(&lines, "cello listening on ") {
                 if request(&public, "/health")
                     .is_some_and(|response| response.starts_with("HTTP/1.1 200"))
                 {
-                    return Self { child, public };
+                    node.public = public;
+                    return node;
                 }
             }
             assert!(Instant::now() < deadline, "cello dev did not become ready");
