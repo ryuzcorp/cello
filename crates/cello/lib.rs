@@ -9,6 +9,22 @@
 //! `cello_logic::on_event`. Adapter futures never borrow core state; they send
 //! versioned completion events back through its mailbox.
 
+/// Print one diagnostic line to stderr as a single write.
+///
+/// These lines share the stream with the tracing subscriber, and `eprintln!`
+/// emits each format fragment through its own lock acquisition: a concurrent
+/// tracing event can land in the middle of one, so the line an operator (or a
+/// test) reads is two half messages. Holding the stderr lock across the whole
+/// line keeps the two writers from interleaving inside a message.
+#[macro_export]
+macro_rules! diagnostic {
+    ($($arg:tt)*) => {{
+        let line = format!("{}\n", format_args!($($arg)*));
+        let mut stderr = std::io::stderr().lock();
+        let _ = std::io::Write::write_all(&mut stderr, line.as_bytes());
+    }};
+}
+
 mod tokio_select;
 #[doc(hidden)]
 pub use tokio_select::__asyncrt_select_support;

@@ -6638,7 +6638,7 @@ mod sourcemap_tests {
     #[test]
     fn sourcemap_flag_leaves_deployed_bytes_identical() {
         if !esbuild_available() {
-            eprintln!("skipping: esbuild not on PATH");
+            crate::diagnostic!("skipping: esbuild not on PATH");
             return;
         }
         let root = tempfile::tempdir().unwrap();
@@ -6665,7 +6665,7 @@ mod sourcemap_tests {
     #[test]
     fn sourcemap_points_at_the_marker_line() {
         if !esbuild_available() {
-            eprintln!("skipping: esbuild not on PATH");
+            crate::diagnostic!("skipping: esbuild not on PATH");
             return;
         }
         let root = tempfile::tempdir().unwrap();
@@ -7079,7 +7079,7 @@ mod sourcemap_tests {
     #[test]
     fn bundled_imports_outside_the_project_are_refused() {
         if !esbuild_available() {
-            eprintln!("skipping: esbuild not on PATH");
+            crate::diagnostic!("skipping: esbuild not on PATH");
             return;
         }
         let tree = tempfile::tempdir().unwrap();
@@ -7138,7 +7138,7 @@ mod sourcemap_tests {
     #[test]
     fn read_root_admits_hoisted_node_modules() {
         if !esbuild_available() {
-            eprintln!("skipping: esbuild not on PATH");
+            crate::diagnostic!("skipping: esbuild not on PATH");
             return;
         }
         let tree = tempfile::tempdir().unwrap();
@@ -7200,11 +7200,11 @@ mod sourcemap_tests {
     #[test]
     fn confined_esbuild_reads_nothing_outside_the_project() {
         if !esbuild_available() {
-            eprintln!("skipping: esbuild not on PATH");
+            crate::diagnostic!("skipping: esbuild not on PATH");
             return;
         }
         if !esbuild_confined() {
-            eprintln!("skipping: this kernel offers no Landlock");
+            crate::diagnostic!("skipping: this kernel offers no Landlock");
             return;
         }
         let tree = tempfile::tempdir().unwrap();
@@ -7539,7 +7539,7 @@ mod sourcemap_tests {
     #[test]
     fn bundled_entry_through_an_in_tree_link_still_bundles() {
         if !esbuild_available() {
-            eprintln!("skipping: esbuild not on PATH");
+            crate::diagnostic!("skipping: esbuild not on PATH");
             return;
         }
         let project = tempfile::tempdir().unwrap();

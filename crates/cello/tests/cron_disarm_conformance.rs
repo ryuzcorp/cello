@@ -300,11 +300,25 @@ fn dropping_triggers_crons_disarms_the_schedule() {
     // failure is expected (the flip moves the cell, or the first overdue
     // scan finds it); what must not happen is the waker re-hinting a cell
     // that no node can ever run.
+    //
+    // The search is on the diagnostic's error text, not its "for <cell>:"
+    // prefix: both halves are one line only because shell diagnostics hold
+    // the stderr lock, and a split would hide the class name on a line of its
+    // own. The equality below is what says "one whole line" -- a timeout here
+    // must mean no failure was reported, never a failure that was reported in
+    // two pieces.
     let failed = format!("for .cron:{SCRIPT}: no Worker exports Durable Object class .cron");
+    let class_text = "no Worker exports Durable Object class .cron";
     poll_until(
         "the retired class fails to start",
         Duration::from_secs(75),
-        || (node.count(&failed) > 0).then(String::new),
+        || (node.count(class_text) > 0).then(String::new),
+    );
+    assert_eq!(
+        node.count(class_text),
+        node.count(&failed),
+        "a shell diagnostic must be one line, not two fragments\n{}",
+        node.dump()
     );
     let start_failures = node.count(&failed);
     let runs = node.count(&ran);

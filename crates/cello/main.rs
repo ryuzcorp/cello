@@ -3119,7 +3119,7 @@ async fn handle_ingress(
                     }
                     Ok(None) => {}
                     Err(error) => {
-                        eprintln!("cello asset response failed for {path}: {error:#}");
+                        cello::diagnostic!("cello asset response failed for {path}: {error:#}");
                         return response(
                             StatusCode::BAD_GATEWAY,
                             "Active deployment asset is unavailable",
@@ -5344,7 +5344,9 @@ async fn async_main(
                         break;
                     }
                     if let Err(error) = recovered.as_ref() {
-                        eprintln!("cello predecessor recovery attempt {attempt} failed: {error:#}");
+                        cello::diagnostic!(
+                            "cello predecessor recovery attempt {attempt} failed: {error:#}"
+                        );
                     }
                     // At least one full TTL between attempts, so a
                     // refused-because-live predecessor lease has expired
@@ -5969,7 +5971,7 @@ async fn async_main(
                 let app = app.clone();
                 websockets.push(Box::pin(async move {
                     if let Err(error) = outbound_websocket_task(app, outbound).await {
-                        eprintln!("cello outbound WebSocket failed: {error:#}");
+                        cello::diagnostic!("cello outbound WebSocket failed: {error:#}");
                     }
                 }));
             }
@@ -5997,11 +5999,11 @@ async fn async_main(
                     match runtime.replication_status() {
                         Ok(None) => {}
                         Ok(Some(status)) => {
-                            eprintln!("SELF-FENCE: replication process exited unexpectedly: {status}");
+                            cello::diagnostic!("SELF-FENCE: replication process exited unexpectedly: {status}");
                             exit_flushed(3);
                         }
                         Err(error) => {
-                            eprintln!("SELF-FENCE: replication process health check failed: {error}");
+                            cello::diagnostic!("SELF-FENCE: replication process health check failed: {error}");
                             exit_flushed(3);
                         }
                     }
@@ -6465,7 +6467,7 @@ async fn async_main(
                     let app = app.clone();
                     websockets.push(Box::pin(async move {
                         if let Err(error) = outbound_websocket_task(app, outbound).await {
-                            eprintln!("cello outbound WebSocket failed: {error:#}");
+                            cello::diagnostic!("cello outbound WebSocket failed: {error:#}");
                         }
                     }));
                 }
@@ -6560,7 +6562,7 @@ async fn async_main(
             ),
         }
     } else if !drained {
-        eprintln!(
+        cello::diagnostic!(
             "cello preserve drain reached its {drain_ms}ms deadline: connections={} do_calls={} gate_calls={} service_calls={} queue_calls={} asset_calls={} websockets={}",
             connections.len(),
             do_calls.len(),
@@ -6611,7 +6613,7 @@ async fn async_main(
             owner.quiesce_and_seal_within(remaining).await
         };
         if !completed {
-            eprintln!("cello durability quiesce exceeded the process deadline");
+            cello::diagnostic!("cello durability quiesce exceeded the process deadline");
         }
         completed
     } else {
@@ -6689,7 +6691,7 @@ async fn async_main(
             owner.shutdown_local_within(remaining).await
         };
         if !completed {
-            eprintln!("cello local durability shutdown exceeded the process deadline");
+            cello::diagnostic!("cello local durability shutdown exceeded the process deadline");
         }
         completed
     } else {
@@ -6763,13 +6765,13 @@ async fn async_main(
                 None => "no-bucket-durability",
             };
             if !mode_proven {
-                eprintln!(
+                cello::diagnostic!(
                     "cello drain proof refused: a Handoff stop is per-node; stop with \
                      POST /shutdown?handoff=preserve, or pass --drain-proof-handoff to \
                      accept the released-cells certificate"
                 );
             }
-            eprintln!(
+            cello::diagnostic!(
                 "cello drain proof incomplete (mode={shutdown_mode:?} drained={drained} \
                  durability_quiesced={durability_quiesced} node_log={seal} \
                  local_shutdown={local_shutdown_complete} invokes_quiet={invokes_quiet}); \

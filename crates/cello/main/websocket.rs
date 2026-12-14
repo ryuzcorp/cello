@@ -2623,21 +2623,21 @@ async fn run_websocket_upgrade(
         }
         (Ok(socket), PendingWebSocket::Tunnel { upgrade, .. }) => {
             if let Err(error) = super::peer_tunnel::splice(socket.into_inner(), upgrade).await {
-                eprintln!("cello tunneled WebSocket splice ended: {error:#}");
+                cello::diagnostic!("cello tunneled WebSocket splice ended: {error:#}");
             }
         }
         (Ok(socket), PendingWebSocket::Cell(target)) => {
             websocket_task(task_app, target, socket).await;
         }
         (Err(error), PendingWebSocket::Worker(_)) => {
-            eprintln!("cello Worker WebSocket upgrade failed: {error}");
+            cello::diagnostic!("cello Worker WebSocket upgrade failed: {error}");
         }
         (Err(error), PendingWebSocket::Cell(target)) => {
-            eprintln!("cello WebSocket upgrade failed: {error}");
+            cello::diagnostic!("cello WebSocket upgrade failed: {error}");
             finish_websocket(&task_app, &target, 1006, String::new(), false).await;
         }
         (Err(error), PendingWebSocket::Tunnel { .. }) => {
-            eprintln!("cello tunneled WebSocket upgrade failed: {error}");
+            cello::diagnostic!("cello tunneled WebSocket upgrade failed: {error}");
         }
     }
 }

@@ -6747,12 +6747,12 @@ impl NodeLogManager {
             // No record was ever published, which the ack path cannot do:
             // the record is created before the first acknowledgement. This
             // session therefore acknowledged nothing outside the bucket.
-            eprintln!("node-log close: no folded log; nothing to seal");
+            crate::diagnostic!("node-log close: no folded log; nothing to seal");
             self.record_seal_proof(LogSealProof::NoRecord);
             return;
         };
         let Ok(record) = log_from_wire(&current) else {
-            eprintln!("node-log close: folded log unreadable; left as is");
+            crate::diagnostic!("node-log close: folded log unreadable; left as is");
             return;
         };
         if record.state == LogState::Sealed {
@@ -6782,7 +6782,7 @@ impl NodeLogManager {
             Self::shipper_batch_in_flight(&shipper),
             per_cell_complete,
         ) {
-            eprintln!(
+            crate::diagnostic!(
                 "node-log close: not sealable (record epoch {} state {:?}, shipper epoch {}); record left open",
                 record.epoch, record.state, shipper.epoch
             );
@@ -6798,9 +6798,9 @@ impl NodeLogManager {
         {
             Ok(()) => {
                 self.record_seal_proof(LogSealProof::Sealed);
-                eprintln!("node-log close: sealed epoch {}", sealed.epoch);
+                crate::diagnostic!("node-log close: sealed epoch {}", sealed.epoch);
             }
-            Err(error) => eprintln!("node-log close: seal not durable: {error:#}"),
+            Err(error) => crate::diagnostic!("node-log close: seal not durable: {error:#}"),
         }
     }
 
@@ -6835,12 +6835,12 @@ impl NodeLogManager {
         let Some(current) = transition.current() else {
             // See `close_gracefully`: no record means no acknowledgement,
             // because the record precedes the first one.
-            eprintln!("node-log close: no folded log; nothing to seal");
+            crate::diagnostic!("node-log close: no folded log; nothing to seal");
             self.record_seal_proof(LogSealProof::NoRecord);
             return;
         };
         let Ok(record) = log_from_wire(&current) else {
-            eprintln!("node-log close: folded log unreadable; left as is");
+            crate::diagnostic!("node-log close: folded log unreadable; left as is");
             return;
         };
         if record.state == LogState::Sealed {
@@ -6868,9 +6868,10 @@ impl NodeLogManager {
             self.flush_in_flight.load(Ordering::SeqCst),
             per_cell_complete,
         ) {
-            eprintln!(
+            crate::diagnostic!(
                 "node-log close: not sealable (record epoch {} state {:?}); record left open",
-                record.epoch, record.state
+                record.epoch,
+                record.state
             );
             return;
         }
@@ -6885,9 +6886,9 @@ impl NodeLogManager {
         {
             Ok(()) => {
                 self.record_seal_proof(LogSealProof::Sealed);
-                eprintln!("node-log close: sealed epoch {}", sealed.epoch);
+                crate::diagnostic!("node-log close: sealed epoch {}", sealed.epoch);
             }
-            Err(error) => eprintln!("node-log close: seal not durable: {error:#}"),
+            Err(error) => crate::diagnostic!("node-log close: seal not durable: {error:#}"),
         }
     }
 

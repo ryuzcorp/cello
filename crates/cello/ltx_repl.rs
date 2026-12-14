@@ -11215,7 +11215,7 @@ mod fanout_repro_tests {
                     assert_eq!(lat.len(), total, "every write recorded its ack latency");
                     lat.iter().sum::<u64>() / lat.len() as u64
                 };
-                eprintln!(
+                crate::diagnostic!(
                     "fanout cells={cells} writers={writers} writes={total} puts={puts} \
                      puts_per_write={:.2} wall_ms={} mean_ack_ms={:.1} max_concurrent_puts={}",
                     puts as f64 / total as f64,
@@ -11487,7 +11487,7 @@ mod fanout_repro_tests {
                     best = best.min(asyncrt::mono_us().saturating_sub(begin_us) / 1_000);
                     shutdown(repl).await;
                 }
-                eprintln!("fanout non-collapse cells={cells} best_wall_ms={best}");
+                crate::diagnostic!("fanout non-collapse cells={cells} best_wall_ms={best}");
                 walls_ms.push(best);
             }
             assert!(

@@ -363,7 +363,7 @@ async fn serve_do(
                 match upgrade.await {
                     Ok(socket) => super::websocket::websocket_task(app, target, socket).await,
                     Err(error) => {
-                        eprintln!("cello tunneled upgrade failed: {error}");
+                        cello::diagnostic!("cello tunneled upgrade failed: {error}");
                     }
                 }
             });
