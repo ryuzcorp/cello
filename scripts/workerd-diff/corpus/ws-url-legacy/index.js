@@ -101,6 +101,7 @@ export default {
       urlResults[name] = constructAndClose(url);
     }
     urlResults.urlObject = constructAndClose(new URL("ws://127.0.0.1:1/x"));
+    urlResults.numeric = constructAndClose(123);
     return report({
       urlResults,
       httpOpen: await openConnection(`${env.HELPER}/ws-url`),

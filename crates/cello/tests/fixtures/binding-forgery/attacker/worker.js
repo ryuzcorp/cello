@@ -45,6 +45,12 @@ const attempt = async (fn) => {
   }
 };
 
+// Test-only (CELLO_TEST_WAIT=1): a socket for a forged numeric id. The
+// public constructor rejects numeric URLs like workerd, so ownership probes
+// need the internal constructor hook to reach the host ops.
+const wsForId = (id) =>
+  globalThis.__celloSocketForIdForTestOnly(Number(id));
+
 const __wsUpgradeHeaders = {
   Upgrade: 'websocket',
   Connection: 'Upgrade',
@@ -748,7 +754,7 @@ export class AttackerDO extends DurableObject {
     if (sub === 'ws-accept-known') {
       const id = Number(new URL(req.url).searchParams.get('id'));
       return J(await attempt(async () => {
-        this.ctx.acceptWebSocket(new WebSocket(id));
+        this.ctx.acceptWebSocket(wsForId(id));
         return { accepted: true };
       }));
     }
@@ -757,7 +763,7 @@ export class AttackerDO extends DurableObject {
       let threw = 0;
       for (let i = 1; i <= n; i++) {
         try {
-          this.ctx.acceptWebSocket(new WebSocket(i));
+          this.ctx.acceptWebSocket(wsForId(i));
         } catch {
           threw++;
         }
@@ -766,7 +772,7 @@ export class AttackerDO extends DurableObject {
     }
     if (sub === 'ws-attach-known') {
       const id = Number(new URL(req.url).searchParams.get('id'));
-      new WebSocket(id).serializeAttachment({ pwned: 'ws-attach' });
+      wsForId(id).serializeAttachment({ pwned: 'ws-attach' });
       return J({ set: true });
     }
     if (sub === 'ws-autoresponse-forge') {
@@ -1445,12 +1451,12 @@ export default {
           // nothing may reach the victim.
           let refused = 0;
           for (let i = 1; i <= 512; i++) {
-            try { new WebSocket(i).send('pwned'); } catch { refused++; }
+            try { wsForId(i).send('pwned'); } catch { refused++; }
           }
           return { sprayed: 512, refused };
         }
         case 'ws-spray-close': {
-          for (let i = 1; i <= 512; i++) new WebSocket(i).close(4000, 'sprayed');
+          for (let i = 1; i <= 512; i++) wsForId(i).close(4000, 'sprayed');
           return { sprayed: 512 };
         }
         case 'tcp-probe': {

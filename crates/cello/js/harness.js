@@ -9967,6 +9967,11 @@ if (__test_wait_enabled())
 // CELLO_TEST_WAIT=1; production isolates never define it.
 if (__test_wait_enabled())
   globalThis.__celloSocketIdForTestOnly = (socket) => __wsState(socket).id;
+// Test-only: a socket for a forged numeric id, so ownership probes still
+// reach the host ops after the public constructor refuses numeric URLs.
+if (__test_wait_enabled())
+  globalThis.__celloSocketForIdForTestOnly = (id) =>
+    new WebSocket(Number(id), [], null, __wsInternalToken);
 // Test-only: how many sockets still hold an unaccepted backlog. Bounds that
 // only the harness knows (the retained-close count) are observed this way.
 if (__test_wait_enabled())
@@ -10460,7 +10465,7 @@ __cello.__dispatchEntrypointRpc =
 // to the id, accepted and targeted at the host queue, so send/close and the
 // shape are the interface's own (no own `_hibernatable` marker, #206).
 const __wsStub = __cello.__wsStub = (wsId) => {
-  const socket = new WebSocket(Number(wsId));
+  const socket = new WebSocket(Number(wsId), [], null, __wsInternalToken);
   const state = __wsState(socket);
   state.accepted = true;
   state.target = { id: state.id, scope: "" };
@@ -14894,8 +14899,9 @@ const __setEventHandler = (target, type, value) => {
     typeof value === "function";
   if (!isObject) {
     if (index >= 0) {
-      // A dispatch snapshot may still hold this entry; clear its value so
-      // clearing the handler mid-dispatch does not invoke the old function.
+      // A dispatch snapshot may still hold this entry; mark it removed and
+      // clear its value so clearing mid-dispatch does not invoke it.
+      list[index].removed = true;
       list[index].value = null;
       list.splice(index, 1);
     }
@@ -14909,7 +14915,9 @@ const __setEventHandler = (target, type, value) => {
     list = [];
     listeners.set(type, list);
   }
-  const entry = { value, once: false, [__eventHandlerEntry]: true };
+  const entry = {
+    value, once: false, removed: false, [__eventHandlerEntry]: true,
+  };
   // Deliberately not the handler itself: removeEventListener() must not
   // match it, and reassignment only swaps `value`.
   entry.callback = function (event) {
@@ -14942,7 +14950,7 @@ if (!globalThis.EventTarget) {
       const key = String(type);
       const list = this.#listeners.get(key) || [];
       if (list.some((e) => e.callback === callback)) return;
-      list.push({ callback, once: object && !!options.once });
+      list.push({ callback, once: object && !!options.once, removed: false });
       this.#listeners.set(key, list);
       // A type may react to its first listener (MessagePort starts on
       // addEventListener("message")); the hook is installed by message_channel.
@@ -14961,7 +14969,10 @@ if (!globalThis.EventTarget) {
       const list = this.#listeners.get(String(type));
       if (!list) return;
       const index = list.findIndex((e) => e.callback === callback);
-      if (index >= 0) list.splice(index, 1);
+      if (index >= 0) {
+        list[index].removed = true;
+        list.splice(index, 1);
+      }
     }
     dispatchEvent(event) {
       if (!(event instanceof Event))
@@ -14984,7 +14995,7 @@ if (!globalThis.EventTarget) {
       for (const item of snapshot) {
         if (__eventHooks.stopImmediate(event)) break;
         // A listener removed earlier in this dispatch does not run.
-        if (!(this.#listeners.get(event.type) || []).includes(item)) continue;
+        if (item.removed) continue;
         if (item.once)
           this.removeEventListener(event.type, item.callback);
         if (typeof item.callback === "function")
@@ -15774,6 +15785,10 @@ const __sockets = __cello.__sockets = new Map();
 // host helper and no host field is a guest-visible member (#206).
 let __wsHooks;
 const __wsState = (ws) => __wsHooks.state(ws);
+// Internal callers only (pairs, hibernation stubs, response sockets) pass a
+// host id rather than a URL. A private token keeps a public numeric argument
+// on the URL path, where workerd rejects it as an invalid URL.
+const __wsInternalToken = Symbol("WebSocket internal");
 // Workerd's legacy constructor validates with kj::Url::tryParse(... REMOTE_HREF,
 // {percentDecode: false, allowEmpty: true}) before checking ws/wss. Match its
 // scheme-qualified `scheme://authority` form and host character set.
@@ -15822,6 +15837,10 @@ const __wsSendBytes = (data) => {
     : __hostChunk(
       data, "WebSocket.send accepts a string, ArrayBuffer, or view");
 };
+// Workerd's failed outbound connection settles with an Error carrying this
+// message and a 1006 close whose reason is the connection-failure text.
+const __WS_NETWORK_LOST = "Network connection lost.";
+const __WS_FAILED_CLOSE_REASON = "Failed to establish websocket connection";
 const __wsSetOpenProtocol = (state, protocol) => {
   if (__cell.compat?.websocketStandardUrlAndExtensions === true) {
     state.protocol = protocol;
@@ -15855,9 +15874,10 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
   static READY_STATE_OPEN = 1;
   static READY_STATE_CLOSING = 2;
   static READY_STATE_CLOSED = 3;
-  constructor(id, protocols = [], boundTarget = null) {
+  constructor(id, protocols = [], boundTarget = null, internal = null) {
     super();
-    const dialed = boundTarget === null && typeof id !== "number";
+    const internalSocket = internal === __wsInternalToken;
+    const dialed = boundTarget === null && !internalSocket;
     const inputUrl = dialed ? `${id}` : null;
     // A socket bound to a Durable Object's socket behaves like a dialed one
     // in every way that matters here: the host carries its frames, so every
@@ -16009,10 +16029,10 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
       if (state.polled) this.#startPump();
       connection.then(held((protocol) => {
         if (state.released) {
-          __sockets.delete(state.id);
+          // The dial resolved after close() cancelled it. workerd never
+          // opens a cancelled dial: it settles with error and close.
           __ws_close(state.id, 1000, "");
-          state.readyState = WebSocket.READY_STATE_CLOSING;
-          this.#dispatchClose(1006, "", false);
+          this.#dispatchClose(1006, __WS_FAILED_CLOSE_REASON, false, true);
           return;
         }
         if (state.readyState !== WebSocket.READY_STATE_CONNECTING) return;
@@ -16020,16 +16040,18 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
         state.readyState = WebSocket.READY_STATE_OPEN;
         this.dispatchEvent(new Event("open"));
       }), held((error) => {
+        if (state.released) {
+          this.#dispatchClose(1006, __WS_FAILED_CLOSE_REASON, false, true);
+          return;
+        }
         state.readyState = WebSocket.READY_STATE_CLOSED;
         __sockets.delete(state.id);
         this.dispatchEvent(new ErrorEvent("error", { message: String(error?.message || error), error }));
-        if (state.released) {
-          const event = new CloseEvent("close", { code: 1006, reason: "", wasClean: false });
-          __cello.$$trustEvent(event);
-          this.dispatchEvent(event);
-        } else {
-          this.#dispatchClose(1006, "", false);
-        }
+        const event = new CloseEvent("close", {
+          code: 1006, reason: __WS_FAILED_CLOSE_REASON, wasClean: false,
+        });
+        __cello.$$trustEvent(event);
+        this.dispatchEvent(event);
       }));
     }
   }
@@ -16108,6 +16130,23 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
   }
   accept() {
     const state = this.#s;
+    if (state.dialed) {
+      // workerd's WebSocket adapter: an established dial has already
+      // accepted internally, while CONNECTING/Released/closed dials refuse.
+      if (state.released) {
+        throw new TypeError(
+          "Can't accept() WebSocket that was already used in a response.");
+      }
+      if (state.readyState === WebSocket.READY_STATE_CONNECTING) {
+        throw new TypeError(
+          "Websockets obtained from the 'new WebSocket()' constructor " +
+          "cannot call accept");
+      }
+      if (state.readyState === WebSocket.READY_STATE_CLOSED) {
+        throw new TypeError(
+          "Can't accept() WebSocket that was already used in a response.");
+      }
+    }
     state.accepted = true;
     state.pendingAttachment = undefined;
     // A pair used directly, without being returned through a 101 response,
@@ -16256,6 +16295,9 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
         "SyntaxError");
     }
     const state = this.#s;
+    // Validation above still throws while Released; a valid second close is
+    // a no-op that leaves readyState reading OPEN, as workerd's adapter does.
+    if (state.released) return;
     // A close while nobody has accepted drops the greeting: a later
     // `accept()` must not replay frames ahead of this close. When the peer
     // already closed too, that buffered close was the last host event this
@@ -16380,7 +16422,7 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
     __cello.$$trustEvent(event);
     this.dispatchEvent(event);
   }
-  #dispatchClose(code, reason, wasClean) {
+  #dispatchClose(code, reason, wasClean, failedConnection = false) {
     if (this.#s.readyState === WebSocket.READY_STATE_CLOSED) return;
     const state = this.#s;
     const pending = state.beforeAccept;
@@ -16395,7 +16437,10 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
     // the standard onerror never ran otherwise, which matters most for an
     // outbound socket: its peer is a remote server that can simply vanish.
     if (!wasClean) {
-      this.dispatchEvent(new ErrorEvent("error", {
+      this.dispatchEvent(new ErrorEvent("error", failedConnection ? {
+        message: `Uncaught Error: ${__WS_NETWORK_LOST}`,
+        error: new Error(__WS_NETWORK_LOST),
+      } : {
         message: reason
           ? `WebSocket closed abnormally: ${reason}`
           : "WebSocket closed abnormally",
@@ -16442,7 +16487,8 @@ for (const type of ["open", "message", "close", "error"]) {
 __webidlTag(globalThis.WebSocket, "WebSocket");
 __webidlPrototype(globalThis.WebSocket);
 __webidlLength(globalThis.WebSocket);
-const __makeSocket = __cello.__makeSocket = (id) => new WebSocket(id);
+const __makeSocket = __cello.__makeSocket = (id) =>
+  new WebSocket(id, [], null, __wsInternalToken);
 // Bytes held in unaccepted backlogs, per cell. The per-socket bound alone
 // lets a cell that never accepts accumulate one backlog per dial, and after
 // the peer closes the host's socket count no longer bounds that. The cell

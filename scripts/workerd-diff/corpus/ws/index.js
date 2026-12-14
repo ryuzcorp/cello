@@ -139,6 +139,13 @@ export default {
           return { ok: false, ...errorInfo(error) };
         }
       };
+      const attemptCall = (fn) => {
+        try {
+          return { ok: true, value: fn() };
+        } catch (error) {
+          return { ok: false, ...errorInfo(error) };
+        }
+      };
       const ws = new WebSocket("ws://127.0.0.1:1/");
       const before = ws.readyState;
       const sent = attempt(ws);
@@ -165,6 +172,10 @@ export default {
       const closeDuringConnecting = {
         before: closingBefore,
         afterClose: closing.readyState,
+        secondClose: attemptCall(() => {
+          closing.close(1001, "x");
+          return closing.readyState;
+        }),
         sendText: attempt(closing),
         bufferedAfterText: closing.bufferedAmount,
         sendBlob: (() => {
@@ -181,12 +192,49 @@ export default {
       closeDuringConnecting.sawError = sawError;
       closeDuringConnecting.finalReadyState = closing.readyState;
 
+      // accept() on a dialed socket refuses while CONNECTING and after
+      // close() puts it in Released, including after it settles closed.
+      const accepting = new WebSocket("ws://127.0.0.1:1/");
+      const acceptWhileConnecting = attemptCall(() => accepting.accept());
+      const acceptingSettled = new Promise((resolve) => {
+        accepting.addEventListener("error", () => {});
+        accepting.addEventListener("close", resolve);
+        setTimeout(resolve, 1500);
+      });
+      accepting.close(1001, "x");
+      const acceptAfterClose = attemptCall(() => accepting.accept());
+      const acceptingCloseState = accepting.readyState;
+      await acceptingSettled;
+      const acceptAfterSettled = attemptCall(() => accepting.accept());
+
+      // A failed dial fires error then close with workerd's fixed reason.
+      const failed = new WebSocket("ws://127.0.0.1:1/");
+      let failedError = false;
+      const failedClose = new Promise((resolve) => {
+        failed.addEventListener("error", () => { failedError = true; });
+        failed.addEventListener("close", (event) => resolve({
+          code: event.code, reason: event.reason, wasClean: event.wasClean,
+        }));
+        setTimeout(() => resolve({ timeout: true }), 1500);
+      });
+      const failedCloseEvent = await failedClose;
+      const acceptAfterFailure = attemptCall(() => failed.accept());
+
       const pair = new WebSocketPair();
       return Response.json({
         before,
         sent,
         after,
         closeDuringConnecting,
+        acceptWhileConnecting,
+        acceptAfterClose,
+        acceptingCloseState,
+        acceptAfterSettled,
+        acceptingFinalState: accepting.readyState,
+        failedError,
+        failedCloseEvent,
+        acceptAfterFailure,
+        failedFinalState: failed.readyState,
         pairClient: attempt(pair[0]),
         pairServer: attempt(pair[1]),
       });

@@ -625,7 +625,17 @@ The `tail` and `email` handlers are unavailable.
   `InvalidStateError`. `close()` while `CONNECTING` enters workerd's
   released state: `readyState` reads `OPEN` and `send()` drops payloads into
   `bufferedAmount` until the cancelled handshake settles with `error` and
-  `close` (`1006`).
+  `close` (`1006`, reason `"Failed to establish websocket connection"`).
+  A valid second `close()` in the released state is a no-op that leaves
+  `readyState` reading `OPEN`; invalid code or reason validation still
+  throws first. A failed dial fires `error` then `close` with code `1006`
+  and that same connection-failure reason.
+- `accept()` on a `new WebSocket()` refuses while `CONNECTING`
+  (`TypeError: Websockets obtained from the 'new WebSocket()' constructor
+  cannot call accept`) and once it has been closed or settled
+  (`TypeError: Can't accept() WebSocket that was already used in a
+  response.`). Sockets obtained from a fetch response upgrade still accept
+  through `accept()`.
 - `send(Blob)` sends the Blob's bytes as a binary frame, in order with the
   string and buffer sends around it, instead of sending `"[object Blob]"`.
 - `onopen`, `onmessage`, `onclose` and `onerror` are enumerable accessor
@@ -646,8 +656,9 @@ The `tail` and `email` handlers are unavailable.
   legacy constructor keeps the input URL, validates with workerd's
   `scheme://authority` rules (rejecting relative/whitespace/case-mangled
   forms and non-ASCII hosts that the WHATWG parser accepts), and reports
-  `null` for an unselected `protocol`/`extensions` after open. Setting both
-  flags refuses startup.
+  `null` for an unselected `protocol`/`extensions` after open. A numeric
+  constructor argument is treated as a URL string and refused as invalid in
+  both modes, as workerd does. Setting both flags refuses startup.
 - Accepting an already accepted socket with `acceptWebSocket()` throws, and
   `setWebSocketAutoResponse(null)` throws; call it with no argument to
   clear the pair. A `new WebSocketPair()` has no own `length`.

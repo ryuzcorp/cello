@@ -1,0 +1,15 @@
+{
+  "name": "ws-do",
+  "main": "index.js",
+  "compatibility_date": "2026-11-01",
+  "no_bundle": true,
+  "durable_objects": {
+    "bindings": [{ "name": "DIALER", "class_name": "Dialer" }]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["Dialer"]
+    }
+  ]
+}

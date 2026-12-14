@@ -377,6 +377,7 @@ export const cases = [
   { name: "ws-send-blob", fixture: "ws", path: "/send-blob" },
   { name: "ws-send-blob-peer", fixture: "ws", path: "/send-blob-peer" },
   { name: "ws-send-connecting", fixture: "ws", path: "/send-connecting" },
+  { name: "ws-do-released-close", fixture: "ws-do", path: "/released-close" },
   { name: "ws-handlers", fixture: "ws-handlers", path: "/handlers" },
   { name: "ws-standard-urls", fixture: "ws-url-standard", path: "/urls" },
   { name: "ws-legacy-urls", fixture: "ws-url-legacy", path: "/urls" },
