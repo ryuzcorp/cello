@@ -782,15 +782,16 @@ impl Pool {
     /// which is the whole reason `cello_logic::isolate::retire` exists —
     /// and, until this existed, the reason it was dead code hiding a leak.
     ///
-    /// Retire at most one isolate. Stateless pools use this paced maintenance
-    /// so a quiet interval does not discard every warm compiled Worker.
+    /// Retire at most one isolate, and never the last live one (`retire`'s
+    /// `keep_live`). Stateless pools use this paced maintenance so a quiet
+    /// interval does not discard every warm compiled Worker.
     pub fn reap(&self) {
         // Maintenance runs on a Tokio worker. Skip this pass when a blocking
         // cell start is compiling an isolate instead of blocking the worker.
         let Ok(_maintenance) = self.maintenance.try_write() else {
             return;
         };
-        self.retire_one();
+        self.retire_one(1);
         self.free_retired();
     }
 
@@ -826,7 +827,7 @@ impl Pool {
             );
             return;
         };
-        while self.retire_one() {}
+        while self.retire_one(0) {}
         self.free_retired();
     }
 
@@ -857,8 +858,9 @@ impl Pool {
             .all(|slot| slot.worker.try_lock().is_ok_and(|worker| worker.is_none()))
     }
 
-    fn retire_one(&self) -> bool {
-        let Some(id) = cello_logic::isolate::retire(&self.load()) else {
+    /// Retire one isolate, never leaving fewer than `keep_live` live.
+    fn retire_one(&self, keep_live: usize) -> bool {
+        let Some(id) = cello_logic::isolate::retire(&self.load(), keep_live) else {
             return false;
         };
         let slot = self.get(id);
@@ -1003,3 +1005,61 @@ const _: fn() = || {
     assert_send_sync::<Slot>();
     assert_send_sync::<Affiliation>();
 };
+
+#[cfg(all(test, not(cello_internal_tests)))]
+mod tests {
+    use super::*;
+    use crate::js::{Compat, Worker, WorkerConfig, WorkerConfigOptions};
+
+    fn test_config() -> Arc<WorkerConfig> {
+        Arc::new(WorkerConfig::new(WorkerConfigOptions {
+            src: "export default { fetch() { return new Response('ok'); } };".to_string(),
+            script_name: "reap-test".to_string(),
+            do_classes: Vec::new(),
+            bindings: Vec::new(),
+            r2_bindings: Vec::new(),
+            d1_bindings: Vec::new(),
+            kv_bindings: Vec::new(),
+            queue_bindings: Vec::new(),
+            queue_consumers: Vec::new(),
+            workflow_bindings: Vec::new(),
+            vars: Vec::new(),
+            node: String::new(),
+            modules: Vec::new(),
+            compat: Compat::default(),
+        }))
+    }
+
+    /// A quiet stateless pool keeps its last isolate: `warm` exists so the
+    /// next request does not reload the script (over a second for a large
+    /// one), and the paced reap used to hand it exactly that cost.
+    #[test]
+    fn a_quiet_reap_keeps_the_last_live_isolate() {
+        let runtime = crate::asyncrt::shared_test_runtime();
+        crate::runtime::init_engine();
+        runtime.block_on(async {
+            let config = test_config();
+            let pool = Pool::new(
+                cello_logic::isolate::PoolLimits {
+                    grow_at: 2,
+                    shrink_under: 1,
+                    max_stateless: 4,
+                    max_requests: None,
+                    max_cells: 32,
+                },
+                std::time::Duration::from_millis(10),
+                Box::new(move || Worker::load_config(config.clone())),
+            );
+            // A burst grew the pool to two isolates, and both are idle.
+            pool.warm().expect("first isolate");
+            pool.warm().expect("second isolate");
+            assert_eq!(pool.live(), 2);
+            // A quiet pass gives the burst's isolate back; no later one takes
+            // the last, which the next request would rebuild.
+            for _ in 0..3 {
+                pool.reap();
+                assert_eq!(pool.live(), 1);
+            }
+        });
+    }
+}
