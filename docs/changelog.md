@@ -1,7 +1,56 @@
 ---
 title: Changelog
-description: What shipped in each Cello release, from v0.6.3-ryuzcorp.4 to v0.3.9.
+description: What shipped in each Cello release, from v0.6.3-ryuzcorp.4 to v0.4.0.
 ---
+
+## v0.4.0
+
+0.4.0 ports the security and stability fixes that meln1k/cellDST (an independent celld fork) landed between v0.6.3-patch.2 and v0.7.4 wherever Cello was affected, and pins the rest with tests. It also fixes cron schedules that never armed or never disarmed, a lost-wake flake in woken continuations (#356), and first-readiness stalls under a cgroup memory limit (#364). No storage format change, no required migration.
+
+**Breaking changes.** None in configuration or API. Check these behavior changes before upgrading:
+
+- **An idle stateless Worker keeps one warm isolate.** The 30 s reap no longer retires a pool's last live isolate, so a node holds one isolate per deployed script while idle instead of none. The isolate is still freed while the node sheds under `CELLO_MAX_RSS_MB` or cgroup pressure, and when its deployment is superseded.
+- **A first claim of a new Durable Object lists its LTX prefix once more** before it writes the ownership record. Cold creates through `newUniqueId()` keep skipping it; other cold creates pay one more LIST (Class A) request. `CELLO_SKIP_ORPHAN_LTX_CHECK` still opts out.
+- **WebSocket frames a peer sends before `accept()` are now held and delivered after it**, with bounds that close the socket with `1009` (see the WebSocket entry).
+- **A request body whose upload was refused stays locked**, as on workerd: `getReader()` on it throws `TypeError` instead of returning a cancelled stream.
+
+### Durable Objects and Workers
+
+- **Background work of a live Durable Object can run `storage.transaction()`.** Work whose starting event had ended was refused with "the cell event ended before it could acquire an input gate"; workerd, which runs an instance's events in one context, commits it. It now takes the input gate when a live event of the same cell drives it: resumed by a later event of that cell (a request, a WebSocket message), or inside another event's `blockConcurrencyWhile()`. Work driven by another cell's event is still refused, and the input-gate host ops now check the executing cell (cellDST #59).
+- **Resetting or aborting a parent Durable Object stops its facets.** A failed `blockConcurrencyWhile()` or `ctx.abort()` left the old facet run holding its database, so the replacement answered "facet storage open failed: database is locked". The parent now aborts its facets, each facet's failure is contained so the reset always completes, and a new facet run waits up to 5 s for the old one to close (cellDST #17).
+- **WebSocket messages and the close a peer sends between the 101 and `accept()` are delivered after `accept()`**, in wire order, instead of being lost (the socket closed and the close event never fired). Held frames are bounded per socket (just under the 32 MiB message cap plus one message) and per cell (64 MiB across never-accepted sockets, plus one message); the socket that crosses a bound closes with `1009`. A guest `close()` or the cell's release drops what a never-accepted socket holds, and a cell keeps at most 256 closed sockets it never accepted. `docs/reference/limits.md` gives the exact accounting (cellDST #151).
+- **A `fetch()` whose upload is refused before dispatch** (denied egress, exhausted subrequest budget) rejects at once and cancels its body's producer, instead of hanging when the producer's `cancel()` never settles.
+- **A woken continuation's work no longer hangs when the event that created it retires in the same turn.** The cell driver took its hand-off mailbox only at the bottom of a pass, so a hand-off that landed during that window was accepted and then dropped (#356).
+
+- **A late outbound WebSocket handshake closes its peer with `1012` instead of attaching to the replacement.** An outbound dial that finished after its Durable Object (or the root of the facet that dialed) was reset handed the replacement a socket it never asked for, and the peer saw an abnormal `1006`. A dial now carries the runtime activation that made it; when that activation or the operation awaiting the dial is gone, nothing is registered and the peer is closed with `1012` "initiating runtime stopped" (#370).
+
+- **A second `cancel()` on a closed or errored `ReadableStream` no longer runs the source's `cancel()` again.** It resolves on a closed stream and rejects with the stored error on an errored one, as on workerd, and every cancel marks the stream disturbed, so a cancelled stream is refused as a request body (also for byte streams and `IdentityTransformStream`) (#371).
+
+### Cron Triggers
+
+- **A cron schedule whose arm failed is retried on every pointer-watcher round.** A deployment that added `triggers.crons` while the node could not yet activate the reserved `.cron` cell (capacity held, or no authority within the boot wait) never ran `scheduled()` until the next deploy. Boot, every adoption and every watcher round -- including a round that finds the deployment unchanged -- now retry the arm (30 s poll). A permanently unarmable cell logs `cron schedule not armed` once per poll.
+- **A deployment that removes its crons disarms the schedule.** The old `.cron` cell's alarm and wake entry stayed due, and the waker re-activated a class that no longer existed on every scan. The node now disarms the cell before the new deployment takes over, and retires the wake entry of a `.cron` cell whose class the serving deployment no longer exports.
+
+### Durability and capacity
+
+- **A runtime that fails to start closes the database its restore opened** (also the second half of a failed swap restart), after proving its committed writes to the bucket, instead of leaking the replica (cellDST d9ee4bf).
+- **A failed alarm handler's re-arm keeps a newer, not-yet-covered alarm from eviction**, so a cell is never evicted with an alarm nothing in the bucket would wake (cellDST f9ff94e).
+- **A clean reload's prune waits out restores in flight** and refuses new ones, so no live database is left behind the clean-reload marker (cellDST 1bdbe50).
+- **A first claim re-checks for LTX before it writes the ownership record**, so it cannot land over a lost record (cellDST ce9f84c; see Breaking changes for the cost).
+- **A node under memory pressure keeps shedding after a cut that only looked flat** because a starting cell's memory landed under it (cellDST 400baf0).
+- **First readiness no longer stalls under a cgroup memory limit.** `/proc/self/statm` RSS inflated by kernel-retained `MADV_FREE` / THP pages overrode the cgroup working set in the readiness headroom check, holding `/.well-known/cello/health` at `503` (one observed run opened after ~41 s; others outlasted Noite's 120 s startup budget; the fleet-gate deadline only logs and cannot open readiness). The process measurement is now bounded by the cgroup working set (#364).
+- **Internal bucket objects carry a `Content-Type`**: `application/json` for `.json` keys, `application/octet-stream` otherwise, so strict S3 transfer verification accepts them.
+- **Shell diagnostics are written as one stderr line.** A tracing event could land inside a diagnostic (`cello runtime start failed for …`), splitting it across two lines for anyone grepping the log.
+
+### `cello dev`
+
+- **Paginated R2/KV listings seek to their cursor** instead of rescanning the whole prefix for every page.
+
+### Tests and docs (no production change)
+
+- Ports cellDST's facet-isolation attacks (#62, #65): storage/SQL, child facets, SQL and `kv.list()` cursors, hibernatable WebSockets, input gate and stale storage handles are all refused on Cello; `docs/concepts/security-boundary.md` states what a Durable Object op is confined to.
+- Pins that a Durable Object alarm due after the node lease lapsed neither fires nor is dropped, that the alarm wake waits behind a balancing handoff, workerd's overlapping-transaction transcripts, non-ASCII header bytes on the WebSocket-upgrade ingress, and that background timers and I/O survive their event (cellDST #43, #36).
+- Docs: Noite's `cello-engine/v1` vendoring is described as shipped; release notes and the install line use `https://cello.ryuzcorp.com/`; the lost-`own.json` repair writes the released record `2^20` epochs above the newest LTX epoch (and above an earlier repair's record).
 
 ## v0.3.9
 
