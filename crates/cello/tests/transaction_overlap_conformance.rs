@@ -261,3 +261,89 @@ fn background_settle_serializes() {
         &["stage", "claim-next", "settle", "rearm"],
     );
 }
+
+/// The scopes a transaction's callback hands its descendants, and the
+/// readiness an enclosing block owes work it did not await. workerd's
+/// transcripts, taken from the same Worker: overlaps inside one critical
+/// section serialize in call order and each reads the one ahead of it, a
+/// rolled-back sibling leaves its neighbours' writes, a descendant resuming
+/// after its inner callback ended starts a fresh transaction, and a
+/// constructor's block is not ready before both of its transactions settle.
+/// none of these may wait for the 30 s block limit.
+#[test]
+fn transaction_scopes_match_workerd() {
+    let dir = fixture_tempdir("cello-transaction-overlap-");
+    let project = dir.path().join("app");
+    copy_dir(&fixture_dir(), &project);
+    let node = TestNode::boot(&project);
+
+    let check = |mode: &str| -> serde_json::Value {
+        let started = std::time::Instant::now();
+        let (status, body) = http_get(
+            &node.public,
+            &format!("/?mode={mode}"),
+            Duration::from_secs(25),
+        )
+        .unwrap_or_else(|error| panic!("{mode}: request failed: {error}"));
+        assert_eq!(status, 200, "{mode}: status {status}: {body}");
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "{mode}: completed without the block limit: {:?}",
+            started.elapsed()
+        );
+        serde_json::from_str(&body).expect("JSON result")
+    };
+    let log = |result: &serde_json::Value| -> Vec<String> {
+        result["log"]
+            .as_array()
+            .expect("log array")
+            .iter()
+            .map(|entry| entry.as_str().expect("log string").to_string())
+            .collect()
+    };
+
+    let shared = check("shared-counter");
+    assert_eq!(
+        log(&shared),
+        [
+            "a read 0", "a ok", "b read 1", "b ok", "c read 2", "c ok"
+        ],
+        "{shared}"
+    );
+    assert_eq!(
+        shared["stored"],
+        serde_json::json!({ "a": 1, "b": 1, "c": 1, "n": 3 }),
+        "{shared}"
+    );
+
+    let rollback = check("sibling-rollback");
+    assert_eq!(
+        log(&rollback),
+        [
+            "a read 0",
+            "a ok",
+            "b read 1",
+            "b rolled back",
+            "c read 1",
+            "c ok"
+        ],
+        "{rollback}"
+    );
+    assert_eq!(
+        rollback["stored"],
+        serde_json::json!({ "a": 1, "c": 1, "n": 2 }),
+        "{rollback}"
+    );
+
+    let after = check("after-callback");
+    assert!(log(&after).is_empty(), "{after}");
+    assert_eq!(after["stored"], serde_json::json!({ "n": 6 }), "{after}");
+
+    let constructor = check("constructor");
+    assert_eq!(
+        constructor["keys"],
+        serde_json::json!(["init-a", "init-b"]),
+        "{constructor}"
+    );
+    assert_eq!(constructor["ready"], 1, "{constructor}");
+}
