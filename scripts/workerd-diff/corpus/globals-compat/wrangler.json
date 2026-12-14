@@ -1,0 +1,11 @@
+{
+  "name": "globals-compat",
+  "main": "index.js",
+  "compatibility_date": "2026-11-01",
+  "compatibility_flags": [
+    "temporal",
+    "nodejs_process_version_24",
+    "wasm_source_url_support"
+  ],
+  "no_bundle": true
+}

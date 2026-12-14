@@ -21,13 +21,16 @@
     }
     Object.setPrototypeOf(cryptoObject, prototype);
   }
-  // Temporal is a V8 feature workerd's build leaves off; its `crypto`
+  // Temporal is exposed only behind the `temporal` compatibility flag
+  // (default on for dates >= 2026-12-01). V8 15.2 already contains the
+  // implementation; without the flag both the global and V8's Date entry
+  // point are deleted before user code runs, as workerd does. `crypto`
   // exposes DigestStream but no global does; FileReader and the internal
   // routing error have no workerd counterpart at all.
-  delete globalThis.Temporal;
-  // V8's Temporal build also hangs an entry point off Date; leaving it makes
-  // `if (Date.prototype.toTemporalInstant)` feature detection true.
-  delete Date.prototype.toTemporalInstant;
+  if (!globalThis.Cloudflare?.compatibilityFlags?.temporal) {
+    delete globalThis.Temporal;
+    delete Date.prototype.toTemporalInstant;
+  }
   delete globalThis.DigestStream;
   delete globalThis.FileReader;
   delete globalThis.DurableObjectRoutingError;

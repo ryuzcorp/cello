@@ -690,6 +690,13 @@ fn register_named_module(
     modreg(scope).register(scope, specs, module, trusted, Some(name));
 }
 
+/// A compiled module's identity: the wire bytes plus the source URL it
+/// carries. The same bytes loaded by workers with different
+/// wasm_source_url_support settings (or under different module names) must
+/// not share a cached `CompiledWasmModule`, because V8 keeps the source URL
+/// in that module and uses it to name stack frames.
+type CompiledWasmKey = ([u8; 32], Option<String>);
+
 /// Compiled-wasm modules shared process-wide: the first isolate to see a blob
 /// compiles it and caches the `CompiledWasmModule`; every later isolate (each
 /// pool thread, each DO cell activation) rehydrates that without recompiling,
@@ -700,35 +707,74 @@ fn register_named_module(
 /// for the life of the daemon.
 #[derive(Default)]
 struct CompiledWasmCache {
-    entries: HashMap<[u8; 32], (v8::CompiledWasmModule, u64)>,
+    entries: HashMap<CompiledWasmKey, (v8::CompiledWasmModule, u64)>,
     tick: u64,
 }
 
 const MAX_COMPILED_WASM_MODULES: usize = 32;
 
 impl CompiledWasmCache {
-    fn get(&mut self, hash: &[u8; 32]) -> Option<&v8::CompiledWasmModule> {
+    fn get(&mut self, key: &CompiledWasmKey) -> Option<&v8::CompiledWasmModule> {
         self.tick += 1;
         let tick = self.tick;
-        self.entries.get_mut(hash).map(|(module, used)| {
+        self.entries.get_mut(key).map(|(module, used)| {
             *used = tick;
             &*module
         })
     }
 
-    fn insert(&mut self, hash: [u8; 32], module: v8::CompiledWasmModule) {
+    fn insert(&mut self, key: CompiledWasmKey, module: v8::CompiledWasmModule) {
         if self.entries.len() >= MAX_COMPILED_WASM_MODULES {
             let lru = self
                 .entries
                 .iter()
                 .min_by_key(|(_, (_, used))| *used)
-                .map(|(hash, _)| *hash);
+                .map(|(key, _)| key.clone());
             if let Some(lru) = lru {
                 self.entries.remove(&lru);
             }
         }
         self.tick += 1;
-        self.entries.insert(hash, (module, self.tick));
+        self.entries.insert(key, (module, self.tick));
+    }
+}
+
+/// Compile a module whose stack frames must name `source_url`. V8's
+/// synchronous embedder compile has no source-URL option in 15.2; the
+/// streaming/async compilation API does (`SetUrl`), and its resolution
+/// callback is posted to the isolate's foreground task queue. Pumping that
+/// queue here preserves synchronous module registration while V8 runs the
+/// compile on its platform worker pool.
+fn compile_wasm_with_url<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    bytes: &[u8],
+    source_url: &str,
+) -> Result<v8::Global<v8::WasmModuleObject>, String> {
+    type Outcome = Result<v8::Global<v8::WasmModuleObject>, v8::Global<v8::Value>>;
+    let mut compilation = v8::WasmModuleCompilation::new();
+    compilation.set_url(source_url);
+    compilation.on_bytes_received(bytes);
+    let outcome: std::rc::Rc<std::cell::RefCell<Option<Outcome>>> =
+        std::rc::Rc::new(std::cell::RefCell::new(None));
+    let slot = std::rc::Rc::clone(&outcome);
+    compilation.finish(scope, None, move |isolate, result| {
+        let recorded = match result {
+            Ok(module) => Ok(v8::Global::new(isolate, module)),
+            Err(error) => Err(v8::Global::new(isolate, error)),
+        };
+        *slot.borrow_mut() = Some(recorded);
+    });
+    let platform = v8::V8::get_current_platform();
+    while outcome.borrow().is_none() {
+        v8::Platform::pump_message_loop(&platform, scope, true);
+    }
+    let recorded = outcome
+        .borrow_mut()
+        .take()
+        .expect("wasm compilation result");
+    match recorded {
+        Ok(module) => Ok(module),
+        Err(error) => Err(v8::Local::new(scope, &error).to_rust_string_lossy(scope)),
     }
 }
 
@@ -739,24 +785,26 @@ impl CompiledWasmCache {
 fn compile_wasm<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     bytes: &[u8],
-    hash: [u8; 32],
+    key: CompiledWasmKey,
     cache: &Mutex<CompiledWasmCache>,
 ) -> Result<v8::Local<'s, v8::WasmModuleObject>, String> {
-    let compiled = {
-        let tc = std::pin::pin!(v8::TryCatch::new(scope));
-        let tcs = &mut tc.init();
-        match v8::WasmModuleObject::compile(tcs, bytes) {
-            Some(module) => {
-                cache
-                    .lock()
-                    .unwrap()
-                    .insert(hash, module.get_compiled_module());
-                Ok(v8::Global::new(tcs, module))
+    let module = match key.1.as_deref() {
+        Some(source_url) => compile_wasm_with_url(scope, bytes, source_url)?,
+        None => {
+            let tc = std::pin::pin!(v8::TryCatch::new(scope));
+            let tcs = &mut tc.init();
+            match v8::WasmModuleObject::compile(tcs, bytes) {
+                Some(module) => v8::Global::new(tcs, module),
+                None => return Err(exc!(tcs)),
             }
-            None => Err(exc!(tcs)),
         }
     };
-    compiled.map(|module| v8::Local::new(scope, &module))
+    let module = v8::Local::new(scope, &module);
+    cache
+        .lock()
+        .unwrap()
+        .insert(key, module.get_compiled_module());
+    Ok(module)
 }
 
 /// Register each sibling wasm module under its name and `./name` as a stub
@@ -765,14 +813,18 @@ fn compile_wasm<'s>(
 /// wasm-bindgen/workers-rs bundles expect from `import x from "./x.wasm"`.
 /// Each stub reads its compiled module from `__cello.__wasmModules`, and
 /// its one-time evaluation consumes that entry.
-pub(super) fn register_wasm_modules(scope: &mut v8::PinScope, modules: &[(String, ModuleSource)]) {
-    static COMPILED: OnceLock<Mutex<CompiledWasmCache>> = OnceLock::new();
+pub(super) fn register_wasm_modules(
+    scope: &mut v8::PinScope,
+    modules: &[(String, ModuleSource)],
+    compat: Compat,
+) {
+    static COMPILED: LazyLock<Mutex<CompiledWasmCache>> = LazyLock::new(Default::default);
     let wasm = modules.iter().filter_map(|(name, source)| match source {
         ModuleSource::Wasm(bytes) => Some((name, bytes)),
         _ => None,
     });
     let mut table = None;
-    let cache = COMPILED.get_or_init(Default::default);
+    let cache = &*COMPILED;
     for (name, bytes) in wasm {
         let table = *table.get_or_insert_with(|| {
             let internals = internals(scope);
@@ -783,18 +835,22 @@ pub(super) fn register_wasm_modules(scope: &mut v8::PinScope, modules: &[(String
         });
         use sha2::Digest;
         let hash: [u8; 32] = sha2::Sha256::digest(bytes).into();
+        let key = (
+            hash,
+            compat.wasm_source_url_support.then(|| name.to_string()),
+        );
         // `CompiledWasmModule` is not Clone, so the rehydrate reads the cache
         // entry in place; `from_compiled_module` shares the compiled code
         // rather than recompiling, so the lock is held only briefly.
         let cached = {
             let mut cache = cache.lock().unwrap();
             cache
-                .get(&hash)
+                .get(&key)
                 .and_then(|compiled| v8::WasmModuleObject::from_compiled_module(scope, compiled))
         };
         let module = match cached {
             Some(module) => Ok(module),
-            None => compile_wasm(scope, bytes, hash, cache),
+            None => compile_wasm(scope, bytes, key, cache),
         };
         let quoted = serde_json::to_string(name).unwrap();
         let source = match module {

@@ -3866,6 +3866,18 @@ fn read_project(
                  fetch_invalid_response_type_error vs fetch_invalid_response_legacy_error"
             );
         }
+        for (enable, disable) in [
+            ("temporal", "no_temporal"),
+            ("nodejs_process_version_24", "no_nodejs_process_version_24"),
+            ("wasm_source_url_support", "no_wasm_source_url_support"),
+        ] {
+            if has(enable) && has(disable) {
+                bail!(
+                    "Compatibility flags are mutually contradictory: \
+                     {enable} vs {disable}"
+                );
+            }
+        }
     }
     if let Some(limits) = object.get("limits") {
         let limits = limits

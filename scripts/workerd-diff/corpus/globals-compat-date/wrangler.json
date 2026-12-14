@@ -1,0 +1,6 @@
+{
+  "name": "globals-compat-date",
+  "main": "index.js",
+  "compatibility_date": "2026-11-24",
+  "no_bundle": true
+}

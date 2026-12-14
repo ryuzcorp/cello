@@ -17245,22 +17245,28 @@ __cello.__zlibModule = {
 // defined even though nothing in a cell has an executable path, a parent
 // process, or a real exit code. The values match workerd's
 // `src/node/internal/public_process.ts` at workerd revision 04a08513a419
-// (2026-09-04), including `version`, the 28-key `versions` record and the
-// `/bundle` cwd (#210): a dependency that reads them -- undici's feature
-// checks do -- is comparing them to what workerd reports. cello does not
-// invent its own. `cwd()` is `/bundle` there, and cello's own `/bundle`
-// projection is the same read-only view of the deployed modules, so a
-// relative path still resolves onto the worker's files. A field whose workerd
-// implementation throws at that revision -- `kill`, `binding`, `dlopen`,
-// `cpuUsage` -- stays absent, because it fails on both runtimes and a stub
-// here would only change the message.
+// (2026-09-04), including the 28-key `versions` record and the `/bundle` cwd
+// (#210): a dependency that reads them -- undici's feature checks do -- is
+// comparing them to what workerd reports. cello does not invent its own.
+// `version` and `versions.node` follow the `nodejs_process_version_24`
+// compatibility flag (default on for dates >= 2026-11-24), matching workerd's
+// Node 24 identity (`v24.22.2` / `24.22.2`) instead of Node 22. `cwd()` is
+// `/bundle` there, and cello's own `/bundle` projection is the same read-only
+// view of the deployed modules, so a relative path still resolves onto the
+// worker's files. A field whose workerd implementation throws at that
+// revision -- `kill`, `binding`, `dlopen`, `cpuUsage` -- stays absent, because
+// it fails on both runtimes and a stub here would only change the message.
+const __processNodeVersion =
+  globalThis.Cloudflare?.compatibilityFlags?.nodejs_process_version_24
+    ? "24.22.2" : "22.23.4";
 if (!globalThis.process) globalThis.process = {
-  env: {}, platform: "linux", arch: "x64", version: "v22.23.4",
+  env: {}, platform: "linux", arch: "x64",
+  version: `v${__processNodeVersion}`,
   // The same keys, in workerd's (Node's) order. Every value but `node` is
   // empty on workerd, which is what a library sees, so cello reports the same
   // rather than a version this runtime does not have.
   versions: {
-    node: "22.23.4", v8: "", modules: "", zlib: "", brotli: "", zstd: "",
+    node: __processNodeVersion, v8: "", modules: "", zlib: "", brotli: "", zstd: "",
     ares: "", napi: "", llhttp: "", nghttp2: "", acorn: "", ada: "",
     simdutf: "", nbytes: "", ncrypto: "", uvwasi: "", uv: "", openssl: "",
     sqlite: "", icu: "", undici: "", simdjson: "", unicode: "", cldr: "",

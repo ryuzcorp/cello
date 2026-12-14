@@ -310,6 +310,20 @@ pub struct Compat {
     /// `Error`. `fetch_invalid_response_legacy_error` opts back out; there is
     /// no enable date.
     pub fetch_invalid_response_type_error: bool,
+    /// `temporal` (default on for dates >= 2026-12-01): expose V8's temporal
+    /// implementation as the `Temporal` global and
+    /// `Date.prototype.toTemporalInstant`. Without it both are deleted before
+    /// user code runs, as workerd does.
+    pub temporal: bool,
+    /// `nodejs_process_version_24` (default on for dates >= 2026-11-24):
+    /// `process.version` and `process.versions.node` report workerd's Node.js
+    /// 24 identity (`v24.22.2` / `24.22.2`) instead of Node.js 22.
+    pub nodejs_process_version_24: bool,
+    /// `wasm_source_url_support` (default on for dates >= 2026-12-01): compile
+    /// bundled Wasm modules with their module name as the source URL, so stack
+    /// frames read `<module>:wasm-function[...]` instead of
+    /// `wasm://wasm/<hash>`. Runtime compilation stays refused.
+    pub wasm_source_url_support: bool,
 }
 
 impl Compat {
@@ -354,6 +368,10 @@ impl Compat {
     ///   binds through its own adapter, and the queue, workflow and wake
     ///   tables bind typed values in Rust — so the union never changes
     ///   the type a script's own rows were written with.
+    /// - `temporal`, `nodejs_process_version_24` and `wasm_source_url_support`
+    ///   shape the isolate's JS surface (globals, `process` identity, Wasm
+    ///   script names); no tenant code runs in the runtime isolate, and
+    ///   shared-cell host ops never read them.
     ///
     /// No tenant code runs in the runtime isolate, so the reflected
     /// `Cloudflare.compatibilityFlags` there is unread too. A future
@@ -378,6 +396,10 @@ impl Compat {
             fetch_redirect_error: self.fetch_redirect_error || other.fetch_redirect_error,
             fetch_invalid_response_type_error: self.fetch_invalid_response_type_error
                 || other.fetch_invalid_response_type_error,
+            temporal: self.temporal || other.temporal,
+            nodejs_process_version_24: self.nodejs_process_version_24
+                || other.nodejs_process_version_24,
+            wasm_source_url_support: self.wasm_source_url_support || other.wasm_source_url_support,
         }
     }
 }

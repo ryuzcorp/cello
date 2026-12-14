@@ -35,8 +35,13 @@ disallowed by embedder`. An imported `.wasm` module is compiled ahead of time
 and instantiates normally, as does `WebAssembly.instantiate()` of a module
 you already have. `WebAssembly.validate()` still answers.
 
-Cello compiles each wasm module once per process, so later isolates and
-cell activations reuse it.
+Cello caches each compiled wasm module per process (keyed by its bytes and
+source-URL setting), so later isolates and cell activations reuse it. From
+compatibility date 2026-12-01 — or with the `wasm_source_url_support`
+compatibility flag — a bundled module compiles with its module name as its
+source URL, so a trap stack frame reads
+`<module>:wasm-function[<index>]:<offset>`. Earlier dates or
+`no_wasm_source_url_support` keep V8's `wasm://wasm/<hash>` name.
 
 ## Run the example
 
@@ -101,7 +106,8 @@ of supported Python APIs. This page covers WebAssembly only.
 
 Give a dynamically loaded worker wasm as `{ wasm: bytes }` in the
 `modules` map, and the worker imports a compiled module. Cello refuses
-bare bytes, as workerd does.
+bare bytes, as workerd does. The loaded Worker's own compatibility date and
+flags decide its Wasm stack-frame names.
 
 ```js
 const worker = env.loader.load({

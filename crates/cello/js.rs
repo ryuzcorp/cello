@@ -8012,12 +8012,14 @@ impl Worker {
             let scope = &mut tc.init();
 
             let arguments = install_ops(scope);
+            // A global, so it must exist before the harness and module
+            // evaluate: finalize.js reads the temporal flag, harness.js
+            // picks process.version from nodejs_process_version_24, and
+            // bundles read Cloudflare.compatibilityFlags at module scope.
+            inject_compatibility_flags(scope, compat)?;
             install_prelude(scope, &arguments)?; // Web Platform APIs
             install_harness(scope, &arguments)?; // DO object model + minimal Response
             install_lazy_globals(scope)?;
-            // A global, so it must exist before the module evaluates: bundles
-            // read Cloudflare.compatibilityFlags at module scope.
-            inject_compatibility_flags(scope, compat)?;
             inject_storage_compatibility(scope, compat)?;
             // Worker vars reach `process.env` before the module evaluates,
             // so module-scope reads agree with the handler's `env`. A loaded
@@ -8031,7 +8033,7 @@ impl Worker {
                 None => return Err(anyhow!("compile: {}", exc!(scope))),
             };
             register_stubs(scope, &config); // cloudflare:*/node:* + text modules
-            register_wasm_modules(scope, &config.modules);
+            register_wasm_modules(scope, &config.modules, compat);
             register_loader_modules(scope, &config, module);
             module
                 .instantiate_module(scope, resolve_external)
@@ -17741,6 +17743,18 @@ mod code_generation_tests {
     }
 
     fn load(src: &str, modules: Vec<(String, ModuleSource)>) -> Worker {
+        load_with(src, modules, Compat::default())
+    }
+
+    fn load_with(src: &str, modules: Vec<(String, ModuleSource)>, compat: Compat) -> Worker {
+        try_load_with(src, modules, compat).expect("load worker")
+    }
+
+    fn try_load_with(
+        src: &str,
+        modules: Vec<(String, ModuleSource)>,
+        compat: Compat,
+    ) -> Result<Worker, String> {
         let config = WorkerConfig::new(WorkerConfigOptions {
             src: src.to_string(),
             script_name: "code-generation".to_string(),
@@ -17755,9 +17769,9 @@ mod code_generation_tests {
             vars: Vec::new(),
             node: String::new(),
             modules,
-            compat: Compat::default(),
+            compat,
         });
-        Worker::load_config(Arc::new(config)).expect("load worker")
+        Worker::load_config(Arc::new(config)).map_err(|error| format!("{error}"))
     }
 
     /// One request whose handler settles without awaiting I/O, so its first
@@ -17871,6 +17885,91 @@ export default {
             let body = fetch(&mut worker, "/");
             assert_eq!(body["isModule"], serde_json::json!(true));
             assert_eq!(body["run"], serde_json::json!(42));
+        });
+    }
+
+    /// (module (func (export "boom") unreachable))
+    const TRAP_WASM: [u8; 35] = [
+        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x04, 0x01, 0x60, 0x00, 0x00, 0x03,
+        0x02, 0x01, 0x00, 0x07, 0x08, 0x01, 0x04, 0x62, 0x6f, 0x6f, 0x6d, 0x00, 0x00, 0x0a, 0x05,
+        0x01, 0x03, 0x00, 0x00, 0x0b,
+    ];
+
+    const WASM_TRAP_PROBE: &str = r#"
+import trap from "./trap.wasm";
+export default {
+  fetch() {
+    try {
+      new WebAssembly.Instance(trap, {}).exports.boom();
+    } catch (error) {
+      return Response.json({ stack: error.stack });
+    }
+    return Response.json({ stack: null });
+  },
+};
+"#;
+
+    #[test]
+    fn bundled_wasm_frames_follow_source_url_flag() {
+        on_engine_thread(|| {
+            let modules = || {
+                vec![(
+                    "trap.wasm".to_string(),
+                    ModuleSource::Wasm(TRAP_WASM.to_vec().into()),
+                )]
+            };
+            // Without the flag V8 names the module after its bytes.
+            let disabled = Compat::default();
+            let mut worker = load_with(WASM_TRAP_PROBE, modules(), disabled);
+            let stack = fetch(&mut worker, "/")["stack"]
+                .as_str()
+                .expect("stack")
+                .to_string();
+            assert!(stack.contains("at wasm://wasm/"), "{stack}");
+            assert!(!stack.contains("trap.wasm:wasm-function"), "{stack}");
+
+            // With the flag the module's name is its source URL. Loading the
+            // same bytes after the disabled worker also proves the process
+            // cache separates the two settings.
+            let enabled = Compat {
+                wasm_source_url_support: true,
+                ..Compat::default()
+            };
+            let mut worker = load_with(WASM_TRAP_PROBE, modules(), enabled);
+            let stack = fetch(&mut worker, "/")["stack"]
+                .as_str()
+                .expect("stack")
+                .to_string();
+            assert!(stack.contains("at trap.wasm:wasm-function[0]:"), "{stack}");
+            assert!(!stack.contains("wasm://wasm/"), "{stack}");
+        });
+    }
+
+    const INVALID_WASM_PROBE: &str = r#"
+import "./bad.wasm";
+export default { fetch() { return Response.json({ ok: true }); } };
+"#;
+
+    #[test]
+    fn invalid_bundled_wasm_fails_with_source_url_support() {
+        on_engine_thread(|| {
+            for enabled in [false, true] {
+                let modules = vec![(
+                    "bad.wasm".to_string(),
+                    ModuleSource::Wasm(vec![0, 97, 115, 109].into()),
+                )];
+                let compat = Compat {
+                    wasm_source_url_support: enabled,
+                    ..Compat::default()
+                };
+                let error = try_load_with(INVALID_WASM_PROBE, modules, compat)
+                    .err()
+                    .expect("invalid wasm must fail to load");
+                assert!(
+                    error.contains("bad.wasm failed to compile"),
+                    "enabled={enabled}: {error}"
+                );
+            }
         });
     }
 }

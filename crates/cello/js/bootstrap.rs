@@ -690,6 +690,17 @@ pub(super) fn inject_compatibility_flags(scope: &mut v8::PinScope, compat: Compa
         "fetch_invalid_response_type_error",
         compat.fetch_invalid_response_type_error,
     );
+    set_flag(scope, "temporal", compat.temporal);
+    set_flag(
+        scope,
+        "nodejs_process_version_24",
+        compat.nodejs_process_version_24,
+    );
+    set_flag(
+        scope,
+        "wasm_source_url_support",
+        compat.wasm_source_url_support,
+    );
     set_flag(
         scope,
         "fetcher_no_get_put_delete",

@@ -757,11 +757,13 @@ exist and throw workerd's
 `Error: URL.createObjectURL() is not implemented`, because it does not
 implement them either.
 
-Four globals Cello used to expose have been removed to match workerd:
-`DigestStream` (it remains at `crypto.DigestStream`), `FileReader`,
-`Temporal` (workerd's V8 build leaves it off, along with V8's
-`Date.prototype.toTemporalInstant`), and the internal
-`DurableObjectRoutingError`. `MessageEvent` is constructible with workerd's
+Three globals Cello used to expose have been removed to match workerd:
+`DigestStream` (it remains at `crypto.DigestStream`), `FileReader`, and the
+internal `DurableObjectRoutingError`. `Temporal` and
+`Date.prototype.toTemporalInstant` come from V8's temporal implementation
+behind the `temporal` compatibility flag, on by default for compatibility
+dates on or after 2026-12-01; without the flag both are deleted before user
+code runs. `MessageEvent` is constructible with workerd's
 `data`/`origin`/`lastEventId`/`source`/`ports` and its own non-writable
 properties. A `CompressionStream`/`DecompressionStream` accepts `brotli`
 (byte-identical to workerd's output), stringifies a present format argument,
@@ -785,7 +787,13 @@ already-compiled `WebAssembly.Module` are not code generation and still work.
 A `.wasm` file imported by the bundle is compiled ahead of time (Wrangler's
 `CompiledWasm` rule, or the `no_bundle` sibling scan), so its default export
 is a `WebAssembly.Module` and a wasm-bindgen or workers-rs bundle runs
-unchanged. See [WebAssembly](wasm.md).
+unchanged. With `wasm_source_url_support`, on by default for compatibility
+dates on or after 2026-12-01, each bundled Wasm module compiles with its
+module name as its source URL, so stack frames read
+`<module>:wasm-function[...]`; without the flag V8 names the module
+`wasm://wasm/<hash>`. A Worker Loader loaded Worker follows its own
+compatibility setting and recompiles the module when that setting differs.
+See [WebAssembly](wasm.md).
 
 ### [Performance and timers](https://developers.cloudflare.com/workers/runtime-apis/performance/)
 
@@ -852,9 +860,12 @@ together; negative `start`, `end`, or `duration` throw `TypeError`,
   API, with POSIX path rules only.
 - The global `process` matches workerd for each field that it defines,
   such as `process.execPath`, `process.argv`, `process.title`,
-  `process.version` (`v22.23.4`), `process.versions` (the same 28 keys,
-  only `node` carrying a value) and `process.cwd()` (`/bundle`). Other
-  fields, such as `process.kill` and `process.features`, are undefined.
+  `process.version` (`v22.23.4`, or `v24.22.2` with
+  `nodejs_process_version_24` / compatibility dates on or after
+  2026-11-24), `process.versions` (the same 28 keys, only `node` carrying
+  a value matching `process.versions.node`) and `process.cwd()`
+  (`/bundle`). Other fields, such as `process.kill` and
+  `process.features`, are undefined.
 - `Buffer` matches workerd's shape: `Buffer.poolSize` is `0` and
   read-only, so `Buffer.from`/`allocUnsafe` never allocate out of a pool;
   `Buffer.length` is `3`; `Buffer.prototype.inspect` prints Node's 50-byte
@@ -936,6 +947,16 @@ Cello honors these compatibility flags:
   opts out. Malformed response heads and failed connections reject
   `fetch()` with `TypeError` instead of `Error`. Setting both refuses
   startup.
+- `temporal`, implied for compatibility dates on or after 2026-12-01;
+  `no_temporal` opts out. Exposes the `Temporal` global and
+  `Date.prototype.toTemporalInstant`; without it both are removed.
+- `nodejs_process_version_24`, implied for compatibility dates on or after
+  2026-11-24; `no_nodejs_process_version_24` opts out.
+  `process.version`/`process.versions.node` report `v24.22.2`/`24.22.2`
+  instead of `v22.23.4`/`22.23.4`.
+- `wasm_source_url_support`, implied for compatibility dates on or after
+  2026-12-01; `no_wasm_source_url_support` opts out. Bundled Wasm stack
+  frames use the module name instead of `wasm://wasm/<hash>`.
 - The static-assets navigation flags
 
 Cello accepts every other flag without effect.

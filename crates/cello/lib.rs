@@ -325,6 +325,18 @@ pub fn worker_compat(metadata: &serde_json::Value) -> js::Compat {
         }
         date.is_some_and(|date| date >= since)
     };
+    // Newer surface switches: an absent compatibility_date behaves as
+    // workerd's newest default, so the date gate is on unless a date older
+    // than `since` or the opt-out flag disables it.
+    let switch_newest = |enable: &str, disable: &str, since: &str| {
+        if has_flag(enable) {
+            return true;
+        }
+        if has_flag(disable) {
+            return false;
+        }
+        date.is_none_or(|date| date >= since)
+    };
     js::Compat {
         delete_all_deletes_alarm: switch(
             "delete_all_deletes_alarm",
@@ -399,6 +411,24 @@ pub fn worker_compat(metadata: &serde_json::Value) -> js::Compat {
         } else {
             has_flag("fetch_invalid_response_type_error")
         },
+        // Upstream `temporal` / `no_temporal`, default on for dates >=
+        // 2026-12-01. Cello's V8 build already contains Temporal; exposing or
+        // deleting it is the whole switch.
+        temporal: switch_newest("temporal", "no_temporal", "2026-12-01"),
+        // Upstream `nodejs_process_version_24` / `no_nodejs_process_version_24`,
+        // default on for dates >= 2026-11-24.
+        nodejs_process_version_24: switch_newest(
+            "nodejs_process_version_24",
+            "no_nodejs_process_version_24",
+            "2026-11-24",
+        ),
+        // Upstream `wasm_source_url_support` / `no_wasm_source_url_support`,
+        // default on for dates >= 2026-12-01.
+        wasm_source_url_support: switch_newest(
+            "wasm_source_url_support",
+            "no_wasm_source_url_support",
+            "2026-12-01",
+        ),
     }
 }
 
@@ -530,5 +560,52 @@ mod compat_tests {
         assert!(signal(Some("2026-11-01"), &["enable_request_signal"]));
         assert!(!signal(Some("2027-01-01"), &["disable_request_signal"]));
         assert!(!signal(None, &["disable_request_signal"]));
+    }
+
+    #[test]
+    fn temporal_follows_date_flags_and_absence() {
+        let temporal =
+            |date: Option<&str>, flags: &[&str]| worker_compat(&metadata(date, flags)).temporal;
+        assert!(!temporal(Some("2026-11-30"), &[]));
+        assert!(temporal(Some("2026-12-01"), &[]));
+        assert!(temporal(Some("2027-01-01"), &[]));
+        assert!(temporal(None, &[]));
+        assert!(temporal(Some("2026-11-01"), &["temporal"]));
+        assert!(!temporal(Some("2027-01-01"), &["no_temporal"]));
+        assert!(!temporal(None, &["no_temporal"]));
+    }
+
+    #[test]
+    fn process_version_24_follows_date_flags_and_absence() {
+        let node24 = |date: Option<&str>, flags: &[&str]| {
+            worker_compat(&metadata(date, flags)).nodejs_process_version_24
+        };
+        assert!(!node24(Some("2026-11-23"), &[]));
+        assert!(node24(Some("2026-11-24"), &[]));
+        assert!(node24(Some("2027-01-01"), &[]));
+        assert!(node24(None, &[]));
+        assert!(node24(Some("2026-11-01"), &["nodejs_process_version_24"]));
+        assert!(!node24(
+            Some("2027-01-01"),
+            &["no_nodejs_process_version_24"]
+        ));
+        assert!(!node24(None, &["no_nodejs_process_version_24"]));
+    }
+
+    #[test]
+    fn wasm_source_url_follows_date_flags_and_absence() {
+        let wasm_url = |date: Option<&str>, flags: &[&str]| {
+            worker_compat(&metadata(date, flags)).wasm_source_url_support
+        };
+        assert!(!wasm_url(Some("2026-11-30"), &[]));
+        assert!(wasm_url(Some("2026-12-01"), &[]));
+        assert!(wasm_url(Some("2027-01-01"), &[]));
+        assert!(wasm_url(None, &[]));
+        assert!(wasm_url(Some("2026-11-01"), &["wasm_source_url_support"]));
+        assert!(!wasm_url(
+            Some("2027-01-01"),
+            &["no_wasm_source_url_support"]
+        ));
+        assert!(!wasm_url(None, &["no_wasm_source_url_support"]));
     }
 }

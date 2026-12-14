@@ -511,6 +511,13 @@ export const cases = [
   { name: "buffer-surface", fixture: "missing-apis", path: "/buffer-surface" },
   { name: "iterator-surface", fixture: "missing-apis", path: "/iterator-surface" },
   { name: "report-error", fixture: "missing-apis", path: "/report-error" },
+  // #388, #389, #392: Temporal, the Node 24 process identity, and bundled
+  // Wasm frame URLs. The flag fixture exercises the explicit switches at
+  // 2026-11-01; the date fixture checks the 2026-11-24 default and the
+  // still-off Temporal/Wasm surfaces. (pinned workerd caps dates at
+  // 2026-11-28, so the 2026-12-01 defaults are covered in Cello tests.)
+  { name: "globals-compat", fixture: "globals-compat", path: "/compat" },
+  { name: "globals-compat-date", fixture: "globals-compat-date", path: "/compat" },
   // #233: storage refuses a URL/URLSearchParams instead of storing `{}`.
   { name: "do-storage-refusals", fixture: "do", path: "/storage-refusals" },
 ];
