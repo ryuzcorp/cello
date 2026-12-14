@@ -233,10 +233,20 @@ impl Ownership {
         // Always consume any pending minted-ID proof on the first read (even
         // when `record.is_some()`) so a proof never lingers after another node
         // already claimed the ID.
-        let minted_fresh = crate::ownership_store::take_minted_unique_cell(cell);
+        let minted_at = crate::ownership_store::take_minted_unique_cell(cell);
+        // The claim's own orphan-LTX check must honour the same proof: a minted
+        // ID carries fresh entropy, so it cannot have orphaned LTX, and
+        // listing again would hand every `newUniqueId()` cold create the LIST
+        // this fast path exists to save.
+        match minted_at {
+            Some(minted_at) if record.is_none() => {
+                crate::ownership_store::note_claim_ltx_skip(cell, minted_at);
+            }
+            _ => crate::ownership_store::forget_claim_ltx_skip(cell),
+        }
         if record.is_some()
             || bucket.skip_orphan_ltx_check()
-            || minted_fresh
+            || minted_at.is_some()
             || !bucket
                 .ltx_exists(cell)
                 .await
@@ -364,6 +374,7 @@ impl Ownership {
                 // (meln1k/cellDST ce9f84c).
                 if matches!(guard, CasGuard::Absent)
                     && !bucket.skip_orphan_ltx_check()
+                    && !crate::ownership_store::claim_skips_ltx_check(cell)
                     && bucket
                         .ltx_exists(cell)
                         .await
