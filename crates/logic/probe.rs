@@ -158,6 +158,16 @@ probes! {
     /// The read that settles an ambiguous claim outlived its deadline.
     ReconcileDeadline,
 
+    // Memory pressure.
+    /// A latched node's last cut landed, and the futility stop judged that
+    /// shedding cannot reach the resume line: it holds the latch, cuts
+    /// nothing more and evicts no idle cell.
+    ShedStoppedFutile,
+    /// The stop would have held, but a cell on its way in at the last cut
+    /// has landed since, hiding what the cut gave back, so the walk down
+    /// takes a fresh cut instead.
+    ShedRecutAfterActivationLanded,
+
     // Stops and handoffs.
     /// A swap stop ended on a draining node: the cell parks dormant at the
     /// same epoch, for the drain to release.
