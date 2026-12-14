@@ -15,6 +15,8 @@ This isolation fails closed: undeclared access is refused, not warned.
 - `0119` — `cello deploy` refuses Durable Object bindings with a foreign `script_name` — previously counted as a class of the deploying script, boot-looping the node — and names `script_name` in the refusal. A binding naming its own script stays local; a non-string `script_name` is refused the same way ([upstream #312](https://github.com/denoland/celld/issues/312)).
 - `0037` — Shared D1, KV, and Queue cells run in a dedicated runtime isolate pool with no tenant bundle, bindings, vars, services, loaders, or schedule; see [workers compatibility](workers-compat.md).
 
+Facets of one dynamically loaded Worker share that Worker's globals and isolate, so they are one trust domain: a module-level namespace across facets is shared memory, and untrusted code needs a loaded Worker of its own. What a Durable Object op is confined to, and why a handle from another cell is refused, is in [what Cello isolates](../../concepts/security-boundary.md); `crates/cello/tests/facet_storage_isolation.rs` is the end-to-end suite for it.
+
 ## Guard the listener and the network
 
 - `0013` — `CELLO_OPERATOR_TOKEN` guards the internal listener: when set, every internal route requires `Authorization: Bearer <token>` (constant-time compare, 401 without it, no exempt routes — probes use the public health endpoint) and the node refuses to start on an empty value or one with surrounding whitespace. Unset is today's open listener. Every in-tree internal client sends the token from its environment. Set it only once every node runs this release: older nodes send no token, so a mixed fleet fails internal calls with 401. See [configuration](../../reference/configuration.md).
