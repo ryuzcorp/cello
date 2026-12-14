@@ -461,6 +461,25 @@ fn dialing_facet(scope: &mut v8::PinScope, cell: &str) -> Result<Option<FacetSoc
     }))
 }
 
+/// The runtime activation a dial belongs to, if the dial is a cell's.
+///
+/// The next start after a runtime stop reuses the cell's epoch, so the dial
+/// travels with the runtime instance that made it; the shell refuses a
+/// handshake whose activation is no longer the cell's (issue #370).
+///
+/// The dialing scope's own record is the answer: a facet opened by a class
+/// from a Worker Loader runs in that loaded Worker's isolate, where only the
+/// facet's record exists, and `open_embedded` installed it with the root
+/// activation it inherited. A facet that shares its root's isolate also has
+/// the root's record, so the root is the fallback.
+fn dialing_activation(facet: Option<&FacetSocket>, cell: &str) -> Option<u64> {
+    if cell.is_empty() {
+        return None;
+    }
+    storage::activation_token(cell)
+        .or_else(|| facet.and_then(|facet| storage::activation_token(&facet.root)))
+}
+
 /// `fetch(url, { headers: { Upgrade: "websocket" } })`. Returns a JSON
 /// envelope: either an upgraded socket, or the ordinary response a server sent
 /// instead, which the caller returns unchanged.
@@ -557,6 +576,7 @@ pub(super) fn op_ws_upgrade(
     // cell-pushed socket's unaccepted backlog to it, and a post-response
     // continuation has no actor scope to name it from.
     let dial_scope = cell.clone();
+    let activation = dialing_activation(facet.as_ref(), &cell);
     let (tx, rx) = tokio::sync::oneshot::channel();
     let sent = outbound_ws_tx().is_some_and(|sender| {
         sender
@@ -565,6 +585,7 @@ pub(super) fn op_ws_upgrade(
                 id,
                 url,
                 protocols,
+                activation,
                 pull,
                 headers,
                 want_response: true,
@@ -699,6 +720,9 @@ pub(super) fn op_ws_connect(
     if ws_claim_id(scope, "WebSocket connect", id, &owner).is_err() {
         return;
     }
+    // The runtime instance that dials, for the reason `dialing_activation`
+    // gives: a replacement runtime must not be lent this socket.
+    let activation = dialing_activation(facet.as_ref(), &cell);
     // No cell means a Worker socket: the isolate polls it, so register the
     // queue here on the JS thread and track it against the running request.
     let pull = cell.is_empty().then(|| {
@@ -716,6 +740,7 @@ pub(super) fn op_ws_connect(
                 id,
                 url,
                 protocols,
+                activation,
                 pull,
                 headers: Vec::new(),
                 want_response: false,
@@ -855,6 +880,9 @@ pub(super) fn op_ws_bind_target(
                 id,
                 url: String::new(),
                 protocols: Vec::new(),
+                // A bind joins a socket another runtime already upgraded:
+                // there is no handshake of its own to attribute.
+                activation: None,
                 pull: Some(pull_tx),
                 headers: Vec::new(),
                 want_response: false,

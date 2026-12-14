@@ -560,8 +560,30 @@ impl StatelessVerb {
     }
 }
 
+/// The runtime instance a late handshake was dialed by is gone: a durability
+/// reset, eviction, park, or handoff discarded it, and the cell's current
+/// runtime never dialed the socket.
+///
+/// Typed so the shell can answer the peer with 1012 ("initiating runtime
+/// stopped") rather than leave it watching an abnormal end, and so a socket
+/// is never registered into the replacement a reset activated (issue #370).
+#[derive(Debug)]
+pub struct DialingRuntimeGone;
+
+impl std::fmt::Display for DialingRuntimeGone {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the runtime that dialed this WebSocket is gone")
+    }
+}
+
+impl std::error::Error for DialingRuntimeGone {}
+
 struct CellHandle {
     epoch: u64,
+    /// The runtime instance that installed this handle. A stop and its next
+    /// start reuse the cell's epoch, so a dialed socket's origin is this
+    /// token, not the epoch (issue #370).
+    activation: u64,
     /// The application generation whose isolate holds this cell, reported
     /// when the cell leaves for a swap.
     generation: GenerationId,
@@ -1449,6 +1471,7 @@ impl RuntimeManager {
         // The activation's own answer, not a guess from an absent handle: a
         // cell removed between restore and adoption must not be opened
         // plainly over a sparse or missing file.
+        let activation = crate::storage::next_activation_token();
         let paged_vfs = match self.replication.as_ref() {
             Some(replication) => match replication.ltx().activation_vfs(&cell, epoch) {
                 Ok(vfs) => vfs,
@@ -1465,6 +1488,7 @@ impl RuntimeManager {
                 CellStorage {
                     path: path_text(&db_path),
                     epoch,
+                    activation,
                     replicated_wake: self.wake.is_some(),
                     vfs: paged_vfs.as_deref(),
                 },
@@ -1488,6 +1512,7 @@ impl RuntimeManager {
                 cell.clone(),
                 CellHandle {
                     epoch,
+                    activation,
                     generation: generation.id,
                     startup_us,
                     residency,
@@ -1989,11 +2014,17 @@ impl RuntimeManager {
 
     /// Run `webSocketOpen`. The answer is the position the handler's writes
     /// reached, or the error carries it, so the caller can open their barrier.
+    ///
+    /// `activation` is the runtime instance that dialed the socket. A stop
+    /// replaces the cell's runtime at the same epoch, so a handshake that
+    /// finishes after it must not be dispatched into the replacement: it
+    /// fails with [`DialingRuntimeGone`] instead (issue #370).
     pub async fn ws_open(
         &self,
         cell: String,
         ws_id: u64,
         protocol: String,
+        activation: Option<u64>,
     ) -> anyhow::Result<Option<u64>> {
         let (reply, receive) = tokio::sync::oneshot::channel();
         let job = CellJob::WsOpen {
@@ -2003,8 +2034,14 @@ impl RuntimeManager {
             protocol,
             reply,
         };
-        self.cell_event(&cell, job, receive, "cell isolate dropped WebSocket open")
-            .await
+        self.cell_event_of(
+            &cell,
+            activation,
+            job,
+            receive,
+            "cell isolate dropped WebSocket open",
+        )
+        .await
     }
 
     /// Run `webSocketOpen` in the facet `scope` that dialed `ws_id`. A write
@@ -2016,6 +2053,7 @@ impl RuntimeManager {
         facet: &js::FacetSocket,
         ws_id: u64,
         protocol: String,
+        activation: Option<u64>,
     ) -> anyhow::Result<()> {
         let (reply, receive) = tokio::sync::oneshot::channel();
         let job = CellJob::WsOpen {
@@ -2025,9 +2063,10 @@ impl RuntimeManager {
             protocol,
             reply,
         };
-        self.facet_event(
+        self.facet_event_of(
             &scope,
             facet,
+            activation,
             job,
             receive,
             "facet isolate dropped WebSocket open",
@@ -2220,31 +2259,95 @@ impl RuntimeManager {
         receive: tokio::sync::oneshot::Receiver<anyhow::Result<T>>,
         dropped: &'static str,
     ) -> anyhow::Result<T> {
+        self.facet_event_of(scope, facet, None, job, receive, dropped)
+            .await
+    }
+
+    /// Start one event of a facet's socket for work that names the runtime
+    /// instance it belongs to.
+    ///
+    /// A facet runs on its root's activation, so a dial's comparison is made
+    /// against the root's published handle under one registry lock: a stop
+    /// cannot replace the root between the comparison and the run and lend
+    /// the event to the replacement (#370). A loaded Worker's facet recorded
+    /// in a slot of its own still validates through its root.
+    async fn facet_event_of<T>(
+        &self,
+        scope: &str,
+        facet: &js::FacetSocket,
+        activation: Option<u64>,
+        job: CellJob,
+        receive: tokio::sync::oneshot::Receiver<anyhow::Result<T>>,
+        dropped: &'static str,
+    ) -> anyhow::Result<T> {
+        let root = if activation.is_some() {
+            Some(self.cell_isolate_of(&facet.root, activation)?)
+        } else {
+            None
+        };
         let isolate = match js::recorded_facet_slot(&facet.root, facet.epoch, scope) {
             Some(slot) => slot.affiliate(),
-            None => self.cell_isolate(&facet.root)?,
+            None => match root {
+                Some(root) => root,
+                None => self.cell_isolate(&facet.root)?,
+            },
         };
         // No alarm reporter: a facet cannot set an alarm.
         run_cell_event(isolate, job, None, receive, dropped).await
     }
 
-    /// The isolate a published cell's events run in.
-    fn cell_isolate(&self, cell: &str) -> anyhow::Result<crate::pool::Affiliation> {
-        // The affiliation is taken UNDER the registry lock, while the
-        // cell's Residency provably pins the slot, and it is held by the
-        // driver for the event's entire async lifetime — including while
-        // the event is suspended awaiting host I/O. Without it, a
-        // suspended event holds only a bare Arc<Slot>: stop_cell() drops
-        // the Residency, the pool reaps the "drained" isolate, and the
-        // resumed event enters a freed worker and aborts the process
-        // (denoland/celld#147).
-        self.cells
-            .lock()
-            .expect("cell registry poisoned")
+    /// The runtime activation currently serving `cell`, if a runtime is
+    /// installed for it.
+    ///
+    /// A stop replaces the cell's runtime and keeps its epoch, so a dialed
+    /// socket carries this token: comparing it with the resident one is what
+    /// tells the dialer from the replacement (issue #370).
+    pub fn cell_activation(&self, cell: &str) -> Option<u64> {
+        let cells = self.cells.lock().expect("cell registry poisoned");
+        cells
             .published
             .get(cell)
-            .map(|handle| handle.residency.slot().affiliate())
-            .ok_or_else(|| anyhow!("cell runtime is not published: {cell}"))
+            .or_else(|| cells.starting.get(cell))
+            .map(|handle| handle.activation)
+    }
+
+    /// The isolate a published cell's events run in.
+    fn cell_isolate(&self, cell: &str) -> anyhow::Result<crate::pool::Affiliation> {
+        self.cell_isolate_of(cell, None)
+    }
+
+    /// The isolate a published cell's events run in, refusing an event whose
+    /// activation is no longer the cell's resident one.
+    ///
+    /// The comparison and the affiliation are taken under one registry lock,
+    /// so a stop cannot swap another runtime in between them.
+    ///
+    /// The affiliation is taken UNDER the registry lock, while the cell's
+    /// Residency provably pins the slot, and it is held by the driver for the
+    /// event's entire async lifetime — including while the event is suspended
+    /// awaiting host I/O. Without it, a suspended event holds only a bare
+    /// Arc<Slot>: stop_cell() drops the Residency, the pool reaps the
+    /// "drained" isolate, and the resumed event enters a freed worker and
+    /// aborts the process (denoland/celld#147).
+    fn cell_isolate_of(
+        &self,
+        cell: &str,
+        activation: Option<u64>,
+    ) -> anyhow::Result<crate::pool::Affiliation> {
+        let cells = self.cells.lock().expect("cell registry poisoned");
+        let Some(handle) = cells.published.get(cell) else {
+            return Err(match activation {
+                // The cell's runtime was stopped, whatever removed it: the
+                // dialing runtime is gone, and a late handshake must not
+                // revive the cell under a replacement.
+                Some(_) => anyhow::Error::new(DialingRuntimeGone),
+                None => anyhow!("cell runtime is not published: {cell}"),
+            });
+        };
+        if activation.is_some_and(|activation| handle.activation != activation) {
+            return Err(anyhow::Error::new(DialingRuntimeGone));
+        }
+        Ok(handle.residency.slot().affiliate())
     }
 
     /// Reserve one fetch against a published cell and return its isolate
@@ -2290,7 +2393,20 @@ impl RuntimeManager {
         receive: tokio::sync::oneshot::Receiver<anyhow::Result<T>>,
         dropped: &'static str,
     ) -> anyhow::Result<T> {
-        let isolate = self.cell_isolate(cell)?;
+        self.cell_event_of(cell, None, job, receive, dropped).await
+    }
+
+    /// Start one cell event for work that names the runtime instance it
+    /// belongs to; see [`Self::cell_isolate_of`].
+    async fn cell_event_of<T>(
+        &self,
+        cell: &str,
+        activation: Option<u64>,
+        job: CellJob,
+        receive: tokio::sync::oneshot::Receiver<anyhow::Result<T>>,
+        dropped: &'static str,
+    ) -> anyhow::Result<T> {
+        let isolate = self.cell_isolate_of(cell, activation)?;
         run_cell_event(
             isolate,
             job,
@@ -4653,6 +4769,7 @@ export default { fetch() { return new Response('ok'); } };
                 cell.to_string(),
                 CellHandle {
                     epoch: 1,
+                    activation: 1,
                     generation: crate::generation::FIRST_GENERATION,
                     startup_us: 0,
                     residency: crate::pool::Residency::without_worker_for_test(),
@@ -4695,6 +4812,92 @@ export default { fetch() { return new Response('ok'); } };
             1,
             "an uncovered installation stays silent"
         );
+    }
+
+    /// The last guard a late handshake meets before dispatch is the cell's
+    /// activation: the shell's check and the dispatch are not one atomic
+    /// step, so a stop can land between them. A dial that names an activation
+    /// which is no longer resident is refused as gone, and so is one whose
+    /// cell has no published runtime at all -- the shell answers the peer
+    /// with 1012 rather than an abnormal end (#370). A non-dial event keeps
+    /// the registry's own "not published" error.
+    #[test]
+    fn a_stale_or_absent_activation_refuses_the_web_socket_open() {
+        let runtime = crate::asyncrt::shared_test_runtime();
+        let _guard = runtime.enter();
+        let dir = tempfile::tempdir().expect("test data dir");
+        let pool = Arc::new(crate::pool::Pool::new(
+            pool_limits(),
+            admission_wait(),
+            Box::new(|| anyhow::bail!("no isolates in this test")),
+        ));
+        let manager = RuntimeManager::start(
+            test_generation(pool, None),
+            RuntimeOptions {
+                data_dir: dir.path().join("data"),
+                replication: None,
+                wake: None,
+                alarm_observer: Arc::new(|_, _, _| {}),
+                node: "n0".into(),
+                region: "test".into(),
+                bucket: None,
+            },
+        )
+        .expect("test manager starts");
+        let cell = "ProbeDO:stale-activation";
+        let id = PublicationId {
+            epoch: 1,
+            sequence: 1,
+        };
+        let alarm = AlarmSnapshot::committed(None, AlarmSource { id, position: 1 });
+        {
+            let mut registry = manager.cells.lock().expect("cell registry poisoned");
+            registry.published.insert(
+                cell.to_string(),
+                CellHandle {
+                    epoch: 1,
+                    activation: 7,
+                    generation: crate::generation::FIRST_GENERATION,
+                    startup_us: 0,
+                    residency: crate::pool::Residency::without_worker_for_test(),
+                    alarm,
+                    requests: Arc::new(CellRequestAdmission {
+                        in_flight: AtomicUsize::new(0),
+                        saturated: AtomicBool::new(false),
+                        limit: DEFAULT_MAX_CELL_REQUESTS,
+                    }),
+                },
+            );
+        }
+        // The resident activation opens, with or without a token to compare.
+        assert!(manager.cell_isolate_of(cell, None).is_ok());
+        assert!(manager.cell_isolate_of(cell, Some(7)).is_ok());
+        assert!(manager
+            .cell_isolate_of(cell, Some(8))
+            .err()
+            .expect("a replaced activation is refused")
+            .is::<DialingRuntimeGone>());
+
+        // A cell with no published runtime has stopped. A dial names the
+        // runtime that made it and is gone; an ordinary event keeps the
+        // registry's message.
+        manager
+            .cells
+            .lock()
+            .expect("cell registry poisoned")
+            .published
+            .remove(cell);
+        assert!(manager
+            .cell_isolate_of(cell, Some(7))
+            .err()
+            .expect("a stopped runtime is gone")
+            .is::<DialingRuntimeGone>());
+        assert!(manager
+            .cell_isolate_of(cell, None)
+            .err()
+            .expect("no published runtime")
+            .to_string()
+            .contains("not published"));
     }
 }
 

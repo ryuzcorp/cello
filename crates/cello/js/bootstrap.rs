@@ -1060,6 +1060,7 @@ pub(super) fn adopt_cell(
             cell,
             cell_storage.path,
             cell_storage.epoch,
+            cell_storage.activation,
             cell_storage.replicated_wake,
             cell_storage.vfs,
             compat,

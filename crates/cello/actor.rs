@@ -1770,6 +1770,14 @@ impl AppHandle {
         receive.await.map_err(|_| ActorStopped)
     }
 
+    /// The runtime activation currently serving `cell`, when the engine runs
+    /// cells. A dialed socket carries the activation that made it: a stop
+    /// replaces the runtime while keeping the cell's epoch, so this is what
+    /// tells the dialer from a replacement (issue #370).
+    pub fn cell_activation(&self, cell: &str) -> Option<u64> {
+        self.runtime.as_ref()?.cell_activation(cell)
+    }
+
     pub async fn websocket_opened(
         &self,
         cell: String,
