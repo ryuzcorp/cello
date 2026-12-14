@@ -357,6 +357,34 @@ fn non_ascii_cookie_reaches_worker_byte_for_byte() {
     );
 }
 
+/// A valid WebSocket upgrade is dispatched by `main/websocket.rs`, not the
+/// plain fetch path, so it is pinned separately: the Worker declines the
+/// upgrade with the same echo, and must still see the non-ASCII cookie and
+/// the U+FFFD for the lone invalid byte. cellDST's port of upstream
+/// denoland/celld#327 covers this route too; a header conversion forked
+/// into the upgrade dispatch would drop them again.
+#[test]
+fn websocket_upgrade_request_keeps_non_ascii_headers() {
+    let (_dir, node) = boot_single("cello-ingress-header-bytes-upgrade-");
+
+    let mut wire = b"GET /echo HTTP/1.1\r\nHost: x\r\nConnection: Upgrade, close\r\n".to_vec();
+    wire.extend_from_slice(b"Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\n");
+    wire.extend_from_slice(b"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n");
+    wire.extend_from_slice(b"X-Probe: hello\r\nX-Broken: a\xe9b\r\n");
+    wire.extend_from_slice(b"Cookie: x=caf\xc3\xa9\r\n\r\n");
+    let (status, body) =
+        http_raw(&node.public, &wire, Duration::from_secs(15)).expect("declined upgrade answers");
+    assert_eq!(status, 200, "{body}");
+    assert!(
+        body.contains("\"cookie\":\"78,3d,63,61,66,e9\""),
+        "non-ASCII cookie visible on the upgrade route: {body}"
+    );
+    assert!(
+        body.contains("\"broken\":\"61,fffd,62\""),
+        "invalid byte becomes U+FFFD on the upgrade route: {body}"
+    );
+}
+
 #[test]
 fn reflected_cookie_returns_exact_wire_bytes() {
     let (_dir, node) = boot_single("cello-ingress-header-bytes-reflect-");
