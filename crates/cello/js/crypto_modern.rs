@@ -22,9 +22,40 @@ fn b64url_decode(text: &str) -> Option<Vec<u8>> {
         .ok()
 }
 
+fn b64url_decode_strict(text: &str) -> Option<Vec<u8>> {
+    base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(text)
+        .ok()
+}
+
 fn random_bytes(out: &mut [u8]) -> Result<()> {
     getrandom::fill(out).map_err(|_| anyhow!("secure random generation failed"))
 }
+
+/// getrandom-backed RNG for randomized ML-DSA signing.
+struct SigningRng;
+
+impl ml_dsa::signature::rand_core::TryRng for SigningRng {
+    type Error = std::io::Error;
+
+    fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
+        let mut bytes = [0u8; 4];
+        self.try_fill_bytes(&mut bytes)?;
+        Ok(u32::from_le_bytes(bytes))
+    }
+
+    fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
+        let mut bytes = [0u8; 8];
+        self.try_fill_bytes(&mut bytes)?;
+        Ok(u64::from_le_bytes(bytes))
+    }
+
+    fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), Self::Error> {
+        getrandom::fill(dst).map_err(|error| std::io::Error::other(error.to_string()))
+    }
+}
+
+impl ml_dsa::signature::rand_core::TryCryptoRng for SigningRng {}
 
 /// SHA-3 fixed digests; called from `op_webcrypto_digest`.
 pub(super) fn digest(algorithm: &str, data: &[u8]) -> Option<Vec<u8>> {
@@ -37,53 +68,58 @@ pub(super) fn digest(algorithm: &str, data: &[u8]) -> Option<Vec<u8>> {
     })
 }
 
-/// WebCrypto cSHAKE/TurboSHAKE digest op: (name, outputLengthBytes, data) ->
-/// Uint8Array. Workerd's cSHAKE only supports empty functionName and
-/// customization (i.e. SHAKE) and TurboSHAKE only domain 31, so the JS layer
-/// rejects the other parameters before reaching here.
+fn stream_xof<R: cshake::digest::XofReader>(mut reader: R, out: &mut [u8]) {
+    const CHUNK: usize = 64 * 1024;
+    for chunk in out.chunks_mut(CHUNK) {
+        reader.read(chunk);
+    }
+}
+
+/// WebCrypto cSHAKE256/TurboSHAKE256 digest op: (name, outputLengthBytes,
+/// data) -> Uint8Array. The output store is charged to the isolate's
+/// ArrayBuffer budget before allocation, then filled in place in chunks.
 pub(super) fn op_webcrypto_xof_digest(
     scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
-    rv: v8::ReturnValue<v8::Value>,
+    mut rv: v8::ReturnValue<v8::Value>,
 ) {
-    use cshake::digest::{ExtendableOutput, Update, XofReader};
+    use cshake::digest::{ExtendableOutput, Update};
     let name = args.get(0).to_rust_string_lossy(scope).to_ascii_uppercase();
     let output_len = args.get(1).uint32_value(scope).unwrap_or(0) as usize;
     let Some(data) = view_bytes(args.get(2)) else {
         return;
     };
-    let mut out = Vec::new();
-    if out.try_reserve_exact(output_len).is_err() {
-        let message = v8::String::new(scope, "outputLength is too large").unwrap();
-        let exception = v8::Exception::range_error(scope, message);
-        scope.throw_exception(exception);
+    if name != "CSHAKE256" && name != "TURBOSHAKE256" {
         return;
     }
-    out.resize(output_len, 0);
-    match name.as_str() {
-        "CSHAKE128" => {
-            let mut h = cshake::CShake128::new_with_function_name(&[], &[]);
-            h.update(&data);
-            h.finalize_xof().read(&mut out);
+    let budget = backing_store_budget(scope);
+    let mut out = match array_buffer_budget::HostStoreBuf::new(budget.as_ref(), output_len) {
+        Ok(out) => out,
+        Err(array_buffer_budget::HostStoreInitError::Refusal(refusal)) => {
+            throw_host_store_refusal(scope, &refusal);
+            return;
         }
-        "CSHAKE256" => {
-            let mut h = cshake::CShake256::new_with_function_name(&[], &[]);
-            h.update(&data);
-            h.finalize_xof().read(&mut out);
+        Err(array_buffer_budget::HostStoreInitError::Allocation) => {
+            let message = v8::String::new(scope, "outputLength is too large").unwrap();
+            let exception = v8::Exception::range_error(scope, message);
+            scope.throw_exception(exception);
+            return;
         }
-        "TURBOSHAKE128" => {
-            let mut h = turboshake::TurboShake128::default();
-            h.update(&data);
-            h.finalize_xof().read(&mut out);
-        }
-        "TURBOSHAKE256" => {
-            let mut h = turboshake::TurboShake256::default();
-            h.update(&data);
-            h.finalize_xof().read(&mut out);
-        }
-        _ => return,
+    };
+    let slice = out.as_mut_slice();
+    if name == "CSHAKE256" {
+        let mut h = cshake::CShake256::new_with_function_name(&[], &[]);
+        h.update(&data);
+        stream_xof(h.finalize_xof(), slice);
+    } else {
+        let mut h = turboshake::TurboShake256::default();
+        h.update(&data);
+        stream_xof(h.finalize_xof(), slice);
     }
-    webcrypto_return_bytes(scope, rv, &out);
+    let store = out.into_store().make_shared();
+    let buffer = v8::ArrayBuffer::with_backing_store(scope, &store);
+    let view = v8::Uint8Array::new(scope, buffer, 0, output_len).unwrap();
+    rv.set(view.into());
 }
 
 /// `$$chachaEncrypt(key, iv, data, additionalData)` and decrypt. Like AES-GCM,
@@ -406,12 +442,9 @@ fn check_jwk_common(
         }
     }
     if jwk.get("ext").and_then(serde_json::Value::as_bool) == Some(false) && extractable {
-        if hybrid_style {
-            return Err(anyhow!(
-                "{algorithm} JWK ext is incompatible with extractability."
-            ));
-        }
-        return Err(anyhow!("JWK \"ext\" is false but extractable is true."));
+        return Err(anyhow!(
+            "JWK ext field for \"{algorithm}\" is set to false but extractable is true"
+        ));
     }
     Ok(())
 }
@@ -572,20 +605,9 @@ macro_rules! mlkem_module {
     };
 }
 
-const OID_ML_KEM_512: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x04, 0x01];
 const OID_ML_KEM_768: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x04, 0x02];
 const OID_ML_KEM_1024: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x04, 0x03];
 
-mlkem_module!(
-    mlkem512,
-    "ML-KEM-512",
-    ml_kem::ml_kem_512::DecapsulationKey,
-    ml_kem::ml_kem_512::EncapsulationKey,
-    ml_kem::ml_kem_512::Ciphertext,
-    800,
-    768,
-    OID_ML_KEM_512
-);
 mlkem_module!(
     mlkem768,
     "ML-KEM-768",
@@ -662,17 +684,24 @@ mod hybridkem {
                 return Err(anyhow!("Invalid MLKEM768-X25519 JWK priv."));
             }
             let pk = public_from_seed(&seed)?;
-            let pub_bytes =
-                jwk_pub_bytes(jwk, ALG).map_err(|_| anyhow!("JWK private keys must have pub."))?;
+            let pub_text = jwk
+                .get("pub")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| anyhow!("JWK private keys must have pub."))?;
+            let pub_bytes = b64url_decode_strict(pub_text)
+                .ok_or_else(|| anyhow!("JWK pub does not match priv."))?;
             if pub_bytes != pk {
                 return Err(anyhow!("JWK pub does not match priv."));
             }
             Ok((pk, Some(seed)))
         } else {
-            let pub_bytes = jwk_pub_bytes(jwk, ALG)?;
-            if pub_bytes.len() != PK_LEN {
-                return Err(anyhow!("Invalid MLKEM768-X25519 JWK pub."));
-            }
+            let pub_text = jwk
+                .get("pub")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| anyhow!("Invalid MLKEM768-X25519 JWK pub."))?;
+            let pub_bytes = b64url_decode_strict(pub_text)
+                .filter(|bytes| bytes.len() == PK_LEN)
+                .ok_or_else(|| anyhow!("Invalid MLKEM768-X25519 JWK pub."))?;
             Ok((pub_bytes, None))
         }
     }
@@ -681,12 +710,12 @@ mod hybridkem {
         if pk_bytes.len() != PK_LEN {
             return Err(anyhow!("MLKEM768-X25519 public key must be 1216 bytes."));
         }
-        let ek = Ek::try_from(pk_bytes)
-            .map_err(|_| anyhow!("Failed to parse MLKEM768-X25519 public key."))?;
+        let ek =
+            Ek::try_from(pk_bytes).map_err(|_| anyhow!("MLKEM768-X25519 encapsulation failed."))?;
         let mut randomness = [0u8; 64];
         random_bytes(&mut randomness)?;
         let r = ml_kem::array::ArrayN::<u8, 64>::try_from(randomness.as_slice())
-            .map_err(|_| anyhow!("invalid MLKEM768-X25519 encapsulation randomness."))?;
+            .map_err(|_| anyhow!("MLKEM768-X25519 encapsulation failed."))?;
         let (ct, shared) = ek.encapsulate_deterministic(&r);
         Ok((shared.to_vec(), ct.to_vec()))
     }
@@ -789,7 +818,7 @@ macro_rules! mldsa_module {
                     }
                     let pk = public_from_seed(&seed)?;
                     if let Some(pub_text) = jwk.get("pub").and_then(serde_json::Value::as_str) {
-                        let pub_bytes = b64url_decode(pub_text).ok_or_else(|| {
+                        let pub_bytes = b64url_decode_strict(pub_text).ok_or_else(|| {
                             anyhow!("Invalid base64url in JWK \"pub\" for {ALG}.")
                         })?;
                         if pub_bytes != pk {
@@ -800,7 +829,12 @@ macro_rules! mldsa_module {
                     }
                     Ok((pk, Some(seed)))
                 } else {
-                    let pub_bytes = jwk_pub_bytes(jwk, ALG)?;
+                    let pub_text = jwk
+                        .get("pub")
+                        .and_then(serde_json::Value::as_str)
+                        .ok_or_else(|| anyhow!("JWK for {ALG} must have \"pub\" field."))?;
+                    let pub_bytes = b64url_decode_strict(pub_text)
+                        .ok_or_else(|| anyhow!("Invalid base64url in JWK \"pub\" for {ALG}."))?;
                     if pub_bytes.len() != PK_LEN {
                         return Err(anyhow!("Invalid JWK \"pub\" length for {ALG}."));
                     }
@@ -810,9 +844,10 @@ macro_rules! mldsa_module {
 
             pub(super) fn sign(seed: &[u8], data: &[u8], context: &[u8]) -> Result<Vec<u8>> {
                 let sk = Sk::from_seed(&seed_array(seed)?);
+                let mut rng = SigningRng;
                 let sig = sk
                     .expanded_key()
-                    .sign_deterministic(data, context)
+                    .sign_randomized(data, context, &mut rng)
                     .map_err(|_| anyhow!("ML-DSA signing failed"))?;
                 let bytes = sig.encode().to_vec();
                 if bytes.len() != SIG_LEN {
@@ -903,7 +938,6 @@ pub(super) fn operation(operation: &str, args: &serde_json::Value) -> Result<ser
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or_default();
             let (seed, pk) = match algorithm {
-                "ML-KEM-512" => mlkem512::generate()?,
                 "ML-KEM-768" => mlkem768::generate()?,
                 "ML-KEM-1024" => mlkem1024::generate()?,
                 "ML-DSA-44" => mldsa44::generate()?,
@@ -940,38 +974,33 @@ pub(super) fn operation(operation: &str, args: &serde_json::Value) -> Result<ser
                 serde_json::Value::Null
             };
             let (pk, seed, key_type) = match algorithm {
-                "ML-KEM-512" | "ML-KEM-768" | "ML-KEM-1024" => {
+                "ML-KEM-768" | "ML-KEM-1024" => {
                     if format == "raw-public" {
                         let m = match algorithm {
-                            "ML-KEM-512" => mlkem512::import_raw_public(&key_bytes)?,
                             "ML-KEM-768" => mlkem768::import_raw_public(&key_bytes)?,
                             _ => mlkem1024::import_raw_public(&key_bytes)?,
                         };
                         (m, None, "public")
                     } else if format == "raw-seed" {
                         let (s, p) = match algorithm {
-                            "ML-KEM-512" => mlkem512::import_raw_seed(&key_bytes)?,
                             "ML-KEM-768" => mlkem768::import_raw_seed(&key_bytes)?,
                             _ => mlkem1024::import_raw_seed(&key_bytes)?,
                         };
                         (p, Some(s), "private")
                     } else if format == "spki" {
                         let m = match algorithm {
-                            "ML-KEM-512" => mlkem512::import_spki(&key_bytes)?,
                             "ML-KEM-768" => mlkem768::import_spki(&key_bytes)?,
                             _ => mlkem1024::import_spki(&key_bytes)?,
                         };
                         (m, None, "public")
                     } else if format == "pkcs8" {
                         let (s, p) = match algorithm {
-                            "ML-KEM-512" => mlkem512::import_pkcs8(&key_bytes)?,
                             "ML-KEM-768" => mlkem768::import_pkcs8(&key_bytes)?,
                             _ => mlkem1024::import_pkcs8(&key_bytes)?,
                         };
                         (p, Some(s), "private")
                     } else if format == "jwk" {
                         let (p, s) = match algorithm {
-                            "ML-KEM-512" => mlkem512::import_jwk(&jwk, &usages, extractable)?,
                             "ML-KEM-768" => mlkem768::import_jwk(&jwk, &usages, extractable)?,
                             _ => mlkem1024::import_jwk(&jwk, &usages, extractable)?,
                         };
@@ -1062,10 +1091,8 @@ pub(super) fn operation(operation: &str, args: &serde_json::Value) -> Result<ser
             let public = bytes_arg(args, "publicKey")?;
             let seed = bytes_arg(args, "seed")?;
             let bytes = match (algorithm, format) {
-                ("ML-KEM-512", "spki") => mlkem512::export_spki(&public),
                 ("ML-KEM-768", "spki") => mlkem768::export_spki(&public),
                 ("ML-KEM-1024", "spki") => mlkem1024::export_spki(&public),
-                ("ML-KEM-512", "pkcs8") => mlkem512::export_pkcs8(&seed),
                 ("ML-KEM-768", "pkcs8") => mlkem768::export_pkcs8(&seed),
                 ("ML-KEM-1024", "pkcs8") => mlkem1024::export_pkcs8(&seed),
                 ("ML-DSA-44", "spki") => mldsa44::export_spki(&public),
@@ -1085,7 +1112,6 @@ pub(super) fn operation(operation: &str, args: &serde_json::Value) -> Result<ser
                 .unwrap_or_default();
             let public = bytes_arg(args, "publicKey")?;
             let (shared, ciphertext) = match algorithm {
-                "ML-KEM-512" => mlkem512::encapsulate(&public)?,
                 "ML-KEM-768" => mlkem768::encapsulate(&public)?,
                 "ML-KEM-1024" => mlkem1024::encapsulate(&public)?,
                 "MLKEM768-X25519" => hybridkem::encapsulate(&public)?,
@@ -1101,7 +1127,6 @@ pub(super) fn operation(operation: &str, args: &serde_json::Value) -> Result<ser
             let seed = bytes_arg(args, "seed")?;
             let ciphertext = bytes_arg(args, "ciphertext")?;
             let shared = match algorithm {
-                "ML-KEM-512" => mlkem512::decapsulate(&seed, &ciphertext)?,
                 "ML-KEM-768" => mlkem768::decapsulate(&seed, &ciphertext)?,
                 "ML-KEM-1024" => mlkem1024::decapsulate(&seed, &ciphertext)?,
                 "MLKEM768-X25519" => hybridkem::decapsulate(&seed, &ciphertext)?,

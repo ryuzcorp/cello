@@ -378,6 +378,119 @@ unsafe extern "C" fn release_host_store(
     // `charge` drops here, freeing the `Vec` the store presented.
 }
 
+/// Failure while opening a charged backing-store buffer before filling it.
+pub(super) enum HostStoreInitError {
+    /// The isolate budget refused the requested bytes; the refusal is latched.
+    Refusal(HostStoreRefusal),
+    /// The process allocator refused the bytes after the budget accepted them.
+    Allocation,
+}
+
+/// A charged, mutable byte buffer that becomes a V8 backing store in place.
+///
+/// The budget is reserved before the allocation, so an oversized request is
+/// refused without touching memory. The caller fills the slice and calls
+/// [`into_store`](Self::into_store) once; dropping an unfinished buffer
+/// releases its charge.
+pub(super) struct HostStoreBuf {
+    budget: Option<Arc<BackingStoreBudget>>,
+    charged: usize,
+    bytes: Vec<u8>,
+}
+
+impl HostStoreBuf {
+    pub(super) fn new(
+        budget: Option<&Arc<BackingStoreBudget>>,
+        len: usize,
+    ) -> Result<Self, HostStoreInitError> {
+        if len == 0 {
+            return Ok(Self {
+                budget: budget.cloned(),
+                charged: 0,
+                bytes: Vec::new(),
+            });
+        }
+        if let Some(budget) = budget {
+            if !budget.reserve_latching(len) {
+                return Err(HostStoreInitError::Refusal(HostStoreRefusal {
+                    cap: budget.cap(),
+                    requested: len,
+                }));
+            }
+        }
+        let mut bytes = Vec::new();
+        if bytes.try_reserve_exact(len).is_err() {
+            if let Some(budget) = budget {
+                budget.release(len);
+            }
+            return Err(HostStoreInitError::Allocation);
+        }
+        bytes.resize(len, 0);
+        let capacity = bytes.capacity();
+        let extra = capacity.saturating_sub(len);
+        if extra > 0 {
+            if let Some(budget) = budget {
+                if !budget.reserve_latching(extra) {
+                    budget.release(len);
+                    return Err(HostStoreInitError::Refusal(HostStoreRefusal {
+                        cap: budget.cap(),
+                        requested: len,
+                    }));
+                }
+            }
+        }
+        Ok(Self {
+            budget: budget.cloned(),
+            charged: capacity,
+            bytes,
+        })
+    }
+
+    pub(super) fn as_mut_slice(&mut self) -> &mut [u8] {
+        &mut self.bytes
+    }
+
+    pub(super) fn into_store(mut self) -> v8::UniqueRef<v8::BackingStore> {
+        let len = self.bytes.len();
+        if len == 0 {
+            return v8::ArrayBuffer::new_backing_store_from_vec(Vec::new());
+        }
+        let charged = self.charged;
+        let bytes = std::mem::take(&mut self.bytes);
+        self.charged = 0;
+        let Some(budget) = self.budget.take() else {
+            return v8::ArrayBuffer::new_backing_store_from_vec(bytes);
+        };
+        let pointer = bytes.as_ptr() as *mut c_void;
+        let charge = Box::new(HostCharge {
+            budget,
+            charged,
+            _bytes: bytes,
+        });
+        // SAFETY: the pointer is `charge._bytes`'s buffer, kept alive until
+        // V8 runs `release_host_store` with the exact `HostCharge` pointer.
+        unsafe {
+            v8::ArrayBuffer::new_backing_store_from_ptr(
+                pointer,
+                len,
+                release_host_store,
+                Box::into_raw(charge).cast(),
+            )
+        }
+    }
+}
+
+impl Drop for HostStoreBuf {
+    fn drop(&mut self) {
+        if self.charged > 0 {
+            if let Some(budget) = self.budget.take() {
+                budget.release(self.charged);
+            }
+            self.charged = 0;
+        }
+    }
+}
+
 /// A backing store for bytes the host already owns, charged to `budget`.
 ///
 /// Answers [`HostStoreRefusal`] when the bytes would take the isolate past

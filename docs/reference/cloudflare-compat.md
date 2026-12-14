@@ -755,12 +755,12 @@ The `tail` and `email` handlers are unavailable.
 
 ### [Web Crypto](https://developers.cloudflare.com/workers/runtime-apis/web-crypto/)
 
-- `webcrypto_modern_algorithms` (also enabled by `experimental`) exposes
-  the modern WebCrypto set: SHA3-256/384/512 digests; cSHAKE128/256 and
-  TurboSHAKE128/256 dictionaries; ChaCha20-Poly1305; ML-KEM-512/768/1024,
-  ML-DSA-44/65/87, and MLKEM768-X25519; `getPublicKey()`; AKP JWKs; and
-  static `SubtleCrypto.supports()`. Without the flag those methods are absent
-  and the algorithms report `NotSupportedError`.
+- `webcrypto_modern_algorithms` exposes the modern WebCrypto set:
+  SHA3-256/384/512 digests; cSHAKE256 and TurboSHAKE256 dictionaries;
+  ChaCha20-Poly1305; ML-KEM-768/1024, ML-DSA-44/65/87, and
+  MLKEM768-X25519; `getPublicKey()`; AKP JWKs; and static
+  `SubtleCrypto.supports()`. Without the flag those methods are absent and
+  the algorithms report `NotSupportedError`.
 - HMAC accepts MD5, SHA-1, SHA-224, SHA-256, SHA-384, and SHA-512.
 - ECDSA supports only the P-256 curve with SHA-256, so a request that
   names a different curve or hash for a P-256 key is refused with
@@ -994,7 +994,7 @@ Cello honors these compatibility flags:
 - `sql_boolean_text`, implied for compatibility dates on or after
   2026-11-24; `no_sql_boolean_text` opts out. Setting both refuses startup.
 - `webcrypto_modern_algorithms` exposes the modern WebCrypto algorithms and
-  helpers listed under Web Crypto; `experimental` also enables it.
+  helpers listed under Web Crypto. `experimental` does not enable it.
 - `enable_request_signal`, implied for compatibility dates on or after
   2026-11-17; `disable_request_signal` opts out. A client disconnect
   aborts the incoming request's `signal`; without the flag the signal

@@ -45,7 +45,7 @@ fn fixture_tempdir(prefix: &str) -> tempfile::TempDir {
     }
 }
 
-fn copy_dir(src: &Path, dst: &Path, modern_flag: bool) {
+fn copy_dir(src: &Path, dst: &Path, flags: &[&str]) {
     std::fs::create_dir_all(dst).expect("create fixture dir");
     std::fs::copy(src.join("worker.js"), dst.join("worker.js")).expect("copy worker");
     let mut wrangler: serde_json::Value = serde_json::from_str(
@@ -53,13 +53,10 @@ fn copy_dir(src: &Path, dst: &Path, modern_flag: bool) {
     )
     .expect("parse wrangler");
     let map = wrangler.as_object_mut().expect("wrangler object");
-    if modern_flag {
-        map.insert(
-            "compatibility_flags".into(),
-            serde_json::json!(["webcrypto_modern_algorithms"]),
-        );
-    } else {
+    if flags.is_empty() {
         map.remove("compatibility_flags");
+    } else {
+        map.insert("compatibility_flags".into(), serde_json::json!(flags));
     }
     std::fs::write(
         dst.join("wrangler.json"),
@@ -165,14 +162,61 @@ fn poll_until(
     }
 }
 
-fn fetch_fixture(modern_flag: bool) -> serde_json::Value {
+fn fetch_fixture_with_flags(flags: &[&str]) -> serde_json::Value {
     let fixture = fixture_dir();
     let project = fixture_tempdir("cello-crypto-modern-");
-    copy_dir(&fixture, project.path(), modern_flag);
+    copy_dir(&fixture, project.path(), flags);
     let node = TestNode::boot(project.path());
     let (status, body) = get(&node.public, "/").expect("GET /");
     assert_eq!(status, 200, "GET /: {body}");
     serde_json::from_str(&body).expect("result JSON")
+}
+
+fn fetch_fixture(modern_flag: bool) -> serde_json::Value {
+    fetch_fixture_with_flags(if modern_flag {
+        &["webcrypto_modern_algorithms"]
+    } else {
+        &[]
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn process_tree(root: u32) -> Vec<u32> {
+    let mut pids = vec![root];
+    let mut index = 0;
+    while index < pids.len() {
+        let pid = pids[index];
+        index += 1;
+        let Ok(children) = std::fs::read_to_string(format!("/proc/{pid}/task/{pid}/children"))
+        else {
+            continue;
+        };
+        for child in children.split_whitespace() {
+            if let Ok(child) = child.parse::<u32>() {
+                pids.push(child);
+            }
+        }
+    }
+    pids
+}
+
+impl TestNode {
+    #[cfg(target_os = "linux")]
+    fn vm_hwm_mib(&self) -> u64 {
+        process_tree(self.child.id())
+            .into_iter()
+            .filter_map(|pid| {
+                let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+                let kib: u64 = status
+                    .lines()
+                    .find_map(|line| line.strip_prefix("VmHWM:"))
+                    .and_then(|value| value.split_whitespace().next())
+                    .and_then(|value| value.parse().ok())?;
+                Some(kib / 1024)
+            })
+            .max()
+            .expect("the serving node in the tree")
+    }
 }
 
 fn text<'a>(out: &'a serde_json::Value, path: &[&str]) -> &'a str {
@@ -224,17 +268,21 @@ fn modern_algorithms_enabled() {
         &["sha3_512"],
         "OK:b751850b1a57168a5693cd924b6b096e08f621827444f70d884f5d0240d2712e10e116e9192af3c91a7ec57647e3934057340b4cf408d5a56592f8274eec53f0",
     );
-    // cSHAKE256/TurboSHAKE256 with empty N/S match workerd; the 128-bit
-    // variants are the assignment's wider WICG set.
     assert_str(
         &out,
         &["cshake256"],
         "OK:483366601360a8771c6863080cc4114d8db44530f8f1e1ee4f94ea37e78b5739",
     );
+    // Workerd ships only the 256-bit XOF pair; 128-bit names stay unsupported.
     assert_str(
         &out,
         &["cshake128"],
-        "OK:5881092dd818bf5cf8a3ddb793fbcba74097d5c526a6d35f97b83351940f2cc8",
+        "ERR:NotSupportedError:Unrecognized or unimplemented digest algorithm requested.",
+    );
+    assert_str(
+        &out,
+        &["cshake_missing_object_length"],
+        "ERR:TypeError:outputLength is outside the supported integer range.",
     );
     assert_str(
         &out,
@@ -275,7 +323,12 @@ fn modern_algorithms_enabled() {
     assert_str(
         &out,
         &["turboshake128"],
-        "OK:dcf1646dfe993a8eb6b782d1faaca6d82416a5dcf1de98ee3c6dbc5e1dc63018",
+        "ERR:NotSupportedError:Unrecognized or unimplemented digest algorithm requested.",
+    );
+    assert_str(
+        &out,
+        &["turboshake_domain_null"],
+        "ERR:OperationError:TurboSHAKE256 domainSeparation must be between 1 and 127.",
     );
     assert_str(
         &out,
@@ -350,7 +403,12 @@ fn modern_algorithms_enabled() {
     assert_str(
         &out,
         &["mlkem512"],
-        "OK:ML-KEM-512: raw-public=800 spki=822 pkcs8=86 ct=768 ok",
+        "ERR:NotSupportedError:Unrecognized key generation algorithm \"ML-KEM-512\" requested.",
+    );
+    assert_str(
+        &out,
+        &["mlkem512_import"],
+        "ERR:NotSupportedError:Unrecognized key import algorithm \"ML-KEM-512\" requested.",
     );
     assert_str(
         &out,
@@ -370,17 +428,17 @@ fn modern_algorithms_enabled() {
     assert_str(
         &out,
         &["mldsa44"],
-        "OK:ML-DSA-44: raw-public=1312 spki=1334 pkcs8=54 sig=2420 verify=true wrongContext=false rejects=false",
+        "OK:ML-DSA-44: raw-public=1312 spki=1334 pkcs8=54 sig=2420 verify=true wrongContext=false rejects=false randomized=true",
     );
     assert_str(
         &out,
         &["mldsa65"],
-        "OK:ML-DSA-65: raw-public=1952 spki=1974 pkcs8=54 sig=3309 verify=true wrongContext=false rejects=false",
+        "OK:ML-DSA-65: raw-public=1952 spki=1974 pkcs8=54 sig=3309 verify=true wrongContext=false rejects=false randomized=true",
     );
     assert_str(
         &out,
         &["mldsa87"],
-        "OK:ML-DSA-87: raw-public=2592 spki=2614 pkcs8=54 sig=4627 verify=true wrongContext=false rejects=false",
+        "OK:ML-DSA-87: raw-public=2592 spki=2614 pkcs8=54 sig=4627 verify=true wrongContext=false rejects=false randomized=true",
     );
     assert_str(
         &out,
@@ -424,22 +482,122 @@ fn modern_algorithms_enabled() {
         &["okp_bad_usage"],
         "ERR:SyntaxError:Attempt to import public X25519 key with invalid usage \"deriveKey\".",
     );
-    // #396 fractional deriveBits length truncates (2.5 -> 2 bits, 1 byte).
+    // #396 fractional deriveBits length truncates (2.5 -> 2 bits, 1 byte);
+    // -0.5 -> 0, above u32 -> JSG out-of-range TypeError; HKDF/PBKDF2 0
+    // returns an empty buffer and missing length is rejected.
     assert_str(&out, &["derive_bits_frac"], "OK:1");
     assert_str(&out, &["derive_bits_zero_frac"], "OK:0");
+    assert_str(&out, &["derive_bits_neg_frac"], "OK:0");
+    assert_str(
+        &out,
+        &["derive_bits_neg_one"],
+        "ERR:TypeError:The value cannot be converted because it is negative and this API expects a positive number.",
+    );
+    assert_str(
+        &out,
+        &["derive_bits_over"],
+        "ERR:TypeError:Value out of range. Must be less than or equal to 4294967295.",
+    );
     assert_str(
         &out,
         &["derive_bits_too_long"],
         "ERR:OperationError:Derived key length (257 bits) is too long (should be at most 256 bits).",
+    );
+    assert_str(&out, &["hkdf_zero"], "OK:0");
+    assert_str(&out, &["pbkdf2_zero"], "OK:0");
+    assert_str(
+        &out,
+        &["hkdf_missing"],
+        "ERR:OperationError:HKDF cannot derive a key with null length.",
+    );
+    let hmac_length_error = "ERR:DataError:Imported HMAC key length (128) must be a non-zero value up to 7 bits less than, and no greater than, the bit length of the raw key data (256).";
+    assert_str(&out, &["hmac_length_direct"], hmac_length_error);
+    assert_str(&out, &["hmac_length_encap"], hmac_length_error);
+    assert_str(
+        &out,
+        &["hmac_length_decap"],
+        "ERR:DataError:Imported HMAC key length (12) must be a non-zero value up to 7 bits less than, and no greater than, the bit length of the raw key data (256).",
+    );
+    assert_str(&out, &["hmac_length_valid"], "OK:249");
+    assert_str(
+        &out,
+        &["ec_missing_named_curve"],
+        "ERR:TypeError:Missing field \"namedCurve\" in \"algorithm\".",
+    );
+    assert_str(
+        &out,
+        &["ec_spki_bad_curve"],
+        "ERR:NotSupportedError:Unrecognized or unimplemented EC curve \"P-999\" requested.",
+    );
+    assert_str(
+        &out,
+        &["ec_kty_oct"],
+        "ERR:DataError:Elliptic curve \"jwk\" key import requires a JSON Web Key with Key Type parameter \"kty\" (\"oct\") equal to \"EC\".",
+    );
+    assert_str(
+        &out,
+        &["ec_p384_as_256"],
+        "ERR:DataError:Invalid EC key; public key coordinates \"x\" and \"y\" are invalid.",
+    );
+    assert_str(
+        &out,
+        &["okp_crv_mismatch"],
+        "ERR:DataError:Only Ed25519 is supported but \"X25519\" was requested.",
+    );
+    assert_str(
+        &out,
+        &["okp_crv_mismatch_x"],
+        "ERR:DataError:Only X25519 is supported but \"Ed25519\" was requested.",
+    );
+    assert_str(
+        &out,
+        &["chacha_missing_k"],
+        "ERR:DataError:ChaCha20-Poly1305 JWK requires a base64url key.",
+    );
+    assert_str(
+        &out,
+        &["chacha_ext_false"],
+        "ERR:DataError:JWK ext field for \"ChaCha20-Poly1305\" is set to false but extractable is true",
+    );
+    assert_str(
+        &out,
+        &["hybrid_padded_pub"],
+        "ERR:DataError:Invalid MLKEM768-X25519 JWK pub.",
+    );
+    assert_str(
+        &out,
+        &["hybrid_import_spki"],
+        "ERR:NotSupportedError:Unsupported import format \"spki\" for MLKEM768-X25519.",
+    );
+    assert_str(
+        &out,
+        &["hybrid_encap_failed"],
+        "ERR:OperationError:MLKEM768-X25519 encapsulation failed.",
+    );
+    assert_str(
+        &out,
+        &["hybrid_ext_false"],
+        "ERR:DataError:JWK ext field for \"MLKEM768-X25519\" is set to false but extractable is true",
     );
 
     assert_eq!(out["supports"]["digest_sha3"], true);
     assert_eq!(out["supports"]["digest_cshake"], true);
     assert_eq!(out["supports"]["digest_cshake_missing_length"], false);
     assert_eq!(out["supports"]["digest_turboshake"], true);
-    assert_eq!(out["supports"]["generate_mlkem512"], true);
+    assert_eq!(out["supports"]["generate_mlkem512"], false);
     assert_eq!(out["supports"]["generate_chacha"], true);
     assert_eq!(out["supports"]["encapsulate_hybrid"], true);
+    assert_eq!(out["supports"]["length"], 0);
+    assert_eq!(out["supports"]["third_bool_digest"], true);
+    assert_eq!(out["supports"]["third_object_digest"], true);
+    assert_str(&out, &["supports", "third_bool_x25519"], "OK:true");
+    assert_eq!(out["supports"]["rsa_raw_sign"], true);
+    assert_eq!(out["supports"]["rsa_raw_verify"], false);
+    assert_eq!(out["supports"]["rsa_raw_import"], true);
+    assert_eq!(out["supports"]["rsa_raw_export"], true);
+    assert_eq!(out["supports"]["rsa_raw_generate"], false);
+    assert_eq!(out["supports"]["undefined_operation"], false);
+    assert_eq!(out["supports"]["undefined_algorithm"], false);
     assert_str(
         &out,
         &["supports", "derive_bits_frac"],
@@ -498,6 +656,73 @@ fn modern_algorithms_enabled() {
 }
 
 #[test]
+fn experimental_flag_does_not_enable_modern_webcrypto() {
+    let out = fetch_fixture_with_flags(&["experimental"]);
+    for key in [
+        "supports",
+        "instanceSupports",
+        "encapsulateBits",
+        "decapsulateBits",
+        "encapsulateKey",
+        "decapsulateKey",
+        "getPublicKey",
+    ] {
+        assert_str(&out, &["flags", key], "undefined");
+    }
+    assert_eq!(out["flags"]["modern"], false);
+    assert_str(
+        &out,
+        &["sha3_256"],
+        "ERR:NotSupportedError:Unrecognized or unimplemented digest algorithm requested.",
+    );
+    assert_str(
+        &out,
+        &["cshake256"],
+        "ERR:NotSupportedError:Unrecognized or unimplemented digest algorithm requested.",
+    );
+    assert_eq!(out["supports"]["supports"], "undefined");
+}
+
+#[test]
+fn xof_huge_output_is_refused_before_allocation() {
+    let fixture = fixture_dir();
+    let project = fixture_tempdir("cello-crypto-modern-huge-");
+    copy_dir(&fixture, project.path(), &["webcrypto_modern_algorithms"]);
+    let node = TestNode::boot(project.path());
+    // Warm the isolate with the normal fixture route before sampling peak RSS.
+    let (status, body) = get(&node.public, "/").expect("GET /");
+    assert_eq!(status, 200, "GET /: {body}");
+    #[cfg(target_os = "linux")]
+    let before_hwm = node.vm_hwm_mib();
+    let start = Instant::now();
+    let (status, body) = get(&node.public, "/huge").expect("GET /huge");
+    let elapsed = start.elapsed();
+    assert_eq!(status, 200, "GET /huge: {body}");
+    let out: serde_json::Value = serde_json::from_str(&body).expect("huge JSON");
+    let result = text(&out, &["result"]);
+    assert!(
+        result.starts_with("ERR:RangeError:"),
+        "huge XOF must fail with RangeError: {result}"
+    );
+    assert!(
+        result.contains("ArrayBuffer memory budget is exhausted"),
+        "refusal names the isolate budget: {result}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "huge XOF refusal took {elapsed:?}; it must be refused before allocation/compute"
+    );
+    #[cfg(target_os = "linux")]
+    {
+        let after_hwm = node.vm_hwm_mib();
+        assert!(
+            after_hwm <= before_hwm + 128,
+            "huge XOF refusal grew VmHWM {before_hwm} MiB -> {after_hwm} MiB"
+        );
+    }
+}
+
+#[test]
 fn modern_algorithms_flag_off() {
     let out = fetch_fixture(false);
 
@@ -551,19 +776,18 @@ fn modern_algorithms_flag_off() {
         &["hybrid"],
         "ERR:NotSupportedError:Key format \"raw-seed\" requires the webcrypto_modern_algorithms flag.",
     );
-    for key in [
-        "mlkem512",
-        "mlkem768",
-        "mlkem1024",
-        "mldsa44",
-        "mldsa_bad_seed",
-    ] {
+    for key in ["mlkem768", "mlkem1024", "mldsa44"] {
         assert_str(
             &out,
             &[key],
             "ERR:NotSupportedError:Key format \"raw-seed\" requires the webcrypto_modern_algorithms flag.",
         );
     }
+    assert_str(
+        &out,
+        &["mlkem512"],
+        "ERR:NotSupportedError:Unrecognized key generation algorithm \"ML-KEM-512\" requested.",
+    );
     assert_str(
         &out,
         &["get_public_key"],
