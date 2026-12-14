@@ -2345,6 +2345,159 @@ fn a_failed_start_rearms_the_uncovered_restored_alarm_at_scan_pace() {
     );
 }
 
+/// Whether `effects` stop `cell`'s runtime at `epoch` with a cleanup stop,
+/// which proves its database durable and closes it.
+fn cleanup_stop(effects: &[Effect], cell: &str, epoch: u64) -> bool {
+    effects.iter().any(|effect| {
+        matches!(
+            effect,
+            Effect::StopRuntime {
+                cell: stopped,
+                epoch: stopped_epoch,
+                cause: cello_logic::StopCause::Cleanup,
+                ..
+            } if stopped == cell && *stopped_epoch == epoch
+        )
+    })
+}
+
+/// A runtime start that fails after its restore leaves the database the
+/// restore opened still open: the shell's `start_cell` returns without
+/// closing it. Parked dormant straight away, nothing ever closed it, and the
+/// next activation here opened the next epoch beside it, leaking the
+/// replica's memory for good (meln1k/cellDST d9ee4bf). The failed start now
+/// takes a cleanup stop, and the cell parks dormant only once it lands.
+#[test]
+fn a_failed_start_closes_the_database_its_restore_opened() {
+    let mut shell = Shell::new(2, |effect| {
+        matches!(
+            effect,
+            Effect::Restore { .. } | Effect::StartRuntime { .. } | Effect::StopRuntime { .. }
+        )
+    });
+    shell.start();
+    shell.send(Event::RequestAt {
+        request: 1,
+        cell: "c".into(),
+        now_mono_ms: MONO_MS,
+    });
+    let Some(Effect::Restore { op, spec, .. }) = shell.held.pop() else {
+        panic!("expected a restore: {:?}", shell.held);
+    };
+    let epoch = spec.epoch;
+    shell.send(Event::RestoreCompleted {
+        op,
+        result: Ok(RestoreOutcome {
+            restored: true,
+            alarm: None,
+        }),
+    });
+    let Some(Effect::StartRuntime { op, .. }) = shell.held.pop() else {
+        panic!("expected a runtime start: {:?}", shell.held);
+    };
+    let effects = shell.send(Event::RuntimeStarted {
+        op,
+        isolate: None,
+        generation: 0,
+        result: Err(Failure::Definite),
+    });
+    assert!(
+        effects.iter().any(|effect| matches!(
+            effect,
+            Effect::Complete {
+                request: 1,
+                result: Err(RequestError::RuntimeFailed),
+            }
+        )),
+        "the request must fail with the start: {effects:?}"
+    );
+    assert!(
+        cleanup_stop(&effects, "c", epoch),
+        "a failed start must close the database its restore opened: {effects:?}"
+    );
+    // Until that stop lands, a new request must not open another epoch
+    // beside the one still open.
+    shell.send(Event::RequestAt {
+        request: 2,
+        cell: "c".into(),
+        now_mono_ms: MONO_MS,
+    });
+    assert!(
+        !shell
+            .held
+            .iter()
+            .any(|effect| matches!(effect, Effect::Restore { .. })),
+        "no new epoch may restore beside the open one: {:?}",
+        shell.held
+    );
+    let Some(Effect::StopRuntime { op, .. }) = shell.held.pop() else {
+        panic!("expected the cleanup stop: {:?}", shell.held);
+    };
+    shell.send(Event::RuntimeStopped { op });
+    assert!(
+        !matches!(
+            shell.state.phase("c"),
+            Some(cello_logic::Phase::Starting { .. } | cello_logic::Phase::Cleaning { .. })
+        ),
+        "the stop settles the failed start: {:?}",
+        shell.state.phase("c")
+    );
+}
+
+/// The second half of a generation swap fails to start. The swap stop proved
+/// nothing and left the database open for the restart, so parking dormant
+/// leaked the replica and left the epoch's last writes unproven. A cleanup
+/// stop proves and closes it first (meln1k/cellDST 544fe1a, d9ee4bf).
+#[test]
+fn a_failed_swap_restart_closes_the_database_the_swap_left_open() {
+    let mut shell = Shell::new(2, |effect| matches!(effect, Effect::StartRuntime { .. }));
+    shell.start();
+    shell.send(Event::RequestAt {
+        request: 1,
+        cell: "c".into(),
+        now_mono_ms: MONO_MS,
+    });
+    let Some(Effect::StartRuntime { op, epoch, .. }) = shell.held.pop() else {
+        panic!("expected a runtime start: {:?}", shell.held);
+    };
+    let generation = shell.state.current_generation();
+    shell.send(Event::RuntimeStarted {
+        op,
+        isolate: None,
+        generation,
+        result: Ok(()),
+    });
+    shell.send(Event::ActivityFinished { request: 1 });
+    let effects = shell.send(Event::RestartRuntime { cell: "c".into() });
+    assert!(
+        effects.iter().any(|effect| matches!(
+            effect,
+            Effect::StopRuntime {
+                cause: cello_logic::StopCause::Swap,
+                ..
+            }
+        )),
+        "the restart swaps the runtime out first: {effects:?}"
+    );
+    let Some(Effect::StartRuntime { op, .. }) = shell.held.pop() else {
+        panic!("expected the swap's restart: {:?}", shell.held);
+    };
+    let effects = shell.send(Event::RuntimeStarted {
+        op,
+        isolate: None,
+        generation,
+        result: Err(Failure::Definite),
+    });
+    assert!(
+        cleanup_stop(&effects, "c", epoch),
+        "a failed swap restart must prove and close the database: {effects:?}"
+    );
+    assert_eq!(
+        shell.state.phase("c"),
+        Some(&cello_logic::Phase::Dormant { epoch })
+    );
+}
+
 fn zero_load(resident_cells: usize) -> pressure::Load {
     pressure::Load {
         resident_cells,
