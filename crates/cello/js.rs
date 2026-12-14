@@ -6288,6 +6288,7 @@ fn begin<'s>(
 ) -> Begun {
     let job = match job {
         crate::WorkerJob::Rpc {
+            request_id,
             entrypoint,
             operation,
             props,
@@ -6296,6 +6297,7 @@ fn begin<'s>(
         } => {
             return begin_entrypoint_rpc(
                 tc,
+                request_id,
                 &entrypoint,
                 operation,
                 props,
@@ -6437,6 +6439,7 @@ fn begin<'s>(
 /// needed a thread of its own and why `WorkerPool` outlived the fetch path.
 fn begin_entrypoint_rpc(
     tc: &mut v8::PinScope,
+    request_id: Option<RequestId>,
     entrypoint: &str,
     operation: crate::WorkerRpcOperation,
     props: Vec<u8>,
@@ -6495,7 +6498,7 @@ fn begin_entrypoint_rpc(
                 context,
                 scope: None,
                 writes_before: None,
-                request_id: None,
+                request_id,
                 active_request_id: None,
                 reply: Some(Answer::Rpc(reply)),
                 gated_reply: None,
@@ -9072,6 +9075,8 @@ ops! { OP_NAMES, install_op_functions,
         "__bytes_tagged" => storage_ops::op_bytes_tagged,
         "__rpc_call" => op_rpc_call,
         "__stub_call" => op_stub_call,
+        "__op_cancel_token" => op_op_cancel_token,
+        "__op_cancel" => op_op_cancel,
         "__stub_release" => op_stub_release,
         "__stub_export" => op_stub_export,
         "__stub_unexport" => op_stub_unexport,
@@ -9382,6 +9387,9 @@ fn op_svc_rpc(
         }
     };
     let props = view_bytes(args.get(4)).unwrap_or_default();
+    let token = op_cancel_token_arg(scope, &args, 5);
+    let cancel_rx = make_op_cancel(token);
+    let request_id = next_request_id();
     let (tx, rx) = tokio::sync::oneshot::channel();
     let gate = egress_gate_request(&context, cello_logic::Channel::Service);
     let request = SvcRpcReq {
@@ -9390,16 +9398,23 @@ fn op_svc_rpc(
         entrypoint,
         props,
         operation,
+        request_id: Some(request_id),
+        cancel: cancel_rx.clone(),
         reply: tx,
     };
-    let id = asyncrt::enqueue(async move {
-        gated_channel_send(gate, &SVC_RPC_TX, request, "no service binding channel").await?;
-        match rx.await {
-            Ok(Ok(result)) => Ok(result),
-            Ok(Err(error)) => Err(format!("{error}")),
-            Err(error) => Err(format!("service dropped: {error}")),
-        }
-    });
+    let id = enqueue_cancelable_rpc(
+        async move {
+            gated_channel_send(gate, &SVC_RPC_TX, request, "no service binding channel").await?;
+            match rx.await {
+                Ok(Ok(result)) => Ok(result),
+                Ok(Err(error)) => Err(format!("{error}")),
+                Err(error) => Err(format!("service dropped: {error}")),
+            }
+        },
+        token,
+        cancel_rx,
+        false,
+    );
     rv.set(promise_for(scope, id));
 }
 
@@ -10274,6 +10289,7 @@ fn op_loader_rpc(
         let slot = loaded_worker_slot(state).await?;
         let (reply, receive) = tokio::sync::oneshot::channel();
         let job = crate::WorkerJob::Rpc {
+            request_id: None,
             entrypoint,
             operation: crate::WorkerRpcOperation::Call {
                 path: vec![method],
@@ -11393,6 +11409,111 @@ fn op_do_call_cancel(
     }
 }
 
+/// The cancellation token space for disposable RPC call promises. A token
+/// names one in-flight operation; `__op_cancel(token)` sends `true` on every
+/// receiver registered for it. The sender stays registered until the op
+/// settles, and dropping it after a natural completion does not cancel any
+/// receiver.
+static NEXT_OP_CANCEL_TOKEN: AtomicU64 = AtomicU64::new(1);
+static OP_CANCELS: OnceLock<Mutex<HashMap<u64, tokio::sync::watch::Sender<bool>>>> =
+    OnceLock::new();
+fn op_cancels() -> &'static Mutex<HashMap<u64, tokio::sync::watch::Sender<bool>>> {
+    OP_CANCELS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn op_cancel_token_arg(
+    scope: &mut v8::PinScope,
+    args: &v8::FunctionCallbackArguments,
+    index: i32,
+) -> Option<u64> {
+    let value = args.get(index);
+    if !value.is_number() {
+        return None;
+    }
+    let token = value.integer_value(scope).unwrap_or(0);
+    (token > 0).then_some(token as u64)
+}
+
+/// Register a watch receiver for `token`, when the caller supplied one.
+fn make_op_cancel(token: Option<u64>) -> Option<tokio::sync::watch::Receiver<bool>> {
+    let token = token?;
+    let (tx, rx) = tokio::sync::watch::channel(false);
+    op_cancels().lock().unwrap().insert(token, tx);
+    Some(rx)
+}
+
+struct OpCancelGuard(u64);
+impl Drop for OpCancelGuard {
+    fn drop(&mut self) {
+        let _ = op_cancels().lock().unwrap().remove(&self.0);
+    }
+}
+
+async fn wait_op_cancel(mut rx: tokio::sync::watch::Receiver<bool>) {
+    loop {
+        if *rx.borrow() {
+            return;
+        }
+        match rx.changed().await {
+            Ok(()) => continue,
+            // Natural completion dropped the sender without cancelling.
+            Err(_) => std::future::pending::<()>().await,
+        }
+    }
+}
+
+const RPC_DISPOSED_OP_ERROR: &str = "the RPC call was canceled because its promise was disposed";
+
+fn enqueue_cancelable_rpc<T, F>(
+    future: F,
+    token: Option<u64>,
+    cancel_rx: Option<tokio::sync::watch::Receiver<bool>>,
+    io_context: bool,
+) -> u64
+where
+    T: Into<asyncrt::OpOut>,
+    F: std::future::Future<Output = Result<T, String>> + Send + 'static,
+{
+    let wrapped = async move {
+        let _guard = token.map(OpCancelGuard);
+        match cancel_rx {
+            Some(rx) => asyncrt::select_biased! {
+                "a disposed RPC call settles its operation without waiting for the callee";
+                _ = wait_op_cancel(rx) => Err(RPC_DISPOSED_OP_ERROR.to_string()),
+                result = future => result,
+            },
+            None => future.await,
+        }
+    };
+    if io_context {
+        asyncrt::enqueue_io_context(wrapped)
+    } else {
+        asyncrt::enqueue(wrapped)
+    }
+}
+
+/// `__op_cancel_token()` -> unique Number token for one disposable RPC call.
+fn op_op_cancel_token(
+    scope: &mut v8::PinScope,
+    _args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let token = NEXT_OP_CANCEL_TOKEN.fetch_add(1, Ordering::Relaxed);
+    rv.set(v8::Number::new(scope, token as f64).into());
+}
+
+/// `__op_cancel(token)` — deliver a disposed RPC promise's cancellation.
+fn op_op_cancel(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    let token = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
+    if let Some(sender) = op_cancels().lock().unwrap().remove(&token) {
+        let _ = sender.send(true);
+    }
+}
+
 /// Allocate a process-wide signal identity. The structured-clone RPC envelope
 /// carries this identity between isolates, and the registry carries the one
 /// state transition that a snapshot cannot represent.
@@ -11735,8 +11856,9 @@ fn op_rpc_call(
         return loader_throw(scope, &error);
     }
     let method = args.get(2).to_rust_string_lossy(scope);
+    let token = op_cancel_token_arg(scope, &args, 4);
     let args = RpcData::V8(view_bytes(args.get(3)).unwrap_or_default().into());
-    enqueue_cell_rpc(scope, rv, cell, name, method, args, false);
+    enqueue_cell_rpc(scope, rv, cell, name, method, args, false, token);
 }
 
 /// `__queue_dlq_forward(scope, name, argsSc)` -> Promise<Uint8Array>; the
@@ -11787,9 +11909,11 @@ fn op_queue_dlq_forward(
         "__queueDlqAcceptBatch".to_string(),
         args,
         true,
+        None,
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn enqueue_cell_rpc(
     scope: &mut v8::PinScope,
     mut rv: v8::ReturnValue<v8::Value>,
@@ -11798,6 +11922,7 @@ fn enqueue_cell_rpc(
     method: String,
     args: RpcData,
     trusted: bool,
+    token: Option<u64>,
 ) {
     let (tx, rx) = tokio::sync::oneshot::channel();
     let Some(event) = event_context(scope) else {
@@ -11812,15 +11937,23 @@ fn enqueue_cell_rpc(
         trusted,
         reply: tx,
     };
-    let id = asyncrt::enqueue(async move {
-        gated_channel_send(gate, &RPC_CALL_TX, request, "no RPC channel").await?;
-        match rx.await {
-            Ok(Ok(RpcData::V8(bytes))) => Ok(Vec::<u8>::from(bytes)),
-            Ok(Ok(RpcData::Json(_))) => Err("RPC answered JSON to a structured-clone call".into()),
-            Ok(Err(e)) => Err(format!("{e}")),
-            Err(e) => Err(format!("RPC proxy dropped: {e}")),
-        }
-    });
+    let cancel_rx = make_op_cancel(token);
+    let id = enqueue_cancelable_rpc(
+        async move {
+            gated_channel_send(gate, &RPC_CALL_TX, request, "no RPC channel").await?;
+            match rx.await {
+                Ok(Ok(RpcData::V8(bytes))) => Ok(Vec::<u8>::from(bytes)),
+                Ok(Ok(RpcData::Json(_))) => {
+                    Err("RPC answered JSON to a structured-clone call".into())
+                }
+                Ok(Err(e)) => Err(format!("{e}")),
+                Err(e) => Err(format!("RPC proxy dropped: {e}")),
+            }
+        },
+        token,
+        cancel_rx,
+        false,
+    );
     let p = promise_for(scope, id);
     rv.set(p);
 }
@@ -11852,9 +11985,11 @@ fn op_stub_call(
     if !crate::stub_table::valid_stub_path(&path) {
         return loader_throw(scope, "stub path breaks the walk budget");
     }
+    let token = op_cancel_token_arg(scope, &args, 4);
     let call_args = args.get(3);
     let args = (!call_args.is_null())
         .then(|| RpcData::V8(view_bytes(call_args).unwrap_or_default().into()));
+    let cancel_rx = make_op_cancel(token);
     let (tx, rx) = tokio::sync::oneshot::channel();
     let Some(event) = event_context(scope) else {
         return retired_event_throw(scope);
@@ -11872,17 +12007,22 @@ fn op_stub_call(
     // abort the caller does not await) must survive its event, or the
     // terminal signal never reaches the owner and the entry leaks until
     // the sweep. Awaited calls behave as before: their event waits.
-    let id = asyncrt::enqueue_io_context(async move {
-        gated_channel_send(gate, &STUB_CALL_TX, request, "no RPC stub channel").await?;
-        match rx.await {
-            Ok(Ok(RpcData::V8(bytes))) => Ok(Vec::<u8>::from(bytes)),
-            Ok(Ok(RpcData::Json(_))) => {
-                Err("RPC stub answered JSON to a structured-clone call".into())
+    let id = enqueue_cancelable_rpc(
+        async move {
+            gated_channel_send(gate, &STUB_CALL_TX, request, "no RPC stub channel").await?;
+            match rx.await {
+                Ok(Ok(RpcData::V8(bytes))) => Ok(Vec::<u8>::from(bytes)),
+                Ok(Ok(RpcData::Json(_))) => {
+                    Err("RPC stub answered JSON to a structured-clone call".into())
+                }
+                Ok(Err(e)) => Err(format!("{e}")),
+                Err(e) => Err(format!("stub proxy dropped: {e}")),
             }
-            Ok(Err(e)) => Err(format!("{e}")),
-            Err(e) => Err(format!("stub proxy dropped: {e}")),
-        }
-    });
+        },
+        token,
+        cancel_rx,
+        true,
+    );
     rv.set(promise_for(scope, id));
 }
 

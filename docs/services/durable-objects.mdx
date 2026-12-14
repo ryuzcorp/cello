@@ -120,7 +120,7 @@ Drop and rebuild any `CHECK (flag IN (0, 1))` constraint first. After the bumped
 | RPC stubs | Cannot cross isolate boundaries (see [RPC](/reference/cloudflare-compat#rpc)). |
 | Outbound WebSockets | Do not survive migration to another node. |
 | Stub `connect()` | Validates options identically to `workerd`, then fails (no Fetcher TCP transport). |
-| SQL cursor counters | `rowsRead`/`rowsWritten` count cursor/DML rows (`0/0` for DDL rather than libsql b-tree counts). `toArray()` throws a Cello error near the V8 heap limit. |
+| SQL cursor counters | `rowsRead`/`rowsWritten` count cursor/DML rows (`0/0` for DDL rather than libsql b-tree counts). `close()`/`Symbol.dispose` end a cursor without stepping it and preserve its counters and `columnNames`. `toArray()` throws a Cello error near the V8 heap limit. |
 | Reflection | Enumerable keys match `workerd`; `Object.getOwnPropertyNames()` includes non-enumerable Cello internals. |
 
 ## Operate it

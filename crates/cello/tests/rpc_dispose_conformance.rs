@@ -154,6 +154,54 @@ fn poll_until(
     }
 }
 
+fn set_rpc_dispose_flag(project: &Path, flag: &str) {
+    let path = project.join("wrangler.json");
+    let mut config: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    config
+        .as_object_mut()
+        .unwrap()
+        .insert("compatibility_flags".into(), serde_json::json!([flag]));
+    std::fs::write(path, serde_json::to_string_pretty(&config).unwrap()).unwrap();
+}
+
+#[test]
+fn do_rpc_call_promises_are_disposable_and_cancel_with_flag() {
+    for (flag, expects_abort) in [(None, false), (Some("rpc_dispose_cancels_call"), true)] {
+        let fixture = fixture_dir();
+        let project = fixture_tempdir("cello-rpc-do-dispose-");
+        copy_dir(&fixture, project.path());
+        if let Some(flag) = flag {
+            set_rpc_dispose_flag(project.path(), flag);
+        }
+        let node = TestNode::boot(project.path());
+        let out = body_json(&node.public, "/do-pending");
+        assert_eq!(
+            out.get("disposeType").and_then(|v| v.as_str()),
+            Some("function"),
+            "{flag:?} disposeType: {out}"
+        );
+        if expects_abort {
+            assert_eq!(
+                out.get("after"),
+                Some(&serde_json::json!({
+                    "error": {
+                        "name": "AbortError",
+                        "message": "The RPC call was canceled because its promise was disposed."
+                    }
+                })),
+                "{flag:?} after dispose: {out}"
+            );
+        } else {
+            assert_eq!(
+                out.get("after"),
+                Some(&serde_json::json!({ "ok": "done" })),
+                "{flag:?} after dispose: {out}"
+            );
+        }
+    }
+}
+
 #[test]
 fn plain_rpc_results_support_using() {
     let fixture = fixture_dir();
@@ -180,4 +228,15 @@ fn plain_rpc_results_support_using() {
     let out = body_json(&node.public, "/inspect?kind=primitive");
     assert_eq!(out.get("result").and_then(|v| v.as_u64()), Some(1));
     assert_eq!(out.get("hasDispose").and_then(|v| v.as_bool()), Some(false));
+
+    // The RPC call promise itself is disposable even without the cancel flag;
+    // disposing after completion leaves the result and the promise readable.
+    let call = body_json(&node.public, "/call-dispose");
+    assert_eq!(
+        call.get("disposeType").and_then(|v| v.as_str()),
+        Some("function"),
+        "call disposeType: {call}"
+    );
+    assert_eq!(call.get("first").and_then(|v| v.as_str()), Some("example"));
+    assert_eq!(call.get("again").and_then(|v| v.as_str()), Some("example"));
 }

@@ -703,7 +703,7 @@ pub(super) fn op_sql_cursor_next(
     // refusal would turn a sequential id into a liveness oracle.
     if let Some(owner) = storage::sql_cursor_scope(cursor) {
         if super::binding_policy::require_executing_cell(scope, &owner).is_err() {
-            throw_sql_error(scope, "SQL cursor is no longer active");
+            throw_sql_cursor_foreign(scope);
             return;
         }
     }
@@ -824,17 +824,36 @@ pub(super) fn cursor_row<'s>(
 pub(super) fn op_sql_cursor_close(
     scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
-    _rv: v8::ReturnValue<v8::Value>,
+    mut rv: v8::ReturnValue<v8::Value>,
 ) {
     let cursor = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
-    // Closing another cell's cursor would be a cross-cell effect;
-    // silently keep what is not ours, as for an unknown id.
+    // Workerd's close() dereferences its IoOwn state and so throws from any
+    // Durable Object other than the one that opened the cursor. Keep the
+    // cursor intact for its owner; the JS half only forgets it after this op
+    // returns.
     if let Some(owner) = storage::sql_cursor_scope(cursor) {
         if super::binding_policy::require_executing_cell(scope, &owner).is_err() {
+            throw_sql_cursor_foreign(scope);
             return;
         }
     }
-    storage::sql_cursor_close(cursor);
+    if let Some(rows_written) = storage::sql_cursor_close_counts(cursor) {
+        rv.set(v8::Number::new(scope, rows_written as f64).into());
+    }
+}
+
+/// Workerd's cross-context I/O refusal, verbatim from `io-context.c++`.
+fn throw_sql_cursor_foreign(scope: &mut v8::PinScope) {
+    let message = v8::String::new(
+        scope,
+        "Cannot perform I/O on behalf of a different Durable Object. I/O objects \
+         (such as streams, request/response bodies, and others) created in the context of one \
+         Durable Object cannot be accessed from a different Durable Object in the same isolate. \
+         This is a limitation of Cloudflare Workers which allows us to improve overall performance.",
+    )
+    .unwrap();
+    let exception = v8::Exception::error(scope, message);
+    scope.throw_exception(exception);
 }
 
 /// `__sql_cursor_close_finalizer(cursorId)`: the cursor finalizer's close.

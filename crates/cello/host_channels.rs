@@ -131,6 +131,12 @@ pub struct SvcRpcReq {
     /// Structured-clone bytes for the target entrypoint's `ctx.props`.
     pub props: Vec<u8>,
     pub operation: crate::WorkerRpcOperation,
+    /// The callee request's identity, so disposing the caller's RPC promise can
+    /// publish an explicit abort that ends the callee's pending I/O.
+    pub request_id: Option<crate::js::RequestId>,
+    /// Fires when the caller disposes an in-flight RPC call under
+    /// `rpc_dispose_cancels_call`.
+    pub cancel: Option<tokio::sync::watch::Receiver<bool>>,
     pub reply: tokio::sync::oneshot::Sender<Result<Vec<u8>>>,
 }
 pub(crate) static SVC_RPC_TX: OnceLock<tokio::sync::mpsc::UnboundedSender<SvcRpcReq>> =

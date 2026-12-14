@@ -660,6 +660,132 @@ export class Probe {
         out.oneMany = await attempt(() => sql.exec("SELECT 1 UNION ALL SELECT 2").one());
         return report(out);
       },
+      async "/sql-cursor-close"() {
+        // #384: SqlStorageCursor.close() ends the statement without stepping
+        // it, resets/caches it, preserves rowsRead/rowsWritten/columnNames,
+        // is idempotent, and works with `using` (Symbol.dispose).
+        const sql = this.state.storage.sql;
+        const out = {};
+        const createOther = () => {
+          sql.exec("DROP INDEX IF EXISTS close_other_v");
+          sql.exec("DROP TABLE IF EXISTS close_other");
+          sql.exec("CREATE TABLE close_other (v INTEGER)");
+          sql.exec("CREATE INDEX close_other_v ON close_other (v)");
+        };
+        const dropOther = () => {
+          sql.exec("DROP INDEX close_other_v");
+          sql.exec("DROP TABLE close_other");
+        };
+        sql.exec("DROP TABLE IF EXISTS close_big");
+        sql.exec("CREATE TABLE close_big (id INTEGER PRIMARY KEY)");
+        sql.exec(`INSERT INTO close_big (id)
+          WITH RECURSIVE t(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM t LIMIT 10)
+          SELECT x FROM t`);
+        const selectBig = "SELECT id FROM close_big ORDER BY id";
+
+        // Without close(), the DROP fails.
+        createOther();
+        const locked = sql.exec(selectBig);
+        locked.next();
+        const lockedDrop = await attempt(() => dropOther());
+        out.lockedDropFailed = "error" in lockedDrop;
+        locked.close();
+        out.unlockedDrop = await attempt(() => dropOther());
+
+        // close() after a partial for...of.
+        createOther();
+        const partial = sql.exec(selectBig);
+        for (const row of partial) {
+          if (row.id === 3) break;
+        }
+        partial.close();
+        out.partialDrop = await attempt(() => dropOther());
+
+        // `using` and break.
+        createOther();
+        {
+          using cursor = sql.exec(selectBig);
+          for (const row of cursor.raw()) {
+            if (row[0] === 3) break;
+          }
+        }
+        out.usingBreakDrop = await attempt(() => dropOther());
+
+        // `using` and throw.
+        createOther();
+        out.usingThrow = await attempt(() => {
+          using cursor = sql.exec(selectBig);
+          cursor.next();
+          throw new Error("stop");
+        });
+        out.usingThrowDrop = await attempt(() => dropOther());
+
+        // `using` in a generator whose consumer stops early.
+        createOther();
+        function* ids() {
+          using cursor = sql.exec(selectBig);
+          for (const row of cursor) yield row.id;
+        }
+        const seen = [];
+        for (const id of ids()) {
+          seen.push(id);
+          if (id === 3) break;
+        }
+        out.generator = seen;
+        out.generatorDrop = await attempt(() => dropOther());
+
+        {
+          const cursor = sql.exec(selectBig);
+          cursor.next();
+          cursor.next();
+          cursor.close();
+          out.nextAfter = cursor.next();
+          out.toArrayAfter = cursor.toArray();
+          out.rawAfter = [...cursor.raw()];
+          out.oneAfter = await attempt(() => cursor.one());
+          out.columnNamesAfter = cursor.columnNames;
+          out.rowsReadAfter = cursor.rowsRead;
+          out.rowsWrittenAfter = cursor.rowsWritten;
+          cursor.close();
+          cursor[Symbol.dispose]();
+          out.rowsReadAgain = cursor.rowsRead;
+        }
+        {
+          const cursor = sql.exec(selectBig);
+          out.allLength = cursor.toArray().length;
+          cursor.close();
+          out.allRowsRead = cursor.rowsRead;
+        }
+        createOther();
+        {
+          const cursor = sql.exec(selectBig);
+          cursor.next();
+          cursor[Symbol.dispose]();
+          out.disposeDrop = await attempt(() => dropOther());
+        }
+        // close() after a failed step.
+        createOther();
+        {
+          const cursor = sql.exec(
+            `SELECT CASE WHEN id = 3 THEN json('not json') ELSE id END AS v
+             FROM close_big ORDER BY id`,
+          );
+          cursor.next();
+          out.badNextFailed = false;
+          for (let i = 0; i < 4; i++) {
+            const step = await attempt(() => cursor.next());
+            if ("error" in step) {
+              out.badNextFailed = true;
+              break;
+            }
+          }
+          cursor.close();
+          out.badAfter = cursor.next();
+        }
+        out.badDrop = await attempt(() => dropOther());
+        sql.exec("DROP TABLE close_big");
+        return report(out);
+      },
       async "/sql-types"() {
         const sql = this.state.storage.sql;
         sql.exec("DROP TABLE IF EXISTS t2");
@@ -1851,6 +1977,37 @@ export class Probe {
         const c = tx("c");
         await Promise.all([b, c]);
         return report({ log, state: Object.fromEntries(await s.list()) });
+      },
+      async "/transaction-nested"() {
+        // #380: an unawaited nested transaction inside a callback is
+        // scheduled on the next turn, after the outer commit; awaited nesting
+        // still runs as a savepoint inside the outer transaction.
+        const s = this.state.storage;
+        await s.deleteAll();
+        const log = [];
+        await s.transaction(async (t) => {
+          await t.put("n", 1);
+          await s.transaction(async (inner) => {
+            await inner.put("n", (await inner.get("n")) + 2);
+            log.push("awaited");
+          });
+          await attempt(() => s.transaction(async (inner) => {
+            await inner.put("n", 99);
+            throw new Error("inner rollback");
+          }));
+          s.transactionSync(() => {
+            s.kv.put("n", s.kv.get("n") + 8);
+          });
+          s.transaction(async (inner) => {
+            await new Promise((resolve) => setTimeout(resolve, 20));
+            await inner.put("n", (await inner.get("n")) + 4);
+          });
+        });
+        return report({
+          log,
+          n: await s.get("n"),
+          stored: Object.fromEntries(await s.list()),
+        });
       },
       async "/transaction-overlap-settle"() {
         const s = this.state.storage;

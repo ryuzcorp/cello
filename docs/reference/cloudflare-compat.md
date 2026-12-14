@@ -305,6 +305,12 @@ service; the [KV](../services/kv.md), [R2](../services/r2.md) and
   where the string `'false'` is truthy; the [Durable
   Objects](../services/durable-objects.md#boolean-binds) page has the
   migration.
+- **Durable Object SQL cursors support `close()` and `Symbol.dispose`.**
+  `close()` ends the query without stepping it, returns the native statement
+  to the cache, is idempotent, and preserves `rowsRead`, `rowsWritten` and
+  `columnNames`; a closed cursor answers `{ done: true }` from `next()` and
+  an empty `toArray()`/`raw()`. It throws when called from another Durable
+  Object, and `using cursor = sql.exec(...)` closes it on block exit.
 - **Durable Object session bookmarks are a local counter, and point-in-time
   recovery does not exist.** A local storage back-end has no PITR, exactly as
   workerd's local back end has none. `storage.getCurrentBookmark()` resolves
@@ -463,6 +469,16 @@ The `tail` and `email` handlers are unavailable.
 - A plain object or array returned over RPC carries a no-op
   `Symbol.dispose`, so a `using` declaration typechecks; only results that
   revive stubs or disposers release anything.
+- A JS RPC call promise exposes `Symbol.dispose`. Disposing it after the call
+  completed disposes the result. With `rpc_dispose_cancels_call` (on by
+  default for compatibility dates on or after 2027-01-12;
+  `no_rpc_dispose_cancels_call` opts out), disposing it while in flight
+  cancels the call, rejects the promise with an `AbortError` (`The RPC call
+  was canceled because its promise was disposed.`), and ends a stateless
+  callee's pending I/O; a canceled Durable Object method still runs to
+  completion, as on workerd. Without the flag disposing a pending promise
+  waits for the call and only disposes its result once it completes. A
+  `using` declaration's disposal does not produce an unhandled rejection.
 - Workerd stub lifetimes differ in three cases: a stub you use only from
   `waitUntil` work after the handler settles is already disposed; a stub
   a Durable Object stores on its instance does not survive into a later
@@ -1028,6 +1044,10 @@ Cello honors these compatibility flags:
   are percent-encoded `file:///bundle/...` URLs under the new registry and
   bare module names under the legacy registry (when
   `wasm_source_url_support` is enabled).
+- `rpc_dispose_cancels_call`, implied for compatibility dates on or after
+  2027-01-12; `no_rpc_dispose_cancels_call` opts out. Disposing an in-flight
+  RPC call promise cancels the call and rejects with an `AbortError`; without
+  it disposal only disposes the result when the call completes.
 - The static-assets navigation flags
 
 Cello accepts every other flag without effect.

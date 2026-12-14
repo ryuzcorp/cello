@@ -341,6 +341,11 @@ pub struct Compat {
     /// MLKEM768-X25519, AKP JWKs, `getPublicKey()`, and
     /// `SubtleCrypto.supports()`.
     pub webcrypto_modern_algorithms: bool,
+    /// `rpc_dispose_cancels_call` (default off until 2027-01-12): disposing
+    /// an in-flight RPC call promise cancels the call and rejects the promise
+    /// with an `AbortError`. Without it disposing a pending promise only
+    /// disposes its result once the call completes (Workerd worker-rpc.c++).
+    pub rpc_dispose_cancels_call: bool,
 }
 
 impl Compat {
@@ -423,6 +428,8 @@ impl Compat {
             new_module_registry: self.new_module_registry || other.new_module_registry,
             webcrypto_modern_algorithms: self.webcrypto_modern_algorithms
                 || other.webcrypto_modern_algorithms,
+            rpc_dispose_cancels_call: self.rpc_dispose_cancels_call
+                || other.rpc_dispose_cancels_call,
         }
     }
 }

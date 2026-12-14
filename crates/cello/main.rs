@@ -3230,6 +3230,8 @@ async fn dispatch_service_rpc(app: AppHandle, call: SvcRpcReq) {
                     call.entrypoint,
                     call.props,
                     call.operation,
+                    call.request_id,
+                    call.cancel,
                 )
                 .await
         }

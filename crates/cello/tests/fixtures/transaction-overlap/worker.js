@@ -61,6 +61,29 @@ export class Cell extends DurableObject {
         const c = increment('c');
         await Promise.all([b, c]);
       });
+    } else if (mode === 'nested') {
+      // An unawaited nested transaction inside a callback runs after the
+      // outer transaction commits, the way workerd's nested
+      // blockConcurrencyWhile is scheduled on the next turn (#380).
+      await this.ctx.storage.transaction(async (t) => {
+        await t.put('n', 1);
+        await this.ctx.storage.transaction(async (inner) => {
+          await inner.put('n', (await inner.get('n')) + 2);
+        });
+        await this.ctx.storage
+          .transaction(async (inner) => {
+            await inner.put('n', 99);
+            throw new Error('inner rollback');
+          })
+          .catch(() => {});
+        this.ctx.storage.transactionSync(() => {
+          this.ctx.storage.kv.put('n', this.ctx.storage.kv.get('n') + 8);
+        });
+        this.ctx.storage.transaction(async (inner) => {
+          await new Promise((resolve) => setTimeout(resolve, 20));
+          await inner.put('n', (await inner.get('n')) + 4);
+        });
+      });
     } else if (mode === 'after-callback') {
       // A descendant that resumes after its inner callback ended, and
       // reaches the root storage handle, starts a fresh transaction.

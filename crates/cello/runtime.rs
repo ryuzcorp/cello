@@ -771,6 +771,18 @@ pub(crate) async fn receive_service_fetch_response(
     }
 }
 
+async fn wait_service_rpc_cancel(mut rx: tokio::sync::watch::Receiver<bool>) {
+    loop {
+        if *rx.borrow() {
+            return;
+        }
+        match rx.changed().await {
+            Ok(()) => continue,
+            Err(_) => std::future::pending::<()>().await,
+        }
+    }
+}
+
 #[cfg(cello_internal_tests)]
 #[doc(hidden)]
 pub async fn receive_cell_fetch_reply_for_test(
@@ -1138,6 +1150,7 @@ impl RuntimeManager {
         Ok(response)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn rpc_service(
         &self,
         generation: GenerationId,
@@ -1145,13 +1158,30 @@ impl RuntimeManager {
         entrypoint: String,
         props: Vec<u8>,
         operation: crate::WorkerRpcOperation,
+        request_id: Option<js::RequestId>,
+        cancel: Option<tokio::sync::watch::Receiver<bool>>,
     ) -> anyhow::Result<Vec<u8>> {
         let generation = self.generation_by_id(generation);
-        generation
+        let pool = generation
             .service(script)
-            .ok_or_else(|| anyhow!("no service Worker for script {script}"))?
-            .rpc(entrypoint, props, operation)
-            .await
+            .ok_or_else(|| anyhow!("no service Worker for script {script}"))?;
+        let cancellation = request_id
+            .map(RequestCancellationLifetime::from_request_id)
+            .unwrap_or_else(RequestCancellationLifetime::stateless);
+        let call_id = cancellation.request_id();
+        let response = pool.rpc(entrypoint, props, operation, Some(cancellation.clone()));
+        match cancel {
+            Some(rx) => crate::asyncrt::select_biased! {
+                "a completed service RPC answer wins a tie with the caller's disposal";
+                result = response => result,
+                _ = wait_service_rpc_cancel(rx) => {
+                    crate::js::mark_explicit_abort(call_id);
+                    cancellation.publish_abort();
+                    Err(anyhow!("the RPC call was canceled because its promise was disposed"))
+                }
+            },
+            None => response.await,
+        }
     }
 
     /// Dispatch one broker-leased batch to its attached consumer script.
@@ -3200,10 +3230,10 @@ impl StatelessTiming {
                 "cello.queue",
                 crate::telemetry::KIND_CONSUMER,
             ),
-            crate::WorkerJob::Rpc { .. } => (
+            crate::WorkerJob::Rpc { request_id, .. } => (
                 Instant::now(),
                 None,
-                None,
+                *request_id,
                 "cello.fetch",
                 crate::telemetry::KIND_SERVER,
             ),
@@ -3667,13 +3697,25 @@ impl StatelessRuntime {
         entrypoint: String,
         props: Vec<u8>,
         operation: crate::WorkerRpcOperation,
+        cancellation: Option<Arc<RequestCancellationLifetime>>,
     ) -> anyhow::Result<Vec<u8>> {
-        self.dispatch(StatelessVerb::Rpc, move |reply| crate::WorkerJob::Rpc {
-            entrypoint,
-            operation,
-            props,
-            invocation_limits: None,
-            reply,
+        let shedding = crate::ownership_store::node_is_shedding();
+        let cancellation = RequestCancellationGuard::new(cancellation);
+        self.dispatch_stateless(StatelessVerb::Rpc, shedding, move |reply| {
+            let request_id = cancellation
+                .lifetime()
+                .map(|lifetime| lifetime.request_id());
+            StatelessWorkerJob {
+                job: crate::WorkerJob::Rpc {
+                    request_id,
+                    entrypoint,
+                    operation,
+                    props,
+                    invocation_limits: None,
+                    reply,
+                },
+                cancellation,
+            }
         })
         .await
     }

@@ -268,7 +268,8 @@ fn background_settle_serializes() {
 /// section serialize in call order and each reads the one ahead of it, a
 /// rolled-back sibling leaves its neighbours' writes, a descendant resuming
 /// after its inner callback ended starts a fresh transaction, and a
-/// constructor's block is not ready before both of its transactions settle.
+/// constructor's block is not ready before both of its transactions settle,
+/// and an unawaited nested transaction does not join or delay the outer commit.
 /// none of these may wait for the 30 s block limit.
 #[test]
 fn transaction_scopes_match_workerd() {
@@ -332,6 +333,14 @@ fn transaction_scopes_match_workerd() {
         serde_json::json!({ "a": 1, "c": 1, "n": 2 }),
         "{rollback}"
     );
+
+    // #380: an unawaited nested transaction does not join or delay the outer
+    // commit; workerd answers 11 here (1 + 2 + 8), and the deferred inner
+    // transaction runs afterwards.
+    let nested = check("nested");
+    assert_eq!(nested["n"], 11, "{nested}");
+    assert_eq!(nested["stored"], serde_json::json!({ "n": 11 }), "{nested}");
+    assert!(log(&nested).is_empty(), "{nested}");
 
     let after = check("after-callback");
     assert!(log(&after).is_empty(), "{after}");

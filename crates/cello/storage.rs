@@ -2866,9 +2866,23 @@ pub fn sql_cursor_next(cursor_id: u64) -> Result<(Option<Vec<SqlValue>>, u64), S
 }
 
 pub fn sql_cursor_close(cursor_id: u64) {
+    let _ = sql_cursor_close_counts(cursor_id);
+}
+
+/// Close a cursor and report the `rowsWritten` it had reached, the way
+/// workerd's `endQuery` saves the query's counters before releasing it.
+/// `None` for an unknown or already closed cursor.
+pub fn sql_cursor_close_counts(cursor_id: u64) -> Option<u64> {
     sql_cursors(|cursors| {
-        cursors.borrow_mut().remove(&cursor_id);
-    });
+        let mut cursors = cursors.borrow_mut();
+        let cursor = cursors.get(&cursor_id)?;
+        // SAFETY: the cursor owns a live statement on a connection that
+        // remains live until the cursor is removed below.
+        let rows_written = unsafe { total_changes_for_handle(cursor.database) }
+            .saturating_sub(cursor.changes_before);
+        cursors.remove(&cursor_id);
+        Some(rows_written)
+    })
 }
 
 /// Whether this cursor's statement writes, as opposed to only reading.

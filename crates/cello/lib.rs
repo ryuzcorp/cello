@@ -280,6 +280,9 @@ pub enum WorkerJob {
         reply: tokio::sync::oneshot::Sender<anyhow::Result<js::HttpResponse>>,
     },
     Rpc {
+        /// The callee request's identity, so disposing the caller's RPC
+        /// promise can publish an explicit abort that ends its pending I/O.
+        request_id: Option<js::RequestId>,
         entrypoint: String,
         operation: WorkerRpcOperation,
         /// The caller's `ctx.props` as V8 structured-clone bytes, the same
@@ -446,6 +449,17 @@ pub fn worker_compat(metadata: &serde_json::Value) -> js::Compat {
         // Workerd's `webcrypto_modern_algorithms` has no enable date and is
         // not part of the `experimental` catch-all.
         webcrypto_modern_algorithms: has_flag("webcrypto_modern_algorithms"),
+        // Upstream `rpc_dispose_cancels_call` / `no_rpc_dispose_cancels_call`,
+        // default on from 2027-01-12 (Workerd compatibility-date.capnp). A
+        // worker with no compatibility_date gets the newest date, like
+        // workerd; the explicit opt-out wins.
+        rpc_dispose_cancels_call: if has_flag("no_rpc_dispose_cancels_call") {
+            false
+        } else if has_flag("rpc_dispose_cancels_call") {
+            true
+        } else {
+            date.is_none_or(|date| date >= "2027-01-12")
+        },
     }
 }
 
@@ -667,5 +681,24 @@ mod compat_tests {
             &["legacy_module_registry"]
         ));
         assert!(!new_registry(None, &["legacy_module_registry"]));
+    }
+
+    #[test]
+    fn rpc_dispose_cancels_call_follows_date_flags_and_absence() {
+        let cancels = |date: Option<&str>, flags: &[&str]| {
+            worker_compat(&metadata(date, flags)).rpc_dispose_cancels_call
+        };
+        assert!(!cancels(Some("2027-01-11"), &[]));
+        assert!(cancels(Some("2027-01-12"), &[]));
+        assert!(cancels(Some("2027-02-01"), &[]));
+        // No compatibility_date behaves as workerd's default (the newest),
+        // so the flag is off only explicitly or on an older date.
+        assert!(cancels(None, &[]));
+        assert!(cancels(Some("2026-12-14"), &["rpc_dispose_cancels_call"]));
+        assert!(!cancels(
+            Some("2027-02-01"),
+            &["no_rpc_dispose_cancels_call"]
+        ));
+        assert!(!cancels(None, &["no_rpc_dispose_cancels_call"]));
     }
 }

@@ -2899,6 +2899,18 @@ class SqlCursor {
     const result = this.#nextRaw();
     return result.done ? result : { done: false, value: this.#obj(result.value) };
   }
+  close() {
+    if (this.#cursorId) {
+      // The host refuses a close from another Durable Object; leave this
+      // object's state untouched on that path so its owner can still close it.
+      const rowsWritten = __sql_cursor_close(this.#cursorId);
+      if (typeof rowsWritten === "number") this.#rowsWritten = rowsWritten;
+      this.#finishNative();
+    }
+    this.#prefetched = null;
+    this.#deferredError = null;
+  }
+  [Symbol.dispose]() { this.close(); }
   [Symbol.iterator]() { return this; }
 }
 // workerd's cursor reports its own interface, and every prototype member a
@@ -3608,11 +3620,6 @@ class DurableObjectStorage {
     return control;
   }
 
-  static async #drainNestedTransactions(self, control) {
-    while (control.pending.size !== 0)
-      await Promise.allSettled(Array.from(control.pending));
-  }
-
   static async #runTransactionWith(self, f, savepoint, control) {
     const view = DurableObjectStorage.#transactionView(self, control);
     const root = self._transactionRoot;
@@ -3622,11 +3629,6 @@ class DurableObjectStorage {
     if (installsActive) root._activeTransaction = view;
     try {
       const value = await f(view);
-      // A helper can start a reentrant transaction through the root storage
-      // handle and omit the returned promise. That child already owns a
-      // savepoint, so ending this layer first would make SQLite release the
-      // child's savepoint and let its continuation run against a false owner.
-      await DurableObjectStorage.#drainNestedTransactions(self, control);
       if (!control.rolledBack) {
         DurableObjectStorage.#transactionCommit(self, savepoint);
         control.committed = true;
@@ -3635,7 +3637,6 @@ class DurableObjectStorage {
       }
       return value;
     } catch (error) {
-      await DurableObjectStorage.#drainNestedTransactions(self, control);
       if (!control.rollbackPerformed) {
         // The flag records a rollback that happened, not one that was
         // attempted: a rollback that fails leaves the savepoint open, and a
@@ -3714,21 +3715,46 @@ class DurableObjectStorage {
   }
   async transaction(f) {
     DurableObjectStorage.#assertTransactionActive(this, "transaction");
-    if (this._transactionDepth > 0) {
-      const nested = DurableObjectStorage.#runTransaction(this, f);
-      const pending = this._transactionControl.pending;
-      pending.add(nested);
-      nested.then(
-        () => pending.delete(nested),
-        () => pending.delete(nested),
-      );
-      return nested;
-    }
+    if (this._transactionDepth > 0)
+      return DurableObjectStorage.#deferredTransaction(this, f);
     const root = this._transactionRoot;
     const owner = String(__io_context_id());
     if (owner !== "" && root._transactionOwner === owner &&
         root._activeTransaction !== null)
-      return root._activeTransaction.transaction(f);
+      return DurableObjectStorage.#deferredTransaction(
+        root._activeTransaction, f);
+    return DurableObjectStorage.#runTopLevelTransaction(this, f);
+  }
+  // Workerd starts every transaction's callback through a nested
+  // blockConcurrencyWhile section, which runs on a later turn. An awaited
+  // nested transaction therefore starts while the outer callback is still
+  // suspended, as a savepoint inside it; an unawaited one does not, so the
+  // outer callback returns and commits before the nested one starts. Cello
+  // used to start the nested callback synchronously and drain it before the
+  // outer commit, which made an unawaited nested write part of the outer
+  // transaction (#380). Deferring to the next driver turn reproduces both
+  // observations: awaited nesting still nests, and an unawaited nested call
+  // becomes a fresh transaction after the outer one commits.
+  static #deferredTransaction(view, f) {
+    const outer = view._transactionControl;
+    return __block_turn().then(() => {
+      if (outer !== null && !outer.committed && !outer.rolledBack) {
+        const nested = DurableObjectStorage.#runTransaction(view, f);
+        const pending = outer.pending;
+        pending.add(nested);
+        nested.then(
+          () => pending.delete(nested),
+          () => pending.delete(nested),
+        );
+        return nested;
+      }
+      return DurableObjectStorage.#runTopLevelTransaction(
+        view._transactionRoot, f);
+    });
+  }
+  static async #runTopLevelTransaction(self, f) {
+    const root = self._transactionRoot;
+    const owner = String(__io_context_id());
     // Workerd runs the callback under blockConcurrencyWhile: the input gate
     // shuts, so no other event starts in the object while the transaction is
     // open. Without it another event's reads saw uncommitted rows, its
@@ -3788,9 +3814,9 @@ class DurableObjectStorage {
         // a failure there is the transaction's to report, not the block's:
         // a throw that escaped here would reset the object.
         try {
-          const savepoint = DurableObjectStorage.#transactionStart(this);
-          control = DurableObjectStorage.#newTransactionControl(this, savepoint);
-          return { value: await DurableObjectStorage.#runTransactionWith(this, f, savepoint, control) };
+          const savepoint = DurableObjectStorage.#transactionStart(self);
+          control = DurableObjectStorage.#newTransactionControl(self, savepoint);
+          return { value: await DurableObjectStorage.#runTransactionWith(self, f, savepoint, control) };
         } catch (error) {
           return { error };
         }
@@ -3826,7 +3852,7 @@ class DurableObjectStorage {
           if (control.pending.size === 0) control.rollback();
           control.rolledBack = true;
         } catch (rollbackError) {
-          DurableObjectStorage.#abortAfterFailedRollback(this, rollbackError, error);
+          DurableObjectStorage.#abortAfterFailedRollback(self, rollbackError, error);
         }
       }
       if (!started) release();
@@ -8290,7 +8316,7 @@ const __rpcWalk = async (root, path, args, entrypointRoot) => {
 // Params received by the target are disposed when the op ends
 // (Workerd's param-disposal rule), except a received stream with a
 // live reader, which the receiver holds past the call.
-const __stubOp = (meta, path, args) => {
+const __stubOp = (meta, path, args, token = 0) => {
   if (meta.disposed) return Promise.reject(__stubDisposedError());
   const entry = meta.entry;
   // The cell that minted this stub left residency, so `entry.target`
@@ -8378,7 +8404,7 @@ const __stubOp = (meta, path, args) => {
 // marker and fails on use, as before); the reply decodes like any RPC
 // reply, so nested capabilities revive. Races the caller's context abort
 // the way `__stubOp` races its hosting context.
-const __hostStubOp = (meta, path, args) => {
+const __hostStubOp = (meta, path, args, token = 0) => {
   if (meta.disposed) return Promise.reject(__stubDisposedError());
   const host = meta.entry.host;
   if (__abortedCtxs.size !== 0 && meta.ctx !== undefined) {
@@ -8389,7 +8415,8 @@ const __hostStubOp = (meta, path, args) => {
   const argsSc = args === null ? null : __rpcOut(args, "host");
   const dispatch = (async () =>
     __rpcDes(await __stub_call(
-      host.id, host.scope, JSON.stringify(path), argsSc)))();
+      host.id, host.scope, JSON.stringify(path), argsSc,
+      token || undefined)))();
   if (meta.ctx === undefined) return dispatch;
   return new Promise((resolve, reject) => {
     const untrack = __opTrack(meta.ctx, reject);
@@ -8436,6 +8463,83 @@ const __walkLocal = (parent, path, args) => {
     throw new TypeError("The RPC value is not callable.");
   return parent(...args);
 };
+// `rpc_dispose_cancels_call`: a JS RPC call's promise is disposable. With
+// the flag disposing it while in flight cancels the call and rejects with an
+// AbortError; without it disposal waits for the call and disposes its result
+// when it arrives, as workerd's JsRpcPromise does (`worker-rpc.c++`).
+const __rpcDisposeCancelsCall = () => __cell.compat.rpcDisposeCancelsCall === true;
+const __rpcNewCancelToken = () =>
+  __rpcDisposeCancelsCall() ? Number(__op_cancel_token()) : 0;
+const __rpcDisposedError = () => new DOMException(
+  "The RPC call was canceled because its promise was disposed.",
+  "AbortError",
+);
+const __tryRpcDispose = (value) => {
+  if (value === null || (typeof value !== "object" && typeof value !== "function"))
+    return;
+  const dispose = value[Symbol.dispose];
+  if (typeof dispose === "function") dispose.call(value);
+};
+// Wrap a call's raw promise with a disposal-aware promise. `cancel` reaches
+// the host operation when the flag enables cancellation; without it disposal
+// still disposes the result once the call completes.
+const __decorateRpcCall = (raw, cancel) => {
+  const cancels = __rpcDisposeCancelsCall();
+  let state = 0; // 0 pending, 1 fulfilled, 2 rejected
+  let result;
+  let disposed = false;
+  let resolveOuter;
+  let rejectOuter;
+  const outer = new Promise((resolve, reject) => {
+    resolveOuter = resolve;
+    rejectOuter = reject;
+  });
+  raw.then(
+    (value) => {
+      state = 1;
+      result = value;
+      if (disposed) {
+        try { __tryRpcDispose(value); } catch {}
+        if (cancels) return;
+        resolveOuter(value);
+        return;
+      }
+      resolveOuter(value);
+    },
+    (error) => {
+      state = 2;
+      if (disposed && cancels) return;
+      rejectOuter(error);
+    },
+  );
+  const dispose = () => {
+    if (disposed) return;
+    disposed = true;
+    if (state === 0) {
+      if (cancels) {
+        // `using` may leave without awaiting; report the cancellation only to
+        // whoever later awaits, never as an unhandled rejection.
+        outer.catch(() => {});
+        if (cancel) {
+          const cancelNow = cancel;
+          cancel = null;
+          try { cancelNow(); } catch {}
+        }
+        rejectOuter(__rpcDisposedError());
+      }
+      return;
+    }
+    if (state === 1) __tryRpcDispose(result);
+  };
+  if (typeof Symbol.dispose === "symbol") {
+    Object.defineProperty(outer, Symbol.dispose, {
+      value: dispose,
+      configurable: true,
+      writable: true,
+    });
+  }
+  return outer;
+};
 // A session is one place pipeline ops resolve: the local value a
 // call returned, a same-isolate stub's target, or a named
 // entrypoint (whose paths resolve receiver-side in one op).
@@ -8443,16 +8547,23 @@ const __valueSession = (promise) => ({
   root: () => promise,
   get: (path) => promise.then((v) => __walkLocal(v, path, null)),
   call: (path, args) =>
-    promise.then((v) => __walkLocal(v, path, args)),
+    __decorateRpcCall(promise.then((v) => __walkLocal(v, path, args)), null),
 });
+const __stubCall = (meta, path, args) => {
+  const token = __rpcNewCancelToken();
+  const raw = meta.entry.host !== undefined
+    ? __hostStubOp(meta, path, args, token)
+    : __stubOp(meta, path, args, token);
+  return __decorateRpcCall(raw, token ? () => __op_cancel(token) : null);
+};
 const __stubSession = (meta) => meta.entry.host !== undefined
   ? {
       get: (path) => __hostStubOp(meta, path, null),
-      call: (path, args) => __hostStubOp(meta, path, args),
+      call: (path, args) => __stubCall(meta, path, args),
     }
   : {
       get: (path) => __stubOp(meta, path, null),
-      call: (path, args) => __stubOp(meta, path, args),
+      call: (path, args) => __stubCall(meta, path, args),
     };
 const __entrypointSession = (name, local, script, makeInst, propsSc) => ({
   get: (path) => local
@@ -8460,16 +8571,22 @@ const __entrypointSession = (name, local, script, makeInst, propsSc) => ({
         await __entrypointOp(name, path, null, true, makeInst)))()
     : (async () => __rpcDes(
         await __svc_rpc(
-          script, name, JSON.stringify(path), null, propsSc)))(),
-  call: (path, args) => (async () => {
+          script, name, JSON.stringify(path), null, propsSc)))()
+  ,
+  call: (path, args) => {
     const argsSc = __rpcOut(args, local ? true : "do");
-    if (local)
-      return __rpcDes(await __entrypointOp(
-        name, path, argsSc, true, makeInst));
-    return __rpcDes(
+    if (local) {
+      const raw = (async () => __rpcDes(await __entrypointOp(
+        name, path, argsSc, true, makeInst)))();
+      return __decorateRpcCall(raw, null);
+    }
+    const token = __rpcNewCancelToken();
+    const raw = (async () => __rpcDes(
       await __svc_rpc(
-        script, name, JSON.stringify(path), argsSc, propsSc));
-  })(),
+        script, name, JSON.stringify(path), argsSc, propsSc,
+        token || undefined)))();
+    return __decorateRpcCall(raw, token ? () => __op_cancel(token) : null);
+  },
 });
 // Workerd's JsRpcPromise/JsRpcProperty: awaitable, callable, and
 // property access extends a path resolved at the far end, so
@@ -8498,6 +8615,14 @@ const __makeNode = (session, path, ctx) => {
       if (p === "catch") return (onErr) => value().catch(onErr);
       if (p === "finally")
         return (onDone) => value().finally(onDone);
+      if (typeof Symbol.dispose === "symbol" && p === Symbol.dispose) {
+        if (path.length !== 0) return undefined;
+        return () => {
+          const current = value();
+          const dispose = current[Symbol.dispose];
+          if (typeof dispose === "function") return dispose.call(current);
+        };
+      }
       if (typeof p !== "string") return undefined;
       if (path.length >= 5120)
         throw new TypeError(
@@ -8552,9 +8677,7 @@ const __makeStub = (entry, callable, rctx = __ctxAdopt()) => {
       return __makeNode(__stubSession(meta), [prop], __ctxNow());
     },
     apply: (_b, _this, args) => __makeNode(
-      __valueSession(meta.entry.host !== undefined
-        ? __hostStubOp(meta, [], args)
-        : __stubOp(meta, [], args)), [], __ctxNow()),
+      __valueSession(__stubCall(meta, [], args)), [], __ctxNow()),
   });
   __stubMeta.set(stub, meta);
   return stub;
@@ -9497,22 +9620,28 @@ class DurableObjectNamespace {
       // abort and exit markers revive. Arguments lift with host ids where
       // a cell owns them; anything else keeps a same-isolate marker and
       // fails on use across isolates, as before.
-      return async (...args) => invoke(async () => {
-        const raw = await __rpc_call(
+      return (...args) => {
+        const token = __rpcNewCancelToken();
+        const raw = invoke(async () => {
+        const reply = await __rpc_call(
           scope, dispatchName ?? null, prop, __rpcOut(args, "host"),
+          token || undefined,
         );
         // The callee answers a handler failure as marked bytes instead of a
         // result, the same JSON the fetch path sends. It rebuilds to the
         // value the handler threw with no `remote` marker, and an abort
         // breaks this handle for later calls, exactly as workerd reports
         // both (#271 P2).
-        const failure = __rpcFailure(raw);
+        const failure = __rpcFailure(reply);
         if (failure !== undefined) {
           if (failure.aborted === true) brokenFailure = failure;
           throw __cellHandlerReplay(failure);
         }
-        return __rpcDes(raw);
+        return __rpcDes(reply);
       });
+        return __decorateRpcCall(
+          raw, token ? () => __op_cancel(token) : null);
+      };
     }});
     const routes = { fetch: doFetch };
     __weakSet(__stubRoutes, target, routes);
@@ -10713,7 +10842,16 @@ const __cell = __cello.__cell = {
   namespaceKeys: {},
   node: "",
   deleteAllDeletesAlarm: false,
-  compat: { jsRpc: false, fetcherGetPutDelete: false, websocketStandardUrlAndExtensions: false, queueJsonMessages: false, nodejsProcessEnv: false, pipeToBackwardPropagation: false, fetchRedirectError: false },
+  compat: {
+    jsRpc: false,
+    fetcherGetPutDelete: false,
+    websocketStandardUrlAndExtensions: false,
+    queueJsonMessages: false,
+    nodejsProcessEnv: false,
+    pipeToBackwardPropagation: false,
+    fetchRedirectError: false,
+    rpcDisposeCancelsCall: false,
+  },
   // The host installs the WebSocket per-message cap (32 MiB) from the same
   // constant that refuses an oversized message, so the pre-accept backlog
   // bound below cannot drift from it.

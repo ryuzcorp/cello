@@ -365,7 +365,7 @@ fn a_facet_cannot_reach_a_sibling_facets_cells() {
     assert!(
         strings(&through_cursor["errors"])
             .iter()
-            .any(|error| error.contains("SQL cursor is no longer active")),
+            .any(|error| error.contains("different Durable Object")),
         "the cursor step did not refuse: {through_cursor}"
     );
 

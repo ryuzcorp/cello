@@ -359,7 +359,19 @@ export const cases = [
   // `background-settle` settles one from a `waitUntil` job as the handler
   // claims the next. The old code deadlocked both until the block limit
   // reset the object.
+  // #384: close()/Symbol.dispose landed in workerd after the pinned
+  // 2026-11-21 build (commit 6bf27f0, 2026-11-23); run on wd-new 1.20261211+.
+  { name: "do/sql-cursor-close", fixture: "do", path: "/sql-cursor-close", minWorkerd: "1.20261211.1" },
+  // #395: rpc_dispose_cancels_call is newer than the pinned workerd build;
+  // the cases pin the flag/opt-out against wd-new 1.20261211+.
+  { name: "rpc-dispose/pending", fixture: "rpc-dispose", path: "/pending?id=flag", minWorkerd: "1.20261211.1" },
+  { name: "rpc-dispose/using", fixture: "rpc-dispose", path: "/using?id=flag-using", minWorkerd: "1.20261211.1" },
+  { name: "rpc-dispose/after", fixture: "rpc-dispose", path: "/after?id=flag-after", minWorkerd: "1.20261211.1" },
+  { name: "rpc-dispose-legacy/pending", fixture: "rpc-dispose-legacy", path: "/pending?id=legacy", minWorkerd: "1.20261211.1" },
+  { name: "rpc-dispose-legacy/using", fixture: "rpc-dispose-legacy", path: "/using?id=legacy-using", minWorkerd: "1.20261211.1" },
+  { name: "rpc-dispose-legacy/after", fixture: "rpc-dispose-legacy", path: "/after?id=legacy-after", minWorkerd: "1.20261211.1" },
   { name: "do/transaction-overlap", fixture: "do", path: "/transaction-overlap" },
+  { name: "do/transaction-nested", fixture: "do", path: "/transaction-nested" },
 
   // #259: the runtime's script-scoped workflow class is aliased into the
   // classes registry, and `ctx.exports` must not expose it as a handle.
