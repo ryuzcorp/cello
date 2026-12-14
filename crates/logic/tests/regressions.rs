@@ -60,7 +60,7 @@ impl Shell {
         Self::with_config(max_resident, hold, config(max_resident))
     }
 
-    fn with_config(max_resident: usize, hold: fn(&Effect) -> bool, config: Config) -> Self {
+    fn with_config(_max_resident: usize, hold: fn(&Effect) -> bool, config: Config) -> Self {
         Self {
             state: State::new("n0", config),
             owners: BTreeMap::new(),
@@ -2684,6 +2684,123 @@ fn a_failed_swap_restart_closes_the_database_the_swap_left_open() {
         shell.state.phase("c"),
         Some(&cello_logic::Phase::Dormant { epoch })
     );
+}
+
+/// A latched node's cut landed while a cell was still on its way in, and
+/// that cell then landed: one cell left, one arrived, and the sample reads
+/// flat. Judged on that, the walk down held the latch with no cut left to
+/// measure and stopped shedding for good (meln1k/cellDST 400baf0, swarm 19).
+/// A stop whose cut has seen a cell land since takes a fresh cut instead, so
+/// the walk down keeps measuring and comes down to its floor.
+#[test]
+fn a_walk_down_recuts_after_a_cell_its_cut_was_taken_under_lands() {
+    let mut shell = Shell::with_config(
+        5,
+        |effect| matches!(effect, Effect::Restore { cell, .. } if cell == "c"),
+        Config {
+            max_evictions: 1,
+            ownership_on_evict: OwnershipOnEvict::Sticky,
+            pressure: pressure::PressureConfig::from_limits(None, Some(1)),
+            ..config(5)
+        },
+    );
+    shell.start();
+    // Two residents and a restore still on its way in: three occupied, one of
+    // them without memory of its own yet.
+    shell.serve(1, "d");
+    shell.serve(2, "e");
+    shell.send(Event::RequestAt {
+        request: 3,
+        cell: "c".into(),
+        now_mono_ms: MONO_MS,
+    });
+    assert!(
+        matches!(
+            shell.state.phase("c"),
+            Some(cello_logic::Phase::Restoring { .. })
+        ),
+        "the restore is in flight"
+    );
+    let high = pressure::Load {
+        resident_cells: 3,
+        rss_bytes: 1_100_000,
+        in_use_bytes: 1_100_000,
+        cgroup_working_set_bytes: None,
+        cgroup_current_bytes: None,
+        container_reserved_bytes: 0,
+    };
+    // The cut's own eviction stays unproven, so the walk down has not measured
+    // it yet.
+    shell.hold = |effect| matches!(effect, Effect::EnsureDurable { .. });
+    let effects = shell.send(Event::LoadSampled {
+        load: high,
+        now_mono_ms: MONO_MS + 100,
+    });
+    let evicted = effects
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::EnsureDurable { cell, .. } => Some(cell.clone()),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("the cut evicts one resident: {effects:?}"));
+    shell.hold = |_| false;
+    let mut held_restore = None;
+    for effect in std::mem::take(&mut shell.held) {
+        if matches!(effect, Effect::Restore { .. }) {
+            held_restore = Some(effect);
+            continue;
+        }
+        if let Some(reply) = shell.answer(&effect) {
+            shell.send(reply);
+        }
+    }
+    assert_eq!(
+        shell.state.phase(&evicted),
+        Some(&cello_logic::Phase::Dormant { epoch: 1 })
+    );
+    // A flat sample says the cut gave nothing back — and takes no second cut
+    // while the cell it was taken under is still on its way in.
+    let effects = shell.send(Event::LoadSampled {
+        load: high,
+        now_mono_ms: MONO_MS + 200,
+    });
+    assert!(
+        effects.is_empty(),
+        "no cut is taken while the cell is still on its way in: {effects:?}"
+    );
+    // The cell lands. Its memory hides what the cut gave back, so the sample
+    // stays flat, but the walk down has a fresh cut to take and the floor to
+    // reach for it.
+    let Some(Effect::Restore { op, .. }) = held_restore else {
+        panic!("expected the held restore");
+    };
+    shell.send(Event::RestoreCompleted {
+        op,
+        result: Ok(RestoreOutcome {
+            restored: false,
+            alarm: None,
+        }),
+    });
+    assert_eq!(
+        shell.state.phase("c"),
+        Some(&cello_logic::Phase::Resident { epoch: 1 }),
+        "the cell landed"
+    );
+    let effects = shell.send(Event::LoadSampled {
+        load: pressure::Load {
+            resident_cells: 2,
+            ..high
+        },
+        now_mono_ms: MONO_MS + 300,
+    });
+    assert!(
+        effects.iter().any(|effect| matches!(
+            effect,
+            Effect::EnsureDurable { cell, .. } if cell != &evicted
+        )),
+        "the walk down re-cuts and evicts down to its floor: {effects:?}"
+    );
+    shell.state.validate().expect("state invariant");
 }
 
 fn zero_load(resident_cells: usize) -> pressure::Load {
