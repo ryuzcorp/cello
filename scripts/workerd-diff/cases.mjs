@@ -32,6 +32,8 @@ export const cases = [
   },
   { name: "readable-basics", fixture: "streams", path: "/readable-basics" },
   { name: "readable-pull-order", fixture: "streams", path: "/readable-pull-order" },
+  // #371: cancel() on a closed/errored/cancelled stream is a no-op.
+  { name: "readable-cancel-states", fixture: "streams", path: "/readable-cancel-states" },
   { name: "readable-byob", fixture: "streams", path: "/readable-byob" },
   { name: "byte-read-order", fixture: "streams", path: "/byte-read-order" },
   { name: "identity-read-order", fixture: "streams", path: "/identity-read-order" },

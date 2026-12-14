@@ -353,14 +353,22 @@ function __cancelError(reason) {
 // Discard queued chunks and transition to closed. The shared tail of
 // cancel() and the internal-stream/byte-stream cancel paths.
 function __cancelStream(stream, st, reason) {
-  // Spec section 4.2.6: cancel discards queued chunks and
-  // transitions to closed. Without this, read() hits
-  // the `queue.length > 0` branch before the `closed`
-  // check and keeps yielding stale values.
+  // Spec section 4.2.6 (ReadableStreamCancel) marks the stream disturbed
+  // before it branches on state, so a cancel of a closed or errored stream
+  // still makes it unusable as a Request body. The closed branch resolves
+  // without running the source's cancel algorithm again, and the errored
+  // one rejects with its stored error. Neither re-enters application code,
+  // so cancelling a stream that already ended -- or cancelling it twice
+  // (#371) -- is a no-op.
+  st.disturbed = true;
+  if (st.closed) return Promise.resolve();
+  if (st.errored) return Promise.reject(st.error);
+  // cancel discards queued chunks and transitions to closed. Without
+  // this, read() hits the `queue.length > 0` branch before the
+  // `closed` check and keeps yielding stale values.
   st.queue = [];
   st.queueSizes = [];
   st.queueTotalSize = 0;
-  st.disturbed = true;
   // Workerd's internal (native) streams reject a pending
   // read() when the stream is cancelled; spec JS streams
   // resolve it {done: true}. Compression streams opt in

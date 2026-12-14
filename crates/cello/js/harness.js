@@ -1528,12 +1528,13 @@ const __streamingUpload = (req) => {
   // reader stays locked, as workerd leaves a body that was cancelled: a
   // later `getReader()` on it is a TypeError, not a fresh reader.
   //
-  // At most one cancel: the receiver-gone watch and the pump's own exit can
-  // both reach here, and the stream runtime runs the source's `cancel()`
-  // again on a second call instead of treating a closed stream as a no-op.
+  // The receiver-gone watch and the pump's own exit can both reach here; the
+  // stream treats a second cancel of a closed stream as a no-op (#371), so
+  // calling through twice never re-enters the producer's `cancel()`. The
+  // flag only marks that this pump cancelled, so `endBody` below keeps the
+  // reader locked.
   let producerCancelled = false;
   const cancelReaderDetached = (reason) => {
-    if (producerCancelled) return;
     producerCancelled = true;
     try {
       const cancelled = reader.cancel(reason);

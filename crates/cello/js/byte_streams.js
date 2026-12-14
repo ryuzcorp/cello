@@ -724,9 +724,12 @@ function byteGetReader(stream, options) {
 function byteCancel(stream, reason) {
   const s = __rsState(stream);
   const c = __bcState(s.byteCtl);
+  // ReadableStreamCancel marks the stream disturbed before it branches on
+  // state, so a cancel of a closed or errored stream still makes it
+  // unusable as a Request body (#371).
+  s.disturbed = true;
   if (s.closed) return Promise.resolve();
   if (s.errored) return Promise.reject(s.error);
-  s.disturbed = true;
   c.queue = [];
   c.queueTotalSize = 0;
   const pending = c.pendingPullIntos;
