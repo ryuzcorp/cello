@@ -1850,6 +1850,9 @@ const __fetchWebSocketUpgrade = __cello.__fetchWebSocketUpgrade =
   const socketState = __wsState(socket);
   socketState.outbound = true;
   socketState.polled = !scope;
+  // Cell events can arrive before the upgrade promise resolves. Keep them
+  // on the socket, never on the transport that must still read peer EOF.
+  socketState.beforeAccept = { messages: [], bytes: 0, close: null };
   socketState.url = req.url;
   socketState.readyState = WebSocket.READY_STATE_CONNECTING;
   __sockets.set(id, socket);
@@ -1890,6 +1893,7 @@ const __fetchWebSocketUpgrade = __cello.__fetchWebSocketUpgrade =
   // post-response continuation (#254). Adopt that answer instead of the
   // actor-scope guess, which is empty exactly there.
   socketState.polled = raw.pull === true;
+  if (socketState.polled) socketState.beforeAccept = null;
   // The socket is already bound to the host id, so it can ride the
   // constructor: a 101 without a WebSocket (or an internal upgrade target)
   // is refused, and setting it afterwards threw there (#165).
@@ -15910,6 +15914,23 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
     }
     // A socket obtained from a `fetch()` upgrade is already connected and
     // delivers nothing until it is accepted; this is where it starts.
+    const early = state.beforeAccept;
+    if (early && !early.scheduled) {
+      if (early.messages.length || early.close) {
+        early.scheduled = true;
+        // The caller of an async opener installs listeners in a later
+        // microtask. Yield a turn and keep queuing so live frames cannot
+        // pass the greeting. workerd holds the peer's greeting and close on
+        // the socket exactly this long: an unaccepted socket stays OPEN.
+        __op_timer(__timer_alloc(), 0).then(() => {
+          state.beforeAccept = null;
+          for (const data of early.messages) this.#dispatchMessage(data);
+          if (early.close) this.#dispatchClose(...early.close);
+        });
+      } else {
+        state.beforeAccept = null;
+      }
+    }
     if (state.outbound && state.readyState === WebSocket.READY_STATE_CONNECTING) {
       // Bind before the pump: the op registers this socket's queue on this
       // thread, so the first `__ws_next` cannot run ahead of it.
@@ -16052,6 +16073,21 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
   deserializeAttachment() { return this.#s.attachment; }
   #dispatchMessage(data) {
     const state = this.#s;
+    const pending = state.beforeAccept;
+    if (pending) {
+      if (state.readyState === WebSocket.READY_STATE_CLOSING) return;
+      // Match the 1 MiB pull queue budget. Charge empty messages too. A
+      // stalled consumer must not grow the heap or block transport cleanup.
+      pending.bytes += 64 +
+        (typeof data === "string" ? 2 * data.length : data.byteLength);
+      if (pending.bytes > 1024 * 1024) {
+        state.readyState = WebSocket.READY_STATE_CLOSING;
+        __ws_close(state.id, 1009, "WebSocket queue full before accept");
+        return;
+      }
+      pending.messages.push(data);
+      return;
+    }
     if (state.binaryType === "blob" && data instanceof ArrayBuffer) {
       data = new Blob([data]);
     }
@@ -16062,6 +16098,11 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
   #dispatchClose(code, reason, wasClean) {
     if (this.#s.readyState === WebSocket.READY_STATE_CLOSED) return;
     const state = this.#s;
+    const pending = state.beforeAccept;
+    if (pending) {
+      pending.close = [code, reason, wasClean];
+      return;
+    }
     state.readyState = WebSocket.READY_STATE_CLOSED;
     __sockets.delete(state.id);
     // An abnormal closure fires `error` before `close`. Code written against
