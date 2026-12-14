@@ -1,5 +1,5 @@
 # Cello: upstream denoland/celld plus our patches, one commit per
-# patch (process: https://cello.ryuz.eu/contributing).
+# patch (process: https://cello.ryuzcorp.com/contributing).
 #
 # PR and `main` CI runs natively on the runners, not in Docker: the old
 # per-arch `docker buildx build` of the whole Dockerfile recompiled from
