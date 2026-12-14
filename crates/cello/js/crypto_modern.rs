@@ -535,7 +535,12 @@ macro_rules! mlkem_module {
                 let has_priv = jwk.get("priv").is_some_and(|value| !value.is_null());
                 check_jwk_common(jwk, ALG, "enc", usages, extractable, false)?;
                 if has_priv {
-                    let seed = jwk_priv_bytes(jwk, ALG)?;
+                    let priv_text = jwk
+                        .get("priv")
+                        .and_then(serde_json::Value::as_str)
+                        .ok_or_else(|| anyhow!("JWK for {ALG} must have \"priv\" field."))?;
+                    let seed = b64url_decode_strict(priv_text)
+                        .ok_or_else(|| anyhow!("Invalid base64url in JWK \"priv\" for {ALG}."))?;
                     if seed.len() != 64 {
                         return Err(anyhow!("Invalid JWK \"priv\" length for {ALG}."));
                     }

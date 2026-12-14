@@ -422,6 +422,12 @@ fn modern_algorithms_enabled() {
     );
     assert_str(
         &out,
+        &["mlkem_padded_priv"],
+        "ERR:DataError:Invalid base64url in JWK \"priv\" for ML-KEM-768.",
+    );
+    assert_str(&out, &["mlkem_padded_pub"], "OK:public");
+    assert_str(
+        &out,
         &["hybrid"],
         "OK:MLKEM768-X25519: raw-public=1216 ct=1120 shared=true spki=ERR:NotSupportedError:Unrecognized export format \"spki\" for MLKEM768-X25519.",
     );

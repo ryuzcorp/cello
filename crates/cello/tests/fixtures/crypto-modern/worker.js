@@ -208,6 +208,24 @@ export default {
       "raw-seed", seed(64), "ML-KEM-512", true, ["decapsulateBits"]));
     out.mlkem768 = await attempt(() => kemRoundtrip("ML-KEM-768", 64, 1088));
     out.mlkem1024 = await attempt(() => kemRoundtrip("ML-KEM-1024", 64, 1568));
+    out.mlkem_padded_priv = await attempt(async () => {
+      const priv = await crypto.subtle.importKey(
+        "raw-seed", seed(64), "ML-KEM-768", true, ["decapsulateBits"]);
+      const jwk = await crypto.subtle.exportKey("jwk", priv);
+      return crypto.subtle.importKey(
+        "jwk", { ...jwk, priv: jwk.priv + "=" }, "ML-KEM-768", true,
+        ["decapsulateBits"]);
+    });
+    out.mlkem_padded_pub = await attempt(async () => {
+      const priv = await crypto.subtle.importKey(
+        "raw-seed", seed(64), "ML-KEM-768", true, ["decapsulateBits"]);
+      const pub = await crypto.subtle.getPublicKey(priv, ["encapsulateBits"]);
+      const jwk = await crypto.subtle.exportKey("jwk", pub);
+      const imported = await crypto.subtle.importKey(
+        "jwk", { ...jwk, pub: jwk.pub + "=" }, "ML-KEM-768", true,
+        ["encapsulateBits"]);
+      return imported.type;
+    });
     const seed32 = seed(32);
     out.hybrid = await attempt(async () => {
       const hybPriv = await crypto.subtle.importKey(
