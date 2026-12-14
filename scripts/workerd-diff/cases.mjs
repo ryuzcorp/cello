@@ -572,4 +572,12 @@ export const cases = [
   },
   // #233: storage refuses a URL/URLSearchParams instead of storing `{}`.
   { name: "do-storage-refusals", fixture: "do", path: "/storage-refusals" },
+  // #396: node:util.MIMEType.parse, Blob.slice [Clamp] rounding, DO
+  // locationHint validation, and Ed25519 verify's spec/legacy flag paths.
+  { name: "mime-type-parse", fixture: "misc-gaps", path: "/mime-parse" },
+  { name: "blob-slice-clamp", fixture: "misc-gaps", path: "/blob-slice-clamp" },
+  { name: "do-location-hint", fixture: "misc-gaps", path: "/location-hint" },
+  { name: "do-offpeak-hint-allowed", fixture: "misc-gaps-offpeak", path: "/" },
+  { name: "ed25519-spec-verify", fixture: "crypto-ed25519-spec", path: "/" },
+  { name: "ed25519-legacy-verify", fixture: "crypto-ed25519-legacy", path: "/" },
 ];

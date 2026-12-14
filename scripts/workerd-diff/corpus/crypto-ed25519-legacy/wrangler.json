@@ -1,0 +1,7 @@
+{
+  "name": "crypto-ed25519-legacy",
+  "main": "index.js",
+  "compatibility_date": "2026-11-01",
+  "no_bundle": true,
+  "compatibility_flags": ["nodejs_compat"]
+}

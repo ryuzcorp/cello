@@ -9554,10 +9554,28 @@ class DurableObjectNamespace {
   getByName(name, options) {
     return this.get(this.idFromName(name), options);
   }
-  get(id) {
+  get(id, options = undefined) {
     const className = this.#className;
     if (!(id instanceof DurableObjectId) || __idClassName(id) !== className)
       throw new TypeError("Durable Object ID is not valid for this namespace");
+    if (
+      options !== undefined && options !== null &&
+      typeof options !== "object" && typeof options !== "function"
+    ) {
+      throw new TypeError(
+        "Failed to execute 'get' on 'DurableObjectNamespace': parameter 2 " +
+          "is not of type 'GetDurableObjectOptions'.");
+    }
+    if (options !== undefined && options !== null) {
+      const hint = options.locationHint;
+      if (
+        hint !== undefined && hint !== null &&
+        `${hint}` === "offpeak" && !__cell.compat.offpeakLocationHint
+      ) {
+        throw new TypeError(
+          'get called with an unsupported locationHint: "offpeak"');
+      }
+    }
     const scope = __idScope(id);
     // Emulate production: the actor recovers its name only when it is
     // <= 1024 UTF-8 bytes; longer names are dropped so ctx.id.name is
@@ -10976,6 +10994,8 @@ const __cell = __cello.__cell = {
     fetchRedirectError: false,
     rpcDisposeCancelsCall: false,
     serviceBindingExtraHandlers: false,
+    offpeakLocationHint: false,
+    webcryptoEd25519SpecVerify: false,
   },
   // The host installs the WebSocket per-message cap (32 MiB) from the same
   // constant that refuses an oversized message, so the pre-accept backlog
@@ -15681,11 +15701,26 @@ if (!globalThis.Blob) {
       return `Blob { size: ${this.size}, type: '${this.type}' }`;
     }
     slice(start = 0, end = this.size, type = "") {
-      const norm = (n, fallback) => {
-        n = n === undefined ? fallback : Number(n);
-        return n < 0 ? Math.max(this.size + n, 0) : Math.min(n, this.size);
+      // WebIDL [Clamp] long long: ToNumber, round to nearest with ties to
+      // even, NaN becomes 0, negative counts from the end, then clamp to
+      // [0, size]. Workerd's blob.c++ uses std::nearbyint for the rounding.
+      const roundToEven = (n) => {
+        if (!Number.isFinite(n)) return n;
+        const floor = Math.floor(n);
+        const diff = n - floor;
+        if (diff < 0.5) return floor;
+        if (diff > 0.5) return floor + 1;
+        return floor % 2 === 0 ? floor : floor + 1;
       };
-      const a = norm(start, 0), b = norm(end, this.size);
+      const size = this.#size;
+      const norm = (n, fallback) => {
+        n = n === undefined ? fallback : +n;
+        if (Number.isNaN(n)) return 0;
+        n = roundToEven(n);
+        if (n < 0) n += size;
+        return Math.max(0, Math.min(n, size));
+      };
+      const a = norm(start, 0), b = norm(end, size);
       return new Blob(
         [this.#bytes.subarray(a, Math.max(a, b))], { type });
     }

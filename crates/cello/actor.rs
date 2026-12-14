@@ -2417,23 +2417,37 @@ impl Actor {
     /// fresh entry the walk cannot tell apart, so the walk brackets itself
     /// with the serving generation: it skips when the class is back before it
     /// starts, and asks the shell to arm again when it changed underneath.
-    fn retire_removed_cron(&self, cell: &str) {
+    ///
+    /// The core also drops the cell's armed alarm as soon as the serving
+    /// generation confirms the class is gone: an uncovered alarm would
+    /// otherwise re-arm at scan pace after every failed start (#381). This
+    /// runs on every start failure while the class is gone, not only the
+    /// first walk, so an alarm restored by a later wake entry is dropped too.
+    fn retire_removed_cron(&mut self, cell: &str, out: &mut StepOutput) {
         let Some((class, _)) = cell.split_once(':') else {
             return;
         };
         if class != cello_logic::cron::RESERVED_CLASS {
             return;
         }
-        let Some(CellHost::Engine(runtime)) = self.host.as_ref() else {
-            return;
+        let generation_id = {
+            let Some(CellHost::Engine(runtime)) = self.host.as_ref() else {
+                return;
+            };
+            let generation = runtime.generation();
+            // The class is present: this is an ordinary start failure with a
+            // retry path, not a removed schedule.
+            if generation.cron_cell().is_some() {
+                return;
+            }
+            generation.id()
         };
-        let generation = runtime.generation();
-        let generation_id = generation.id();
-        // The class is present: this is an ordinary start failure with a
-        // retry path, not a removed schedule.
-        if generation.cron_cell().is_some() {
-            return;
-        }
+        self.drive(
+            Event::RetireRemovedCron {
+                cell: cell.to_string(),
+            },
+            out,
+        );
         let Ownership::Bucket(ownership) = &self.ownership else {
             return;
         };
@@ -2953,10 +2967,10 @@ impl Actor {
                     | Event::RuntimeStarted { result: Err(_), .. } => route_cell.clone(),
                     _ => None,
                 };
-                if let Some(cell) = failed_cell {
-                    self.retire_removed_cron(&cell);
-                }
                 self.drive(completed.event, out);
+                if let Some(cell) = failed_cell {
+                    self.retire_removed_cron(&cell, out);
+                }
                 if let Some(cell) = route_cell {
                     self.observe_capacity_wait(&cell);
                 }

@@ -683,6 +683,7 @@ pub(super) fn inject_compatibility_flags(scope: &mut v8::PinScope, compat: Compa
         "pipe_to_backward_propagation",
         compat.pipe_to_backward_propagation,
     );
+    set_flag(scope, "offpeak_location_hint", compat.offpeak_location_hint);
     set_flag(scope, "sqlite_vec", compat.sqlite_vec);
     set_flag(scope, "fetch_redirect_error", compat.fetch_redirect_error);
     set_flag(
@@ -721,6 +722,11 @@ pub(super) fn inject_compatibility_flags(scope: &mut v8::PinScope, compat: Compa
         scope,
         "service_binding_extra_handlers",
         compat.service_binding_extra_handlers,
+    );
+    set_flag(
+        scope,
+        "webcrypto_ed25519_spec_verify",
+        compat.webcrypto_ed25519_spec_verify,
     );
     let cloudflare = v8::Object::new(scope);
     let key = v8::String::new(scope, "compatibilityFlags").unwrap();
@@ -1255,6 +1261,8 @@ pub(super) fn inject_storage_compatibility(scope: &mut v8::PinScope, compat: Com
          c.compat.fetchRedirectError = {};\n\
          c.compat.rpcDisposeCancelsCall = {};\n\
          c.compat.serviceBindingExtraHandlers = {};\n\
+         c.compat.offpeakLocationHint = {};\n\
+         c.compat.webcryptoEd25519SpecVerify = {};\n\
          c.wsMaxMessageBytes = {};",
         compat.delete_all_deletes_alarm,
         compat.js_rpc,
@@ -1267,6 +1275,8 @@ pub(super) fn inject_storage_compatibility(scope: &mut v8::PinScope, compat: Com
         compat.fetch_redirect_error,
         compat.rpc_dispose_cancels_call,
         compat.service_binding_extra_handlers,
+        compat.offpeak_location_hint,
+        compat.webcrypto_ed25519_spec_verify,
         crate::ws_message::WS_MAX_MESSAGE_BYTES,
     );
     run_internal_snippet(scope, &source).ok_or_else(|| anyhow!("compatibility install failed"))?;

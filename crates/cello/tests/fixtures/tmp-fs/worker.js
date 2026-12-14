@@ -12,7 +12,7 @@ import {
   writeFile as writeFileCb,
   writeFileSync,
 } from "node:fs";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import url, { fileURLToPath, pathToFileURL, URLPattern as NodeURLPattern } from "node:url";
 
 const codeOf = (fn) => {
   try {
@@ -50,6 +50,12 @@ const tmpRoot = async () => {
     d: readFileSync("/tmp/d.txt", "utf8"),
     url: pathToFileURL("/tmp/a.txt").href,
     back: fileURLToPath(pathToFileURL("/tmp/a.txt")),
+    urlPattern: {
+      named: typeof NodeURLPattern,
+      isGlobal: NodeURLPattern === globalThis.URLPattern,
+      defaultIsSame: url.URLPattern === NodeURLPattern,
+      matches: new NodeURLPattern("https://example.com/:id").test("https://example.com/42"),
+    },
   };
 };
 

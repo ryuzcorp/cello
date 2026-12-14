@@ -1349,6 +1349,7 @@ async fn load_worker_at_pointer(
         .collect();
     let services = service_bindings(&manifest);
     let vars = worker_vars(&manifest);
+    crate::reject_unsupported_compat_metadata(&manifest.raw_metadata)?;
     let compat = crate::worker_compat(&manifest.raw_metadata);
     let assets = match &manifest.assets {
         Some(reference) => Some(

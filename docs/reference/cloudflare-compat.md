@@ -113,6 +113,10 @@ use. An unsupported feature that stays silent is a defect.
   string as UTF-8, so valid values round-trip byte-for-byte (#295).
 - A `Blob` appended to `FormData` without a filename is named after the entry
   key, which is workerd's behaviour and not the WHATWG spec's `"blob"`.
+- `Blob.slice(start, end, type)` converts `start`/`end` as WebIDL
+  `[Clamp] long long`: ToNumber, round to nearest with ties to even (NaN
+  becomes 0, negatives count from the end), then clamp to `[0, size]`; a type
+  outside U+0020–U+007E is discarded.
 - `new Request(url, { method: "trace" })` normalizes to `TRACE`; `CONNECT`
   and `TRACK` are refused.
 - `new Request(url, request)` takes the method, headers, and body from
@@ -332,6 +336,12 @@ service; the [KV](../services/kv.md), [R2](../services/r2.md) and
 - **A Durable Object stub is a `DurableObject` over `Fetcher`.** `fetch` and
   `connect` have arity 0, a detached `fetch` throws workerd's `Illegal
   invocation` message, and `name`/`id` are own, enumerable and read-only.
+  `namespace.get(id, options)` converts `options` as workerd's
+  `GetDurableObjectOptions` dictionary (a primitive refuses with parameter 2
+  is not of type `GetDurableObjectOptions`); `locationHint: "offpeak"` is
+  refused with `get called with an unsupported locationHint: "offpeak"`
+  unless the `offpeak_location_hint` (or `experimental`) flag is set, while
+  the other hints are accepted either way. Fleet ownership chooses placement.
   `stub.connect()` converts its argument as workerd's `AnySocketAddress`
   union does, from workerd's own `api/sockets.c++`: an object (or `null`) is
   the `SocketAddress` dictionary, whose required `uint16` `port` refuses with
@@ -812,6 +822,12 @@ The `tail` and `email` handlers are unavailable.
   `kty: "oct"`.
 - Ed25519 signs and verifies, and `NODE-ED25519` names the same
   algorithm. A signature from one spelling verifies under the other.
+  With `webcrypto_ed25519_spec_verify` (implied for compatibility dates on or
+  after 2027-01-12, and without a compatibility date), `verify()` returns
+  false for wrong-length signatures and
+  for small-order public keys or R points; without it, wrong-length
+  signatures reject with `OperationError` (`Invalid [NODE-]Ed25519 signature
+  length N`) and small-order points are accepted, as in workerd.
 - X25519 derives bits and keys. A peer key of a low order gives a shared
   secret of all zero bytes, so `deriveBits()` rejects that key instead.
 - A `CryptoKey`'s `algorithm` and `usages` are fresh frozen copies on each
@@ -955,7 +971,10 @@ together; negative `start`, `end`, or `duration` throw `TypeError`,
   resolves onto them. The entry module is projected as `worker.js`, while
   workerd uses the configured `main` name.
 - `node:url` provides `pathToFileURL`/`fileURLToPath` plus the WHATWG URL
-  API, with POSIX path rules only.
+  API (including the global `URLPattern` on the named and default exports),
+  with POSIX path rules only.
+- `node:util.MIMEType.parse(input)` returns a parsed `MIMEType` or `null` for
+  invalid input and has `length` 1.
 - The global `process` matches workerd for each field that it defines,
   such as `process.execPath`, `process.argv`, `process.title`,
   `process.version` (`v22.23.4`, or `v24.22.2` with
@@ -1074,9 +1093,28 @@ Cello honors these compatibility flags:
 - `service_binding_extra_handlers`, experimental and off by default: installs
   `Fetcher.scheduled()` on service bindings; without it `scheduled()`
   resolves through the RPC wildcard with RPC disposal semantics.
+- `offpeak_location_hint` (or `experimental`): `DurableObjectNamespace.get()`
+  accepts `locationHint: "offpeak"`.
+- `webcrypto_ed25519_spec_verify`, implied for compatibility dates on or
+  after 2027-01-12; `no_webcrypto_ed25519_spec_verify` opts out. Setting
+  both refuses deployment/startup.
 - The static-assets navigation flags
 
-Cello accepts every other flag without effect.
+Cello accepts every other flag without effect, except the flags whose
+runtime behaviour it cannot provide. Those are refused loudly at deploy and
+boot with an error naming the flag, instead of being accepted as no-ops:
+
+- `import_defer` (deferred module evaluation)
+- `wasm_esm_integration_builtins` (js-string builtins and imported string
+  constants when compiling Wasm)
+- `connect_handler_starttls` and `connect_handler_immediate_tls` (Cello has
+  no inbound `connect()` handler)
+- `udp_ingress` (Cello has no inbound `connect()` handler or UDP ingress).
+  This flag is enabled by compatibility dates on or after 2026-12-16 (and
+  an omitted compatibility date, which behaves as the newest date), so those
+  deployments are refused too unless `no_udp_ingress` disables it. Setting
+  both flags refuses deployment/startup.
+
 `Cloudflare.compatibilityFlags` reports only the honored flags.
 
 ## Wrangler configuration

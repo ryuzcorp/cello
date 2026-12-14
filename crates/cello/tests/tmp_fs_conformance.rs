@@ -180,6 +180,12 @@ fn tmp_is_writable_and_file_urls_round_trip() {
     // The node:url file helpers round-trip.
     assert_eq!(get("url"), "file:///tmp/a.txt");
     assert_eq!(get("back"), "/tmp/a.txt");
+    // node:url also exports the global URLPattern implementation (#396).
+    let pattern = out.get("urlPattern").expect("urlPattern result");
+    assert_eq!(pattern["named"], "function", "{body}");
+    assert_eq!(pattern["isGlobal"], true, "{body}");
+    assert_eq!(pattern["defaultIsSame"], true, "{body}");
+    assert_eq!(pattern["matches"], true, "{body}");
 }
 
 // Exclusive-create flags fail before mutating, streams honor their

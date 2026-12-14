@@ -119,6 +119,12 @@
     }
   };
 
-  const { URL, URLSearchParams } = globalThis;
-  __cello.__urlModule = { URL, URLSearchParams, pathToFileURL, fileURLToPath };
+  const { URL, URLSearchParams, URLPattern } = globalThis;
+  __cello.__urlModule = {
+    URL,
+    URLSearchParams,
+    URLPattern,
+    pathToFileURL,
+    fileURLToPath,
+  };
 })();

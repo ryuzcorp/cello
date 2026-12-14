@@ -5440,6 +5440,22 @@ impl State {
         self.pump_capacity(effects);
     }
 
+    /// The shell confirmed the serving generation no longer exports the
+    /// reserved `.cron` class, so this cell's alarm can never fire: drop an
+    /// armed one rather than let an uncovered alarm re-arm on every failed
+    /// start at the scan-pace backoff and retry an unstartable class forever
+    /// (#381). A firing handler is left alone so it settles through its
+    /// normal `AlarmFinished` path.
+    fn retire_removed_cron(&mut self, id: &str) {
+        let Some(cell) = self.cells.get_mut(id) else {
+            return;
+        };
+        if matches!(cell.alarm, Some(AlarmState::Armed { .. })) {
+            cell.alarm = None;
+            cell.alarm_wake = false;
+        }
+    }
+
     fn runtime_started(
         &mut self,
         op: OpId,
@@ -8036,6 +8052,7 @@ pub fn on_event(state: &mut State, event: Event) -> Vec<Effect> {
         Event::OwnerReleased { op, result } => state.owner_released(op, result, &mut effects),
         Event::SuccessorAdopted { op, result } => state.successor_adopted(op, result, &mut effects),
         Event::RestoreCompleted { op, result } => state.restore_completed(op, result, &mut effects),
+        Event::RetireRemovedCron { cell } => state.retire_removed_cron(&cell),
         Event::RuntimeStarted {
             op,
             isolate,

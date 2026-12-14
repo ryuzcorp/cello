@@ -2532,6 +2532,103 @@ fn a_failed_start_rearms_the_uncovered_restored_alarm_at_scan_pace() {
     );
 }
 
+/// Once retirement confirms a `.cron` class is gone, the core drops the
+/// cell's in-process alarm. An uncovered alarm on an unstartable class would
+/// otherwise re-arm at the failed-start backoff on every retry, forever
+/// (denoland/celld#381).
+#[test]
+fn retiring_a_removed_cron_class_drops_the_uncovered_alarm() {
+    let cell = ".cron:app";
+    let mut shell = Shell::new(2, |effect| {
+        matches!(effect, Effect::Restore { .. } | Effect::StartRuntime { .. })
+    });
+    shell.start();
+    shell.owners.insert(
+        cell.into(),
+        OwnerRecord {
+            node: Some("n0".into()),
+            epoch: 1,
+            etag: "owned".into(),
+        },
+    );
+    shell.send(Event::RequestAt {
+        request: 1,
+        cell: cell.into(),
+        now_mono_ms: MONO_MS,
+    });
+    let Some(Effect::Restore { op, .. }) = shell.held.pop() else {
+        panic!("expected a restore: {:?}", shell.held);
+    };
+    let effects = shell.send(Event::RestoreCompleted {
+        op,
+        result: Ok(cello_logic::RestoreOutcome {
+            restored: true,
+            alarm: Some(cello_logic::RestoredAlarm {
+                at_ms: NOW_MS as i64 - 1_000,
+                covered: false,
+            }),
+        }),
+    });
+    assert!(
+        effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::StartRuntime { .. })),
+        "a restored cell must start: {effects:?}"
+    );
+    let Some(Effect::StartRuntime { op, .. }) = shell.held.pop() else {
+        panic!("expected a runtime start: {:?}", shell.held);
+    };
+    shell.send(Event::RuntimeStarted {
+        op,
+        isolate: None,
+        generation: 0,
+        result: Err(cello_logic::Failure::Definite),
+    });
+    assert_eq!(
+        shell.state.alarm_deadline_for_test(cell),
+        Some(NOW_MS as i64 - 1_000),
+        "the failed start re-arms the uncovered alarm before retirement"
+    );
+    let effects = shell.send(Event::RetireRemovedCron { cell: cell.into() });
+    assert!(
+        !effects.iter().any(|effect| matches!(
+            effect,
+            Effect::ScheduleTimer {
+                timer: Timer::CellAlarm { .. },
+                ..
+            }
+        )),
+        "retirement must not arm another timer: {effects:?}"
+    );
+    assert_eq!(
+        shell.state.alarm_deadline_for_test(cell),
+        None,
+        "retirement drops the removed class's alarm"
+    );
+    let cell_timers: Vec<Timer> = shell
+        .timers
+        .iter()
+        .filter(|timer| matches!(timer, Timer::CellAlarm { cell: armed, .. } if armed == cell))
+        .cloned()
+        .collect();
+    for timer in cell_timers {
+        let effects = shell.send(Event::TimerFired {
+            timer,
+            now_ms: NOW_MS,
+            now_mono_ms: MONO_MS,
+        });
+        assert!(
+            !effects.iter().any(|effect| matches!(
+                effect,
+                Effect::ReadOwner { .. } | Effect::Restore { .. } | Effect::StartRuntime { .. }
+            )),
+            "a dropped alarm must never reactivate the cell: {effects:?}"
+        );
+    }
+    assert_eq!(shell.state.alarm_deadline_for_test(cell), None);
+    shell.state.validate().expect("state invariant");
+}
+
 /// Whether `effects` stop `cell`'s runtime at `epoch` with a cleanup stop,
 /// which proves its database durable and closes it.
 fn cleanup_stop(effects: &[Effect], cell: &str, epoch: u64) -> bool {

@@ -10004,10 +10004,14 @@ fn op_loader_load(
         .clone();
     // Honor the WorkerCode's declared compatibility (workerd worker_compat
     // reads snake_case keys); Code Mode workers keep RPC on regardless.
-    let mut compat = crate::worker_compat(&serde_json::json!({
+    let compat_metadata = serde_json::json!({
         "compatibility_date": code.get("compatibilityDate"),
         "compatibility_flags": code.get("compatibilityFlags"),
-    }));
+    });
+    if let Err(error) = crate::reject_unsupported_compat_metadata(&compat_metadata) {
+        return loader_throw(scope, &format!("worker loader: {error}"));
+    }
+    let mut compat = crate::worker_compat(&compat_metadata);
     compat.js_rpc = true;
     let handle = match tokio::runtime::Handle::try_current() {
         Ok(handle) => handle,

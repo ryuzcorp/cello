@@ -829,6 +829,13 @@ pub enum Event {
         op: OpId,
         result: Result<RestoreOutcome, Failure>,
     },
+    /// The shell confirmed the serving generation no longer exports the
+    /// reserved `.cron` class and retired its wake entries. No runtime can
+    /// reach the cell's alarm, so drop any armed one instead of letting an
+    /// uncovered alarm re-arm at the failed-start backoff forever (#381).
+    RetireRemovedCron {
+        cell: CellId,
+    },
     RuntimeStarted {
         op: OpId,
         /// The node-wide identity of the V8 heap now holding this cell's

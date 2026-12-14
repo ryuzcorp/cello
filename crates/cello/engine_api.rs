@@ -351,6 +351,18 @@ pub struct Compat {
     /// it, workerd's binding wildcard exposes those names as ordinary RPC
     /// methods whose promises follow the RPC disposal rules.
     pub service_binding_extra_handlers: bool,
+    /// `offpeak_location_hint` (or the `experimental` catch-all):
+    /// `DurableObjectNamespace.get()` accepts `locationHint: "offpeak"`.
+    /// Without it that hint is refused as unsupported, as workerd does;
+    /// placement still belongs to the fleet.
+    pub offpeak_location_hint: bool,
+    /// `webcrypto_ed25519_spec_verify` (default on for dates >=
+    /// 2027-01-12; `no_webcrypto_ed25519_spec_verify` opts out):
+    /// Ed25519 `verify()` returns false for wrong-length signatures and
+    /// small-order public keys or R points. Without it wrong-length
+    /// signatures reject with `OperationError` and small-order points are
+    /// accepted, matching workerd's legacy path.
+    pub webcrypto_ed25519_spec_verify: bool,
 }
 
 impl Compat {
@@ -437,6 +449,9 @@ impl Compat {
                 || other.rpc_dispose_cancels_call,
             service_binding_extra_handlers: self.service_binding_extra_handlers
                 || other.service_binding_extra_handlers,
+            offpeak_location_hint: self.offpeak_location_hint || other.offpeak_location_hint,
+            webcrypto_ed25519_spec_verify: self.webcrypto_ed25519_spec_verify
+                || other.webcrypto_ed25519_spec_verify,
         }
     }
 }

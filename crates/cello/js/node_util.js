@@ -3997,6 +3997,20 @@ const parseMimeParams = (rest, params) => {
 const kType = Symbol("kType");
 const kSubtype = Symbol("kSubtype");
 class MIMEType {
+  // Like the constructor, but returns null instead of throwing when the input
+  // is not a valid MIME type. As in Node.js and workerd, the argument goes
+  // through ToString even when missing (so a missing argument yields null
+  // instead of throwing), while a Symbol or a throwing toString() still
+  // throws.
+  static parse(input) {
+    const text = `${input}`;
+    try {
+      return new MIMEType(text);
+    } catch (error) {
+      if (error && error.code === "ERR_INVALID_ARG_VALUE") return null;
+      throw error;
+    }
+  }
   constructor(input) {
     input = `${input}`.replace(/^[\t\n\r ]+|[\t\n\r ]+$/g, "");
     const slash = input.indexOf("/");

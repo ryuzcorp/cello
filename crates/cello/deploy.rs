@@ -3817,6 +3817,17 @@ fn read_project(
             );
         }
     }
+    // Refuse compatibility flags Cello cannot honour before anything is
+    // built or staged, instead of accepting them as no-ops.
+    let compat_flag_names: Vec<&str> = object
+        .get("compatibility_flags")
+        .and_then(Value::as_array)
+        .map(|flags| flags.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    crate::reject_unsupported_compat(
+        object.get("compatibility_date").and_then(Value::as_str),
+        &compat_flag_names,
+    )?;
     let mut metadata = Map::new();
     if main.is_some() {
         metadata.insert("main_module".into(), json!("index.js"));
@@ -6478,6 +6489,64 @@ fi
             message.contains("script_name"),
             "the refusal must name `script_name`: {message}"
         );
+    }
+
+    #[test]
+    fn unsupported_compatibility_flags_are_refused_at_deploy() {
+        for flag in [
+            "import_defer",
+            "wasm_esm_integration_builtins",
+            "connect_handler_starttls",
+            "connect_handler_immediate_tls",
+            "udp_ingress",
+        ] {
+            let project = tempfile::tempdir().unwrap();
+            let config = project.path().join("wrangler.json");
+            std::fs::write(project.path().join("b.js"), "export default {};\n").unwrap();
+            std::fs::write(
+                &config,
+                format!(
+                    r#"{{"name": "b", "main": "b.js", "no_bundle": true,
+                        "compatibility_flags": ["{flag}"]}}"#
+                ),
+            )
+            .unwrap();
+            let error = match read_project(&config, project.path(), &VarOverrides::None, false) {
+                Ok(_) => panic!("`{flag}` must be refused instead of accepted as a no-op"),
+                Err(error) => error,
+            };
+            let message = format!("{error:?}");
+            assert!(
+                message.contains(flag) && message.contains("not supported"),
+                "the refusal must name `{flag}`: {message}"
+            );
+        }
+        let project = tempfile::tempdir().unwrap();
+        let config = project.path().join("wrangler.json");
+        std::fs::write(project.path().join("b.js"), "export default {};\n").unwrap();
+        std::fs::write(
+            &config,
+            r#"{"name": "b", "main": "b.js", "no_bundle": true,
+                "compatibility_date": "2026-12-16"}"#,
+        )
+        .unwrap();
+        let error = match read_project(&config, project.path(), &VarOverrides::None, false) {
+            Ok(_) => panic!("a date enabling udp_ingress must be refused"),
+            Err(error) => error,
+        };
+        assert!(
+            format!("{error:?}").contains("udp_ingress"),
+            "the date refusal must name the implied flag: {error:?}"
+        );
+        std::fs::write(
+            &config,
+            r#"{"name": "b", "main": "b.js", "no_bundle": true,
+                "compatibility_date": "2026-12-16",
+                "compatibility_flags": ["no_udp_ingress"]}"#,
+        )
+        .unwrap();
+        read_project(&config, project.path(), &VarOverrides::None, false)
+            .expect("no_udp_ingress opts the date out");
     }
 }
 

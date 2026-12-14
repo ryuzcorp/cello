@@ -2408,6 +2408,17 @@
       const slots = _keySlots(key);
       const material = slots.material?.bytes;
       if (!material) throw _notSupported("verify needs an spki public key");
+      const specVerify = _ED25519_ALGS.has(name) &&
+        __cello.__cell.compat.webcryptoEd25519SpecVerify === true;
+      if (specVerify && signatureBytes.byteLength !== 64) return false;
+      if (_ED25519_ALGS.has(name) && !specVerify &&
+          signatureBytes.byteLength !== 64) {
+        const algorithmName = slots.algorithm?.name ??
+          (name === "NODE-ED25519" ? "NODE-ED25519" : "Ed25519");
+        throw _operationError(
+          `Invalid ${algorithmName} signature length ${signatureBytes.byteLength}`,
+        );
+      }
       if (name === "ECDSA") {
         if (_canonicalEcCurve(_keySlots(key).algorithm?.namedCurve) !== "P-256") {
           throw _notSupported("ECDSA signatures support only P-256");
@@ -2427,6 +2438,9 @@
         // RSA-PSS verification is bound to the salt length the caller names;
         // a signature whose salt differs must not verify.
         saltLength: name === "RSA-PSS" ? Number(algorithm?.saltLength) : 0,
+        // Ed25519's spec flag rejects small-order public keys and R points;
+        // node:crypto's one-shot verify passes no strict field.
+        strict: specVerify,
       }).ok;
     }
 

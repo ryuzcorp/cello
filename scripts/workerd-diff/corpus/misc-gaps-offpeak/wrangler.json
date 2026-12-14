@@ -1,0 +1,11 @@
+{
+  "name": "misc-gaps-offpeak",
+  "main": "index.js",
+  "compatibility_date": "2026-11-01",
+  "no_bundle": true,
+  "compatibility_flags": ["nodejs_compat", "offpeak_location_hint"],
+  "durable_objects": {
+    "bindings": [{ "name": "OBJ", "class_name": "Obj" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Obj"] }]
+}
