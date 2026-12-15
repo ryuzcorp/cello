@@ -26,6 +26,36 @@ fn rsa_jwk_uint(value: &serde_json::Value, name: &str) -> Result<rsa::BigUint> {
     Ok(rsa::BigUint::from_bytes_be(&bytes))
 }
 
+/// Workerd's RSA import validation: modulus bit length is reported per full
+/// byte (`RSA_size() * 8`), must be 256..=16k, and the strict-crypto
+/// exponent allowlist applies to imported keys. The even-modulus and p == q
+/// refusals below stay stricter than workerd.
+fn validate_rsa_jwk_params(n: &rsa::BigUint, e: &rsa::BigUint) -> Result<()> {
+    let modulus_length = n.bits().div_ceil(8) * 8;
+    if !modulus_length.is_multiple_of(8) || !(256..=16384).contains(&modulus_length) {
+        return Err(anyhow!(
+            "The modulus length must be a multiple of 8 and between 256 and \
+             16k, but {modulus_length} was requested."
+        ));
+    }
+    if e.bits() > 32 {
+        return Err(anyhow!(
+            "The \"publicExponent\" must be either 3 or 65537, but got a \
+             number larger than 2^32."
+        ));
+    }
+    let mut exponent: u32 = 0;
+    for &byte in &e.to_bytes_be() {
+        exponent = (exponent << 8) | u32::from(byte);
+    }
+    if !matches!(exponent, 3 | 17 | 37 | 65537) {
+        return Err(anyhow!(
+            "Imported RSA key has invalid publicExponent {exponent}."
+        ));
+    }
+    Ok(())
+}
+
 fn rsa_jwk_encode(value: &rsa::BigUint) -> String {
     use base64::Engine;
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(value.to_bytes_be())
@@ -515,17 +545,50 @@ fn key_from_jwk(jwk: &serde_json::Value, want_private: bool) -> Result<Vec<u8>> 
         ("RSA", _) => {
             let n = rsa_jwk_uint(jwk, "n")?;
             let e = rsa_jwk_uint(jwk, "e")?;
+            validate_rsa_jwk_params(&n, &e)?;
             if want_private {
-                // The CRT primes are required: RSA private operations need
-                // them, and a JWK carrying only `d` cannot be completed here.
+                use rsa::traits::PrivateKeyParts;
+                // The CRT parameters are all-or-none, as in workerd, and
+                // must match the values the key computes. The d-only form
+                // stays refused because cello's RSA implementation needs the
+                // factors.
                 let d = rsa_jwk_uint(jwk, "d")?;
+                let crt_fields = ["p", "q", "dp", "dq", "qi"];
+                let present = crt_fields
+                    .iter()
+                    .filter(|field| jwk.get(**field).is_some())
+                    .count();
+                if present == 0 {
+                    return Err(anyhow!("RSA JWK missing p parameter"));
+                }
+                if present != 5 {
+                    return Err(anyhow!(
+                        "Invalid RSA private key in JSON Web Key; if one \
+                         Prime Factor or CRT Exponent/Coefficient parameter \
+                         is present, then they must all be present (\"p\", \
+                         \"q\", \"dp\", \"dq\", \"qi\")."
+                    ));
+                }
                 let p = rsa_jwk_uint(jwk, "p")?;
                 let q = rsa_jwk_uint(jwk, "q")?;
+                let dp = rsa_jwk_uint(jwk, "dp")?;
+                let dq = rsa_jwk_uint(jwk, "dq")?;
+                let qi = rsa_jwk_uint(jwk, "qi")?;
                 let mut key = rsa::RsaPrivateKey::from_components(n, e, d, vec![p, q])?;
                 key.precompute()?;
+                let missing_crt = || anyhow!("RSA key has no CRT parameters");
+                if key.dp().ok_or_else(missing_crt)? != &dp {
+                    return Err(anyhow!("RSA JWK dp does not match key"));
+                }
+                if key.dq().ok_or_else(missing_crt)? != &dq {
+                    return Err(anyhow!("RSA JWK dq does not match key"));
+                }
+                if key.crt_coefficient().ok_or_else(missing_crt)? != qi {
+                    return Err(anyhow!("RSA JWK qi does not match key"));
+                }
                 Ok(key.to_pkcs8_der()?.as_bytes().to_vec())
             } else {
-                let key = rsa::RsaPublicKey::new(n, e)?;
+                let key = rsa::RsaPublicKey::new_with_max_size(n, e, 16384)?;
                 Ok(key.to_public_key_der()?.as_bytes().to_vec())
             }
         }
@@ -534,8 +597,33 @@ fn key_from_jwk(jwk: &serde_json::Value, want_private: bool) -> Result<Vec<u8>> 
             // because that is the order Web Crypto reports an invalid JWK in:
             // the point is validated before the private scalar so a JWK with
             // both broken reports the coordinates (workerd #8770).
-            let x = jwk_bytes(jwk, "EC", "x")?;
-            let y = jwk_bytes(jwk, "EC", "y")?;
+            let field_len = match crv {
+                "P-256" => 32,
+                "P-384" => 48,
+                "P-521" => 66,
+                _ => return Err(anyhow!("unsupported EC curve {crv}")),
+            };
+            let pad_coordinate = |bytes: Vec<u8>, error: String| -> Result<Vec<u8>> {
+                let start = bytes
+                    .iter()
+                    .position(|byte| *byte != 0)
+                    .unwrap_or(bytes.len());
+                let trimmed = &bytes[start..];
+                if trimmed.len() > field_len {
+                    return Err(anyhow!("{error}"));
+                }
+                let mut padded = vec![0u8; field_len];
+                padded[field_len - trimmed.len()..].copy_from_slice(trimmed);
+                Ok(padded)
+            };
+            let x = pad_coordinate(
+                jwk_bytes(jwk, "EC", "x")?,
+                format!("invalid {crv} JWK public point"),
+            )?;
+            let y = pad_coordinate(
+                jwk_bytes(jwk, "EC", "y")?,
+                format!("invalid {crv} JWK public point"),
+            )?;
             macro_rules! import {
                 ($c:ident) => {{
                     let mut sec1 = Vec::with_capacity(1 + x.len() + y.len());
@@ -545,7 +633,10 @@ fn key_from_jwk(jwk: &serde_json::Value, want_private: bool) -> Result<Vec<u8>> 
                     let public = $c::PublicKey::from_sec1_bytes(&sec1)
                         .map_err(|_| anyhow!("invalid {} JWK public point", crv))?;
                     if want_private {
-                        let d = jwk_bytes(jwk, "EC", "d")?;
+                        let d = pad_coordinate(
+                            jwk_bytes(jwk, "EC", "d")?,
+                            format!("invalid {crv} JWK private scalar"),
+                        )?;
                         let key = $c::SecretKey::from_slice(&d)
                             .map_err(|_| anyhow!("invalid {} JWK private scalar", crv))?;
                         // x and y are not decoration: a JWK whose public

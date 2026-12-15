@@ -808,7 +808,7 @@ The `tail` and `email` handlers are unavailable.
   MLKEM768-X25519; `getPublicKey()`; AKP JWKs; and static
   `SubtleCrypto.supports()`. Without the flag those methods are absent and
   the algorithms report `NotSupportedError`.
-- HMAC accepts MD5, SHA-1, SHA-224, SHA-256, SHA-384, and SHA-512.
+- HMAC accepts MD5, SHA-1, SHA-256, SHA-384, and SHA-512.
 - ECDSA supports only the P-256 curve with SHA-256, so a request that
   names a different curve or hash for a P-256 key is refused with
   `NotSupportedError`. Workerd accepts a mismatched curve/hash pair on the
@@ -843,6 +843,8 @@ The `tail` and `email` handlers are unavailable.
 - Asymmetric and symmetric JWK exports carry `ext`, `key_ops`, and the JOSE
   `alg` in workerd's field order, and JWK imports validate `ext`, `use`,
   `key_ops`, curve, and `alg` in workerd's order.
+- RSA JWK imports are stricter than workerd in three ways: an even modulus,
+  repeated `p`/`q` prime factors, and a `d`-only private key are refused.
 
 ### [Web standards](https://developers.cloudflare.com/workers/runtime-apis/web-standards/)
 

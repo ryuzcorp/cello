@@ -162,14 +162,18 @@ fn poll_until(
     }
 }
 
-fn fetch_fixture_with_flags(flags: &[&str]) -> serde_json::Value {
+fn fetch_fixture_path_with_flags(flags: &[&str], path: &str) -> serde_json::Value {
     let fixture = fixture_dir();
     let project = fixture_tempdir("cello-crypto-modern-");
     copy_dir(&fixture, project.path(), flags);
     let node = TestNode::boot(project.path());
-    let (status, body) = get(&node.public, "/").expect("GET /");
-    assert_eq!(status, 200, "GET /: {body}");
+    let (status, body) = get(&node.public, path).expect("GET fixture route");
+    assert_eq!(status, 200, "GET {path}: {body}");
     serde_json::from_str(&body).expect("result JSON")
+}
+
+fn fetch_fixture_with_flags(flags: &[&str]) -> serde_json::Value {
+    fetch_fixture_path_with_flags(flags, "/")
 }
 
 fn fetch_fixture(modern_flag: bool) -> serde_json::Value {
@@ -233,6 +237,23 @@ fn text<'a>(out: &'a serde_json::Value, path: &[&str]) -> &'a str {
 
 fn assert_str(out: &serde_json::Value, path: &[&str], expected: &str) {
     assert_eq!(text(out, path), expected, "{path:?}");
+}
+
+#[test]
+fn rsa_jwk_strict_refusals() {
+    let out = fetch_fixture_path_with_flags(&["webcrypto_modern_algorithms"], "/strict");
+    assert_str(&out, &["evenModulus"], "ERR:DataError:invalid modulus");
+    assert_str(
+        &out,
+        &["dOnly"],
+        "ERR:DataError:RSA JWK missing p parameter",
+    );
+    assert_str(
+        &out,
+        &["crtMismatch"],
+        "ERR:DataError:RSA JWK dp does not match key",
+    );
+    assert_str(&out, &["pqEqual"], "ERR:DataError:invalid prime value");
 }
 
 #[test]

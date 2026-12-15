@@ -12,6 +12,17 @@ const b64url = (bytes) => {
   for (const byte of new Uint8Array(bytes)) bin += String.fromCharCode(byte);
   return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 };
+const unb64url = (text) => Uint8Array.from(
+  atob(String(text).replace(/-/g, "+").replace(/_/g, "/")),
+  (char) => char.charCodeAt(0));
+const leadingZero = (text) => b64url([0, ...unb64url(text)]);
+const rsaPublicJwk = (bits, lowBit = 1, eBytes = [1, 0, 1]) => {
+  const bytes = new Uint8Array(Math.ceil(bits / 8));
+  const top = Math.floor((bits - 1) / 8);
+  bytes[top] |= 1 << ((bits - 1) % 8);
+  bytes[bytes.length - 1] = lowBit;
+  return { kty: "RSA", n: b64url(bytes), e: b64url(eBytes) };
+};
 const hex = (bytes) =>
   [...new Uint8Array(bytes)].map((b) => b.toString(16).padStart(2, "0")).join("");
 const seedBytes = (length, start = 0) => {
@@ -207,6 +218,29 @@ async function exportCases() {
       KEYS.rsa.priv, KEYS.rsa.pub, ["decrypt"], ["encrypt"]),
   };
 
+  // Leading zero bytes in EC coordinates/scalars are accepted and re-exported
+  // canonically, as workerd does.
+  for (const [label, jwk, usages] of [
+    ["EC-leading-zero-x", {
+      ...KEYS.ec256.pub, x: leadingZero(KEYS.ec256.pub.x),
+      key_ops: ["verify"], ext: true,
+    }, ["verify"]],
+    ["EC-leading-zero-y", {
+      ...KEYS.ec256.pub, y: leadingZero(KEYS.ec256.pub.y),
+      key_ops: ["verify"], ext: true,
+    }, ["verify"]],
+    ["EC-leading-zero-d", {
+      ...KEYS.ec256.priv, d: leadingZero(KEYS.ec256.priv.d),
+      key_ops: ["sign"], ext: true,
+    }, ["sign"]],
+  ]) {
+    out[label] = await attempt(async () => {
+      const key = await crypto.subtle.importKey(
+        "jwk", jwk, { name: "ECDSA", namedCurve: "P-256" }, true, usages);
+      return JSON.stringify(await crypto.subtle.exportKey("jwk", key));
+    });
+  }
+
   // Generated keys expose the same field set/order and usage-derived key_ops.
   out.generated = {
     RSASSA: await generatedShape(
@@ -285,6 +319,7 @@ async function importCases() {
   const xPub = KEYS.x25519.pub;
   const xPriv = KEYS.x25519.priv;
   const ecPub = KEYS.ec256.pub;
+  const ecPriv = KEYS.ec256.priv;
   const rsaPub = KEYS.rsa.pub;
   const rsaPriv = KEYS.rsa.priv;
   const edAlg = "Ed25519";
@@ -395,5 +430,176 @@ async function importCases() {
     importJwk(rsaAlg, { ...rsaPriv, oth: [] }, true, ["decrypt"]));
   await case_("rsaPrivOthUseBad", () =>
     importJwk(rsaAlg, { ...rsaPriv, oth: [], use: "sig" }, true, ["decrypt"]));
+
+  // Web IDL coercion: Symbol-valued `use`/`alg`, and non-array `oth`.
+  await case_("edSymAlg", () =>
+    importJwk(edAlg, { ...edPub, alg: Symbol("a") }));
+  await case_("edSymUse", () =>
+    importJwk(edAlg, { ...edPub, use: Symbol("a") }));
+  await case_("xSymAlg", () =>
+    importJwk("X25519", { ...xPub, alg: Symbol("a") }, true, []));
+  await case_("ecdhSymUse", () =>
+    importJwk({ name: "ECDH", namedCurve: "P-256" },
+      { ...ecPub, use: Symbol("a") }, true, []));
+  await case_("rsaSymAlg", () =>
+    importJwk(rsaAlg, { ...rsaPub, alg: Symbol("a") }, true, ["encrypt"]));
+  await case_("othString", () =>
+    importJwk(rsaAlg, { ...rsaPriv, oth: "x" }, true, ["decrypt"]));
+  await case_("othNull", () =>
+    importJwk(rsaAlg, { ...rsaPriv, oth: null }, true, ["decrypt"]));
+  await case_("othObject", () =>
+    importJwk(rsaAlg, { ...rsaPriv, oth: {} }, true, ["decrypt"]));
+
+  // Missing/null/unknown HashAlgorithm fields.
+  await case_("rsaImportNoHash", () =>
+    importJwk({ name: "RSA-OAEP" }, rsaPub, true, ["encrypt"]));
+  await case_("rsaImportHashNull", () =>
+    importJwk({ name: "RSA-OAEP", hash: null }, rsaPub, true, ["encrypt"]));
+  await case_("rsaImportHashEmptyObj", () =>
+    importJwk({ name: "RSA-OAEP", hash: {} }, rsaPub, true, ["encrypt"]));
+  await case_("rsaImportHashEmptyStr", () =>
+    importJwk({ name: "RSA-OAEP", hash: "" }, rsaPub, true, ["encrypt"]));
+  await case_("rsaImportHashSha224", () =>
+    importJwk({ name: "RSA-OAEP", hash: "SHA-224" }, rsaPub, true, ["encrypt"]));
+  await case_("rsaGenNoHash", () =>
+    crypto.subtle.generateKey(
+      { name: "RSA-OAEP", modulusLength: 1024,
+        publicExponent: new Uint8Array([1, 0, 1]) },
+      true, ["encrypt"]).then(() => "generated"));
+  await case_("rsaGenNoHashBadUsage", () =>
+    crypto.subtle.generateKey(
+      { name: "RSA-OAEP", modulusLength: 1024,
+        publicExponent: new Uint8Array([1, 0, 1]) },
+      true, ["sign"]).then(() => "generated"));
+  await case_("hmacImportNoHash", () =>
+    crypto.subtle.importKey("raw", new Uint8Array(16), { name: "HMAC" },
+      true, ["sign"]));
+  await case_("hmacImportJwkNoHash", () =>
+    crypto.subtle.importKey("jwk",
+      { kty: "oct", k: b64url(seedBytes(16)) }, { name: "HMAC" },
+      true, ["sign"]));
+  await case_("hmacImportHashNull", () =>
+    crypto.subtle.importKey("raw", new Uint8Array(16),
+      { name: "HMAC", hash: null }, true, ["sign"]));
+  await case_("hmacGenerateNoHash", () =>
+    crypto.subtle.generateKey({ name: "HMAC" }, true, ["sign"])
+      .then(() => "generated"));
+  await case_("hmacGenerateHashEmptyObj", () =>
+    crypto.subtle.generateKey({ name: "HMAC", hash: {} }, true, ["sign"]));
+  await case_("hmacGenerateDefaultSha256", async () => {
+    const key = await crypto.subtle.generateKey(
+      { name: "HMAC", hash: "SHA-256" }, true, ["sign"]);
+    return key.algorithm.length;
+  });
+  await case_("hmacGenerateDefaultMd5", async () => {
+    const key = await crypto.subtle.generateKey(
+      { name: "HMAC", hash: "MD5" }, true, ["sign"]);
+    return key.algorithm.length;
+  });
+  await case_("hmacImportMd5", async () => {
+    const key = await crypto.subtle.importKey(
+      "raw", new Uint8Array(16), { name: "HMAC", hash: "MD5" },
+      true, ["sign"]);
+    return key.algorithm.hash.name;
+  });
+  await case_("hkdfDeriveNoHash", async () => {
+    const key = await crypto.subtle.importKey(
+      "raw", new Uint8Array(16), "HKDF", false, ["deriveBits"]);
+    const out = await crypto.subtle.deriveBits(
+      { name: "HKDF", salt: new Uint8Array(), info: new Uint8Array() },
+      key, 128);
+    return out.byteLength;
+  });
+  await case_("pbkdf2DeriveNoHash", async () => {
+    const key = await crypto.subtle.importKey(
+      "raw", new Uint8Array(16), "PBKDF2", false, ["deriveBits"]);
+    const out = await crypto.subtle.deriveBits(
+      { name: "PBKDF2", salt: new Uint8Array(), iterations: 1 }, key, 128);
+    return out.byteLength;
+  });
+  await case_("ecdsaSignNoHash", async () => {
+    const pair = await crypto.subtle.generateKey(
+      { name: "ECDSA", namedCurve: "P-256" }, false, ["sign", "verify"]);
+    const sig = await crypto.subtle.sign(
+      "ECDSA", pair.privateKey, new Uint8Array(8));
+    return sig.byteLength;
+  });
+  await case_("ecdsaSignHashNull", async () => {
+    const pair = await crypto.subtle.generateKey(
+      { name: "ECDSA", namedCurve: "P-256" }, false, ["sign", "verify"]);
+    return crypto.subtle.sign(
+      { name: "ECDSA", hash: null }, pair.privateKey, new Uint8Array(8));
+  });
+  await case_("ecdsaSignHashEmptyObj", async () => {
+    const pair = await crypto.subtle.generateKey(
+      { name: "ECDSA", namedCurve: "P-256" }, false, ["sign", "verify"]);
+    return crypto.subtle.sign(
+      { name: "ECDSA", hash: {} }, pair.privateKey, new Uint8Array(8));
+  });
+
+  // Missing OKP x/d public component and EC base64/jwk errors.
+  await case_("edMissingX", () =>
+    importJwk(edAlg, { kty: "OKP", crv: "Ed25519" }));
+  await case_("xMissingX", () =>
+    importJwk("X25519", { kty: "OKP", crv: "X25519" }, true, []));
+  await case_("ecBadX", () =>
+    importJwk(ecdsaAlg, { ...ecPub, x: "!!!" }));
+  await case_("ecBadY", () =>
+    importJwk(ecdsaAlg, { ...ecPub, y: "!!!" }));
+  await case_("ecBadD", () =>
+    importJwk(ecdsaAlg, { ...ecPriv, d: "!!!" }, true, ["sign"]));
+  await case_("ecLeadingZeroX", () =>
+    importJwk(ecdsaAlg,
+      { ...ecPub, x: leadingZero(ecPub.x), key_ops: ["verify"], ext: true }));
+
+  // RSA modulus/exponent range and allowlist.
+  await case_("rsaBits200", () =>
+    importJwk(rsaAlg,
+      { ...rsaPublicJwk(200), key_ops: ["encrypt"], ext: true },
+      true, ["encrypt"]));
+  await case_("rsaBits16384", () =>
+    importJwk(rsaAlg,
+      { ...rsaPublicJwk(16384), key_ops: ["encrypt"], ext: true },
+      true, ["encrypt"]));
+  await case_("rsaBits16385", () =>
+    importJwk(rsaAlg,
+      { ...rsaPublicJwk(16385), key_ops: ["encrypt"], ext: true },
+      true, ["encrypt"]));
+  for (const exponent of [
+    ["10", [10]], ["2", [2]], ["0", [0]], ["Huge", [1, 0, 0, 0, 1]],
+  ]) {
+    await case_(`rsaExp${exponent[0]}`, () =>
+      importJwk(rsaAlg,
+        { ...rsaPublicJwk(1024, 1, exponent[1]),
+          key_ops: ["encrypt"], ext: true },
+        true, ["encrypt"]));
+  }
+
+  // RSA private CRT parameters are all-or-none.
+  for (const field of ["p", "q", "dp", "dq", "qi"]) {
+    const jwk = { ...rsaPriv, key_ops: ["decrypt"], ext: true };
+    delete jwk[field];
+    await case_("rsaPrivMissing" + field.toUpperCase(), () =>
+      importJwk(rsaAlg, jwk, true, ["decrypt"]));
+  }
+
+  // PKCS8/SPKI invalid input and empty private usages ordering.
+  const fixedPriv = await importFixed(
+    rsaAlg, rsaPriv, ["decrypt"]);
+  const rsaPkcs8 = await crypto.subtle.exportKey("pkcs8", fixedPriv);
+  await case_("pkcs8BadEmpty", () =>
+    crypto.subtle.importKey(
+      "pkcs8", new Uint8Array([1, 2, 3]), rsaAlg, true, []));
+  await case_("pkcs8BadUsage", () =>
+    crypto.subtle.importKey(
+      "pkcs8", new Uint8Array([1, 2, 3]), rsaAlg, true, ["sign"]));
+  await case_("pkcs8GoodEmpty", () =>
+    crypto.subtle.importKey("pkcs8", rsaPkcs8, rsaAlg, true, []));
+  await case_("spkiBadEmpty", () =>
+    crypto.subtle.importKey(
+      "spki", new Uint8Array([1, 2, 3]), rsaAlg, true, []));
+  await case_("spkiBadUsage", () =>
+    crypto.subtle.importKey(
+      "spki", new Uint8Array([1, 2, 3]), rsaAlg, true, ["sign"]));
   return out;
 }

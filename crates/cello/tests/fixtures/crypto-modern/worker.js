@@ -12,6 +12,78 @@ async function attempt(fn) {
     return "ERR:" + error?.name + ":" + String(error?.message);
   }
 }
+const decodeBytes = (text) => Uint8Array.from(
+  atob(text.replace(/-/g, "+").replace(/_/g, "/")),
+  (char) => char.charCodeAt(0));
+const encodeBytes = (bytes) => {
+  let bin = "";
+  for (const byte of new Uint8Array(bytes)) bin += String.fromCharCode(byte);
+  return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+};
+const bytesToBigInt = (bytes) => {
+  let value = 0n;
+  for (const byte of bytes) value = (value << 8n) | BigInt(byte);
+  return value;
+};
+const bigIntToBytes = (value) => {
+  let hex = value.toString(16);
+  if (hex.length % 2 !== 0) hex = "0" + hex;
+  return Uint8Array.from(hex.match(/../g).map((pair) => parseInt(pair, 16)));
+};
+const modInverse = (a, m) => {
+  let [oldR, r] = [a % m, m];
+  let [oldS, s] = [1n, 0n];
+  while (r !== 0n) {
+    const q = oldR / r;
+    [oldR, r] = [r, oldR - q * r];
+    [oldS, s] = [s, oldS - q * s];
+  }
+  if (oldR !== 1n) throw new Error("no inverse");
+  return ((oldS % m) + m) % m;
+};
+// Cello-only stricter RSA JWK refusals (workerd accepts these inputs).
+async function strictJwkCases() {
+  const out = {};
+  const pair = await crypto.subtle.generateKey(
+    { name: "RSA-OAEP", modulusLength: 1024,
+      publicExponent: new Uint8Array([1, 0, 1]), hash: "SHA-256" },
+    true, ["encrypt", "decrypt", "wrapKey", "unwrapKey"]);
+  const pub = await crypto.subtle.exportKey("jwk", pair.publicKey);
+  const priv = await crypto.subtle.exportKey("jwk", pair.privateKey);
+  const alg = { name: "RSA-OAEP", hash: "SHA-256" };
+  const importJwk = async (jwk, usages) =>
+    crypto.subtle.importKey(
+      "jwk", { ...jwk, key_ops: [...usages], ext: true }, alg, true, usages);
+  const evenN = decodeBytes(pub.n);
+  evenN[evenN.length - 1] &= 0xfe;
+  out.evenModulus = await attempt(async () =>
+    (await importJwk({ ...pub, n: encodeBytes(evenN) }, ["encrypt"])).type);
+  const dOnly = {
+    kty: "RSA", n: priv.n, e: priv.e, d: priv.d,
+  };
+  out.dOnly = await attempt(async () =>
+    (await importJwk(dOnly, ["decrypt"])).type);
+  const badDp = decodeBytes(priv.dp);
+  badDp[badDp.length - 1] ^= 1;
+  out.crtMismatch = await attempt(async () =>
+    (await importJwk({ ...priv, dp: encodeBytes(badDp) }, ["decrypt"])).type);
+  const p = bytesToBigInt(decodeBytes(priv.p));
+  const e = bytesToBigInt(decodeBytes(priv.e));
+  const pq = {
+    kty: "RSA",
+    n: encodeBytes(bigIntToBytes(p * p)),
+    e: priv.e,
+    d: encodeBytes(bigIntToBytes(modInverse(e, p - 1n))),
+    p: priv.p,
+    q: priv.p,
+    dp: priv.dp,
+    dq: priv.dq,
+    qi: priv.qi,
+  };
+  out.pqEqual = await attempt(async () =>
+    (await importJwk(pq, ["decrypt"])).type);
+  return out;
+}
 function seed(length) {
   const out = new Uint8Array(length);
   for (let i = 0; i < length; i++) out[i] = i;
@@ -92,6 +164,9 @@ async function dsaRoundtrip(name, seedLen, sigLen, context) {
 export default {
   async fetch(request) {
     const url = new URL(request.url);
+    if (url.pathname === "/strict") {
+      return Response.json(await strictJwkCases());
+    }
     if (url.pathname === "/huge") {
       return Response.json({
         result: await attempt(() => crypto.subtle.digest(

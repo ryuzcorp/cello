@@ -357,6 +357,28 @@
     );
   }
 
+  // Web Crypto's HashAlgorithm is a required member of the algorithms that
+  // take one. Missing is a TypeError, null fails Web IDL dictionary
+  // conversion, and an unknown or empty name is NotSupportedError (#399).
+  function _hashField(hash, fieldName = "algorithm", missingMessage) {
+    if (hash === undefined) {
+      throw new TypeError(missingMessage ??
+        `Missing field "hash" in "${fieldName}".`);
+    }
+    if (hash === null) {
+      throw new TypeError(
+        "Cannot initialize HashAlgorithm with required members from an " +
+          "undefined or null value.");
+    }
+    const name = _algorithmName(
+      typeof hash === "string" ? hash : `${hash?.name ?? ""}`);
+    if (!_DIGEST_ALGS.has(name)) {
+      throw _notSupported(
+        "Unrecognized or unimplemented digest algorithm requested.");
+    }
+    return name;
+  }
+
   function _notSupported(message) {
     return new DOMException(message, "NotSupportedError");
   }
@@ -1313,18 +1335,27 @@
       }
       // Web IDL coerces the JsonWebKey fields before the call runs. `key_ops`
       // is an array of strings; a non-array is a TypeError and entries are
-      // stringified, both before any `ext` or algorithm check (#399).
-      let jwkKeyOps;
-      if (format === "jwk" && typeof keyData === "object" &&
-          keyData.key_ops !== undefined) {
-        if (!Array.isArray(keyData.key_ops)) {
+      // stringified. `use` and `alg` are DOMStrings, so a Symbol throws
+      // ToString's TypeError; `oth` is an array of dictionaries (#399).
+      let jwkKeyOps, jwkUse, jwkAlg;
+      if (format === "jwk" && typeof keyData === "object") {
+        if (keyData.use !== undefined) jwkUse = `${keyData.use}`;
+        if (keyData.key_ops !== undefined) {
+          if (!Array.isArray(keyData.key_ops)) {
+            throw new TypeError(
+              "Incorrect type for the 'key_ops' field on 'JsonWebKey': the " +
+                "provided value is not of type 'Array'.");
+          }
+          // Template interpolation performs Web IDL's ToString, which rejects
+          // a Symbol rather than rendering it like String() does.
+          jwkKeyOps = keyData.key_ops.map((op) => `${op}`);
+        }
+        if (keyData.alg !== undefined) jwkAlg = `${keyData.alg}`;
+        if (keyData.oth !== undefined && !Array.isArray(keyData.oth)) {
           throw new TypeError(
-            "Incorrect type for the 'key_ops' field on 'JsonWebKey': the " +
+            "Incorrect type for the 'oth' field on 'JsonWebKey': the " +
               "provided value is not of type 'Array'.");
         }
-        // Template interpolation performs Web IDL's ToString, which rejects a
-        // Symbol rather than rendering it like String() does.
-        jwkKeyOps = keyData.key_ops.map((op) => `${op}`);
       }
       _requireAlgorithm(algorithm, "ImportKeyAlgorithm");
       const name = _algorithmName(algorithm);
@@ -1517,12 +1548,17 @@
       }
       if ((format === "raw" || (_modern && format === "raw-secret")) &&
           _SECRET_KEY_ALGS.has(name) && name !== "CHACHA20-POLY1305") {
+        let hmacHash;
+        if (name === "HMAC") {
+          _checkedUsages(name, "secret", requested, "import");
+          hmacHash = _hashField(algorithm?.hash, "algorithm");
+        }
         const raw = _toBuf(keyData).slice();
         const length = name === "HMAC"
           ? _hmacKeyLength(raw, algorithm)
           : raw.byteLength * 8;
         const normalized = name === "HMAC"
-          ? { name, hash: { name: _hashName(algorithm?.hash) }, length }
+          ? { name, hash: { name: hmacHash }, length }
           : { name, length };
         return make(
           "secret", normalized, extractable, { bytes: raw },
@@ -1533,6 +1569,11 @@
       // non-oct `kty` is not a symmetric key at all.
       if (format === "jwk" && _SECRET_KEY_ALGS.has(name) &&
           name !== "CHACHA20-POLY1305") {
+        let hmacHash;
+        if (name === "HMAC") {
+          _checkedUsages(name, "secret", requested, "import");
+          hmacHash = _hashField(algorithm?.hash, "algorithm");
+        }
         if (keyData?.kty !== undefined && keyData.kty !== "oct") {
           throw _notSupported("unsupported JWK kty: " + keyData.kty);
         }
@@ -1572,7 +1613,9 @@
         // no JOSE name) is a mismatch.
         if (keyData?.alg !== undefined) {
           const expected = _secretJwkAlg(
-            name, raw, _hashName(algorithm?.hash));
+            name, raw, name === "HMAC"
+              ? hmacHash
+              : _hashName(algorithm?.hash));
           if (keyData.alg !== expected) {
             throw new DOMException(
               "JWK alg mismatch: " + keyData.alg, "DataError");
@@ -1582,7 +1625,7 @@
           ? _hmacKeyLength(raw, algorithm)
           : raw.byteLength * 8;
         const normalized = name === "HMAC"
-          ? { name, hash: { name: _hashName(algorithm?.hash) }, length }
+          ? { name, hash: { name: hmacHash }, length }
           : { name, length };
         return make(
           "secret", normalized, extractable, { bytes: raw },
@@ -1659,22 +1702,24 @@
           format === "pkcs8" || (jwk && keyData?.d !== undefined)
             ? "private"
             : "public";
-        // A private JWK may arrive with no usages: workerd validates the key
-        // material first and only then refuses an empty private key usage
-        // set, so the local checked list is enforced below after import.
-        const checkedUsages = _checkedUsages(
-          name, visibility, requested, "import", jwk);
+        const isRsa = name === "RSASSA-PKCS1-V1_5" ||
+          name === "RSA-PSS" || name === "RSA-OAEP";
+        // Workerd's importRsa reads `algorithm.hash` before the shared
+        // import validation and key parsing (#399).
+        const rsaHash = isRsa
+          ? _hashField(algorithm?.hash, "algorithm")
+          : undefined;
+        // Key usages are validated before JWK key material, but after a DER
+        // key parses; a private key may still arrive with an empty usage
+        // list, whose refusal is checked after the key imports.
+        let checkedUsages;
         if (jwk) {
+          checkedUsages = _checkedUsages(
+            name, visibility, requested, "import", true);
           const expectedUse = name === "RSA-OAEP" ||
               name === "ECDH" || name === "X25519"
             ? "enc"
             : "sig";
-          const jwkUse = keyData?.use === undefined
-            ? undefined
-            : String(keyData.use);
-          const jwkAlg = keyData?.alg === undefined
-            ? undefined
-            : String(keyData.alg);
           // Workerd's importAsymmetricForWebCrypto check order (#399):
           // private multi-prime rejection, `use` against requested usages,
           // then `key_ops` (duplicates, `use`/value consistency, coverage),
@@ -1757,8 +1802,7 @@
                 `Key Type parameter "kty" ("${keyData?.kty}") equal to "EC".`,
               "DataError");
           }
-          if (name === "ECDSA" && keyData?.alg !== undefined) {
-            const jwkAlg = String(keyData.alg);
+          if (name === "ECDSA" && jwkAlg !== undefined) {
             const algCurve = {
               ES256: "P-256", ES384: "P-384", ES512: "P-521",
             }[jwkAlg];
@@ -1796,8 +1840,7 @@
                 "requested.",
               "DataError");
           }
-          if (name !== "X25519" && keyData?.alg !== undefined) {
-            const jwkAlg = String(keyData.alg);
+          if (name !== "X25519" && jwkAlg !== undefined) {
             if (jwkAlg !== "Ed25519" && jwkAlg !== "EdDSA") {
               throw new DOMException(
                 `JSON Web Key Algorithm parameter "alg" ("${jwkAlg}") ` +
@@ -1806,8 +1849,7 @@
             }
           }
         }
-        if (jwk && (name === "RSASSA-PKCS1-V1_5" ||
-            name === "RSA-PSS" || name === "RSA-OAEP")) {
+        if (jwk && isRsa) {
           if (keyData?.kty !== "RSA") {
             throw new DOMException(
               'RSASSA-PKCS1-v1_5 "jwk" key import requires a JSON Web Key ' +
@@ -1815,8 +1857,7 @@
                 'to "RSA".',
               "DataError");
           }
-          if (keyData?.alg !== undefined) {
-            const jwkAlg = String(keyData.alg);
+          if (jwkAlg !== undefined) {
             const algHash = {
               RS1: "SHA-1", RS256: "SHA-256",
               RS384: "SHA-384", RS512: "SHA-512",
@@ -1833,7 +1874,7 @@
                   "listed in JSON Web Key Algorithm parameter.",
                 "NotSupportedError");
             }
-            if (algHash !== _hashName(algorithm?.hash)) {
+            if (algHash !== rsaHash) {
               throw new DOMException(
                 `JSON Web Key Algorithm parameter "alg" ("${jwkAlg}") ` +
                   `does not match requested hash algorithm "${jwkAlg}".`,
@@ -1853,6 +1894,16 @@
         } catch (error) {
           let message = String(error?.message ?? error).replace(/^crypto: /, "");
           let errorName = "DataError";
+          if (format === "jwk" && isRsa &&
+              (message.startsWith(
+                "The modulus length must be a multiple of 8 and between 256 " +
+                  "and 16k, but ") ||
+                message.startsWith("Imported RSA key has invalid publicExponent ") ||
+                message ===
+                  'The "publicExponent" must be either 3 or 65537, but got ' +
+                    "a number larger than 2^32.")) {
+            errorName = "OperationError";
+          }
           if (format === "jwk") {
             if (name === "ECDSA" || name === "ECDH") {
               if (message.includes("JWK public point")) {
@@ -1881,11 +1932,19 @@
                   'Invalid EC key; private key component "d" is invalid.';
               } else if (message.includes("inconsistent with its public point")) {
                 message = "Invalid EC key in JSON Web Key.";
-              } else if (message.includes("JWK missing ")) {
-                const field = (message.split("JWK missing ")[1] ?? "")
-                  .split(" ")[0];
+              } else if (message.includes("missing x") ||
+                         message.includes("invalid JWK x")) {
                 message =
-                  `Invalid EC key in JSON Web Key; missing "${field}".`;
+                  'Invalid EC key in JSON Web Key; missing "x".';
+              } else if (message.includes("missing y") ||
+                         message.includes("invalid JWK y")) {
+                message =
+                  'Invalid EC key in JSON Web Key; missing "y".';
+              } else if (message.includes("missing d") ||
+                         message.includes("invalid JWK d")) {
+                message =
+                  "Invalid EC key in JSON Web Key; missing or invalid " +
+                  'private key component ("d").';
               }
             } else if (name === "X25519" || name === "ED25519" ||
                        name === "NODE-ED25519") {
@@ -1909,7 +1968,7 @@
               } else if (message.includes("JWK missing x") ||
                          message.includes("JWK invalid x")) {
                 message = `Invalid ${name === "X25519" ? "X25519" : "Ed25519"} ` +
-                  'key in JSON Web Key; missing or invalid public key ' +
+                  'key in JSON WebKey; missing or invalid public key ' +
                   'component ("x").';
               } else if (message.includes("JWK missing d") ||
                          message.includes("JWK invalid d")) {
@@ -1919,9 +1978,20 @@
               }
             }
           }
+          if (format === "spki" || format === "pkcs8") {
+            if (message.includes("Failed to parse private key")) {
+              message = format === "spki"
+                ? "Invalid SPKI input."
+                : "Invalid PKCS8 input.";
+            }
+          }
           throw new DOMException(message, errorName);
         }
-        if (jwk && visibility === "private" && checkedUsages.length === 0) {
+        if (!checkedUsages) {
+          checkedUsages = _checkedUsages(
+            name, visibility, requested, "import", true);
+        }
+        if (visibility === "private" && checkedUsages.length === 0) {
           throw new DOMException(
             "Secret/private CryptoKeys must have at least one usage.",
             "SyntaxError");
@@ -2197,10 +2267,7 @@
               `eight (requested ${length}).`,
           );
         }
-        const hash = _hashName(algorithm?.hash);
-        if (!_DIGEST_ALGS.has(hash)) {
-          throw _notSupported("unsupported " + name + " hash: " + hash);
-        }
+        const hash = _hashField(algorithm?.hash, "algorithm");
         const ikm = _keySlots(baseKey).material.bytes;
         const salt = _toBuf(algorithm?.salt ?? new Uint8Array());
         let out;
@@ -2283,8 +2350,13 @@
             name === "AES-KW"
             ? 256
             : name === "HMAC"
-              ? ({ "SHA-384": 1024, "SHA-512": 1024 }[
-                _hashName(derived?.hash)] ?? 512)
+              ? (() => {
+                  const hash = _hashField(
+                    derived?.hash, "derivedKeyParams");
+                  return hash === "SHA-384" || hash === "SHA-512"
+                    ? 1024
+                    : 512;
+                })()
               : null);
       const bits = await this.#deriveBits(algorithm, baseKey, length);
       return this.importKey(
@@ -2297,16 +2369,20 @@
       const name = _algorithmName(algorithm);
       const requested = _requireUsages("generateKey", 3, usages);
       if (_SECRET_KEY_ALGS.has(name)) {
+        const hmacHash = name === "HMAC"
+          ? _hashField(algorithm?.hash, "algorithm")
+          : undefined;
         const keyUsages = _checkedUsages(name, "secret", requested, "generate");
         let byteLength;
         if (name === "HMAC") {
           const defaults = {
-            "SHA-1": 20,
-            "SHA-256": 32,
-            "SHA-384": 48,
-            "SHA-512": 64,
+            "SHA-1": 64,
+            "MD5": 64,
+            "SHA-256": 64,
+            "SHA-384": 128,
+            "SHA-512": 128,
           };
-          const hash = _hashName(algorithm?.hash);
+          const hash = hmacHash;
           byteLength = algorithm?.length
             ? Number(algorithm.length) / 8
             : defaults[hash];
@@ -2370,6 +2446,11 @@
       }
       const kind = ASYM_GENERATE[name];
       if (kind !== undefined) {
+        // Workerd's generateRsa reads `algorithm.hash` before validating the
+        // requested usages or generating the key (#399).
+        const rsaHash = kind === "rsa"
+          ? _hashField(algorithm?.hash, "algorithm")
+          : undefined;
         const { publicUsages, privateUsages } =
           _generateAsymmetricUsages(name, requested);
         if (kind === "modern-kem" || kind === "modern-mldsa") {
@@ -2428,7 +2509,7 @@
               "RSA modulusLength must be a multiple of 8 from 1024 to 16384",
             );
           }
-          const hash = _hashName(algorithm?.hash);
+          const hash = rsaHash;
           if (name === "RSA-OAEP" && !_RSA_OAEP_HASHES.has(hash)) {
             throw _notSupported("unsupported RSA-OAEP hash: " + hash);
           }
@@ -2520,7 +2601,13 @@
         if (_canonicalEcCurve(_keySlots(key).algorithm?.namedCurve) !== "P-256") {
           throw _notSupported("ECDSA signatures support only P-256");
         }
-        if (_hashName(algorithm?.hash) !== "SHA-256") {
+        const ecdsaHash = _hashField(
+          algorithm?.hash, "AlgorithmIdentifier",
+          'Missing "hash" in AlgorithmIdentifier. (ECDSA requires that the ' +
+            "hash algorithm be specified at call time rather than on the " +
+            "key. This differs from other WebCrypto algorithms for " +
+            "historical reasons.)");
+        if (ecdsaHash !== "SHA-256") {
           throw _notSupported("ECDSA P-256 supports only SHA-256");
         }
       }
@@ -2606,7 +2693,13 @@
         if (_canonicalEcCurve(_keySlots(key).algorithm?.namedCurve) !== "P-256") {
           throw _notSupported("ECDSA signatures support only P-256");
         }
-        if (_hashName(algorithm?.hash) !== "SHA-256") {
+        const ecdsaHash = _hashField(
+          algorithm?.hash, "AlgorithmIdentifier",
+          'Missing "hash" in AlgorithmIdentifier. (ECDSA requires that the ' +
+            "hash algorithm be specified at call time rather than on the " +
+            "key. This differs from other WebCrypto algorithms for " +
+            "historical reasons.)");
+        if (ecdsaHash !== "SHA-256") {
           throw _notSupported("ECDSA P-256 supports only SHA-256");
         }
       }
