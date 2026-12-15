@@ -1634,6 +1634,13 @@
               name, raw, _hashName(algorithm?.hash));
           }
           if (keyData.alg !== expected) {
+            if (name === "HMAC") {
+              throw new DOMException(
+                'HMAC "jwk" key import specifies "alg" that is incompatible ' +
+                  'with the hash name (encountered "' + keyData.alg +
+                  '", expected "' + expected + '").',
+                "DataError");
+            }
             throw new DOMException(
               "JWK alg mismatch: " + keyData.alg, "DataError");
           }

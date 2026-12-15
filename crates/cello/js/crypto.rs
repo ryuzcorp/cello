@@ -149,82 +149,22 @@ impl rand_core::TryRng for RsaOsRng {
 
 impl rand_core::TryCryptoRng for RsaOsRng {}
 
-fn random_rsa_prime_with_stop(
-    bits: usize,
-    rng: &mut RsaOsRng,
-    stop: &std::sync::atomic::AtomicBool,
-) -> Result<Option<crypto_bigint::BoxedUint>> {
-    use crypto_primes::hazmat::{SetBits, SieveFactory, SmallFactorsSieveFactory};
-    use std::sync::atomic::Ordering;
-    let mut factory = SmallFactorsSieveFactory::<crypto_bigint::BoxedUint>::new(
+// Primality uses crypto-primes' preset Flavor::Any (BPSW'21: Miller-Rabin
+// base 2 followed by a strong Lucas test). That is stronger than the replaced
+// rsa 0.9 num-bigint-dig MR(20)+Lucas path and is not FIPS 186-5 Appendix F;
+// crypto_primes::fips exists if a caller ever requires that mode.
+fn random_rsa_prime(bits: usize, rng: &mut RsaOsRng) -> Result<crypto_bigint::BoxedUint> {
+    use crypto_primes::hazmat::{SetBits, SmallFactorsSieveFactory};
+    let factory = SmallFactorsSieveFactory::<crypto_bigint::BoxedUint>::new(
         crypto_primes::Flavor::Any,
         bits as u32,
         SetBits::TwoMsb,
     )
     .map_err(|_| anyhow!("RSA modulusLength is too small"))?;
-    let mut sieve = factory
-        .make_sieve(rng, None)
-        .map_err(|_| anyhow!("RSA prime generation failed"))?
-        .ok_or_else(|| anyhow!("RSA prime generation failed"))?;
-    loop {
-        for candidate in sieve.by_ref() {
-            if stop.load(Ordering::Relaxed) {
-                return Ok(None);
-            }
-            if crypto_primes::is_prime(crypto_primes::Flavor::Any, &candidate) {
-                return Ok(Some(candidate));
-            }
-        }
-        sieve = match factory
-            .make_sieve(rng, Some(&sieve))
-            .map_err(|_| anyhow!("RSA prime generation failed"))?
-        {
-            Some(sieve) => sieve,
-            None => return Ok(None),
-        };
-    }
-}
-
-fn random_rsa_prime(bits: usize) -> Result<crypto_bigint::BoxedUint> {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    let desired = if bits <= 1024 {
-        1
-    } else if bits <= 2048 {
-        2
-    } else if bits <= 4096 {
-        4
-    } else {
-        8
-    };
-    let available = std::thread::available_parallelism()
-        .map(|count| count.get())
-        .unwrap_or(1);
-    let threads = desired.min(available);
-    if threads <= 1 {
-        let mut rng = RsaOsRng;
-        let stop = AtomicBool::new(false);
-        return random_rsa_prime_with_stop(bits, &mut rng, &stop)?
-            .ok_or_else(|| anyhow!("RSA prime generation failed"));
-    }
-    let stop = AtomicBool::new(false);
-    let (sender, receiver) = std::sync::mpsc::channel();
-    std::thread::scope(|scope| {
-        for _ in 0..threads {
-            let sender = sender.clone();
-            let stop = &stop;
-            scope.spawn(move || {
-                let mut rng = RsaOsRng;
-                let result = random_rsa_prime_with_stop(bits, &mut rng, stop);
-                if sender.send(result).is_ok() {
-                    stop.store(true, Ordering::Relaxed);
-                }
-            });
-        }
-        drop(sender);
-        receiver
-            .recv()
-            .map_err(|_| anyhow!("RSA prime generation failed"))?
-    })?
+    crypto_primes::sieve_and_find(rng, factory, |_rng, candidate| {
+        crypto_primes::is_prime(crypto_primes::Flavor::Any, candidate)
+    })
+    .map_err(|_| anyhow!("RSA prime generation failed"))?
     .ok_or_else(|| anyhow!("RSA prime generation failed"))
 }
 
@@ -235,9 +175,13 @@ fn generate_rsa_key(bits: usize) -> Result<rsa::RsaPrivateKey> {
     }
     let p_bits = bits / 2;
     let q_bits = bits - p_bits;
+    // Keep the prime search on the isolate thread: workerd's single-threaded
+    // BoringSSL model means the request's CPU watchdog charges this work, and a
+    // cancelled request cannot leave helper threads running behind it.
+    let mut rng = RsaOsRng;
     loop {
-        let p = random_rsa_prime(p_bits)?;
-        let q = random_rsa_prime(q_bits)?;
+        let p = random_rsa_prime(p_bits, &mut rng)?;
+        let q = random_rsa_prime(q_bits, &mut rng)?;
         if p == q {
             continue;
         }

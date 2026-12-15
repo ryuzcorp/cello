@@ -541,6 +541,10 @@ async function importCases() {
     crypto.subtle.importKey("jwk",
       { kty: "oct", k: b64url(seedBytes(16)), alg: "HS224" },
       { name: "HMAC", hash: "SHA-224" }, true, ["sign"]));
+  await case_("hmacJwkAlgMismatch", () =>
+    crypto.subtle.importKey("jwk",
+      { kty: "oct", k: b64url(seedBytes(16)), alg: "HS384" },
+      { name: "HMAC", hash: "SHA-256" }, true, ["sign"]));
   await case_("hmacImportJwkNoHash", () =>
     crypto.subtle.importKey("jwk",
       { kty: "oct", k: b64url(seedBytes(16)) }, { name: "HMAC" },
