@@ -1,7 +1,23 @@
 ---
 title: Changelog
-description: What shipped in each Cello release, from v0.6.3-ryuzcorp.4 to v0.4.1.
+description: What shipped in each Cello release, from v0.6.3-ryuzcorp.4 to v0.4.2.
 ---
+
+## v0.4.2
+
+0.4.2 closes the Durable Object compatibility gaps in #398 and #400: redirect-following fetch on DO-stub, brokered and global paths follows redirects like workerd, and WebSocket `close()`/`getTags()` match workerd on unaccepted pair sockets, released 101 handoffs, argument conversion and error messages. No storage format change and no required migration.
+
+**Breaking changes.** None in configuration or API. Check these behavior changes before upgrading:
+
+- **Durable Object stub, brokered, service-binding and global fetch now follow redirects like workerd (#398).** A shared follower handles 301/302/303 method rewrites without a body and 307/308 replay, follows up to 20 hops and then throws workerd's `TypeError` naming the visited URLs, resolves relative `Location` headers, rejects malformed or unsupported `Location` targets with `TypeError: Invalid Location header; unable to follow redirect.`, and refuses a one-time-use stream body on any redirect that would need to retransmit it (except a 303 rewritten to GET) with workerd's message. On a cross-origin hop only `Authorization` is stripped; the other request headers travel unchanged, and no `Referer` is added. `request.cf` is carried to follow-up hops. The host issues one `CELLO_FETCH_TIMEOUT_S` deadline on the first hop and follow-up hops reuse it, so the deadline bounds the whole redirect chain rather than each hop and a mocked `Date.now` can neither fail a plain fetch nor extend the chain.
+- **Every redirect hop gets the first-request egress check.** Each hop runs the same pre-send URL/address check and port-pinned resolver as the initial request. A redirect to a bare IP that matches a `hostname:port` allowlist entry by resolved address and port now passes as it would directly, instead of requiring an IP or CIDR entry. `docs/guides/security.mdx` describes the rule.
+- **`globalThis.fetch` has workerd's function shape.** It is a non-constructable `fetch` with length 0 and name `"fetch"`, and redirect hops dispatch through the private fetch implementation so a user `globalThis.fetch` wrapper runs once and cannot re-inject `Authorization` cross-origin.
+- **The native redirect-follow path is removed.** Unreachable Rust follow-mode clients, redirect policies and the `TooManyRedirects` mapping are deleted; the host now sends one manual hop at a time and the shared follower owns the chain.
+- **WebSocket `close()` on an unaccepted pair socket throws the accept-refusal `TypeError` (#400).** Closing a pair socket that neither `accept()` nor `state.acceptWebSocket()` claimed throws `You must call one of accept() or state.acceptWebSocket() on this WebSocket before sending messages.` and leaves `readyState` OPEN with the backlog intact; accepting the socket immediately afterwards still works. `state.acceptWebSocket()` accepts only the socket it was handed, leaving the pair's other end unaccepted for `close()` and `send()`.
+- **WebSocket `close()` argument conversion and validation order match workerd (#400).** Supplied close code and reason are converted as workerd's JSG binding does before validation: the optional int code truncates toward zero, maps `NaN` and infinities to `0`, and refuses values outside int32; the reason converts to a USVString. An invalid supplied code throws `InvalidAccessError` `Invalid WebSocket close code: <int>.` first, then an over-long reason throws `SyntaxError`, and a reason supplied without a code throws `InvalidAccessError` `If you specify a WebSocket close reason, you must also specify a code.` Both conversions and validations precede the accept and Released checks.
+- **A socket handed off in a 101 response is Released (#400).** After a 101 handoff, an otherwise valid `close()` returns silently and leaves `readyState` OPEN while invalid arguments still throw, matching workerd's adapter.
+- **`DurableObjectState.getTags()` matches workerd's error types and messages.** A non-WebSocket argument throws `TypeError` `Failed to execute 'getTags' on 'DurableObjectState': parameter 1 is not of type 'WebSocket'.`; a regular accepted socket throws `Error` `only hibernatable websockets can have tags.`; an unaccepted socket throws `Error` `you must call 'acceptWebSocket()' before attempting to access the tags of a WebSocket.`
+- **Workerd-diff coverage grows to 380 cases with no skips.** The new probes cover DO-stub, brokered, loader-global, service-binding and direct-fetch redirect following (including cf, streams, wrappers, invalid Locations and fetch shape), unaccepted pair close and getTags, and 101 handoff close.
 
 ## v0.4.1
 
