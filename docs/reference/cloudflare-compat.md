@@ -926,9 +926,10 @@ URLs, and `resolve(specifier)` (equivalent to `new URL(specifier,
 import.meta.url).href`, mapping bare Node builtin names to `node:`).
 
 Specifiers in a builtin namespace (`node:`, `cloudflare:`) ignore any query
-or fragment (`node:fs?x` is the same module as `node:fs`), and Node's
-`sys`/`node:sys` aliases resolve to `node:util`; a query or fragment on a bare
-builtin name makes it a regular bundle specifier, as in workerd. Python
+or fragment (`node:fs?x` is the same module as `node:fs`), and under
+`nodejs_compat_v2` Node's `sys`/`node:sys` aliases and bare builtin names map
+to their canonical `node:` module before resolution; a query or fragment on a
+bare builtin name makes it a regular bundle specifier, as in workerd. Python
 Workers force the legacy registry even when
 `new_module_registry` is configured, while the reported compatibility flag
 keeps its configured value. In a Worker Loader bundle, plain-string module
@@ -952,13 +953,26 @@ service-binding Workers use their own compatibility settings, and a Worker
 Loader loaded Worker uses its own date and flags with the same
 `file:///bundle/` base and its `mainModule` name.
 
-Node builtins resolve only when `nodejs_compat` (or `nodejs_compat_v2`) is in
+Node builtins resolve only when `nodejs_compat` or `nodejs_compat_v2` is in
 effect — implied for compatibility dates on or after 2026-08-04 — matching
-workerd's node compat gate; an old date or
-`no_nodejs_compat`/`no_nodejs_compat_v2` makes `node:*` and bare builtin
-specifiers ordinary bundle URLs instead. A Worker Loader module may shadow a
-builtin by name (for example `node:util`); bundle modules resolve before the
-builtin bundle. In the legacy registry, `require()` follows
+workerd's node compat gate; without it, `node:*` specifiers become ordinary
+missing module URLs. `node:process` stays importable even without Node
+compatibility, and `node:async_hooks` is also available under `nodejs_als`.
+The bare Node names (and `import.meta.resolve` mapping of them) require
+`nodejs_compat_v2` (implied by `nodejs_compat` for dates on or after
+2024-09-23, and default on for dates on or after 2026-08-04); without it a
+bare name such as `util` or `fs` resolves as a bundle specifier. The
+`nodejs_compat_v2` gate also controls the Node globals: `process`, `Buffer`,
+`global`, `setImmediate` and `clearImmediate` are absent without it, while
+`node:process` still resolves to the process object.
+`node:fs` and `node:os` require `enable_nodejs_fs_module` /
+`enable_nodejs_os_module` (implied by `nodejs_compat` for dates on or after
+2025-09-15; `disable_nodejs_fs_module` / `disable_nodejs_os_module` opt out);
+`node:fs/promises` does not require the fs switch. `process.getBuiltinModule`
+maps bare Node names regardless of `nodejs_compat_v2` but returns `undefined`
+for modules the compatibility gates do not expose. A Worker Loader module may
+shadow a builtin by name (for example `node:util`); bundle modules resolve
+before the builtin bundle. In the legacy registry, `require()` follows
 `export_commonjs_namespace` (opt out of `export_commonjs_default`) and
 `require_returns_namespace` (opt out of `require_returns_default_export`,
 default on for dates >= 2026-01-22), and
@@ -1147,11 +1161,22 @@ Cello honors these compatibility flags:
   bundled Wasm source URLs use percent-encoded `file:///bundle/...` URLs under
   the new registry, and bare module names (with an empty `import.meta`) under
   the legacy registry.
-- `nodejs_compat` / `nodejs_compat_v2` (either enables Node builtins; implied
-  for compatibility dates on or after 2026-08-04); `no_nodejs_compat` /
-  `no_nodejs_compat_v2` disable them. `export_commonjs_default` /
-  `export_commonjs_namespace`, `require_returns_default_export` /
-  `require_returns_namespace`, and `disable_top_level_await_in_require` /
+- `nodejs_compat` (implied for compatibility dates on or after 2026-08-04;
+  `no_nodejs_compat` opts out) and `nodejs_compat_v2` (implied by
+  `nodejs_compat` on or after 2024-09-23 and by date on or after 2026-08-04;
+  `no_nodejs_compat_v2` opts out) enable Node builtins; either enables the
+  `node:` module surface, while `nodejs_compat_v2` also enables bare builtin
+  name resolution, the Node globals (`process`, `Buffer`, `global`,
+  `setImmediate`, `clearImmediate`) and bare mapping in `import.meta.resolve`.
+- `nodejs_als` / `no_nodejs_als`: expose `node:async_hooks` without Node
+  compatibility.
+- `enable_nodejs_fs_module` / `disable_nodejs_fs_module` and
+  `enable_nodejs_os_module` / `disable_nodejs_os_module`: gate `node:fs` and
+  `node:os`; both are implied by `nodejs_compat` for dates on or after
+  2025-09-15.
+- `export_commonjs_default` / `export_commonjs_namespace`,
+  `require_returns_default_export` / `require_returns_namespace`, and
+  `disable_top_level_await_in_require` /
   `enable_top_level_await_in_require` follow workerd's legacy-registry
   `require()` semantics and defaults.
 - `rpc_dispose_cancels_call`, implied for compatibility dates on or after

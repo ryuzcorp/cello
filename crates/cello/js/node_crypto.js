@@ -27,7 +27,7 @@
 // imports node:crypto pays nothing.
 (() => {
   "use strict";
-  const Buffer = globalThis.Buffer; // lazy global; forces node_buffer
+  const Buffer = __ensure_buffer(); // nodejs_compat_v2 hides the global Buffer
   const kMaxLength = 2147483647;
 
   // ---- errors / validators (Workerd's internal_errors.ts subset) -----------
@@ -355,7 +355,7 @@
   // and readable sources (crypto-hash's hash_pipe_test pipes a PassThrough
   // into one and reads the digest back out). Materializing node:stream here
   // is lazy-on-lazy: only isolates that import node:crypto pay for it.
-  const { Transform } = process.getBuiltinModule("node:stream");
+  const { Transform } = __cello.__processGlobal.getBuiltinModule("node:stream");
   const streamify = (klass) => {
     Object.setPrototypeOf(klass.prototype, Transform.prototype);
     Object.setPrototypeOf(klass, Transform);

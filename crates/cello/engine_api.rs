@@ -253,8 +253,9 @@ impl std::error::Error for CellOverloaded {}
 
 /// Per-worker compatibility switches, derived from the manifest's
 /// compatibility date and flags (Workerd compatibility-date.capnp). `Default`
-/// leaves the newer gates off, except `nodejs_compat` which matches workerd's
-/// unversioned Worker baseline; production derives real values in `main`.
+/// leaves the newer gates off, except the Node compatibility switches, which
+/// preserve the baseline used by unit tests; production derives real values
+/// in `main`.
 #[derive(Clone, Copy)]
 pub struct Compat {
     pub delete_all_deletes_alarm: bool,
@@ -287,11 +288,10 @@ pub struct Compat {
     /// older deployments retain the V8 structured-clone default.
     pub queue_json_messages: bool,
     /// `nodejs_compat` (or the explicit `nodejs_compat_populate_process_env`):
-    /// worker vars populate `globalThis.process.env`, and `node:process` is
-    /// the global process object. Without it `process.env` stays empty, as
-    /// before. `nodejs_compat_do_not_populate_process_env` opts back out:
-    /// with it set, no vars populate `process.env`, whichever enable flag
-    /// is present.
+    /// worker vars populate the `node:process` object's `env`. Without it
+    /// `process.env` stays empty, as before.
+    /// `nodejs_compat_do_not_populate_process_env` opts back out: with it set,
+    /// no vars populate `process.env`, whichever enable flag is present.
     pub nodejs_process_env: bool,
     /// `enable_request_signal` (default on for dates >= 2026-11-17):
     /// a client disconnect aborts the incoming request's `signal`, as
@@ -331,6 +331,22 @@ pub struct Compat {
     /// to `node:` URLs only when this is on. No compatibility_date behaves as
     /// workerd's newest date.
     pub nodejs_compat: bool,
+    /// Workerd's `nodeJsCompatV2` switch (implied by `nodeJsCompat` for dates
+    /// on or after 2024-09-23, default on for dates on or after 2026-08-04):
+    /// bare Node builtins map to `node:` URLs and the Node globals (`process`,
+    /// `Buffer`, `global`, `setImmediate`/`clearImmediate`) are exposed.
+    pub nodejs_compat_v2: bool,
+    /// `nodejs_als` / `no_nodejs_als`: expose `node:async_hooks` even when
+    /// Node compatibility is otherwise off.
+    pub nodejs_als: bool,
+    /// `enable_nodejs_fs_module` / `disable_nodejs_fs_module` (implied by
+    /// `nodeJsCompat` for dates on or after 2025-09-15): whether `node:fs`
+    /// itself resolves. `node:fs/promises` does not require this switch.
+    pub enable_nodejs_fs_module: bool,
+    /// `enable_nodejs_os_module` / `disable_nodejs_os_module` (implied by
+    /// `nodeJsCompat` for dates on or after 2025-09-15): whether `node:os`
+    /// resolves.
+    pub enable_nodejs_os_module: bool,
     /// `export_commonjs_default_namespace` (`export_commonjs_default` on,
     /// `export_commonjs_namespace` off; default on from 2022-10-31): legacy
     /// `require()` of an ES module returns its `default` export instead of
@@ -414,6 +430,10 @@ impl Default for Compat {
             // keeping it on here preserves unit tests that build a legacy
             // WorkerConfig from Default while production gates on the manifest.
             nodejs_compat: true,
+            nodejs_compat_v2: true,
+            nodejs_als: false,
+            enable_nodejs_fs_module: true,
+            enable_nodejs_os_module: true,
             export_commonjs_default_namespace: true,
             require_returns_default_export: true,
             no_top_level_await_in_require: true,
@@ -435,6 +455,28 @@ impl Compat {
     /// `new_module_registry` is configured on and reported as true.
     pub fn new_module_registry_enabled(&self) -> bool {
         self.new_module_registry && !self.python_workers
+    }
+
+    /// Whether a Node builtin module (given as its canonical `node:` URL) is
+    /// available to user code under this compatibility setting. Workerd's
+    /// node compat bundle gates `node:fs` and `node:os` on their own flags;
+    /// `node:process` is always available, and `node:async_hooks` is also
+    /// available under `nodejs_als` alone.
+    pub fn node_module_allowed(&self, canonical: &str) -> bool {
+        if canonical == "node:process" {
+            return true;
+        }
+        if canonical == "node:async_hooks" {
+            return self.nodejs_compat || self.nodejs_compat_v2 || self.nodejs_als;
+        }
+        if !(self.nodejs_compat || self.nodejs_compat_v2) {
+            return false;
+        }
+        match canonical {
+            "node:fs" => self.enable_nodejs_fs_module,
+            "node:os" => self.enable_nodejs_os_module,
+            _ => true,
+        }
     }
 
     /// The union of two scripts' switches, for the shared runtime cells.
@@ -481,7 +523,8 @@ impl Compat {
     ///   the type a script's own rows were written with.
     /// - `temporal`, `nodejs_process_version_24`, `wasm_source_url_support`,
     ///   `new_module_registry`, `python_workers`, `nodejs_compat`,
-    ///   `export_commonjs_default_namespace`,
+    ///   `nodejs_compat_v2`, `nodejs_als`, `enable_nodejs_fs_module`,
+    ///   `enable_nodejs_os_module`, `export_commonjs_default_namespace`,
     ///   `require_returns_default_export` and `no_top_level_await_in_require`
     ///   shape the isolate's JS surface (globals, `process` identity, module
     ///   resolution and Wasm script names); no tenant code runs in the runtime
@@ -516,6 +559,10 @@ impl Compat {
             nodejs_process_version_24: self.nodejs_process_version_24
                 || other.nodejs_process_version_24,
             nodejs_compat: self.nodejs_compat || other.nodejs_compat,
+            nodejs_compat_v2: self.nodejs_compat_v2 || other.nodejs_compat_v2,
+            nodejs_als: self.nodejs_als || other.nodejs_als,
+            enable_nodejs_fs_module: self.enable_nodejs_fs_module || other.enable_nodejs_fs_module,
+            enable_nodejs_os_module: self.enable_nodejs_os_module || other.enable_nodejs_os_module,
             export_commonjs_default_namespace: self.export_commonjs_default_namespace
                 || other.export_commonjs_default_namespace,
             require_returns_default_export: self.require_returns_default_export

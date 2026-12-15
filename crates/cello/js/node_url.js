@@ -7,6 +7,7 @@
 (() => {
   "use strict";
 
+  const Buffer = __ensure_buffer();
   const urlError = (code, message) => {
     const error = new TypeError(message);
     error.code = code;
@@ -28,7 +29,7 @@
 
   const toPathInput = (value) => {
     if (typeof value === "string") return value;
-    if (globalThis.Buffer?.isBuffer(value)) return value.toString();
+    if (Buffer.isBuffer(value)) return value.toString();
     throw urlError(
       "ERR_INVALID_ARG_TYPE",
       "The \"path\" argument must be of type string or an instance of " +

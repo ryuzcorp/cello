@@ -6574,7 +6574,7 @@ __cello.__installLoaderProcessEnv = (bytes, reservedName) => {
   const env = __sc_decode(bytes);
   if (env === null || typeof env !== "object") return;
   if (__cello.__cell.compat?.nodejsProcessEnv &&
-      globalThis.process && globalThis.process.env) {
+      __cello.__processGlobal && __cello.__processGlobal.env) {
     for (const key of Object.keys(env)) {
       if (key === reservedName) continue;
       // `__proto__` assigns through the prototype setter and would
@@ -6582,7 +6582,7 @@ __cello.__installLoaderProcessEnv = (bytes, reservedName) => {
       // the inherited members. None of them is a real variable.
       if (key === "__proto__" || key === "constructor" || key === "prototype") continue;
       const value = env[key];
-      if (typeof value === "string") globalThis.process.env[key] = value;
+      if (typeof value === "string") __cello.__processGlobal.env[key] = value;
     }
   }
 };
@@ -17995,10 +17995,12 @@ if (!globalThis.structuredClone) {
 // global (user-timing detail uses this, as workerd's C++ path does).
 const __internalStructuredClone = globalThis.structuredClone;
 // Web Crypto is installed after the rest of the harness so it can use
-// DOMException, structuredClone, and Buffer.
-// `Buffer` is read at call time, which materializes the lazy global.
+// DOMException, structuredClone, and Buffer. Internal callers reach Buffer
+// through __ensure_buffer even when nodejs_compat_v2 hides the global.
+const __internalBuffer = () =>
+  __cello.__buffer?.Buffer ?? __ensure_buffer();
 const __zlibSync = (mode, data) =>
-  Buffer.from(__zlib(mode, Buffer.from(data)));
+  __internalBuffer().from(__zlib(mode, __internalBuffer().from(data)));
 __cello.__zlibModule = {
   constants: {
     Z_NO_FLUSH: 0,
@@ -18037,7 +18039,7 @@ __cello.__zlibModule = {
 const __processNodeVersion =
   globalThis.Cloudflare?.compatibilityFlags?.nodejs_process_version_24
     ? "24.22.2" : "22.23.4";
-if (!globalThis.process) globalThis.process = {
+const __processGlobal = {
   env: {}, platform: "linux", arch: "x64",
   version: `v${__processNodeVersion}`,
   // The same keys, in workerd's (Node's) order. Every value but `node` is
@@ -18072,7 +18074,7 @@ if (!globalThis.process) globalThis.process = {
     rss: 0, heapTotal: 0, heapUsed: 0, external: 0, arrayBuffers: 0,
   }),
 };
-globalThis.process.exit = (code = 0) => {
+__processGlobal.exit = (code = 0) => {
   const actorScope = __currentActorScope();
   if (actorScope) {
     const instance = __cell.instances[actorScope];
@@ -18081,13 +18083,16 @@ globalThis.process.exit = (code = 0) => {
   }
   __process_exit(Number(code) || 0, actorScope);
 };
-globalThis.process.getBuiltinModule =
+__processGlobal.getBuiltinModule =
   (id) => __builtin_module(String(id));
-// `node:process` (and bare `process`) is the global process object itself:
-// the same object, not a copy, so `nodeProcess === globalThis.process` and
-// a named `env` import stays live. Set before any user module links.
-__cello.__processGlobal = globalThis.process;
-if (!globalThis.global) globalThis.global = globalThis;
+// `node:process` always resolves to this object; the user-facing `process`
+// and `global` globals exist only under nodejs_compat_v2, as in workerd.
+// The same object is exposed either way, so a named `env` import stays live.
+__cello.__processGlobal = __processGlobal;
+if (globalThis.Cloudflare?.compatibilityFlags?.nodejs_compat_v2) {
+  if (!globalThis.process) globalThis.process = __processGlobal;
+  if (!globalThis.global) globalThis.global = globalThis;
+}
 // Events belong to the request, and the host owns the request. `__event_*`
 // and `__wait_until` operate on whichever context the host has made current
 // for this turn, so nothing here has to know which request is running -- and
@@ -18136,7 +18141,7 @@ const __fsPath = (value) => {
       throw error;
     }
     value = decodeURIComponent(value.pathname);
-  } else if (globalThis.Buffer?.isBuffer(value)) {
+  } else if (__internalBuffer().isBuffer(value)) {
     value = value.toString();
   } else if (typeof value !== "string") {
     const error = new TypeError(
@@ -18150,7 +18155,7 @@ const __fsPath = (value) => {
     error.code = "ERR_INVALID_ARG_VALUE";
     throw error;
   }
-  const absolute = value.startsWith("/") ? value : process.cwd() + "/" + value;
+  const absolute = value.startsWith("/") ? value : __processGlobal.cwd() + "/" + value;
   const parts = [];
   for (const part of absolute.split("/")) {
     if (!part || part === ".") continue;
@@ -18268,13 +18273,13 @@ const __fsReadFileSync = (value, options) => {
     if (__vfs_stat(path)[0]) throw __fsError("EISDIR", "read", path);
     throw __fsError("ENOENT", "open", path);
   }
-  const buffer = Buffer.from(bytes);
+  const buffer = __internalBuffer().from(bytes);
   return encoding ? buffer.toString(encoding) : buffer;
 };
 // `writeFile` data is a string or a binary view, as Node accepts. Anything
 // else is an argument error, thrown synchronously by every form.
 const __fsWriteData = (data, encoding) => {
-  if (typeof data === "string") return Buffer.from(data, encoding);
+  if (typeof data === "string") return __internalBuffer().from(data, encoding);
   const bytes = __hostChunk(
     data, "The \"data\" argument must be a string or bytes");
   if (bytes !== null) return bytes;
@@ -18362,7 +18367,7 @@ const __fsAppendFile = (value, data, options, callback) => {
 // `node:stream` classes for the file streams below, loaded on first use:
 // the fs surface is eager but an isolate that never opens a file stream
 // must not pay for the stream bundle.
-const __fsStreamClasses = () => globalThis.process.getBuiltinModule("node:stream");
+const __fsStreamClasses = () => __processGlobal.getBuiltinModule("node:stream");
 // A writable `/tmp` file. Chunks reach the host as they arrive: the first
 // truncates unless the flags ask to append, every later chunk appends, so
 // the per-request cap applies as data arrives instead of at `final`. `mode`
@@ -18386,7 +18391,7 @@ const __fsCreateWriteStream = (value, options = {}) => {
   // A string chunk decodes with this encoding; the Writable validates it
   // here, so `end("4142", ...)` under `"hex"` is two bytes, not four.
   const encoding = options.encoding ?? "utf8";
-  if (!Buffer.isEncoding(encoding)) {
+  if (!__internalBuffer().isEncoding(encoding)) {
     const error = new TypeError(`Unknown encoding: ${encoding}`);
     error.code = "ERR_UNKNOWN_ENCODING";
     throw error;
@@ -18413,7 +18418,7 @@ const __fsCreateWriteStream = (value, options = {}) => {
       if (exclusive && !opened && __vfs_stat(path)[0]) {
         throw __fsError("EEXIST", "open", path);
       }
-      const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, chunkEncoding);
+      const bytes = __internalBuffer().isBuffer(chunk) ? chunk : __internalBuffer().from(chunk, chunkEncoding);
       if (!opened) {
         pendingChunks.push({ bytes, cb });
         return;

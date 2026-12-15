@@ -10,6 +10,7 @@
 (() => {
   "use strict";
 
+  const Buffer = __ensure_buffer();
   const nodeError = (Type, code, message) => {
     const error = new Type(message);
     error.code = code;
@@ -63,7 +64,7 @@
     const encoding = options.encoding ?? null;
     if (
       encoding !== null && encoding !== "buffer" &&
-      !globalThis.Buffer.isEncoding(encoding)
+      !Buffer.isEncoding(encoding)
     ) {
       throw nodeError(
         TypeError,

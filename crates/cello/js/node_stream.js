@@ -18,10 +18,11 @@
 // imports node:stream pays nothing.
 (() => {
   "use strict";
-  const { Buffer } = globalThis; // lazy global; forces node_buffer
-  const EE = process.getBuiltinModule("node:events");
-  const nextTick = process.nextTick;
-  const __process$ = process;
+  const Buffer = __ensure_buffer(); // nodejs_compat_v2 hides the global Buffer
+  const __internalProcess = __cello.__processGlobal;
+  const EE = __internalProcess.getBuiltinModule("node:events");
+  const nextTick = __internalProcess.nextTick;
+  const __process$ = __internalProcess;
   const __buffer$ = { Buffer };
 
   // ---- node:string_decoder (subset the bundle reaches for) ----------------

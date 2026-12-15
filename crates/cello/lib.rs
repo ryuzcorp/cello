@@ -356,6 +356,28 @@ pub fn worker_compat(metadata: &serde_json::Value) -> js::Compat {
     } else {
         date.is_none_or(|date| date >= "2026-08-04")
     };
+    // `$impliedByAfterDate(name = "nodeJsCompat", ...)` gates these on the
+    // legacy `nodeJsCompat` field itself, not on the V2 derivative.
+    let node_module_switch = |enable: &str, disable: &str, since: &str| {
+        if has_flag(enable) {
+            true
+        } else if has_flag(disable) {
+            false
+        } else {
+            node_js_compat && date.is_none_or(|date| date >= since)
+        }
+    };
+    let nodejs_als = has_flag("nodejs_als") && !has_flag("no_nodejs_als");
+    let enable_nodejs_fs_module = node_module_switch(
+        "enable_nodejs_fs_module",
+        "disable_nodejs_fs_module",
+        "2025-09-15",
+    );
+    let enable_nodejs_os_module = node_module_switch(
+        "enable_nodejs_os_module",
+        "disable_nodejs_os_module",
+        "2025-09-15",
+    );
     js::Compat {
         offpeak_location_hint: has_flag("offpeak_location_hint") || has_flag("experimental"),
         // No compatibility_date behaves as workerd's default (the newest
@@ -459,6 +481,10 @@ pub fn worker_compat(metadata: &serde_json::Value) -> js::Compat {
             "2026-11-24",
         ),
         nodejs_compat: node_js_compat || node_js_compat_v2,
+        nodejs_compat_v2: node_js_compat_v2,
+        nodejs_als,
+        enable_nodejs_fs_module,
+        enable_nodejs_os_module,
         // Workerd's legacy registry require() switches. `export_commonjs_default`
         // is the enable spelling, `export_commonjs_namespace` the opt-out;
         // `require_returns_default_export` / `require_returns_namespace`
@@ -842,6 +868,51 @@ mod compat_tests {
             )
             .nodejs_compat
         );
+        // nodeJsCompatV2 is implied by nodeJsCompat from 2024-09-23 and is
+        // on by date from 2026-08-04; nodejs_als is its own gate.
+        let compat_2024 = compat(Some("2024-01-01"), &["nodejs_compat"]);
+        assert!(compat_2024.nodejs_compat);
+        assert!(!compat_2024.nodejs_compat_v2);
+        assert!(!compat_2024.enable_nodejs_fs_module);
+        assert!(!compat_2024.enable_nodejs_os_module);
+        let compat_2024_09_22 = compat(Some("2024-09-22"), &["nodejs_compat"]);
+        assert!(!compat_2024_09_22.nodejs_compat_v2);
+        let compat_2024_09_23 = compat(Some("2024-09-23"), &["nodejs_compat"]);
+        assert!(compat_2024_09_23.nodejs_compat_v2);
+        assert!(!compat_2024_09_23.enable_nodejs_fs_module);
+        assert!(!compat_2024_09_23.enable_nodejs_os_module);
+        let fs_flag = compat(
+            Some("2024-01-01"),
+            &["nodejs_compat", "enable_nodejs_fs_module"],
+        );
+        assert!(fs_flag.enable_nodejs_fs_module);
+        assert!(!fs_flag.enable_nodejs_os_module);
+        let compat_2025_09_14 = compat(Some("2025-09-14"), &["nodejs_compat"]);
+        assert!(!compat_2025_09_14.enable_nodejs_fs_module);
+        assert!(!compat_2025_09_14.enable_nodejs_os_module);
+        let compat_2025_09_15 = compat(Some("2025-09-15"), &["nodejs_compat"]);
+        assert!(compat_2025_09_15.enable_nodejs_fs_module);
+        assert!(compat_2025_09_15.enable_nodejs_os_module);
+        let v2_only = compat(Some("2025-09-15"), &["nodejs_compat_v2"]);
+        assert!(v2_only.nodejs_compat_v2);
+        assert!(!v2_only.enable_nodejs_fs_module);
+        assert!(!v2_only.enable_nodejs_os_module);
+        let fs_disabled = compat(Some("2026-12-14"), &["disable_nodejs_fs_module"]);
+        assert!(!fs_disabled.enable_nodejs_fs_module);
+        assert!(fs_disabled.enable_nodejs_os_module);
+        let als = compat(Some("2024-01-01"), &["nodejs_als"]);
+        assert!(als.nodejs_als);
+        assert!(!als.nodejs_compat);
+        assert!(!als.nodejs_compat_v2);
+        assert!(!compat(Some("2024-01-01"), &["nodejs_als", "no_nodejs_als"]).nodejs_als);
+        assert!(compat_2024_09_23.node_module_allowed("node:util"));
+        assert!(!compat_2024_09_23.node_module_allowed("node:fs"));
+        assert!(fs_flag.node_module_allowed("node:fs"));
+        assert!(fs_flag.node_module_allowed("node:fs/promises"));
+        assert!(als.node_module_allowed("node:async_hooks"));
+        assert!(!als.node_module_allowed("node:util"));
+        assert!(compat(Some("2024-01-01"), &[]).node_module_allowed("node:process"));
+        assert!(!compat_2024_09_23.node_module_allowed("node:os"));
 
         let require_flags = compat(
             Some("2026-12-14"),

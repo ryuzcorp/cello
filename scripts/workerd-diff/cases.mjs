@@ -610,6 +610,7 @@ export const cases = [
   { name: "module-registry-query-cjs", fixture: "module-registry-review2", path: "/query-cjs" },
   { name: "module-registry-synthetic-query", fixture: "module-registry-review2", path: "/synthetic-query" },
   { name: "module-registry-wasm-many", fixture: "module-registry-review2", path: "/wasm-many" },
+  { name: "module-registry-node-matrix", fixture: "module-registry-node-matrix", path: "/matrix" },
   // #233: storage refuses a URL/URLSearchParams instead of storing `{}`.
   { name: "do-storage-refusals", fixture: "do", path: "/storage-refusals" },
   // #396: node:util.MIMEType.parse, Blob.slice [Clamp] rounding, DO

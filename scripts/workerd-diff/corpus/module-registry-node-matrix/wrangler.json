@@ -1,0 +1,11 @@
+{
+  "name": "module-registry-node-compat",
+  "main": "worker.js",
+  "compatibility_date": "2026-12-14",
+  "no_bundle": true,
+  "worker_loaders": [
+    {
+      "binding": "LOADER"
+    }
+  ]
+}

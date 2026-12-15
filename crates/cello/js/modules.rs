@@ -169,7 +169,7 @@ struct ModuleDefinition {
 
 pub(super) struct ModuleRegistry {
     new_module_registry: bool,
-    nodejs_compat: bool,
+    compat: Compat,
     export_commonjs_default_namespace: bool,
     require_returns_default_export: bool,
     no_top_level_await_in_require: bool,
@@ -228,7 +228,7 @@ impl ModuleRegistry {
     pub(super) fn new(compat: Compat) -> Self {
         Self {
             new_module_registry: compat.new_module_registry_enabled(),
-            nodejs_compat: compat.nodejs_compat,
+            compat,
             export_commonjs_default_namespace: compat.export_commonjs_default_namespace,
             require_returns_default_export: compat.require_returns_default_export,
             no_top_level_await_in_require: compat.no_top_level_await_in_require,
@@ -246,17 +246,43 @@ impl ModuleRegistry {
         }
     }
 
+    /// The external specifier workerd's specifier handling maps `spec` to
+    /// before registry lookup, regardless of whether the builtin bundle
+    /// actually exposes that module. Bare Node builtins and the retired
+    /// `sys` aliases map only under `nodejs_compat_v2`.
+    fn mapped_external(&self, spec: &str) -> Option<String> {
+        if spec.starts_with("cloudflare:") || spec == PYTHON_HOST_SPECIFIER {
+            return external_specifier(spec);
+        }
+        if spec == "sys" || spec == "node:sys" {
+            return self
+                .compat
+                .nodejs_compat_v2
+                .then(|| "node:util".to_string());
+        }
+        let external = external_specifier(spec)?;
+        if spec.starts_with("node:") {
+            return Some(external);
+        }
+        self.compat.nodejs_compat_v2.then_some(external)
+    }
+
     /// External builtin resolution gated by Node compatibility. Cloudflare
     /// modules and the Python host stay available without nodejs_compat, while
     /// node:* and bare Node builtins become ordinary bundle URLs.
     fn external_specifier(&self, spec: &str) -> Option<String> {
-        if self.nodejs_compat {
-            return external_specifier(spec);
+        let external = self.mapped_external(spec)?;
+        if external.starts_with("cloudflare:") || external == PYTHON_HOST_SPECIFIER {
+            return Some(external);
         }
-        if spec.starts_with("cloudflare:") || spec == PYTHON_HOST_SPECIFIER {
-            return external_specifier(spec);
-        }
-        None
+        let canonical = if external.starts_with("node:") {
+            external.clone()
+        } else {
+            format!("node:{external}")
+        };
+        self.compat
+            .node_module_allowed(&canonical)
+            .then_some(external)
     }
 
     /// Workerd's `checkNodeSpecifier` canonicalizes a bare Node builtin to its
@@ -433,6 +459,26 @@ fn modreg(scope: &mut v8::PinScope) -> Arc<ModuleRegistry> {
 fn is_node_external_spec(spec: &str) -> bool {
     spec.starts_with("node:")
         || (!spec.starts_with("cloudflare:") && spec != PYTHON_HOST_SPECIFIER && is_external(spec))
+}
+
+/// Whether a scanned external specifier should get a stub under this compat
+/// setting. Non-Node externals are always stubbed; Node ones follow the same
+/// availability gate as resolution. Bare Node names are only registered when
+/// `nodejs_compat_v2` maps them.
+fn node_stub_allowed(compat: &Compat, spec: &str) -> bool {
+    if !is_node_external_spec(spec) {
+        return true;
+    }
+    let prefixed = spec.starts_with("node:");
+    if !prefixed && !compat.nodejs_compat_v2 {
+        return false;
+    }
+    let canonical = if prefixed {
+        spec.to_string()
+    } else {
+        format!("node:{spec}")
+    };
+    compat.node_module_allowed(&canonical)
 }
 
 fn is_external(spec: &str) -> bool {
@@ -742,9 +788,17 @@ fn lazy_global_getter(
     rv.set(exports.get(scope, name.into()).unwrap());
 }
 
-pub(super) fn install_lazy_globals(scope: &mut v8::PinScope) -> Result<()> {
+pub(super) fn install_lazy_globals(scope: &mut v8::PinScope, compat: Compat) -> Result<()> {
     let global = scope.get_current_context().global(scope);
     for (i, group) in LAZY_GLOBALS.iter().enumerate() {
+        // Workerd exposes these Node globals only under nodejs_compat_v2.
+        let node_global = group
+            .names
+            .iter()
+            .any(|name| matches!(*name, "Buffer" | "setImmediate" | "clearImmediate"));
+        if node_global && !compat.nodejs_compat_v2 {
+            continue;
+        }
         let data = v8::Integer::new(scope, i as i32);
         for name in group.names {
             let key = v8::String::new(scope, name).unwrap();
@@ -861,7 +915,7 @@ pub(super) fn register_stubs(scope: &mut v8::PinScope, config: &WorkerConfig) {
     registry.module_kinds.lock().unwrap().clear();
     registry.mutable_exports.lock().unwrap().clear();
     for (spec, names) in &config.main_imports {
-        if !config.compat.nodejs_compat && is_node_external_spec(spec) {
+        if !node_stub_allowed(&config.compat, spec) {
             continue;
         }
         install_lazy_module(scope, spec);
@@ -1571,8 +1625,9 @@ fn cjs_require_value<'s>(
     let registry = modreg(scope);
     let new_registry = registry.new_module_registry;
     let external = registry.external_specifier(spec);
+    let mapped = registry.mapped_external(spec);
     if new_registry {
-        let resolution_spec = external
+        let resolution_spec = mapped
             .as_deref()
             .map(ModuleRegistry::canonical_builtin_url)
             .unwrap_or_else(|| spec.to_string());
@@ -1583,16 +1638,25 @@ fn cjs_require_value<'s>(
             return evaluate_required_module(scope, module, &resolved, kind, false, true);
         }
         if let Some(external) = external {
-            let module = dynamic_module(scope, &external)
-                .map_err(|_| CjsRequireError::Error(format!("Module not found: {spec}")))?;
+            let module = dynamic_module(scope, &external).map_err(|_| {
+                CjsRequireError::Error(format!("Module not found: {resolution_spec}"))
+            })?;
             return evaluate_required_module(scope, module, &external, None, true, true);
         }
-        return Err(CjsRequireError::Error(format!("Module not found: {spec}")));
+        return Err(CjsRequireError::Error(format!(
+            "Module not found: {resolution_spec}"
+        )));
     }
     if let Some(external) = external {
         let module = dynamic_module(scope, &external)
             .map_err(|_| CjsRequireError::Error(format!("Module not found: {spec}")))?;
         return evaluate_required_module(scope, module, &external, None, true, false);
+    }
+    if let Some(mapped) = mapped {
+        let target = ModuleRegistry::canonical_builtin_url(&mapped);
+        return Err(CjsRequireError::Error(format!(
+            "No such module \"{target}\"."
+        )));
     }
     let target = resolve_legacy_require_target(referrer, spec).ok_or_else(|| {
         CjsRequireError::TypeError(format!("Invalid module specifier \"{spec}\"."))
@@ -1892,7 +1956,7 @@ pub(super) fn register_loader_modules(
         }
     }
     for (spec, names) in &union {
-        if !config.compat.nodejs_compat && is_node_external_spec(spec) {
+        if !node_stub_allowed(&config.compat, spec) {
             continue;
         }
         let already = config
@@ -1948,11 +2012,12 @@ pub(super) fn resolve_external<'s>(
         return None;
     }
     let external = registry.external_specifier(&spec);
+    let mapped = registry.mapped_external(&spec);
     if registry.new_module_registry {
         // Bundle modules resolve first, even under a name such as `node:util`,
         // so a Worker Loader module can shadow a builtin; then node/cloudflare
         // builtins resolve if the node compatibility gate allows them.
-        let resolution_spec = external
+        let resolution_spec = mapped
             .as_deref()
             .map(ModuleRegistry::canonical_builtin_url)
             .unwrap_or_else(|| spec.clone());
@@ -1977,24 +2042,29 @@ pub(super) fn resolve_external<'s>(
                 .unwrap()
                 .get(external)
                 .map(|module| v8::Local::new(scope, module));
-            if m.is_none() {
-                tracing::warn!(spec, "resolve: no stub for specifier");
+            if let Some(m) = m {
+                return Some(m);
             }
-            return m;
+            tracing::warn!(spec, "resolve: no stub for specifier");
         }
         let message = v8::String::new(scope, &format!("Module not found: {resolved}")).unwrap();
         let exception = v8::Exception::error(scope, message);
         scope.throw_exception(exception);
         return None;
     }
-    let resolved = if external.is_none() {
+    let resolved = if external.is_none() && mapped.is_none() {
         registry
             .source_name(scope, referrer)
             .and_then(|referrer| resolve_relative_specifier(&referrer, &spec))
     } else {
         None
     };
-    let key = external.as_deref().or(resolved.as_deref()).unwrap_or(&spec);
+    let mapped_canonical = mapped.as_deref().map(ModuleRegistry::canonical_builtin_url);
+    let key = external
+        .as_deref()
+        .or(mapped_canonical.as_deref())
+        .or(resolved.as_deref())
+        .unwrap_or(&spec);
     let m = registry
         .modules
         .lock()
@@ -2003,6 +2073,13 @@ pub(super) fn resolve_external<'s>(
         .map(|module| v8::Local::new(scope, module));
     if m.is_none() {
         tracing::warn!(%spec, resolved = key, "resolve: no stub for specifier");
+        // Workerd's legacy registry raises the missing-module error from its
+        // resolve callback with the importing module's name attached.
+        let referrer_name = registry.source_name(scope, referrer).unwrap_or_default();
+        let message = format!("No such module \"{key}\".\n  imported from \"{referrer_name}\"");
+        let message = v8::String::new(scope, &message).unwrap();
+        let exception = v8::Exception::error(scope, message);
+        scope.throw_exception(exception);
     }
     m
 }
@@ -2204,7 +2281,10 @@ fn full_surface_source(
 }
 
 /// `process.getBuiltinModule(id)`: the builtin's backing object, or
-/// undefined for anything that is not a node builtin.
+/// undefined for anything that is not a node builtin. Workerd's
+/// `ProcessModule::getBuiltinModule` maps bare Node names unconditionally
+/// (regardless of `nodejs_compat_v2`), then resolves the module through the
+/// public builtin bundle and its compatibility gates.
 pub(super) fn op_builtin_module(
     scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
@@ -2214,10 +2294,44 @@ pub(super) fn op_builtin_module(
     if spec.starts_with("cloudflare:") || spec == PYTHON_HOST_SPECIFIER {
         return; // not a node builtin
     }
-    let Some(expr) = builtin_source(scope, &spec) else {
+    let Some(external) = external_specifier(&spec) else {
+        return;
+    };
+    let canonical = if external.starts_with("node:") {
+        external.clone()
+    } else {
+        format!("node:{external}")
+    };
+    if !modreg(scope).compat.node_module_allowed(&canonical) {
+        return;
+    }
+    let Some(expr) = builtin_source(scope, &external) else {
         return;
     };
     if let Some(value) = run_internal_snippet(scope, &format!("return {expr};")) {
+        rv.set(value);
+    }
+}
+
+/// Internal seam for host scripts that need Buffer even when the user-facing
+/// `Buffer` global is hidden (`nodejs_compat_v2` off): materialize the
+/// backing buffer source and return its `Buffer` constructor.
+pub(super) fn op_ensure_buffer(
+    scope: &mut v8::PinScope,
+    _args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    if install_lazy_module(scope, "node:buffer").is_none() {
+        return;
+    }
+    let Some(buffer) = internal_value(scope, "__buffer") else {
+        return;
+    };
+    let Some(object) = buffer.to_object(scope) else {
+        return;
+    };
+    let key = v8::String::new(scope, "Buffer").unwrap();
+    if let Some(value) = object.get(scope, key.into()) {
         rv.set(value);
     }
 }
@@ -2332,9 +2446,10 @@ pub(super) fn host_import_module_dynamically<'s>(
     let referrer = resource_name.to_rust_string_lossy(scope);
     let registry = modreg(scope);
     let external = registry.external_specifier(&spec);
+    let mapped = registry.mapped_external(&spec);
     let new_registry = registry.new_module_registry;
     if new_registry {
-        let resolution_spec = external
+        let resolution_spec = mapped
             .as_deref()
             .map(ModuleRegistry::canonical_builtin_url)
             .unwrap_or_else(|| spec.clone());
@@ -2378,6 +2493,15 @@ pub(super) fn host_import_module_dynamically<'s>(
             }
         }
         return Some(promise);
+    }
+    if external.is_none() {
+        if let Some(mapped) = &mapped {
+            let target = ModuleRegistry::canonical_builtin_url(mapped);
+            let message = v8::String::new(scope, &format!("No such module \"{target}\".")).unwrap();
+            let exception = v8::Exception::error(scope, message);
+            resolver.reject(scope, exception);
+            return Some(promise);
+        }
     }
     let spec = external.as_deref().unwrap_or(&spec);
     let resolved = resolve_relative_specifier(&referrer, spec);
@@ -2440,7 +2564,7 @@ fn import_meta_resolve(
         return;
     }
     let original = args.get(0).to_rust_string_lossy(scope);
-    let node_compat = modreg(scope).nodejs_compat;
+    let node_compat = modreg(scope).compat.nodejs_compat_v2;
     let spec = if node_compat && (original == "sys" || original == "node:sys") {
         "node:util".to_string()
     } else if node_compat && original.starts_with("node:") {

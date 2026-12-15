@@ -8037,7 +8037,7 @@ impl Worker {
                                                  // (modern WebCrypto methods and supports()) from the flags.
             inject_compatibility_flags(scope, compat)?;
             install_harness(scope, &arguments)?; // DO object model + minimal Response
-            install_lazy_globals(scope)?;
+            install_lazy_globals(scope, compat)?;
             inject_storage_compatibility(scope, compat)?;
             // Worker vars reach `process.env` before the module evaluates,
             // so module-scope reads agree with the handler's `env`. A loaded
@@ -9185,6 +9185,7 @@ ops! { OP_NAMES, install_op_functions,
         "__util_promise_details" => op_util_promise_details,
         "__util_preview_entries" => op_util_preview_entries,
         "__builtin_module" => op_builtin_module,
+        "__ensure_buffer" => modules::op_ensure_buffer,
         "__zlib" => zlib::op_zlib,
         "__zlib_stream_new" => zlib::op_zlib_stream_new,
         "__zlib_stream_push" => zlib::op_zlib_stream_push,

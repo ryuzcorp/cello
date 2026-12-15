@@ -704,6 +704,7 @@ pub(super) fn inject_compatibility_flags(scope: &mut v8::PinScope, compat: Compa
     );
     set_flag(scope, "new_module_registry", compat.new_module_registry);
     set_flag(scope, "nodejs_compat", compat.nodejs_compat);
+    set_flag(scope, "nodejs_compat_v2", compat.nodejs_compat_v2);
     set_flag(
         scope,
         "webcrypto_modern_algorithms",
@@ -750,7 +751,7 @@ pub(super) fn populate_process_env(scope: &mut v8::PinScope, config: &WorkerConf
         return Ok(());
     }
     let mut lines = String::from(
-        "const __pe = globalThis.process && globalThis.process.env;\n\
+        "const __pe = __cello.__processGlobal && __cello.__processGlobal.env;\n\
          if (__pe) {\n",
     );
     for (name, value) in config.vars.as_slice() {

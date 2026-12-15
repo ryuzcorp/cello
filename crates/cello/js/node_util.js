@@ -32,6 +32,7 @@
 // Injected lazily into the generated stub module, so an isolate that never
 // imports node:util (or node:util/types) pays nothing.
 (() => {
+  const Buffer = __ensure_buffer();
   // ---- native type seam ----------------------------------------------------
   // Bit order must match op_util_type_flags in js.rs.
   const T = (() => {
@@ -111,7 +112,7 @@
     v instanceof __cello.__nodeKeyObjectClass;
 
   // Byte compare for internal_comparisons (Workerd imports Buffer.compare).
-  const compare = (a, b) => globalThis.Buffer.compare(a, b);
+  const compare = (a, b) => Buffer.compare(a, b);
 
   // Hex dump for formatArrayBuffer (Workerd uses Buffer.prototype.hexSlice).
   const hexSlice = (buf, start, end) => {
@@ -858,8 +859,6 @@ const internal = {
   kFulfilled: 1,
   kRejected: 2,
 };
-const Buffer = globalThis.Buffer;
-
 // Copyright (c) 2017-2022 Cloudflare, Inc.
 // Licensed under the Apache 2.0 license found in Workerd's LICENSE file or at:
 //     https://opensource.org/licenses/Apache-2.0
@@ -4066,7 +4065,7 @@ const debug = debuglog;
 // EOL-in-Node-23 predicates. Workerd keeps them behind the (default-off)
 // remove_nodejs_compat_eol_v23 flag; Cells matches the default.
 const eolIsBoolean = (val) => typeof val === "boolean";
-const eolIsBuffer = (val) => globalThis.Buffer.isBuffer(val);
+const eolIsBuffer = (val) => Buffer.isBuffer(val);
 const eolIsDate = (val) => val instanceof Date;
 const eolIsError = (val) =>
   typeof Error.isError === "function"
@@ -4400,7 +4399,7 @@ const types = {
 // Buffer lives in the eager prelude, so the (lazy) util module stamps it.
 // Port of Buffer.prototype.inspect from internal_buffer.ts.
 const INSPECT_MAX_BYTES = 50;
-globalThis.Buffer.prototype.inspect = function bufferInspect(
+Buffer.prototype.inspect = function bufferInspect(
   _recurseTimes,
   ctx,
 ) {
@@ -4437,12 +4436,12 @@ globalThis.Buffer.prototype.inspect = function bufferInspect(
 // Workerd's inspect function is named `inspect`, matching the native Buffer
 // method this replaces; the local declaration keeps `bufferInspect` only to
 // avoid shadowing the module-level `inspect` this body calls.
-Object.defineProperty(globalThis.Buffer.prototype.inspect, "name", {
+Object.defineProperty(Buffer.prototype.inspect, "name", {
   value: "inspect",
   configurable: true,
 });
-globalThis.Buffer.prototype[customInspectSymbol] =
-  globalThis.Buffer.prototype.inspect;
+Buffer.prototype[customInspectSymbol] =
+  Buffer.prototype.inspect;
 
 // ---- platform-object inspect registry --------------------------------------
 // See formatJsgResourceType above. Property order in each stamp matches
