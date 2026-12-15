@@ -681,7 +681,10 @@ mod compat_tests {
         assert!(auto(Some("2026-04-07"), &[]));
         assert!(auto(None, &[]));
         // Explicit flags win in both directions.
-        assert!(auto(Some("2025-01-01"), &["web_socket_auto_reply_to_close"]));
+        assert!(auto(
+            Some("2025-01-01"),
+            &["web_socket_auto_reply_to_close"]
+        ));
         assert!(!auto(
             Some("2026-11-01"),
             &["web_socket_manual_reply_to_close"]

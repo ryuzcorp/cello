@@ -1159,6 +1159,73 @@ pub(super) fn op_ws_auto_response_ts(
     }
 }
 
+/// The in-isolate pair read loop's auto-response check: text arriving on a
+/// hibernation-accepted socket answers straight from the shell pair (which
+/// also stamps the socket) without waking the DO handler, as the host read
+/// path does for an external client. A foreign id answers null.
+pub(super) fn op_ws_auto_response_match(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let id = args
+        .get(0)
+        .to_integer(scope)
+        .map(|n| n.value() as u64)
+        .unwrap_or(0);
+    let cell = args.get(1).to_rust_string_lossy(scope);
+    let Ok(cell) = own_cell_socket(scope, "getWebSocketAutoResponseTimestamp", cell) else {
+        return;
+    };
+    let text = args.get(2).to_rust_string_lossy(scope);
+    let Some(event) = event_context(scope) else {
+        return retired_event_throw(scope);
+    };
+    let response = ws_may_use(&event, id)
+        .then(|| ws_auto_response(&cell, id, &text))
+        .flatten();
+    match response {
+        Some(response) => rv.set(v8::String::new(scope, &response).unwrap().into()),
+        None => rv.set(v8::null(scope).into()),
+    }
+}
+
+/// Drop a hibernatable socket's registry entry after its close event was
+/// delivered, so `getWebSockets()` no longer lists it. Only the metadata
+/// goes: a host-carried socket's output channel and request ownership are
+/// released by the host close path as before.
+pub(super) fn op_ws_hibernate_release(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    let id = args
+        .get(0)
+        .to_integer(scope)
+        .map(|n| n.value() as u64)
+        .unwrap_or(0);
+    let cell = args.get(1).to_rust_string_lossy(scope);
+    let Ok(cell) = own_cell_socket(scope, "webSocketClose", cell) else {
+        return;
+    };
+    let Some(event) = event_context(scope) else {
+        return retired_event_throw(scope);
+    };
+    if !ws_may_use(&event, id) {
+        return;
+    }
+    let registry = ws_registry();
+    let mut registry = registry.lock().unwrap();
+    let remove = registry.metadata.get(&id).is_some_and(|meta| {
+        meta.hibernatable
+            && meta.scope == cell
+            && matches!(&meta.owner, WsOwner::Cell(owner) if owner == &cell)
+    });
+    if remove {
+        registry.metadata.remove(&id);
+    }
+}
+
 /// Verify a fetch response's WebSocket target before the host can attach a
 /// client to it. `cell` is the responding scope (`None` for a Worker). The
 /// target comes from script (`Response._wsTarget`), so a responder may only

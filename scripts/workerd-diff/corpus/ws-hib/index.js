@@ -11,6 +11,8 @@ const errorInfo = (error) => ({
 export class Hib {
   constructor(state) {
     this.state = state;
+    this.events = [];
+    this.replyClose = false;
   }
   async fetch(request) {
     const pathname = new URL(request.url).pathname;
@@ -67,6 +69,221 @@ export class Hib {
         getTagsNotSocket: attemptGetTags({}),
       });
     }
+    if (pathname === "/pair-delivery") {
+      this.events = [];
+      const pair = new WebSocketPair();
+      const [client, server] = Object.values(pair);
+      this.state.acceptWebSocket(server, ["probe", "extra"]);
+      client.accept();
+      this.pair = pair;
+      const listed = this.state.getWebSockets().map((ws) => ({
+        same: ws === server,
+        tags: this.state.getTags(ws),
+        tagProbe: this.state.getWebSockets("probe").length,
+        tagExtra: this.state.getWebSockets("extra").length,
+        tagMissing: this.state.getWebSockets("missing").length,
+      }));
+      const clientSeen = [];
+      client.addEventListener("message", (event) => {
+        const data = event.data;
+        clientSeen.push(typeof data === "string" ? data : [...new Uint8Array(data)]);
+      });
+      server.serializeAttachment({ marker: "attached", count: 1 });
+      const attachment = server.deserializeAttachment();
+      const attachmentListed =
+        this.state.getWebSockets().find((ws) => ws === server)?.deserializeAttachment();
+      client.send("hello");
+      client.send(new Uint8Array([1, 2, 3]).buffer);
+      client.close(1000, "done");
+      const deadline = Date.now() + 1000;
+      while (Date.now() < deadline && this.events.length < 3) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      const tagsAfter = (() => {
+        try {
+          return this.state.getTags(server);
+        } catch (error) {
+          return { error: String(error?.message ?? error) };
+        }
+      })();
+      return Response.json({
+        listed,
+        attachment,
+        attachmentListed,
+        events: this.events,
+        clientSeen,
+        finalStates: [client.readyState, server.readyState],
+        listedAfter: this.state.getWebSockets().length,
+        tagsAfter,
+      });
+    }
+    if (pathname === "/pair-auto") {
+      this.events = [];
+      const pair = new WebSocketPair();
+      const [client, server] = Object.values(pair);
+      this.state.setWebSocketAutoResponse(
+        new WebSocketRequestResponsePair("ping", "pong"),
+      );
+      this.state.acceptWebSocket(server, ["probe"]);
+      client.accept();
+      this.pair = pair;
+      const clientSeen = [];
+      client.addEventListener("message", (event) => clientSeen.push(event.data));
+      client.send("ping");
+      client.send("hello");
+      const deadline = Date.now() + 1000;
+      while (Date.now() < deadline && this.events.length < 1) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      const stamp = this.state.getWebSocketAutoResponseTimestamp(server);
+      return Response.json({
+        clientSeen,
+        events: this.events,
+        stampIsDate: stamp instanceof Date,
+        stampKind: stamp === null ? "null" : "date",
+      });
+    }
+    if (pathname === "/pair-server-close") {
+      this.events = [];
+      this.replyClose = false;
+      const pair = new WebSocketPair();
+      const [client, server] = Object.values(pair);
+      this.state.acceptWebSocket(server, ["probe"]);
+      client.accept();
+      this.pair = pair;
+      const clientEvents = [];
+      const clientClosed = new Promise((resolve) => {
+        client.addEventListener("close", (event) => {
+          clientEvents.push({
+            state: client.readyState,
+            code: event.code,
+            reason: event.reason,
+            wasClean: event.wasClean,
+          });
+          resolve();
+        });
+      });
+      const before = server.readyState;
+      server.close(1000, "srv");
+      const afterClose = server.readyState;
+      let send = null;
+      try {
+        server.send("x");
+        send = { ok: true };
+      } catch (error) {
+        send = { ok: false, ...errorInfo(error) };
+      }
+      let secondClose = null;
+      try {
+        server.close(1000, "again");
+        secondClose = { ok: true, value: server.readyState };
+      } catch (error) {
+        secondClose = { ok: false, ...errorInfo(error) };
+      }
+      const deadline = Date.now() + 1000;
+      while (Date.now() < deadline && this.events.length < 1) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      await Promise.race([
+        clientClosed,
+        new Promise((resolve) => setTimeout(resolve, 1000)),
+      ]);
+      return Response.json({
+        before,
+        afterClose,
+        send,
+        secondClose,
+        events: this.events,
+        clientEvents,
+        finalStates: [client.readyState, server.readyState],
+        listedAfter: this.state.getWebSockets().length,
+      });
+    }
+    if (pathname === "/pair-fire") {
+      this.events = [];
+      const pair = new WebSocketPair();
+      const [client, server] = Object.values(pair);
+      this.state.acceptWebSocket(server, ["fire"]);
+      client.accept();
+      this.pair = pair;
+      client.send("fire-msg");
+      client.send(new Uint8Array([9, 8]).buffer);
+      client.close(1000, "fire-done");
+      return Response.json({ sent: true });
+    }
+    if (pathname === "/pair-fire-log") {
+      const deadline = Date.now() + 1000;
+      while (Date.now() < deadline && this.events.length < 3) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      return Response.json({
+        events: this.events,
+        states: [this.pair[0].readyState, this.pair[1].readyState],
+      });
+    }
+    if (pathname === "/pair-close-reply") {
+      this.events = [];
+      this.replyClose = true;
+      const pair = new WebSocketPair();
+      const [client, server] = Object.values(pair);
+      this.state.acceptWebSocket(server, ["probe"]);
+      client.accept();
+      this.pair = pair;
+      const clientEvents = [];
+      const clientClosed = new Promise((resolve) => {
+        client.addEventListener("close", (event) => {
+          clientEvents.push({
+            state: client.readyState,
+            code: event.code,
+            reason: event.reason,
+            wasClean: event.wasClean,
+          });
+          resolve();
+        });
+      });
+      client.close(1000, "client-done");
+      const deadline = Date.now() + 1000;
+      while (Date.now() < deadline && this.events.length < 1) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      await Promise.race([
+        clientClosed,
+        new Promise((resolve) => setTimeout(resolve, 1000)),
+      ]);
+      return Response.json({
+        events: this.events,
+        clientEvents,
+        finalStates: [client.readyState, server.readyState],
+        listedAfter: this.state.getWebSockets().length,
+      });
+    }
+    if (pathname === "/pair-throw") {
+      this.events = [];
+      const pair = new WebSocketPair();
+      const [client, server] = Object.values(pair);
+      this.state.acceptWebSocket(server, ["probe"]);
+      client.accept();
+      this.pair = pair;
+      const clientSeen = [];
+      client.addEventListener("message", (event) => clientSeen.push(event.data));
+      client.addEventListener("error", (event) => clientSeen.push(
+        `error:${String(event.error?.message ?? event.message ?? "")}`));
+      client.addEventListener("close", (event) => clientSeen.push(
+        `close:${event.code}:${event.reason}:${event.wasClean}`));
+      client.send("boom");
+      client.send("after");
+      const deadline = Date.now() + 1000;
+      while (Date.now() < deadline && this.events.length < 2) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      return Response.json({
+        events: this.events,
+        clientSeen,
+        final: [client.readyState, server.readyState],
+      });
+    }
     if (pathname !== "/ws")
       return new Response("not found", { status: 404 });
     const pair = new WebSocketPair();
@@ -74,6 +291,10 @@ export class Hib {
     return new Response(null, { status: 101, webSocket: pair[0] });
   }
   async webSocketMessage(ws, message) {
+    if (message === "boom") {
+      this.events.push({ kind: "attempt", text: message });
+      throw new Error("handler failed");
+    }
     const reply = JSON.stringify({
       binaryType: ws.binaryType,
       tag: Object.prototype.toString.call(message),
@@ -83,14 +304,61 @@ export class Hib {
       text: typeof message === "string" ? message : null,
       bytes: message instanceof ArrayBuffer ? [...new Uint8Array(message)] : null,
     });
+    if (this.events.length >= 0) {
+      this.events.push({
+        kind: "message",
+        text: typeof message === "string" ? message : null,
+        bytes: message instanceof ArrayBuffer ? [...new Uint8Array(message)] : null,
+      });
+    }
     // The broadcast shape real code uses: every socket `getWebSockets()`
     // hands out is accepted, so sending on it must not throw.
     for (const peer of this.state.getWebSockets()) peer.send(reply);
+  }
+  async webSocketClose(ws, code, reason, wasClean) {
+    const row = {
+      kind: "close",
+      code,
+      reason,
+      wasClean,
+      state: ws.readyState,
+      tags: this.state.getTags(ws),
+    };
+    if (this.replyClose) {
+      ws.close(1000, "hib-reply");
+      row.afterClose = ws.readyState;
+    }
+    this.events.push(row);
+  }
+  async webSocketError(ws, error) {
+    this.events.push({
+      kind: "error",
+      message: String(error?.message ?? error),
+      name: error?.name ?? null,
+      isError: error instanceof Error,
+      state: ws.readyState,
+    });
   }
 }
 
 export default {
   async fetch(request, env) {
-    return env.HIB.getByName("hibernator").fetch(request);
+    const pathname = new URL(request.url).pathname;
+    // Each pair probe gets its own object, so sockets accepted by an earlier
+    // case never leak into a later case's getWebSockets() listing.
+    const name = pathname === "/pair-delivery"
+      ? "pair-delivery"
+      : pathname === "/pair-auto"
+        ? "pair-auto"
+        : pathname === "/pair-throw"
+          ? "pair-throw"
+          : pathname === "/pair-close-reply"
+            ? "pair-close-reply"
+            : pathname === "/pair-server-close"
+              ? "pair-server-close"
+              : pathname === "/pair-fire" || pathname === "/pair-fire-log"
+                ? "pair-fire"
+                : "hibernator";
+    return env.HIB.getByName(name).fetch(request);
   },
 };

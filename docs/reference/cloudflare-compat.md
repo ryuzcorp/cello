@@ -723,6 +723,13 @@ The `tail` and `email` handlers are unavailable.
   `null` for an unselected `protocol`/`extensions` after open. A numeric
   constructor argument is treated as a URL string and refused as invalid in
   both modes, as workerd does. Setting both flags refuses startup.
+- Same-isolate `WebSocketPair` traffic between a regular-accepted end and a
+  `state.acceptWebSocket()`-accepted end reaches the DO's
+  `webSocketMessage`/`webSocketClose`/`webSocketError` handlers in pipe
+  order, with `getWebSockets()` listing, tags, `serializeAttachment()`, and
+  the auto-response pair working on the hibernation-accepted end. Handler
+  exceptions are reported without closing the socket, and the close handler
+  observes `readyState` CLOSING until it calls `close()`.
 - Accepting an already accepted socket with `acceptWebSocket()` throws, and
   `setWebSocketAutoResponse(null)` throws; call it with no argument to
   clear the pair. A `new WebSocketPair()` has no own `length`.
