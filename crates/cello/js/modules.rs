@@ -8,6 +8,20 @@
 //! are lazy: a module compiles the first time something reads its global, so
 //! a worker that never touches `node:zlib` never compiles it.
 use super::*;
+macro_rules! ensure_internals_function {
+    ($scope:expr, $name:literal, $callback:expr) => {{
+        let internals = internals($scope);
+        let key = v8::String::new($scope, $name).unwrap();
+        if internals
+            .get($scope, key.into())
+            .is_none_or(|value| value.is_undefined())
+        {
+            if let Some(function) = v8::Function::new($scope, $callback) {
+                internals.set($scope, key.into(), function.into());
+            }
+        }
+    }};
+}
 
 macro_rules! static_source {
     ($name:ident, $file:literal) => {
@@ -127,10 +141,30 @@ pub(super) fn compile_bundle_module<'s>(
 /// stubs, and `dynamic_namespace` could localise a handle belonging to a
 /// different isolate — not a wrong answer but an invalid one. The registry
 /// belongs to the isolate because its contents do.
+/// How a bundle module is materialized. `require()` unwraps the default export
+/// of synthetic modules, while an ESM bundle yields its namespace unless it
+/// opts into `module.exports`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BundleModuleKind {
+    EsModule,
+    Text,
+    Data,
+    Json,
+    CommonJs,
+    Wasm,
+}
+
+impl BundleModuleKind {
+    fn is_synthetic(self) -> bool {
+        !matches!(self, Self::EsModule)
+    }
+}
+
 #[derive(Clone)]
 struct ModuleDefinition {
     source: Arc<str>,
     trusted: bool,
+    kind: BundleModuleKind,
 }
 
 pub(super) struct ModuleRegistry {
@@ -159,6 +193,18 @@ pub(super) struct ModuleRegistry {
     /// stub (including query/fragment variants) rehydrates a fresh
     /// `WebAssembly.Module` sharing the cached compiled code.
     wasm_entries: Mutex<HashMap<String, CompiledWasmKey>>,
+    /// Raw bytes for Worker Loader `data` modules keyed by canonical module id.
+    data_entries: Mutex<HashMap<String, bytes::Bytes>>,
+    /// Synthetic CommonJS modules and their bodies, keyed by V8 module handle.
+    cjs_instances: Mutex<Vec<(v8::Global<v8::Module>, CjsInstance)>>,
+    /// Bundle module kinds by canonical id (new registry) or name (legacy).
+    module_kinds: Mutex<HashMap<String, BundleModuleKind>>,
+}
+
+#[derive(Clone)]
+struct CjsInstance {
+    body: Arc<str>,
+    url: String,
 }
 
 impl Default for ModuleRegistry {
@@ -178,6 +224,9 @@ impl ModuleRegistry {
             definitions: Mutex::new(HashMap::new()),
             main_id: Mutex::new(None),
             wasm_entries: Mutex::new(HashMap::new()),
+            data_entries: Mutex::new(HashMap::new()),
+            cjs_instances: Mutex::new(Vec::new()),
+            module_kinds: Mutex::new(HashMap::new()),
         }
     }
 
@@ -192,6 +241,18 @@ impl ModuleRegistry {
 
     fn set_main_id(&self, name: &str) {
         *self.main_id.lock().unwrap() = Some(self.bundle_id(name));
+    }
+
+    fn module_kind_for_url(&self, url: &str) -> Option<BundleModuleKind> {
+        if self.new_module_registry {
+            self.module_kinds
+                .lock()
+                .unwrap()
+                .get(&strip_url_query_and_fragment(url))
+                .copied()
+        } else {
+            self.module_kinds.lock().unwrap().get(url).copied()
+        }
     }
 
     fn is_main_id(&self, href: &str) -> bool {
@@ -735,6 +796,9 @@ pub(super) fn register_stubs(scope: &mut v8::PinScope, config: &WorkerConfig) {
     registry.definitions.lock().unwrap().clear();
     registry.source_names.lock().unwrap().clear();
     registry.wasm_entries.lock().unwrap().clear();
+    registry.data_entries.lock().unwrap().clear();
+    registry.cjs_instances.lock().unwrap().clear();
+    registry.module_kinds.lock().unwrap().clear();
     for (spec, names) in &config.main_imports {
         install_lazy_module(scope, spec);
         // `import * as x` binds the whole namespace, so the stub's exports
@@ -747,24 +811,57 @@ pub(super) fn register_stubs(scope: &mut v8::PinScope, config: &WorkerConfig) {
         };
         register_internal_stub(scope, spec, &s);
     }
-    // sibling text modules (wrangler Text rule: `import md from './x.md'`)
+    // Sibling runtime modules: Wrangler Text and Worker Loader explicit
+    // cjs/text/data/json kinds.
     for (spec, source) in &config.modules {
-        let StoredModuleSource::Text(content) = source else {
-            continue;
-        };
-        let source: Arc<str> = Arc::from(format!(
-            "export default {};",
-            serde_json::to_string(content.as_ref()).unwrap()
-        ));
-        match compile_bundle_module(scope, spec, &source) {
-            Some(m) => {
-                if modreg(scope).new_module_registry {
-                    register_named_module(scope, spec, m, source, false);
-                } else {
-                    modreg(scope).register(scope, [spec.clone()], m, false, None);
-                }
+        match source {
+            StoredModuleSource::Text(content) => {
+                let source: Arc<str> = Arc::from(format!(
+                    "export default {};",
+                    serde_json::to_string(content.as_ref()).unwrap()
+                ));
+                register_sibling_module(scope, spec, &source, false, BundleModuleKind::Text);
             }
-            None => tracing::warn!(%spec, "text module failed to compile"),
+            StoredModuleSource::Data(bytes) => {
+                let id = modreg(scope).bundle_id(spec);
+                modreg(scope)
+                    .data_entries
+                    .lock()
+                    .unwrap()
+                    .insert(id.clone(), bytes.clone());
+                ensure_internals_function!(scope, "__dataModuleFor", op_data_module_for);
+                let quoted = serde_json::to_string(&id).unwrap();
+                let mut source = internals_import();
+                source.push_str(&format!(
+                    "export default __cello.__dataModuleFor({quoted});"
+                ));
+                let source: Arc<str> = Arc::from(source);
+                register_sibling_module(scope, spec, &source, true, BundleModuleKind::Data);
+            }
+            StoredModuleSource::Json(serialized) => {
+                ensure_internals_function!(scope, "__jsonModule", op_json_module);
+                let quoted = serde_json::to_string(serialized.as_ref()).unwrap();
+                let mut source = internals_import();
+                source.push_str(&format!("export default __cello.__jsonModule({quoted});"));
+                let source: Arc<str> = Arc::from(source);
+                register_sibling_module(scope, spec, &source, true, BundleModuleKind::Json);
+            }
+            StoredModuleSource::CommonJs(body) => {
+                let id = modreg(scope).bundle_id(spec);
+                let Some(module) = create_cjs_module(scope, Arc::clone(body), &id) else {
+                    tracing::warn!(%spec, "commonjs module failed to create");
+                    continue;
+                };
+                register_named_module(
+                    scope,
+                    spec,
+                    module,
+                    Arc::clone(body),
+                    true,
+                    BundleModuleKind::CommonJs,
+                );
+            }
+            StoredModuleSource::EsModule(_) | StoredModuleSource::Wasm(_) => {}
         }
     }
     tracing::debug!(
@@ -776,12 +873,18 @@ pub(super) fn register_stubs(scope: &mut v8::PinScope, config: &WorkerConfig) {
 /// Compile `source` and insert it into the isolate's module registry under
 /// its canonical bundle id (legacy: both `name` and `./name`), so sibling
 /// imports resolve to one module.
-fn register_sibling_module(scope: &mut v8::PinScope, name: &str, source: &Arc<str>, trusted: bool) {
+fn register_sibling_module(
+    scope: &mut v8::PinScope,
+    name: &str,
+    source: &Arc<str>,
+    trusted: bool,
+    kind: BundleModuleKind,
+) {
     let Some(m) = compile_bundle_module(scope, name, source) else {
         tracing::warn!(%name, "sibling module failed to compile");
         return;
     };
-    register_named_module(scope, name, m, Arc::clone(source), trusted);
+    register_named_module(scope, name, m, Arc::clone(source), trusted, kind);
 }
 
 fn register_named_module(
@@ -790,15 +893,24 @@ fn register_named_module(
     module: v8::Local<v8::Module>,
     source: Arc<str>,
     trusted: bool,
+    kind: BundleModuleKind,
 ) {
     let registry = modreg(scope);
     if registry.new_module_registry {
         let id = registry.bundle_id(name);
+        registry.definitions.lock().unwrap().insert(
+            id.clone(),
+            ModuleDefinition {
+                source,
+                trusted,
+                kind,
+            },
+        );
         registry
-            .definitions
+            .module_kinds
             .lock()
             .unwrap()
-            .insert(id.clone(), ModuleDefinition { source, trusted });
+            .insert(id.clone(), kind);
         // The canonical URL is the static id; the `dyn:` key lets import()
         // serve the same instance without treating it as a narrow builtin stub.
         let specs = [id.clone(), format!("dyn:{id}")];
@@ -811,6 +923,11 @@ fn register_named_module(
         .into_iter()
         .flat_map(|spec| [format!("dyn:{spec}"), spec]);
     registry.register(scope, specs, module, trusted, Some(name));
+    registry
+        .module_kinds
+        .lock()
+        .unwrap()
+        .insert(name.to_string(), kind);
 }
 
 /// A compiled module's identity: the wire bytes plus the source URL it
@@ -1018,6 +1135,406 @@ fn compile_wasm<'s>(
     Ok(module)
 }
 
+/// Fresh `ArrayBuffer` for a `data` module evaluation. The bytes live in the
+/// isolate registry keyed by the module's canonical id; each evaluation gets
+/// its own copy/backing store, matching workerd's `newDataModuleHandler`.
+fn op_data_module_for(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let id = args.get(0).to_rust_string_lossy(scope);
+    let bytes = modreg(scope).data_entries.lock().unwrap().get(&id).cloned();
+    let Some(bytes) = bytes else {
+        return;
+    };
+    let store = match super::host_backing_store(scope, bytes.to_vec()) {
+        Ok(store) => store,
+        Err(refusal) => {
+            let exception = super::host_store_error(scope, &refusal);
+            scope.throw_exception(exception);
+            return;
+        }
+    };
+    let buffer = v8::ArrayBuffer::with_backing_store(scope, &store);
+    rv.set(buffer.into());
+}
+
+/// Parse a `json` module's serialized text with V8's own JSON parser, so the
+/// default export is unaffected by a worker's `JSON.parse`.
+fn op_json_module(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let payload = args.get(0).to_rust_string_lossy(scope);
+    let Some(text) = v8::String::new(scope, &payload) else {
+        return;
+    };
+    if let Some(value) = v8::json::parse(scope, text) {
+        rv.set(value);
+    }
+}
+
+#[derive(Debug)]
+enum CjsRequireError {
+    Pending,
+    Error(String),
+    TypeError(String),
+}
+
+fn cjs_module_metadata(
+    url: &str,
+    id: &str,
+    new_registry: bool,
+) -> (String, String, String, String) {
+    if new_registry {
+        if let Ok(parsed) = url::Url::parse(url) {
+            let filename = parsed.path().to_string();
+            let dirname = match filename.rfind('/') {
+                Some(0) => "/".to_string(),
+                Some(index) => filename[..index].to_string(),
+                None => filename.clone(),
+            };
+            return (filename, dirname, url.to_string(), url.to_string());
+        }
+        let filename = url::Url::parse(id)
+            .map(|parsed| parsed.path().to_string())
+            .unwrap_or_else(|_| id.to_string());
+        let dirname = match filename.rfind('/') {
+            Some(0) => "/".to_string(),
+            Some(index) => filename[..index].to_string(),
+            None => filename.clone(),
+        };
+        return (filename, dirname, id.to_string(), url.to_string());
+    }
+    let normalized = id.trim_start_matches('/');
+    let normalized = normalized.strip_prefix("./").unwrap_or(normalized);
+    let filename = format!("/{normalized}");
+    let dirname = match filename.rfind('/') {
+        Some(0) => "/".to_string(),
+        Some(index) => filename[..index].to_string(),
+        None => "/".to_string(),
+    };
+    (filename.clone(), dirname, filename, id.to_string())
+}
+
+fn resolve_legacy_require_target(referrer: &str, spec: &str) -> Option<String> {
+    if spec.starts_with("node:") || spec.starts_with("cloudflare:") || spec.starts_with("workerd:")
+    {
+        return Some(spec.to_string());
+    }
+    let mut segments: Vec<&str> = referrer
+        .split('/')
+        .filter(|part| !part.is_empty())
+        .collect();
+    segments.pop();
+    for part in spec.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                segments.pop()?;
+            }
+            _ => segments.push(part),
+        }
+    }
+    let target = segments.join("/");
+    (!target.is_empty()).then_some(target)
+}
+
+fn evaluate_required_module<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    module: v8::Local<'s, v8::Module>,
+    id: &str,
+) -> Result<v8::Local<'s, v8::Value>, CjsRequireError> {
+    if module.get_status() == v8::ModuleStatus::Uninstantiated {
+        match module.instantiate_module(scope, resolve_external) {
+            Some(true) => {}
+            _ => return Err(CjsRequireError::Pending),
+        }
+    }
+    match module.get_status() {
+        v8::ModuleStatus::Evaluated => return Ok(module.get_module_namespace()),
+        v8::ModuleStatus::Errored => {
+            let exception = module.get_exception();
+            scope.throw_exception(exception);
+            return Err(CjsRequireError::Pending);
+        }
+        v8::ModuleStatus::Evaluating | v8::ModuleStatus::Instantiating => {
+            return Err(CjsRequireError::Error(format!(
+                "Circular dependency when resolving module: {id}"
+            )));
+        }
+        _ => {}
+    }
+    let Some(value) = module.evaluate(scope) else {
+        return Err(CjsRequireError::Pending);
+    };
+    let Ok(promise) = value.try_cast::<v8::Promise>() else {
+        return Ok(module.get_module_namespace());
+    };
+    match promise.state() {
+        v8::PromiseState::Fulfilled => Ok(module.get_module_namespace()),
+        v8::PromiseState::Rejected => {
+            let exception = promise.result(scope);
+            scope.throw_exception(exception);
+            Err(CjsRequireError::Pending)
+        }
+        v8::PromiseState::Pending => Err(CjsRequireError::Error(format!(
+            "Use of top-level await in a synchronously required module is restricted to promises that are resolved synchronously. This includes any top-level awaits in the entrypoint module for a worker. Specifier: \"{id}\"."
+        ))),
+    }
+}
+
+fn namespace_has(scope: &mut v8::PinScope, object: v8::Local<v8::Object>, name: &str) -> bool {
+    let key = v8::String::new(scope, name).unwrap();
+    object.has(scope, key.into()).unwrap_or(false)
+}
+
+fn namespace_get<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    object: v8::Local<v8::Object>,
+    name: &str,
+) -> Option<v8::Local<'s, v8::Value>> {
+    let key = v8::String::new(scope, name).unwrap();
+    object.get(scope, key.into())
+}
+
+fn require_unwrap<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    namespace: v8::Local<'s, v8::Value>,
+    kind: Option<BundleModuleKind>,
+    external: bool,
+    new_registry: bool,
+) -> Result<v8::Local<'s, v8::Value>, CjsRequireError> {
+    let object = namespace.to_object(scope).ok_or(CjsRequireError::Pending)?;
+    if kind.is_some_and(BundleModuleKind::is_synthetic) {
+        return namespace_get(scope, object, "default").ok_or(CjsRequireError::Pending);
+    }
+    if new_registry {
+        if external {
+            return if namespace_has(scope, object, "default") {
+                namespace_get(scope, object, "default").ok_or(CjsRequireError::Pending)
+            } else {
+                Ok(namespace)
+            };
+        }
+        if let Some(value) = namespace_get(scope, object, "__cjsUnwrapDefault") {
+            if value.boolean_value(scope) {
+                return namespace_get(scope, object, "default").ok_or(CjsRequireError::Pending);
+            }
+        }
+        if namespace_has(scope, object, "module.exports") {
+            return namespace_get(scope, object, "module.exports").ok_or(CjsRequireError::Pending);
+        }
+        return Ok(namespace);
+    }
+    // Legacy registry: `export_commonjs_default` (default on since 2022-10-31)
+    // returns the default export for both ESM and synthetic modules.
+    if let Some(value) = namespace_get(scope, object, "__cjsUnwrapDefault") {
+        if value.boolean_value(scope) {
+            return namespace_get(scope, object, "default").ok_or(CjsRequireError::Pending);
+        }
+    }
+    if namespace_has(scope, object, "module.exports") {
+        return namespace_get(scope, object, "module.exports").ok_or(CjsRequireError::Pending);
+    }
+    namespace_get(scope, object, "default").ok_or(CjsRequireError::Pending)
+}
+
+fn cjs_require_value<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    referrer: &str,
+    spec: &str,
+) -> Result<v8::Local<'s, v8::Value>, CjsRequireError> {
+    let new_registry = modreg(scope).new_module_registry;
+    if let Some(external) = external_specifier(spec) {
+        let module = dynamic_module(scope, &external)
+            .map_err(|_| CjsRequireError::Error(format!("Module not found: {spec}")))?;
+        let namespace = evaluate_required_module(scope, module, &external)?;
+        return require_unwrap(scope, namespace, None, true, new_registry);
+    }
+    if new_registry {
+        let resolved = resolve_url_specifier(referrer, spec)
+            .map_err(|_| CjsRequireError::TypeError(format!("Invalid module specifier: {spec}")))?;
+        let registry = modreg(scope);
+        let module = lookup_registered(scope, &resolved)
+            .or_else(|| instantiate_module_variant(scope, &registry, &resolved));
+        let Some(module) = module else {
+            return Err(CjsRequireError::Error(format!("Module not found: {spec}")));
+        };
+        let namespace = evaluate_required_module(scope, module, &resolved)?;
+        let kind = registry.module_kind_for_url(&resolved);
+        return require_unwrap(scope, namespace, kind, false, true);
+    }
+    let target = resolve_legacy_require_target(referrer, spec).ok_or_else(|| {
+        CjsRequireError::TypeError(format!("Invalid module specifier \"{spec}\"."))
+    })?;
+    let registry = modreg(scope);
+    let module = {
+        let modules = registry.modules.lock().unwrap();
+        modules
+            .get(&target)
+            .or_else(|| modules.get(&format!("./{target}")))
+            .map(|module| v8::Local::new(scope, module))
+    };
+    let Some(module) = module else {
+        return Err(CjsRequireError::Error(format!(
+            "No such module \"{target}\"."
+        )));
+    };
+    let namespace = evaluate_required_module(scope, module, &target)?;
+    let kind = registry
+        .module_kinds
+        .lock()
+        .unwrap()
+        .get(&target)
+        .copied()
+        .or_else(|| {
+            registry
+                .module_kinds
+                .lock()
+                .unwrap()
+                .get(&format!("./{target}"))
+                .copied()
+        });
+    require_unwrap(scope, namespace, kind, false, false)
+}
+
+fn op_cjs_require(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let referrer = args.data().to_rust_string_lossy(scope);
+    let spec = if args.length() == 0 {
+        "undefined".to_string()
+    } else {
+        args.get(0).to_rust_string_lossy(scope)
+    };
+    match cjs_require_value(scope, &referrer, &spec) {
+        Ok(value) => rv.set(value),
+        Err(CjsRequireError::Pending) => {}
+        Err(CjsRequireError::Error(message)) => throw_error(scope, &message),
+        Err(CjsRequireError::TypeError(message)) => throw_type_error(scope, &message),
+    }
+}
+
+/// Create a synthetic CommonJS module. Its evaluation callback compiles and
+/// runs the body with workerd's wrapper globals (`exports`, `require`,
+/// `module`, `__filename`, `__dirname`), so there is no wrapper JS frame in
+/// stacks captured inside the module and `import.meta`/stack identities use
+/// the module's canonical URL.
+fn create_cjs_module<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    body: Arc<str>,
+    url: &str,
+) -> Option<v8::Local<'s, v8::Module>> {
+    let name = v8::String::new(scope, url)?;
+    let default = v8::String::new(scope, "default")?;
+    let module = v8::Module::create_synthetic_module(scope, name, &[default], evaluate_cjs_module);
+    modreg(scope).cjs_instances.lock().unwrap().push((
+        v8::Global::new(scope, module),
+        CjsInstance {
+            body,
+            url: url.to_string(),
+        },
+    ));
+    Some(module)
+}
+
+fn evaluate_cjs_module<'s>(
+    context: v8::Local<'s, v8::Context>,
+    module: v8::Local<'s, v8::Module>,
+) -> Option<v8::Local<'s, v8::Value>> {
+    v8::callback_scope!(unsafe scope, context);
+    let instance = {
+        let registry = modreg(scope);
+        let instances = registry.cjs_instances.lock().unwrap();
+        instances
+            .iter()
+            .find(|(registered, _)| v8::Local::new(scope, registered) == module)
+            .map(|(_, instance)| instance.clone())
+    };
+    let instance = instance?;
+    let exports = evaluate_cjs_body(scope, &instance.body, &instance.url)?;
+    let default = v8::String::new(scope, "default").unwrap();
+    module.set_synthetic_module_export(scope, default, exports)?;
+    Some(v8::undefined(scope).into())
+}
+
+fn evaluate_cjs_body<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    body: &str,
+    url: &str,
+) -> Option<v8::Local<'s, v8::Value>> {
+    let new_registry = modreg(scope).new_module_registry;
+    let (filename, dirname, module_path, origin_name) = cjs_module_metadata(url, url, new_registry);
+    let exports = v8::Object::new(scope);
+    let module = v8::Object::new(scope);
+    let exports_key = v8::String::new(scope, "exports").unwrap();
+    let path_key = v8::String::new(scope, "path").unwrap();
+    let _ = module.set(scope, exports_key.into(), exports.into());
+    let _ = module.set(
+        scope,
+        path_key.into(),
+        v8::String::new(scope, &module_path).unwrap().into(),
+    );
+    let extension = v8::Object::new(scope);
+    let _ = extension.set(
+        scope,
+        v8::String::new(scope, "module").unwrap().into(),
+        module.into(),
+    );
+    let _ = extension.set(scope, exports_key.into(), exports.into());
+    let _ = extension.set(
+        scope,
+        v8::String::new(scope, "__filename").unwrap().into(),
+        v8::String::new(scope, &filename).unwrap().into(),
+    );
+    let _ = extension.set(
+        scope,
+        v8::String::new(scope, "__dirname").unwrap().into(),
+        v8::String::new(scope, &dirname).unwrap().into(),
+    );
+    let referrer = v8::String::new(scope, url).unwrap();
+    let require = v8::Function::builder(op_cjs_require)
+        .data(referrer.into())
+        .build(scope)?;
+    let _ = extension.set(
+        scope,
+        v8::String::new(scope, "require").unwrap().into(),
+        require.into(),
+    );
+    let source = v8::String::new(scope, body)?;
+    let origin_name = v8::String::new(scope, &origin_name)?;
+    let origin = v8::ScriptOrigin::new(
+        scope,
+        origin_name.into(),
+        0,
+        0,
+        false,
+        0,
+        None,
+        false,
+        false,
+        true,
+        None,
+    );
+    let mut source = v8::script_compiler::Source::new(source, Some(&origin));
+    let function = v8::script_compiler::compile_function(
+        scope,
+        &mut source,
+        &[],
+        &[extension],
+        v8::script_compiler::CompileOptions::NoCompileOptions,
+        v8::script_compiler::NoCacheReason::NoReason,
+    )?;
+    let global = scope.get_current_context().global(scope);
+    function.call(scope, global.into(), &[])?;
+    module.get(scope, exports_key.into())
+}
+
 /// Capture a fresh `WebAssembly.Module` wrapper sharing the compiled code
 /// cached for `name`. Each evaluation of a Wasm stub (the canonical module or
 /// a query/fragment variant) gets its own object, as workerd's synthetic Wasm
@@ -1122,7 +1639,7 @@ pub(super) fn register_wasm_modules(
                 Arc::from(format!("throw new WebAssembly.CompileError({message});"))
             }
         };
-        register_sibling_module(scope, name, &source, true);
+        register_sibling_module(scope, name, &source, true, BundleModuleKind::Wasm);
     }
     Ok(())
 }
@@ -1176,9 +1693,10 @@ pub(super) fn register_loader_modules(
         main,
         config.main_source(),
         false,
+        BundleModuleKind::EsModule,
     );
     for (name, source, _imports) in config.es_modules() {
-        register_sibling_module(scope, name, source, false);
+        register_sibling_module(scope, name, source, false, BundleModuleKind::EsModule);
     }
 }
 
@@ -1319,7 +1837,12 @@ fn instantiate_module_variant<'s>(
         .unwrap()
         .get(&definition_id)
         .cloned()?;
-    let module = compile_module(scope, &definition_id, &definition.source)?;
+    let module = match definition.kind {
+        BundleModuleKind::CommonJs => {
+            create_cjs_module(scope, Arc::clone(&definition.source), full_url)?
+        }
+        _ => compile_module(scope, &definition_id, &definition.source)?,
+    };
     let global = v8::Global::new(scope, module);
     if definition.trusted {
         registry.trusted.lock().unwrap().push(global.clone());
@@ -1608,6 +2131,22 @@ pub(super) fn host_import_module_dynamically<'s>(
     let spec = external.as_deref().unwrap_or(&spec);
     let resolved = resolve_relative_specifier(&referrer, spec);
     let spec = resolved.as_deref().unwrap_or(spec);
+    if external.is_none() {
+        let exists = {
+            let registry = modreg(scope);
+            let modules = registry.modules.lock().unwrap();
+            modules.contains_key(spec)
+                || modules.contains_key(&format!("./{spec}"))
+                || modules.contains_key(&format!("dyn:{spec}"))
+                || modules.contains_key(&format!("dyn:./{spec}"))
+        };
+        if !exists {
+            let message = v8::String::new(scope, &format!("No such module \"{spec}\".")).unwrap();
+            let exception = v8::Exception::error(scope, message);
+            resolver.reject(scope, exception);
+            return Some(promise);
+        }
+    }
     let tc = std::pin::pin!(v8::TryCatch::new(scope));
     let tc = &mut tc.init();
     match evaluate_dynamic_module(tc, spec) {
@@ -1623,6 +2162,12 @@ pub(super) fn host_import_module_dynamically<'s>(
         }
     }
     Some(promise)
+}
+
+fn throw_error(scope: &mut v8::PinScope, message: &str) {
+    let message = v8::String::new(scope, message).unwrap();
+    let exception = v8::Exception::error(scope, message);
+    scope.throw_exception(exception);
 }
 
 fn throw_type_error(scope: &mut v8::PinScope, message: &str) {

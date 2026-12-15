@@ -2954,6 +2954,9 @@ struct LoaderEnv {
 pub(super) enum StoredModuleSource {
     Text(Arc<str>),
     EsModule(Arc<str>),
+    Data(bytes::Bytes),
+    Json(Arc<str>),
+    CommonJs(Arc<str>),
     Wasm(bytes::Bytes),
 }
 
@@ -3135,6 +3138,11 @@ impl WorkerConfig {
                     ModuleSource::Text(source) => StoredModuleSource::Text(Arc::from(source)),
                     ModuleSource::EsModule(source) => {
                         StoredModuleSource::EsModule(Arc::from(source))
+                    }
+                    ModuleSource::Data(bytes) => StoredModuleSource::Data(bytes),
+                    ModuleSource::Json(source) => StoredModuleSource::Json(Arc::from(source)),
+                    ModuleSource::CommonJs(source) => {
+                        StoredModuleSource::CommonJs(Arc::from(source))
                     }
                     ModuleSource::Wasm(bytes) => StoredModuleSource::Wasm(bytes),
                 };
@@ -9744,8 +9752,8 @@ fn loader_type_error(scope: &mut v8::PinScope, message: &str) {
 /// Plain-string Worker Loader modules must have an explicit `.js`/`.py`
 /// extension, as workerd's `extractSource` requires; explicit module shapes
 /// (marked by the harness) are exempt.
-fn loader_module_name_valid(name: &str, main: &str, explicit: &HashSet<String>) -> bool {
-    explicit.contains(name)
+fn loader_module_name_valid(name: &str, main: &str, explicit: &HashMap<String, String>) -> bool {
+    explicit.contains_key(name)
         || name.ends_with(".js")
         || name.ends_with(".py")
         || (main.ends_with(".py") && name.starts_with("python_modules/"))
@@ -9838,18 +9846,29 @@ fn op_loader_load(
             &format!("worker loader: module {main:?} missing or not a string"),
         );
     };
-    let explicit_modules: HashSet<String> = code
+    let explicit_modules: HashMap<String, String> = code
         .get("__celloExplicitModules")
-        .and_then(|value| value.as_array())
+        .and_then(|value| value.as_object())
         .map(|entries| {
             entries
                 .iter()
-                .filter_map(|value| value.as_str().map(str::to_string))
+                .filter_map(|(name, value)| {
+                    value.as_str().map(|kind| (name.clone(), kind.to_string()))
+                })
                 .collect()
         })
         .unwrap_or_default();
     if !loader_module_name_valid(main, main, &explicit_modules) {
         return loader_type_error(scope, &loader_module_name_error(main));
+    }
+    if explicit_modules.get(main).is_some_and(|kind| kind != "js") {
+        return loader_type_error(scope, "Main module must be an ES module.");
+    }
+    if main.ends_with(".py") {
+        return loader_throw(
+            scope,
+            "worker loader: Python Worker Loader entry points are not supported by cello",
+        );
     }
     // Every module other than the main one is a sibling the main module may
     // import. JS modules arrive in the JSON as strings; anything else there is
@@ -9859,19 +9878,44 @@ fn op_loader_load(
     // out of band as the second argument, an array of `[name, Uint8Array]`
     // pairs, which keeps the blobs out of the JSON payload entirely.
     let mut modules: Vec<(String, ModuleSource)> = Vec::new();
+    let mut python_modules: Vec<String> = Vec::new();
     if let Some(map) = code.get("modules").and_then(|m| m.as_object()) {
         for (name, value) in map.iter().filter(|(name, _)| name.as_str() != main) {
+            if !loader_module_name_valid(name, main, &explicit_modules) {
+                return loader_type_error(scope, &loader_module_name_error(name));
+            }
             let Some(source) = value.as_str() else {
                 return loader_throw(
                     scope,
                     &format!("worker loader: module {name:?} must be a string or wasm bytes"),
                 );
             };
-            if !loader_module_name_valid(name, main, &explicit_modules) {
-                return loader_type_error(scope, &loader_module_name_error(name));
+            let kind = explicit_modules.get(name).map(String::as_str);
+            match kind {
+                Some("cjs") => {
+                    modules.push((name.clone(), ModuleSource::CommonJs(source.to_string())))
+                }
+                Some("text") => {
+                    modules.push((name.clone(), ModuleSource::Text(source.to_string())))
+                }
+                Some("json") => {
+                    modules.push((name.clone(), ModuleSource::Json(source.to_string())))
+                }
+                Some("py") => python_modules.push(name.clone()),
+                _ if kind.is_none() && name.ends_with(".py") => {
+                    python_modules.push(name.clone());
+                }
+                _ => modules.push((name.clone(), ModuleSource::EsModule(source.to_string()))),
             }
-            modules.push((name.clone(), ModuleSource::EsModule(source.to_string())));
         }
+    }
+    if let Some(name) = python_modules.first() {
+        return loader_type_error(
+            scope,
+            &format!(
+                "Module \"{name}\" is a Python module, but the main module isn't a Python module."
+            ),
+        );
     }
     let sideband = args.get(1);
     if !sideband.is_undefined() {
@@ -9902,7 +9946,14 @@ fn op_loader_load(
             }
             let mut bytes = vec![0u8; view.byte_length()];
             view.copy_contents(&mut bytes);
-            modules.push((name, ModuleSource::Wasm(bytes.into())));
+            modules.push((
+                name.clone(),
+                if explicit_modules.get(&name).map(String::as_str) == Some("data") {
+                    ModuleSource::Data(bytes.into())
+                } else {
+                    ModuleSource::Wasm(bytes.into())
+                },
+            ));
         }
     }
     for (name, source) in &modules {
@@ -9926,8 +9977,11 @@ fn op_loader_load(
         + modules
             .iter()
             .map(|(_, source)| match source {
-                ModuleSource::Text(source) | ModuleSource::EsModule(source) => source.len(),
-                ModuleSource::Wasm(bytes) => bytes.len(),
+                ModuleSource::Text(source)
+                | ModuleSource::EsModule(source)
+                | ModuleSource::Json(source)
+                | ModuleSource::CommonJs(source) => source.len(),
+                ModuleSource::Data(bytes) | ModuleSource::Wasm(bytes) => bytes.len(),
             })
             .sum::<usize>();
     let max_code_bytes = dynamic_worker_code_limit();
@@ -14957,10 +15011,13 @@ impl BundleTree {
                 // `Arc<str>`, so the projection copies it once per generation.
                 // A wasm body is already `Bytes`, so it is shared rather than
                 // copied.
-                StoredModuleSource::Text(source) | StoredModuleSource::EsModule(source) => {
+                StoredModuleSource::Text(source)
+                | StoredModuleSource::EsModule(source)
+                | StoredModuleSource::Json(source)
+                | StoredModuleSource::CommonJs(source) => {
                     bytes::Bytes::copy_from_slice(source.as_bytes())
                 }
-                StoredModuleSource::Wasm(bytes) => bytes.clone(),
+                StoredModuleSource::Data(bytes) | StoredModuleSource::Wasm(bytes) => bytes.clone(),
             };
             (name.as_str(), bytes)
         });

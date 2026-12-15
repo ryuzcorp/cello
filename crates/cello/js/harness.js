@@ -6185,7 +6185,7 @@ __cello.__makeLoader = () => {
       throw new Error(`Invalid compatibility date: ${c.compatibilityDate}`);
     const modules = {};
     const wasm = [];
-    const explicitModules = [];
+    const explicitModules = {};
     for (const [name, value] of Object.entries(c.modules)) {
       const wrapped = value !== null && typeof value === "object" ? value : {};
       const explicitKinds = moduleKinds.filter((kind) =>
@@ -6200,19 +6200,35 @@ __cello.__makeLoader = () => {
           `'data', 'json', 'py', or 'wasm'. Module '${name}' contained ` +
           `${explicitKinds.length} properties.`);
       const kind = explicitKinds[0];
-      if (kind === "js") {
+      if (kind === "js" || kind === "cjs" || kind === "text" || kind === "py") {
         const source = wrapped[kind];
         if (typeof source !== "string")
           throw new TypeError(
             `Worker Loader module ${JSON.stringify(name)} field ` +
             `${JSON.stringify(kind)} must be a string.`);
         modules[name] = source;
-        explicitModules.push(name);
+        explicitModules[name] = kind;
         continue;
       }
-      const bytes = kind === "wasm" ? toBytes(wrapped.wasm) : null;
-      if (bytes !== null) wasm.push([name, bytes]);
-      else modules[name] = value;
+      if (kind === "json") {
+        const serialized = JSON.stringify(wrapped.json);
+        if (typeof serialized !== "string")
+          throw new TypeError(
+            `Worker Loader module ${JSON.stringify(name)} field "json" ` +
+            "must be JSON-serializable.");
+        modules[name] = serialized;
+        explicitModules[name] = kind;
+        continue;
+      }
+      const bytes = kind === "wasm" ? toBytes(wrapped.wasm)
+        : kind === "data"
+          ? __hostChunk(wrapped.data,
+              "a module's data must be an ArrayBuffer or a typed array")
+          : null;
+      if (bytes !== null) {
+        wasm.push([name, bytes]);
+        explicitModules[name] = kind;
+      } else modules[name] = value;
     }
     let outbound;
     let outboundProps;
@@ -6255,7 +6271,7 @@ __cello.__makeLoader = () => {
       ...rest
     } = c;
     const config = { ...rest, modules };
-    if (explicitModules.length !== 0)
+    if (Object.keys(explicitModules).length !== 0)
       config.__celloExplicitModules = explicitModules;
     return {
       config, wasm, outbound, outboundProps,

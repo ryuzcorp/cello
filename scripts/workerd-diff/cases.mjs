@@ -596,6 +596,9 @@ export const cases = [
   { name: "module-registry-builtins", fixture: "module-registry-review", path: "/builtins" },
   { name: "module-registry-internals", fixture: "module-registry-review", path: "/internals" },
   { name: "module-registry-loader-names", fixture: "module-registry-review", path: "/loader-names" },
+  { name: "module-registry-explicit-new", fixture: "module-registry-explicit-kinds", path: "/new" },
+  { name: "module-registry-explicit-legacy", fixture: "module-registry-explicit-kinds", path: "/legacy" },
+  { name: "module-registry-explicit-py", fixture: "module-registry-explicit-kinds", path: "/py" },
   // #233: storage refuses a URL/URLSearchParams instead of storing `{}`.
   { name: "do-storage-refusals", fixture: "do", path: "/storage-refusals" },
   // #396: node:util.MIMEType.parse, Blob.slice [Clamp] rounding, DO

@@ -480,6 +480,15 @@ pub enum ModuleSource {
     /// JS source compiled as a sibling ES module (Worker Loader multi-module
     /// bundles), registered under both `name` and `./name`.
     EsModule(String),
+    /// Raw bytes served as a fresh `ArrayBuffer` default export (Worker Loader
+    /// `data` modules).
+    Data(bytes::Bytes),
+    /// Serialized JSON text whose parsed value is the default export (Worker
+    /// Loader `json` modules).
+    Json(String),
+    /// CommonJS source compiled as a module whose default export is its
+    /// `module.exports` (Worker Loader `cjs` modules).
+    CommonJs(String),
     /// Wasm bytes served as a module whose default export is the compiled
     /// `WebAssembly.Module` (Wrangler's `CompiledWasm` rule), registered
     /// under both `name` and `./name`.

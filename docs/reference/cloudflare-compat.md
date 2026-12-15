@@ -933,7 +933,14 @@ Workers force the legacy registry even when
 `new_module_registry` is configured, while the reported compatibility flag
 keeps its configured value. In a Worker Loader bundle, plain-string module
 names must end in `.js` or `.py` (explicit module objects are exempt), and
-`cloudflare:`, `workerd:` and `data:` module names are refused.
+`cloudflare:`, `workerd:` and `data:` module names are refused. Explicit
+module objects also support `cjs` (CommonJS modules with `exports`, `require`,
+`module`, `__filename` and `__dirname`, whose `module.exports` is the default
+export), `text` (a string default export), `data` (a fresh `ArrayBuffer`
+default export), and `json` (the parsed JSON value as the default export),
+under both registries with the same module URLs and resolution rules. A `py`
+module in a JavaScript bundle is refused with workerd's TypeError; Python
+entry points cannot be loaded through the Worker Loader in Cello.
 
 `legacy_module_registry` opts out on a dated Worker, and compatibility dates
 before 2026-11-17 keep the legacy behavior: stack frames use bare module names
