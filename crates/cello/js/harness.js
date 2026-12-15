@@ -1898,7 +1898,9 @@ const __fetchWebSocketUpgrade = __cello.__fetchWebSocketUpgrade =
   socketState.connecting = true;
   __wsSyncState(socketState);
   __sockets.set(id, socket);
-  __ws_policy(id, socketState.allowHalfOpen);
+  // A fetch-upgrade dial is not accepted yet, so its reply policy is
+  // announced by accept(); announcing the compat default here would auto-echo
+  // a Close that arrives before accept({allowHalfOpen: true}).
   let raw;
   try {
     raw = JSON.parse(await __ws_upgrade(
@@ -16563,7 +16565,6 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
       // for its handler to start, not finish, preserving dispatch order
       // while allowing a handler to await a later event.
       hibEvents: [],
-      hibBytes: 0,
       hibDraining: false,
       hibClosing: false,
       autoResponseAt: null,
@@ -16884,6 +16885,16 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
     if (early && !early.scheduled) {
       if (early.messages.length || early.close) {
         early.scheduled = true;
+        // A host-carried socket whose peer already closed before accept:
+        // workerd's read loop starts at accept() and queues the reciprocal
+        // Close under the now-effective policy before dispatching.
+        if (early.close && early.close[2] && !state.allowHalfOpen &&
+            !state.outgoingClose && !state.released && !state.errorClosed &&
+            !state.aborted) {
+          state.outgoingClose = true;
+          __wsSyncState(state);
+          __ws_close(state.id, early.close[0], early.close[1]);
+        }
         // The caller of an async opener installs listeners in a later
         // microtask. Yield a turn and keep queuing so live frames cannot
         // pass the greeting. workerd holds the peer's greeting and close on
@@ -17155,14 +17166,9 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
     }
     // Workerd's hibernation loop awaits each handler before receiving the next
     // message, so the pair's pump backpressures rather than dropping after a
-    // successful send(). Keep every admitted event; the per-event overhead is
-    // accounted here (including empty payloads), and the isolate's own memory
-    // limit remains the bound, as workerd's external-memory charge is.
-    const bytes = 64 + (kind === "binary"
-      ? (payload?.byteLength ?? 0)
-      : kind === "message" ? new TextEncoder().encode(payload).byteLength : 0);
-    state.hibBytes += bytes;
-    state.hibEvents.push({ kind, payload, bytes });
+    // successful send(). Retain every admitted event up to the isolate's own
+    // memory limit, as workerd does; no per-socket byte cap applies here.
+    state.hibEvents.push({ kind, payload });
     if (!state.hibDraining) {
       state.hibDraining = true;
       this.#drainHibernatable(scope, state);
@@ -17173,7 +17179,6 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
     try {
       while (state.hibEvents.length > 0) {
         const event = state.hibEvents.shift();
-        state.hibBytes -= event.bytes;
         if (event.kind === "error") {
           try {
             await __wsLocalHibInvoke(scope, state.id, event.kind, event.payload);
@@ -17332,22 +17337,29 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
       this.#dispatchError(reason);
       return;
     }
-    state.closedIncoming = true;
+    // Workerd's read loop reports a bare transport disconnect before marking
+    // incoming-closed: the handler observes OPEN (or CLOSING after a local
+    // close). Frame-driven closes mark incoming-closed before dispatch.
+    const disconnected = !failedConnection && !wasClean && code === 1006 &&
+      reason === __WS_DISCONNECTED_REASON;
+    if (!disconnected) state.closedIncoming = true;
     // Workerd's read loop queues the reciprocal Close before dispatching the
     // close event when auto-reply is on (compat date >= 2026-04-07, and not
     // half-open). Hibernatable sockets have no auto-reply: the application
     // answers from webSocketClose(). A pair's reply frame is emitted below;
     // a host-carried socket's echo is sent by the host pump.
     let autoReply = false;
-    if (wasClean && !state.hibernationAccepted && !state.allowHalfOpen &&
-        !state.outgoingClose && !state.released && !state.errorClosed &&
-        !state.aborted) {
+    if (!disconnected && wasClean && !state.hibernationAccepted &&
+        !state.allowHalfOpen && !state.outgoingClose && !state.released &&
+        !state.errorClosed && !state.aborted) {
       state.outgoingClose = true;
       autoReply = autoReplyTo !== null;
     }
     if (!wasClean && failedConnection) state.errorClosed = true;
-    __wsSyncState(state);
-    if (__sockets.get(state.id) === this) __sockets.delete(state.id);
+    if (!disconnected) __wsSyncState(state);
+    if (!disconnected && __sockets.get(state.id) === this) {
+      __sockets.delete(state.id);
+    }
     // A connection-establishment failure fires `error` before `close`. An
     // established socket dropped without a Close frame reports only the 1006
     // close event with the workerd disconnect reason (no extra error); the
@@ -17358,6 +17370,11 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
     const event = new CloseEvent("close", { code, reason, wasClean });
     __cello.$$trustEvent(event);
     this.dispatchEvent(event);
+    if (disconnected) {
+      state.closedIncoming = true;
+      if (__sockets.get(state.id) === this) __sockets.delete(state.id);
+      __wsSyncState(state);
+    }
     if (autoReply) {
       queueMicrotask(() =>
         __wsHooks.receiveClose(autoReplyTo, code, reason, true, null));

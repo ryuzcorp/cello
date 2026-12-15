@@ -1,5 +1,7 @@
 // Modified by Ryuz Corp (Cello): server-initiated close fixture (upstream #279).
 // Apache-2.0.
+import { DurableObject } from "cloudflare:workers";
+
 const events = new Map();
 const sockets = new Map();
 const record = (name, event) => {
@@ -25,9 +27,164 @@ const open = (name, setup) => {
   return new Response(null, { status: 101, webSocket: client });
 };
 
-export default {
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+export class Sock extends DurableObject {
+  constructor(ctx, env) {
+    super(ctx, env);
+    this.logs = new Map();
+    this.sockets = new Map();
+    this.floodSocket = null;
+  }
+  async webSocketMessage(ws, message) {
+    if (ws === this.floodSocket) {
+      await new Promise(() => {});
+    }
+  }
+  log(name, row) {
+    let list = this.logs.get(name);
+    if (!list) {
+      list = [];
+      this.logs.set(name, list);
+    }
+    list.push(row);
+  }
   async fetch(req) {
     const url = new URL(req.url);
+    const path = url.pathname;
+    if (path === "/sock/log") {
+      return Response.json(this.logs.get(url.searchParams.get("name") || "") || []);
+    }
+    if (path === "/sock/close-delay") {
+      const name = url.searchParams.get("name") || "delay";
+      this.logs.set(name, []);
+      const [client, server] = Object.values(new WebSocketPair());
+      this.sockets.set(name, server);
+      server.accept();
+      server.addEventListener("close", (event) => {
+        this.log(name, {
+          event: "close",
+          code: event.code,
+          reason: event.reason,
+          wasClean: event.wasClean,
+          state: server.readyState,
+        });
+        (async () => {
+          await sleep(600);
+          try {
+            server.close(1003, "after");
+            this.log(name, { event: "close-called", state: server.readyState });
+          } catch (error) {
+            this.log(name, { event: "close-error", message: String(error?.message ?? error) });
+          }
+        })();
+      });
+      return new Response(null, { status: 101, webSocket: client });
+    }
+    if (path === "/sock/hold") {
+      const name = url.searchParams.get("name") || "hold";
+      this.logs.set(name, []);
+      const [client, server] = Object.values(new WebSocketPair());
+      this.sockets.set(name, server);
+      server.accept();
+      server.addEventListener("close", (event) => {
+        this.log(name, {
+          event: "close",
+          code: event.code,
+          reason: event.reason,
+          wasClean: event.wasClean,
+          state: server.readyState,
+        });
+      });
+      return new Response(null, { status: 101, webSocket: client });
+    }
+    if (path === "/sock/drop-state") {
+      const name = url.searchParams.get("name") || "drop";
+      const local = url.searchParams.get("local") === "1";
+      this.logs.set(name, []);
+      const [client, server] = Object.values(new WebSocketPair());
+      this.sockets.set(name, server);
+      server.accept();
+      if (local) {
+        server.addEventListener("message", () => server.close(1000, "local"));
+      }
+      server.addEventListener("close", (event) => {
+        this.log(name, {
+          event: "close",
+          code: event.code,
+          reason: event.reason,
+          wasClean: event.wasClean,
+          state: server.readyState,
+        });
+      });
+      return new Response(null, { status: 101, webSocket: client });
+    }
+    if (path === "/sock/flood") {
+      const pair = new WebSocketPair();
+      const [client, server] = Object.values(pair);
+      this.floodSocket = server;
+      this.ctx.acceptWebSocket(server, ["flood"]);
+      client.accept();
+      const body = "x".repeat(1024 * 1024);
+      for (let i = 0; i < 1024; i++) client.send(body);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      return Response.json({ sent: 1024 });
+    }
+    if (path === "/sock/dial") {
+      const name = url.searchParams.get("name") || "dial";
+      const mode = url.searchParams.get("mode") || "new";
+      const target = url.searchParams.get("target");
+      this.logs.set(name, []);
+      let ws;
+      try {
+        if (mode === "new") {
+          ws = new WebSocket(target);
+          await Promise.race([
+            new Promise((resolve) => ws.addEventListener("open", resolve, { once: true })),
+            sleep(1000),
+          ]);
+        } else {
+          const response = await fetch(target, { headers: { Upgrade: "websocket" } });
+          ws = response.webSocket;
+          ws.accept({ allowHalfOpen: true });
+        }
+      } catch (error) {
+        this.log(name, { event: "dial-error", message: String(error?.message ?? error) });
+        return Response.json({ error: String(error?.message ?? error) });
+      }
+      this.sockets.set(name, ws);
+      let closed;
+      const done = new Promise((resolve) => { closed = resolve; });
+      ws.addEventListener("error", (event) => {
+        this.log(name, { event: "error", message: String(event.message ?? event.error?.message ?? "") });
+      });
+      ws.addEventListener("close", (event) => {
+        this.log(name, {
+          event: "close",
+          code: event.code,
+          reason: event.reason,
+          wasClean: event.wasClean,
+          state: ws.readyState,
+        });
+        closed();
+      });
+      ws.send("ready");
+      await Promise.race([done, sleep(1000)]);
+      await sleep(250);
+      return Response.json({ mode, state: ws.readyState });
+    }
+    return new Response("not found", { status: 404 });
+  }
+}
+
+export default {
+  async fetch(req, env) {
+    const url = new URL(req.url);
+    if (url.pathname.startsWith("/sock/")) {
+      return env.SOCK.getByName(url.searchParams.get("name") || "a").fetch(req);
+    }
     if (url.pathname === "/health") return new Response("ok");
     if (url.pathname === "/events") {
       const name = url.searchParams.get("name") || "";

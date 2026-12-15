@@ -1140,6 +1140,15 @@ pub(super) fn op_ws_policy(
         .to_integer(scope)
         .map(|n| n.value() as u64)
         .unwrap_or(0);
+    let Some(event) = event_context(scope) else {
+        return retired_event_throw(scope);
+    };
+    // A registered socket's reply policy is its owner's to set. Unregistered
+    // ids are the caller's own fresh allocation (constructor/upgrade before
+    // the host task binds it) and stay claimable like any new socket.
+    if crate::ws_registry::ws_id_registered(id) && !ws_may_use(&event, id) {
+        return;
+    }
     let allow_half_open = args.get(1).boolean_value(scope);
     if id != 0 {
         crate::ws_registry::ws_set_allow_half_open(id, allow_half_open);
@@ -1258,13 +1267,34 @@ pub(super) fn op_ws_auto_response_match(
     let Ok(cell) = own_cell_socket(scope, "getWebSocketAutoResponseTimestamp", cell) else {
         return;
     };
-    let text = args.get(2).to_rust_string_lossy(scope);
     let Some(event) = event_context(scope) else {
         return retired_event_throw(scope);
     };
-    let response = ws_may_use(&event, id)
-        .then(|| ws_auto_response(&cell, id, &text))
-        .flatten();
+    if !ws_may_use(&event, id) {
+        rv.set(v8::null(scope).into());
+        return;
+    }
+    // No configured pair means no message (and no 1 MiB payload conversion)
+    // can match. With a pair, reject on UTF-16 length before copying the text.
+    let request_len = {
+        let pairs = crate::ws_registry::ws_auto_responses();
+        let pairs = pairs.lock().unwrap();
+        let Some((request, _)) = pairs.get(&cell) else {
+            rv.set(v8::null(scope).into());
+            return;
+        };
+        request.encode_utf16().count()
+    };
+    let Some(value) = args.get(2).to_string(scope) else {
+        rv.set(v8::null(scope).into());
+        return;
+    };
+    if value.length() != request_len {
+        rv.set(v8::null(scope).into());
+        return;
+    }
+    let text = value.to_rust_string_lossy(scope);
+    let response = ws_auto_response(&cell, id, &text);
     match response {
         Some(response) => rv.set(v8::String::new(scope, &response).unwrap().into()),
         None => rv.set(v8::null(scope).into()),

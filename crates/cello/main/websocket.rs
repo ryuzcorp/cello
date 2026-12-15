@@ -1116,18 +1116,21 @@ pub(crate) async fn outbound_websocket_task(
         .await
     };
     let auto_replied = close.initiator == CloseInitiator::Peer && options.auto_reply_now();
+    let manual_peer_close = close.initiator == CloseInitiator::Peer && !auto_replied;
     let _ = sink
         .closed(id, close.state.0, close.state.1, close.state.2)
         .await;
     match &sink {
         OutboundWebSocketSink::Cell { .. } => {
-            if !writer.poisoned() {
+            if manual_peer_close && !draining && !writer.poisoned() {
+                await_close_outputs_or_peer_end(&writer, &mut outputs, &budget).await;
+            } else if !writer.poisoned() {
                 drain_close_outputs(&writer, &mut outputs, &budget).await;
             }
         }
         OutboundWebSocketSink::Isolate(_) => {
-            if close.initiator == CloseInitiator::Peer && !auto_replied {
-                await_close_outputs(&writer, &mut outputs, &budget).await;
+            if manual_peer_close {
+                await_close_outputs_or_peer_end(&writer, &mut outputs, &budget).await;
             }
         }
     }
@@ -2407,9 +2410,10 @@ async fn worker_websocket_task<S>(
             .send_close(close.state.0, close.state.1.clone(), close.state.2);
     }
     // In manual-reply mode the worker's close handler answers with its own
-    // exact code and reason; wait for that frame before lingering.
+    // exact code and reason; wait for that frame or the peer transport's end
+    // before lingering, as workerd holds the native socket for the handler.
     if close.initiator == CloseInitiator::Peer && !auto_replied {
-        await_close_outputs(&writer, &mut outputs, &budget).await;
+        await_close_outputs_or_peer_end(&writer, &mut outputs, &budget).await;
     }
     // The close frame the worker or its peer observed is the last write on
     // the socket: linger so a peer still sending cannot answer it with an
@@ -2510,34 +2514,50 @@ where
     }
 }
 
-/// Wait for the application to answer a peer Close in manual-reply mode:
-/// write its queued data frames and the exact close code/reason it chose.
-async fn await_close_outputs<S>(
+/// Hold a peer-closed socket open in manual-reply mode until the application
+/// writes its Close or the peer's transport ends. Workerd keeps the native
+/// socket alive while the close handler runs, so an awaiting handler can still
+/// answer with its own code; only its reply or transport loss ends the socket.
+async fn await_close_outputs_or_peer_end<S>(
     writer: &PumpWriter<S>,
     outputs: &mut mpsc::UnboundedReceiver<cello::js::WsOut>,
     budget: &cello::js::WsPipeBudget,
 ) -> bool
 where
-    S: tokio::io::AsyncWrite + Unpin,
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
-    let mut handler_sent_close = false;
-    while !writer.poisoned() {
-        let Some(output) = outputs.recv().await else {
-            break;
-        };
-        if let data @ (cello::js::WsOut::Text(_) | cello::js::WsOut::Binary(_)) = &output {
-            budget.release(cello::js::ws_out_bytes(data));
+    let mut read = writer.teardown.read.clone();
+    let peer_end = async {
+        let mut buf = [0u8; 1024];
+        loop {
+            match tokio::io::AsyncReadExt::read(&mut read, &mut buf).await {
+                Ok(0) | Err(_) => return,
+                Ok(_) => {}
+            }
         }
-        let is_close = matches!(output, cello::js::WsOut::Close(_, _));
-        if !write_close_output(writer, output).await {
-            break;
+    };
+    let app_reply = async {
+        while !writer.poisoned() {
+            let Some(output) = outputs.recv().await else {
+                return false;
+            };
+            if let data @ (cello::js::WsOut::Text(_) | cello::js::WsOut::Binary(_)) = &output {
+                budget.release(cello::js::ws_out_bytes(data));
+            }
+            let is_close = matches!(output, cello::js::WsOut::Close(_, _));
+            if !write_close_output(writer, output).await {
+                return false;
+            }
+            if is_close {
+                return true;
+            }
         }
-        if is_close {
-            handler_sent_close = true;
-            break;
-        }
+        false
+    };
+    cello::asyncrt::select! {
+        _ = peer_end => false,
+        sent = app_reply => sent,
     }
-    handler_sent_close
 }
 
 pub(super) async fn websocket_task<S>(
@@ -2581,6 +2601,7 @@ pub(super) async fn websocket_task<S>(
         )
         .await
     };
+    let manual_peer_close = close.initiator == CloseInitiator::Peer && !options.auto_reply_now();
     // A poisoned writer may have stopped mid-frame, so no further frame may
     // follow it: drop it — closing the transport — before the close handler
     // runs, instead of making the peer wait on the handler for EOF. The
@@ -2647,7 +2668,13 @@ pub(super) async fn websocket_task<S>(
     if let Some(writer) = &writer {
         // The pump already auto-echoed under the reply policy; in manual or
         // hibernatable mode the handler's close output is written verbatim.
-        let _handler_sent_close = drain_close_outputs(writer, &mut outputs, &budget).await;
+        // A manual peer close holds the socket open until the handler answers
+        // (even after an await) or the peer's transport ends.
+        if manual_peer_close && !app.is_draining() {
+            await_close_outputs_or_peer_end(writer, &mut outputs, &budget).await;
+        } else {
+            let _handler_sent_close = drain_close_outputs(writer, &mut outputs, &budget).await;
+        }
         // The last close frame is on the wire; half-close the write side and
         // drain what the peer still sends, so its kernel does not answer the
         // frame with an RST that can discard it before the peer reads it. A

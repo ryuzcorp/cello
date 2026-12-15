@@ -13,11 +13,14 @@
 //! the Worker used — so the listener threw and no close frame was ever
 //! sent. The validation now matches workerd's sendable range.
 
+use base64::Engine as _;
+use sha1::{Digest, Sha1};
 use std::io::{Read, Write};
-use std::net::{Shutdown, TcpStream};
+use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
 use std::sync::{Arc, Mutex};
+use std::thread;
 use std::time::{Duration, Instant};
 
 fn fixture_dir() -> PathBuf {
@@ -512,5 +515,399 @@ fn manual_reply_mode_never_auto_echoes_and_sends_the_app_close() {
                     || error.kind() == std::io::ErrorKind::TimedOut
         ),
         "manual mode auto-echoed a close frame: {read:?}"
+    );
+}
+fn sock_log(addr: &str, name: &str) -> Vec<serde_json::Value> {
+    let (status, body) = get(addr, &format!("/sock/log?name={name}"))
+        .unwrap_or_else(|error| panic!("GET /sock/log?name={name}: {error}"));
+    assert_eq!(status, 200, "log {name}: {body}");
+    serde_json::from_str(&body).expect("log json")
+}
+
+fn await_sock_log(addr: &str, name: &str) -> Vec<serde_json::Value> {
+    let start = Instant::now();
+    loop {
+        let rows = sock_log(addr, name);
+        if !rows.is_empty() {
+            return rows;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "{name}: no DO event logged"
+        );
+        std::thread::sleep(Duration::from_millis(30));
+    }
+}
+
+fn http_get_timeout(addr: &str, path: &str, timeout: Duration) -> Result<(u16, String), String> {
+    let mut stream = TcpStream::connect(addr).map_err(|error| format!("connect: {error}"))?;
+    stream
+        .set_read_timeout(Some(timeout))
+        .map_err(|error| format!("timeout: {error}"))?;
+    let wire = format!(
+        "GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+    );
+    stream
+        .write_all(wire.as_bytes())
+        .map_err(|error| format!("write: {error}"))?;
+    let mut raw = Vec::new();
+    stream
+        .read_to_end(&mut raw)
+        .map_err(|error| format!("read: {error}"))?;
+    let raw = String::from_utf8(raw).map_err(|error| format!("utf8: {error}"))?;
+    let (head, body) = raw
+        .split_once("\r\n\r\n")
+        .ok_or_else(|| format!("no header/body split in {raw:?}"))?;
+    let status: u16 = head
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse().ok())
+        .ok_or_else(|| format!("no status in {head:?}"))?;
+    Ok((status, body.to_string()))
+}
+
+struct RawDialServer {
+    ws_url: String,
+    http_url: String,
+    received: Arc<Mutex<Vec<u8>>>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl RawDialServer {
+    fn start() -> Self {
+        Self::start_with(true)
+    }
+
+    fn start_with(wait_ready: bool) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind raw dial server");
+        let port = listener.local_addr().expect("dial server addr").port();
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let sink = received.clone();
+        let handle = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept dial");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .expect("handshake timeout");
+            let mut head = Vec::new();
+            let mut buf = [0u8; 1024];
+            while !head.windows(4).any(|window| window == b"\r\n\r\n") {
+                let read = stream.read(&mut buf).expect("read handshake");
+                if read == 0 {
+                    return;
+                }
+                head.extend_from_slice(&buf[..read]);
+            }
+            let head = String::from_utf8_lossy(&head);
+            let key = head
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("sec-websocket-key")
+                        .then(|| value.trim().to_string())
+                })
+                .unwrap_or_default();
+            let mut hasher = Sha1::new();
+            hasher.update(key.as_bytes());
+            hasher.update(b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+            let accept = base64::engine::general_purpose::STANDARD.encode(hasher.finalize());
+            let response = format!(
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\
+                 Connection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+            );
+            stream.write_all(response.as_bytes()).expect("101 write");
+            // Optionally wait for the client's ready text frame, so its
+            // accept() policy is installed before the server sends Close.
+            if wait_ready {
+                loop {
+                    let header = read_exact(&mut stream, 2, "dial frame header", "raw-dial");
+                    let opcode = header[0] & 0x0f;
+                    let masked = header[1] & 0x80 != 0;
+                    let mut len = (header[1] & 0x7f) as usize;
+                    if len == 126 {
+                        let ext = read_exact(&mut stream, 2, "dial frame len", "raw-dial");
+                        len = u16::from_be_bytes([ext[0], ext[1]]) as usize;
+                    } else if len == 127 {
+                        let ext = read_exact(&mut stream, 8, "dial frame len", "raw-dial");
+                        len = u64::from_be_bytes([
+                            ext[0], ext[1], ext[2], ext[3], ext[4], ext[5], ext[6], ext[7],
+                        ]) as usize;
+                    }
+                    let mask = if masked {
+                        read_exact(&mut stream, 4, "dial mask", "raw-dial")
+                    } else {
+                        vec![0; 4]
+                    };
+                    let mut body = read_exact(&mut stream, len, "dial frame body", "raw-dial");
+                    if masked {
+                        for (index, byte) in body.iter_mut().enumerate() {
+                            *byte ^= mask[index % 4];
+                        }
+                    }
+                    if opcode == 0x8 {
+                        return;
+                    }
+                    if opcode == 0x1 && body == b"ready" {
+                        break;
+                    }
+                }
+            }
+            let mut payload = vec![0x03, 0xeb]; // 1003
+            payload.extend_from_slice(b"remote");
+            let mut frame = vec![0x88, payload.len() as u8];
+            frame.extend_from_slice(&payload);
+            stream.write_all(&frame).expect("server close write");
+            stream
+                .set_read_timeout(Some(Duration::from_millis(800)))
+                .expect("echo timeout");
+            let mut got = Vec::new();
+            loop {
+                match stream.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => got.extend_from_slice(&buf[..n]),
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        ) =>
+                    {
+                        break;
+                    }
+                    Err(_) => break,
+                }
+            }
+            *sink.lock().unwrap() = got;
+        });
+        Self {
+            ws_url: format!("ws://127.0.0.1:{port}/"),
+            http_url: format!("http://127.0.0.1:{port}/"),
+            received,
+            handle: Some(handle),
+        }
+    }
+
+    fn finish(&mut self) -> Vec<u8> {
+        if let Some(handle) = self.handle.take() {
+            handle.join().expect("raw dial server joins");
+        }
+        self.received.lock().unwrap().clone()
+    }
+
+    fn close_frames(&mut self) -> Vec<(u16, String)> {
+        let raw = self.finish();
+        let mut frames = Vec::new();
+        let mut index = 0usize;
+        while index + 2 <= raw.len() {
+            let opcode = raw[index] & 0x0f;
+            let masked = raw[index + 1] & 0x80 != 0;
+            let mut len = (raw[index + 1] & 0x7f) as usize;
+            index += 2;
+            if len == 126 {
+                if index + 2 > raw.len() {
+                    break;
+                }
+                len = u16::from_be_bytes([raw[index], raw[index + 1]]) as usize;
+                index += 2;
+            } else if len == 127 {
+                if index + 8 > raw.len() {
+                    break;
+                }
+                let mut size = [0u8; 8];
+                size.copy_from_slice(&raw[index..index + 8]);
+                len = u64::from_be_bytes(size) as usize;
+                index += 8;
+            }
+            let mask = if masked {
+                if index + 4 > raw.len() {
+                    break;
+                }
+                let mask = [raw[index], raw[index + 1], raw[index + 2], raw[index + 3]];
+                index += 4;
+                mask
+            } else {
+                [0, 0, 0, 0]
+            };
+            if index + len > raw.len() {
+                break;
+            }
+            let mut body = raw[index..index + len].to_vec();
+            index += len;
+            if masked {
+                for (offset, byte) in body.iter_mut().enumerate() {
+                    *byte ^= mask[offset % 4];
+                }
+            }
+            if opcode == 0x8 && body.len() >= 2 {
+                frames.push((
+                    u16::from_be_bytes([body[0], body[1]]),
+                    String::from_utf8_lossy(&body[2..]).to_string(),
+                ));
+            }
+        }
+        frames
+    }
+}
+
+#[test]
+fn regular_do_manual_close_waits_for_async_reply_or_transport() {
+    let fixture = fixture_dir();
+    let project = fixture_tempdir("cello-ws-do-close-");
+    copy_dir(&fixture, project.path());
+    let node = TestNode::boot(project.path());
+
+    // The DO close handler awaits 600 ms and then calls close(1003, "after").
+    // The peer's close must keep the socket open so that delayed frame reaches
+    // the wire, then the connection ends.
+    let mut stream = ws_connect(&node.public, "/sock/close-delay?name=delay");
+    send_client_frame(&mut stream, 0x8, &[0x03, 0xe9, b'r', b'e', b'm']);
+    let frame = read_server_frame(&mut stream, "delay");
+    assert_eq!(close_code(&frame), (1003, "after".to_string()));
+    let mut byte = [0u8; 1];
+    assert_eq!(stream.read(&mut byte).expect("EOF after reply"), 0);
+    let log = await_sock_log(&node.public, "delay");
+    assert!(
+        log.iter().any(|row| row["event"] == "close-called"),
+        "delayed close() ran: {log:?}"
+    );
+
+    // A manual close handler that never replies must hold the connection open
+    // rather than closing TCP immediately.
+    let mut hold = ws_connect(&node.public, "/sock/hold?name=hold");
+    send_client_frame(&mut hold, 0x8, &[0x03, 0xe8]);
+    hold.set_read_timeout(Some(Duration::from_millis(500)))
+        .expect("short timeout");
+    let read = hold.read(&mut byte);
+    assert!(
+        matches!(
+            &read,
+            Err(error)
+                if error.kind() == std::io::ErrorKind::WouldBlock
+                    || error.kind() == std::io::ErrorKind::TimedOut
+        ),
+        "manual no-reply close must keep the socket open, got {read:?}"
+    );
+    assert!(
+        !await_sock_log(&node.public, "hold").is_empty(),
+        "handler observed the peer close"
+    );
+}
+
+#[test]
+fn bare_disconnect_dispatches_close_before_marking_incoming_closed() {
+    let fixture = fixture_dir();
+    let project = fixture_tempdir("cello-ws-do-state-");
+    copy_dir(&fixture, project.path());
+    let node = TestNode::boot(project.path());
+
+    // No local close: workerd dispatches the close event while OPEN.
+    let mut dropped = ws_connect(&node.public, "/sock/drop-state?name=drop");
+    send_client_frame(&mut dropped, 0x1, b"hi");
+    let _ = dropped.shutdown(Shutdown::Both);
+    drop(dropped);
+    let log = await_sock_log(&node.public, "drop");
+    assert_eq!(log[0]["event"], "close", "{log:?}");
+    assert_eq!(
+        log[0]["state"], 1,
+        "bare disconnect handler sees OPEN: {log:?}"
+    );
+
+    // After a local close the handler sees CLOSING (2), not CLOSED (3).
+    let mut local = ws_connect(&node.public, "/sock/drop-state?name=local&local=1");
+    send_client_frame(&mut local, 0x1, b"hi");
+    let frame = read_server_frame(&mut local, "local");
+    assert_eq!(close_code(&frame), (1000, "local".to_string()));
+    let _ = local.shutdown(Shutdown::Both);
+    drop(local);
+    let log = await_sock_log(&node.public, "local");
+    assert_eq!(log[0]["event"], "close", "{log:?}");
+    assert_eq!(
+        log[0]["state"], 2,
+        "bare disconnect after local close sees CLOSING: {log:?}"
+    );
+}
+
+#[test]
+fn outbound_dials_respect_manual_reply_policy() {
+    let fixture = fixture_dir();
+    let project = fixture_tempdir("cello-ws-do-dial-");
+    copy_dir(&fixture, project.path());
+    let node = TestNode::boot(project.path());
+
+    for (mode, is_fetch) in [("new", false), ("fetch", true)] {
+        let mut server = RawDialServer::start();
+        let target = if is_fetch {
+            server.http_url.clone()
+        } else {
+            server.ws_url.clone()
+        };
+        let target = target.replace(':', "%3A").replace('/', "%2F");
+        let path = format!("/sock/dial?name=dial-{mode}&mode={mode}&target={target}");
+        let (status, body) =
+            get(&node.public, &path).unwrap_or_else(|error| panic!("GET {path}: {error}"));
+        assert_eq!(status, 200, "{mode}: {body}");
+        assert!(!body.contains("dial-error"), "{mode}: dial failed: {body}");
+        let echoed = server.close_frames();
+        assert!(
+            echoed.is_empty(),
+            "{mode}: manual/allowHalfOpen outbound echoed Close: {echoed:?}"
+        );
+        let log = await_sock_log(&node.public, &format!("dial-{mode}"));
+        assert_eq!(log[0]["event"], "close", "{mode}: {log:?}");
+    }
+}
+
+#[test]
+fn outbound_fetch_dial_allow_half_open_does_not_auto_echo_default_compat() {
+    let fixture = fixture_dir();
+    let project = fixture_tempdir("cello-ws-do-dial-default-");
+    copy_dir(&fixture, project.path());
+    let wrangler = std::fs::read_to_string(project.path().join("wrangler.json"))
+        .expect("read fixture wrangler");
+    let wrangler = wrangler.replace(
+        "  \"compatibility_flags\": [\"web_socket_manual_reply_to_close\"],\n",
+        "",
+    );
+    std::fs::write(project.path().join("wrangler.json"), wrangler).expect("write wrangler");
+    let node = TestNode::boot(project.path());
+
+    let mut server = RawDialServer::start_with(false);
+    let target = server.http_url.replace(':', "%3A").replace('/', "%2F");
+    let path = format!("/sock/dial?name=dial-default&mode=fetch&target={target}");
+    let (status, body) =
+        get(&node.public, &path).unwrap_or_else(|error| panic!("GET {path}: {error}"));
+    assert_eq!(status, 200, "default compat: {body}");
+    assert!(
+        !body.contains("dial-error"),
+        "default compat dial failed: {body}"
+    );
+    let echoed = server.close_frames();
+    assert!(
+        echoed.is_empty(),
+        "default-compat allowHalfOpen fetch dial echoed Close: {echoed:?}"
+    );
+    let log = await_sock_log(&node.public, "dial-default");
+    assert_eq!(log[0]["event"], "close", "{log:?}");
+}
+
+#[test]
+fn gated_pair_flood_completes_without_payload_conversion() {
+    let fixture = fixture_dir();
+    let project = fixture_tempdir("cello-ws-do-flood-");
+    copy_dir(&fixture, project.path());
+    let node = TestNode::boot(project.path());
+
+    let start = Instant::now();
+    let (status, body) = http_get_timeout(
+        &node.public,
+        "/sock/flood?name=flood",
+        Duration::from_secs(4),
+    )
+    .unwrap_or_else(|error| panic!("gated 1024 x 1 MiB pair flood timed out: {error}"));
+    assert_eq!(status, 200, "flood: {body}");
+    assert_eq!(body, "{\"sent\":1024}");
+    assert!(
+        start.elapsed() < Duration::from_secs(4),
+        "pair flood took {:?}, close to the baseline timeout",
+        start.elapsed()
     );
 }

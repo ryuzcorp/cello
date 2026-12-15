@@ -3,5 +3,9 @@
   "main": "worker.js",
   "compatibility_date": "2026-09-25",
   "compatibility_flags": ["web_socket_manual_reply_to_close"],
-  "no_bundle": true
+  "no_bundle": true,
+  "durable_objects": {
+    "bindings": [{ "name": "SOCK", "class_name": "Sock" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Sock"] }]
 }
