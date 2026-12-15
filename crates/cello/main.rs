@@ -5434,6 +5434,12 @@ async fn async_main(
                     cello::js::LocalWsPinReq::Close { scope, id } => {
                         app.websocket_closed(scope, id);
                     }
+                    cello::js::LocalWsPinReq::Retire { scope, id } => {
+                        let app = app.clone();
+                        tokio::spawn(async move {
+                            websocket::retire_local_websocket(&app, scope, id).await;
+                        });
+                    }
                 }
             }
         });

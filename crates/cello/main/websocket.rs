@@ -271,6 +271,27 @@ async fn finish_websocket(
     cello::js::ws_unregister(target.id);
 }
 
+/// Reason workerd reports when a transport ends with no Close frame.
+pub(crate) const WS_DISCONNECTED_REASON: &str =
+    "WebSocket disconnected without sending Close frame.";
+
+/// Deliver the abnormal 1006 close for a local-only hibernatable endpoint
+/// whose peer isolate went away, then release the endpoint.
+pub(super) async fn retire_local_websocket(app: &AppHandle, scope: String, id: u64) {
+    let socket = SocketRoute::Cell(scope.clone());
+    let _ = dispatch_ws_closed(
+        app,
+        &socket,
+        id,
+        1006,
+        WS_DISCONNECTED_REASON.to_string(),
+        false,
+    )
+    .await;
+    app.websocket_closed(scope, id);
+    cello::js::ws_unregister(id);
+}
+
 /// Release a WebSocket that the Worker accepted but that Cello will not upgrade.
 ///
 /// `accept()` registers the socket and charges it to the scope's regular-socket
@@ -1074,23 +1095,42 @@ pub(crate) async fn outbound_websocket_task(
         return Ok(());
     }
 
-    // Ping and Close are answered by the reader's auto-pong and auto-close, as
-    // the previous client library also did unprompted. The pump writes those
-    // replies on the same socket, so nothing about that changes here.
-    let (close, writer, _outputs, _budget) = {
+    // The pump keeps reading after the application's Close until the peer's
+    // Close frame or a transport failure, and auto-replies only under the
+    // socket's reply policy.
+    let options = PumpOptions {
+        outbound_close_is_clean: true,
+        wait_after_local_close: true,
+        auto_reply_to_close: false,
+        socket_id: Some(id),
+    };
+    let (close, writer, mut outputs, budget) = {
         let sink = &sink;
-        pump_cell_socket(
+        pump_cell_socket_with(
             socket,
             outputs,
-            true,
+            options,
             move |data| sink.message(id, data),
             budget,
         )
         .await
     };
+    let auto_replied = close.initiator == CloseInitiator::Peer && options.auto_reply_now();
     let _ = sink
         .closed(id, close.state.0, close.state.1, close.state.2)
         .await;
+    match &sink {
+        OutboundWebSocketSink::Cell { .. } => {
+            if !writer.poisoned() {
+                drain_close_outputs(&writer, &mut outputs, &budget).await;
+            }
+        }
+        OutboundWebSocketSink::Isolate(_) => {
+            if close.initiator == CloseInitiator::Peer && !auto_replied {
+                await_close_outputs(&writer, &mut outputs, &budget).await;
+            }
+        }
+    }
     // The peer's echo or the cell's close is the last frame: linger so a
     // peer still sending cannot answer it with an RST that discards it. A
     // poisoned writer lingers too — no further frame may follow the partial
@@ -1124,11 +1164,17 @@ where
         cello::js::WsPipeBudget::new(ISOLATE_PIPE_MAX_STAGED_BYTES),
     );
     // No cell owns this socket any more, so nothing it receives is dispatched:
-    // the peer's closing handshake is all that is left to read.
-    let (_, writer, _outputs, _budget) = pump_cell_socket(
+    // the peer's closing handshake is all that is left to read. This synthetic
+    // close does not wait for a peer reply.
+    let (_, writer, _outputs, _budget) = pump_cell_socket_with(
         socket,
         outputs,
-        true,
+        PumpOptions {
+            outbound_close_is_clean: true,
+            wait_after_local_close: false,
+            auto_reply_to_close: false,
+            socket_id: None,
+        },
         move |_data: cello::js::WsIn| async { Ok::<(), anyhow::Error>(()) },
         budget,
     )
@@ -1351,6 +1397,35 @@ enum CloseInitiator {
     Peer,
     Application,
     Transport,
+    /// The application sent Close first and the peer then answered with its
+    /// own Close: report the peer's code/reason without echoing a second one.
+    PeerAfterApplication,
+    /// The reader failed on a protocol error rather than an ordinary EOF.
+    ProtocolError,
+}
+
+/// Host-transport options for one socket pump.
+#[derive(Clone, Copy)]
+struct PumpOptions {
+    /// Legacy/synthetic: report an application close as clean only when its
+    /// frame reached the wire.
+    outbound_close_is_clean: bool,
+    /// Keep reading after the application sent Close until the peer's Close
+    /// frame or a transport failure arrives (workerd's closing handshake).
+    wait_after_local_close: bool,
+    /// Reply policy used when `socket_id` is absent (tests/synthetic).
+    auto_reply_to_close: bool,
+    /// Registry socket whose live reply policy is consulted at peer close.
+    socket_id: Option<u64>,
+}
+
+impl PumpOptions {
+    fn auto_reply_now(&self) -> bool {
+        match self.socket_id {
+            Some(id) => cello::js::ws_auto_reply_to_close(id),
+            None => self.auto_reply_to_close,
+        }
+    }
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -1621,6 +1696,7 @@ where
 /// reply never crossed: the handshake did not complete, however clean the
 /// peer's frame was. Application-initiated closes keep their own
 /// `close_reached_wire` handling.
+#[cfg(test)]
 async fn echo_websocket_close<S>(
     writer: &PumpWriter<S>,
     close: &CloseState,
@@ -1666,8 +1742,12 @@ fn ws_in_staged_bytes(data: &cello::js::WsIn) -> usize {
 
 /// How the pump's read direction ended.
 enum ReadEnd {
-    /// The transport ended or a dispatch failed: fail-closed, default close.
+    /// The transport ended or a dispatch failed: ordinary EOF/connection
+    /// drop, reported as workerd's abnormal 1006 close.
     Transport,
+    /// A protocol error (invalid UTF-8, fragments, framing): reported as an
+    /// error event, not an ordinary transport close.
+    ProtocolError(String),
     /// The peer sent a close frame, after every data frame ahead of it was
     /// dispatched in order.
     Peer(PumpClose),
@@ -1722,8 +1802,10 @@ enum PumpReadEvent {
     /// One message's fragments passed the message cap, or a single frame
     /// reached it: fail loud with 1009, never by buffering further.
     MessageTooBig,
-    /// A read failure: fail-closed.
+    /// An ordinary transport end (EOF or I/O failure): fail-closed.
     Transport,
+    /// A WebSocket protocol error, distinct from an ordinary EOF.
+    ProtocolError(String),
 }
 
 /// Read one frame on `state` and hand the state back with what it produced.
@@ -1740,7 +1822,12 @@ where
     let event = match frame {
         Err(fastwebsockets::WebSocketError::UnexpectedEOF) => PumpReadEvent::Eof,
         Err(fastwebsockets::WebSocketError::FrameTooLarge) => PumpReadEvent::MessageTooBig,
-        Err(_) => PumpReadEvent::Transport,
+        Err(
+            fastwebsockets::WebSocketError::IoError(_)
+            | fastwebsockets::WebSocketError::SendError(_)
+            | fastwebsockets::WebSocketError::ConnectionClosed,
+        ) => PumpReadEvent::Transport,
+        Err(error) => PumpReadEvent::ProtocolError(error.to_string()),
         Ok(frame) => match frame.opcode {
             fastwebsockets::OpCode::Text => PumpReadEvent::Data(cello::js::WsIn::Text(
                 String::from_utf8_lossy(&frame.payload).into_owned(),
@@ -1840,10 +1927,43 @@ type PumpReadInFlight<S> =
 /// handed-back receiver: the forwarder released what it received, and the
 /// caller releases each data frame its post-pump drain removes, even when
 /// its write fails.
+#[cfg(test)]
 async fn pump_cell_socket<S, F, Fut>(
     socket: fastwebsockets::WebSocket<S>,
     outputs: mpsc::UnboundedReceiver<cello::js::WsOut>,
     outbound_close_is_clean: bool,
+    inbound: F,
+    budget: cello::js::WsPipeBudget,
+) -> (
+    PumpClose,
+    PumpWriter<S>,
+    mpsc::UnboundedReceiver<cello::js::WsOut>,
+    cello::js::WsPipeBudget,
+)
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    F: FnMut(cello::js::WsIn) -> Fut,
+    Fut: Future<Output = anyhow::Result<()>>,
+{
+    pump_cell_socket_with(
+        socket,
+        outputs,
+        PumpOptions {
+            outbound_close_is_clean,
+            wait_after_local_close: false,
+            auto_reply_to_close: false,
+            socket_id: None,
+        },
+        inbound,
+        budget,
+    )
+    .await
+}
+
+async fn pump_cell_socket_with<S, F, Fut>(
+    mut socket: fastwebsockets::WebSocket<S>,
+    outputs: mpsc::UnboundedReceiver<cello::js::WsOut>,
+    options: PumpOptions,
     mut inbound: F,
     budget: cello::js::WsPipeBudget,
 ) -> (
@@ -1860,329 +1980,348 @@ where
     use cello::ws_message::CappedFragmentReader;
     use fastwebsockets::{Frame as WsFrame, Payload};
 
+    // The host decides auto-replies from the per-socket policy; never let
+    // fastwebsockets echo a Close behind the policy's back.
+    socket.set_auto_close(false);
     let (reader, writer) = split_pump_socket(socket);
     let reader = CappedFragmentReader::new(reader);
 
-    let mut close = PumpClose {
-        state: (1006, String::new(), false),
-        initiator: CloseInitiator::Transport,
-    };
-    // The write direction retires on this signal, which the read direction
-    // sends when it ends. Either direction ending ends the pump: the write
-    // side owns the outputs receiver, so it hands it back for the post-pump
-    // drain of the close handler's frames.
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-    let receiver: mpsc::UnboundedReceiver<cello::js::WsOut>;
-    // Assigned inside the block below, alongside the receiver: the forwarder
-    // releases what it receives, and the caller releases each data frame its
-    // post-pump drain removes.
-    let budget_out: cello::js::WsPipeBudget;
-    {
-        let obligated_writer = writer.clone();
-        // Boxed: the concrete closure type is unnameable, and the owned read
-        // future below must name the state it carries.
-        let obligated: PumpReply = Box::new({
-            let obligated_writer = obligated_writer.clone();
-            move |frame: WsFrame<'_>| {
-                let writer = obligated_writer.clone();
-                // The reply borrows the reader's buffer, and the write outlives the
-                // callback, so the payload is copied out. The reader builds a pong
-                // or a close echo unmasked, and `write_frame` masks it if the role
-                // needs it, exactly as the unsplit collector did.
-                let reply = WsFrame::new(
-                    frame.fin,
-                    frame.opcode,
-                    None,
-                    Payload::Owned(frame.payload.to_vec()),
-                );
-                Box::pin(async move {
-                    // Bounded once it holds the writer: a peer that sent a
-                    // ping and then stopped reading must end the pump
-                    // instead of parking the read behind the reply. A timeout
-                    // reports the connection as closed, and the read ends the
-                    // pump as an unclean transport. The wait for the writer
-                    // is not bounded: a reply queued behind a slow data write
-                    // to a live peer waits for it, as the data write does.
-                    // The write is poison tracked: abandoning it drops the
-                    // transport instead of writing another frame after a
-                    // possibly partial one.
-                    pump_write_frame(&writer, reply, Some(PUMP_SEND_PROGRESS_TIMEOUT)).await
-                }) as PumpReplyFut
-            }
-        });
+    let budget_out = budget.clone();
+    let obligated_writer = writer.clone();
+    let obligated: PumpReply = Box::new({
+        let obligated_writer = obligated_writer.clone();
+        move |frame: WsFrame<'_>| {
+            let writer = obligated_writer.clone();
+            let reply = WsFrame::new(
+                frame.fin,
+                frame.opcode,
+                None,
+                Payload::Owned(frame.payload.to_vec()),
+            );
+            Box::pin(async move {
+                pump_write_frame(&writer, reply, Some(PUMP_SEND_PROGRESS_TIMEOUT)).await
+            }) as PumpReplyFut
+        }
+    });
 
-        // Read direction: stage socket frames ahead of a slow cell instead
-        // of parking the read behind its dispatch. Reads keep flowing while
-        // a dispatch is parked — keeping the peer's close observable — and
-        // dispatches run without any time bound, so a slow handler never
-        // trips the pipe: only frames staged past the cap end it loudly.
-        // A peer close pending behind a stuck dispatch bounds that flush,
-        // and an orderly EOF drains what was staged before reporting the
-        // transport close. The in-flight read is dropped only when the pump
-        // ends, never to keep reading afterwards, so the frame stream never
-        // realigns.
-        let read = async {
-            let mut staged: std::collections::VecDeque<cello::js::WsIn> =
-                std::collections::VecDeque::new();
-            // Bytes staged upstream of the cell. Added on stage, released
-            // when a dispatch starts for the head frame.
-            let mut staged_bytes: usize = 0;
-            // A close waiting behind flushed frames. Set instead of returned
-            // while anything remains to dispatch; delivered once the queue
-            // drains. New reads stop once one is pending.
-            let mut pending: Option<(u16, String)> = None;
-            // The peer ended its write side with no close frame. New reads
-            // stop, but the staged messages still dispatch in order before
-            // the loop reports the transport close.
-            let mut read_done = false;
-            // Progress bound for the flush once a peer close is pending: each
-            // dispatched frame restarts the wait, so a slow but live cell
-            // still drains fully, while a cell that stopped pulling ends the
-            // pump with the pending close instead of blocking closure
-            // indefinitely. Ordinary dispatches run unbounded.
-            let mut flush_deadline: Option<cello::asyncrt::Sleep> = None;
-            // At most one socket read and one dispatch in flight. The read
-            // owns its reader and reply callback and hands them back with
-            // every outcome, so arming it moves values instead of borrowing
-            // the loop's locals across iterations. Neither future is dropped
-            // while the pump keeps reading.
-            let mut state = Some(PumpReader {
-                reader,
-                reply: obligated,
-            });
-            let mut reading: Option<PumpReadInFlight<S>> = None;
-            let mut dispatching: Option<std::pin::Pin<Box<Fut>>> = None;
-            loop {
-                if dispatching.is_none() {
-                    if let Some(data) = staged.pop_front() {
-                        staged_bytes = staged_bytes.saturating_sub(ws_in_staged_bytes(&data));
-                        dispatching = Some(Box::pin(inbound(data)));
-                    } else if let Some((code, reason)) = pending.take() {
-                        return ReadEnd::Peer(PumpClose {
-                            state: (code, reason, true),
-                            initiator: CloseInitiator::Peer,
-                        });
-                    } else if read_done {
+    let read = async {
+        let mut staged: std::collections::VecDeque<cello::js::WsIn> =
+            std::collections::VecDeque::new();
+        let mut staged_bytes: usize = 0;
+        let mut pending: Option<(u16, String)> = None;
+        let mut read_done = false;
+        let mut flush_deadline: Option<cello::asyncrt::Sleep> = None;
+        let mut state = Some(PumpReader {
+            reader,
+            reply: obligated,
+        });
+        let mut reading: Option<PumpReadInFlight<S>> = None;
+        let mut dispatching: Option<std::pin::Pin<Box<Fut>>> = None;
+        loop {
+            if dispatching.is_none() {
+                if let Some(data) = staged.pop_front() {
+                    staged_bytes = staged_bytes.saturating_sub(ws_in_staged_bytes(&data));
+                    dispatching = Some(Box::pin(inbound(data)));
+                } else if let Some((code, reason)) = pending.take() {
+                    return ReadEnd::Peer(PumpClose {
+                        state: (code, reason, true),
+                        initiator: CloseInitiator::Peer,
+                    });
+                } else if read_done {
+                    return ReadEnd::Transport;
+                }
+            }
+            if (pending.is_some() || read_done) && dispatching.is_some() && flush_deadline.is_none()
+            {
+                flush_deadline = Some(cello::asyncrt::sleep(PUMP_SEND_PROGRESS_TIMEOUT));
+            }
+            if reading.is_none() && pending.is_none() && !read_done {
+                if let Some(reader_state) = state.take() {
+                    reading = Some(Box::pin(pump_read_one(reader_state)));
+                }
+            }
+            cello::asyncrt::select! {
+                outcome = async {
+                    match reading.as_mut() {
+                        Some(read) => Some(read.as_mut().await),
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    let Some((event, reader_state)) = outcome else { continue };
+                    state = Some(reader_state);
+                    reading = None;
+                    match event {
+                        PumpReadEvent::Data(data) => {
+                            let bytes = ws_in_staged_bytes(&data);
+                            let fits_one_message = bytes
+                                <= cello::ws_message::single_message_stage_bytes::<
+                                    cello::js::WsIn,
+                                >();
+                            if !fits_one_message
+                                || staged_bytes >= ISOLATE_PIPE_MAX_STAGED_BYTES
+                            {
+                                return ReadEnd::OverLimit;
+                            }
+                            staged_bytes = staged_bytes.saturating_add(bytes);
+                            staged.push_back(data);
+                        }
+                        PumpReadEvent::PeerClose(code, reason) => {
+                            pending.get_or_insert((code, reason));
+                        }
+                        PumpReadEvent::Ignored => {}
+                        PumpReadEvent::Eof => {
+                            read_done = true;
+                        }
+                        PumpReadEvent::MessageTooBig => {
+                            return ReadEnd::MessageTooBig;
+                        }
+                        PumpReadEvent::Transport => {
+                            return ReadEnd::Transport;
+                        }
+                        PumpReadEvent::ProtocolError(error) => {
+                            return ReadEnd::ProtocolError(error);
+                        }
+                    }
+                }
+                result = async {
+                    match dispatching.as_mut() {
+                        Some(dispatch) => Some(dispatch.as_mut().await),
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    let Some(result) = result else { continue };
+                    dispatching = None;
+                    flush_deadline = None;
+                    if result.is_err() {
                         return ReadEnd::Transport;
                     }
                 }
-                // The peer-close flush bound above, extended to an orderly
-                // EOF: `UnexpectedEOF` fires both at a frame boundary and
-                // mid-frame, and the parser exposes no partial-byte count,
-                // so a truncated frame is indistinguishable from a clean
-                // end here. A truncated frame must take the Transport path —
-                // a full pull queue would otherwise hang the pump behind the
-                // idle output channel — so an EOF drain behind a dispatch
-                // that stopped completing ends Transport instead of parking
-                // teardown. Each completed dispatch restarts the wait, so a
-                // slow but live cell still drains fully.
-                if (pending.is_some() || read_done)
-                    && dispatching.is_some()
-                    && flush_deadline.is_none()
-                {
-                    flush_deadline = Some(cello::asyncrt::sleep(PUMP_SEND_PROGRESS_TIMEOUT));
-                }
-                if reading.is_none() && pending.is_none() && !read_done {
-                    if let Some(reader_state) = state.take() {
-                        reading = Some(Box::pin(pump_read_one(reader_state)));
+                _ = async {
+                    match flush_deadline.as_mut() {
+                        Some(deadline) => deadline.await,
+                        None => std::future::pending().await,
                     }
-                }
-                // One side is always armed here: a read, a dispatch, or the
-                // loop returned above. An absent side pends, so the live one
-                // still observes the peer while it is parked.
-                cello::asyncrt::select! {
-                    outcome = async {
-                        match reading.as_mut() {
-                            Some(read) => Some(read.as_mut().await),
-                            None => std::future::pending().await,
+                } => {
+                    match pending.take() {
+                        Some((code, reason)) => {
+                            return ReadEnd::Peer(PumpClose {
+                                state: (code, reason, true),
+                                initiator: CloseInitiator::Peer,
+                            });
                         }
-                    } => {
-                        let Some((event, reader_state)) = outcome else { continue };
-                        state = Some(reader_state);
-                        reading = None;
-                        match event {
-                            PumpReadEvent::Data(data) => {
-                                // The cap polices only bytes already held
-                                // ahead of this message: one message up to the
-                                // message cap stages whatever small backlog
-                                // precedes it, so a heartbeat staged ahead
-                                // never dooms the large message behind it. A
-                                // backlog already at the cap still ends
-                                // OverLimit, as does a frame past one message
-                                // (which the assembler already holds to the
-                                // message cap, and the bound below re-checks).
-                                let bytes = ws_in_staged_bytes(&data);
-                                let fits_one_message = bytes
-                                    <= cello::ws_message::single_message_stage_bytes::<
-                                        cello::js::WsIn,
-                                    >();
-                                if !fits_one_message
-                                    || staged_bytes >= ISOLATE_PIPE_MAX_STAGED_BYTES
-                                {
-                                    return ReadEnd::OverLimit;
-                                }
-                                staged_bytes =
-                                    staged_bytes.saturating_add(bytes);
-                                staged.push_back(data);
-                            }
-                            PumpReadEvent::PeerClose(code, reason) => {
-                                // First close wins; anything later is dropped
-                                // with the closing pump. Queued data flushes
-                                // first, in order.
-                                pending.get_or_insert((code, reason));
-                            }
-                            PumpReadEvent::Ignored => {}
-                            PumpReadEvent::Eof => {
-                                read_done = true;
-                            }
-                            PumpReadEvent::MessageTooBig => {
-                                return ReadEnd::MessageTooBig;
-                            }
-                            PumpReadEvent::Transport => {
-                                return ReadEnd::Transport;
-                            }
-                        }
+                        None => return ReadEnd::Transport,
                     }
-                    result = async {
-                        match dispatching.as_mut() {
-                            Some(dispatch) => Some(dispatch.as_mut().await),
-                            None => std::future::pending().await,
-                        }
-                    } => {
-                        let Some(result) = result else { continue };
-                        dispatching = None;
-                        // Each completed dispatch restarts the flush bound.
-                        flush_deadline = None;
-                        if result.is_err() {
-                            return ReadEnd::Transport;
-                        }
-                    }
-                    _ = async {
-                        match flush_deadline.as_mut() {
-                            Some(deadline) => deadline.await,
-                            None => std::future::pending().await,
-                        }
-                    } => {
-                        // The cell stopped pulling with a peer close pending,
-                        // or with an EOF drain behind a stuck dispatch: end
-                        // the pump instead of parking teardown. Staged frames
-                        // that never dispatched drop with the pump.
-                        match pending.take() {
-                            Some((code, reason)) => {
-                                return ReadEnd::Peer(PumpClose {
-                                    state: (code, reason, true),
-                                    initiator: CloseInitiator::Peer,
-                                });
-                            }
-                            // The EOF branch: see the arming comment above.
-                            // Indistinguishable from a truncated frame, so
-                            // fail-closed like every other transport end.
-                            None => return ReadEnd::Transport,
-                        }
-                        }
                 }
             }
-        };
+        }
+    };
 
-        // Write direction: one pipe forwarder over the cell's output channel
-        // into socket writes. A parked socket write owns no frame the loop
-        // has to keep, so the loop keeps receiving — and keeps observing
-        // closes, retirements, and the shutdown signal — while it waits.
-        // Normal writes run unbounded, like the forwarder's own sends, so a
-        // slow but live peer still drains fully; only the close flush runs
-        // under the progress bound. The producer budget the registration
-        // returned polices admission, and the forwarder releases what it
-        // receives, so live sends never trip their own cap.
-        let fwd_writer = writer.clone();
-        // The drain after the pump still charges against this budget, so the
-        // pump hands it back with the receiver instead of moving it in.
-        budget_out = budget.clone();
-        let write = async move {
-            let (end, receiver) = forward_pipe_direction(
-                outputs,
-                move |frame| {
-                    let writer = fwd_writer.clone();
-                    async move {
-                        // The forwarder only sends data frames; a socket
-                        // write that fails reports the sink gone, and the
-                        // pump ends the transport unclean.
-                        if write_ws_out(&writer, frame).await {
-                            PipeSendOutcome::Sent
+    let fwd_writer = writer.clone();
+    let write = async move {
+        let (end, receiver) = forward_pipe_direction(
+            outputs,
+            move |frame| {
+                let writer = fwd_writer.clone();
+                async move {
+                    if write_ws_out(&writer, frame).await {
+                        PipeSendOutcome::Sent
+                    } else {
+                        PipeSendOutcome::Gone
+                    }
+                }
+            },
+            shutdown_rx,
+            budget,
+        )
+        .await;
+        (end, receiver)
+    };
+
+    let mut read = Box::pin(read);
+    let mut write = Some(Box::pin(write));
+    let mut held: Option<(PipeDirectionEnd, mpsc::UnboundedReceiver<cello::js::WsOut>)> = None;
+    let mut local_close_sent = false;
+    loop {
+        cello::asyncrt::select! {
+            result = read.as_mut() => {
+                let was_local_close = local_close_sent;
+                let read_loud_1011 = matches!(result, ReadEnd::OverLimit);
+                let read_loud_1009 = matches!(result, ReadEnd::MessageTooBig);
+                let mut close = match result {
+                    ReadEnd::Peer(details) => PumpClose {
+                        state: details.state,
+                        initiator: if was_local_close {
+                            CloseInitiator::PeerAfterApplication
                         } else {
-                            PipeSendOutcome::Gone
+                            details.initiator
+                        },
+                    },
+                    ReadEnd::OverLimit => PumpClose {
+                        state: (
+                            cello::js::WS_PIPE_OVERLOAD_CODE,
+                            cello::js::WS_PIPE_OVERLOAD_REASON.to_string(),
+                            false,
+                        ),
+                        initiator: CloseInitiator::Application,
+                    },
+                    ReadEnd::MessageTooBig => PumpClose {
+                        state: (
+                            cello::ws_message::WS_MESSAGE_TOO_BIG_CODE,
+                            cello::ws_message::WS_MESSAGE_TOO_BIG_REASON.to_string(),
+                            false,
+                        ),
+                        initiator: CloseInitiator::Application,
+                    },
+                    ReadEnd::Transport => PumpClose {
+                        state: (
+                            1006,
+                            WS_DISCONNECTED_REASON.to_string(),
+                            false,
+                        ),
+                        initiator: CloseInitiator::Transport,
+                    },
+                    ReadEnd::ProtocolError(error) => PumpClose {
+                        state: (1006, error, false),
+                        initiator: CloseInitiator::ProtocolError,
+                    },
+                };
+                drop(read);
+                let _ = shutdown_tx.send(true);
+                let (write_end, receiver) = match write.take() {
+                    Some(write) => write.await,
+                    None => held.take().expect("a held receiver when write already ended"),
+                };
+                let write_overload = matches!(write_end, PipeDirectionEnd::OverLimit)
+                    || budget_out.is_tripped();
+                if write_overload && !was_local_close {
+                    close = PumpClose {
+                        state: (
+                            cello::js::WS_PIPE_OVERLOAD_CODE,
+                            cello::js::WS_PIPE_OVERLOAD_REASON.to_string(),
+                            false,
+                        ),
+                        initiator: CloseInitiator::Application,
+                    };
+                }
+                let loud_1011 = (read_loud_1011 || write_overload) && !was_local_close;
+                if loud_1011 && !writer.poisoned() {
+                    let _ = cello::asyncrt::timeout(
+                        PUMP_SEND_PROGRESS_TIMEOUT,
+                        write_ws_out(&writer, cello::js::WsOut::Overload),
+                    )
+                    .await;
+                }
+                if read_loud_1009 && !was_local_close && !writer.poisoned() {
+                    let _ = cello::asyncrt::timeout(
+                        PUMP_SEND_PROGRESS_TIMEOUT,
+                        pump_write_frame(
+                            &writer,
+                            fastwebsockets::Frame::close(
+                                cello::ws_message::WS_MESSAGE_TOO_BIG_CODE,
+                                cello::ws_message::WS_MESSAGE_TOO_BIG_REASON.as_bytes(),
+                            ),
+                            None,
+                        ),
+                    )
+                    .await;
+                }
+                if close.initiator == CloseInitiator::Peer
+                    && !was_local_close
+                    && options.auto_reply_now()
+                {
+                    if let Some(code) = cello_logic::schedule::websocket_echo_close(
+                        close.state.0,
+                        close.state.2,
+                        false,
+                    ) {
+                        let sent = if writer.poisoned() {
+                            false
+                        } else {
+                            matches!(
+                                cello::asyncrt::timeout(
+                                    PUMP_SEND_PROGRESS_TIMEOUT,
+                                    pump_write_frame(
+                                        &writer,
+                                        fastwebsockets::Frame::close(
+                                            code,
+                                            close.state.1.as_bytes(),
+                                        ),
+                                        None,
+                                    ),
+                                )
+                                .await,
+                                Ok(Ok(()))
+                            )
+                        };
+                        if !sent {
+                            close.state.2 = false;
                         }
                     }
-                },
-                shutdown_rx,
-                budget,
-            )
-            .await;
-            (end, receiver)
-        };
-
-        let mut read = std::pin::pin!(read);
-        let mut write = std::pin::pin!(write);
-        receiver = {
-            cello::asyncrt::select! {
-                result = &mut read => {
-                    let read_loud_1011 = matches!(result, ReadEnd::OverLimit);
-                    let read_loud_1009 = matches!(result, ReadEnd::MessageTooBig);
-                    match result {
-                        ReadEnd::Peer(details) => close = details,
-                        ReadEnd::OverLimit => {
-                            close = PumpClose {
-                                state: (
-                                    cello::js::WS_PIPE_OVERLOAD_CODE,
-                                    cello::js::WS_PIPE_OVERLOAD_REASON.to_string(),
-                                    false,
-                                ),
-                                initiator: CloseInitiator::Application,
-                            };
+                }
+                if matches!(
+                    close.initiator,
+                    CloseInitiator::Peer | CloseInitiator::PeerAfterApplication
+                ) && writer.poisoned()
+                {
+                    close.state.2 = false;
+                }
+                return (close, writer, receiver, budget_out);
+            }
+            outcome = async {
+                match write.as_mut() {
+                    Some(write) => Some(write.as_mut().await),
+                    None => std::future::pending().await,
+                }
+            } => {
+                let Some((write_end, receiver)) = outcome else { continue };
+                match write_end {
+                    PipeDirectionEnd::Close(code, reason) => {
+                        let close_reached_wire = if writer.poisoned() {
+                            false
+                        } else {
+                            matches!(
+                                cello::asyncrt::timeout(
+                                    PUMP_SEND_PROGRESS_TIMEOUT,
+                                    pump_write_frame(
+                                        &writer,
+                                        fastwebsockets::Frame::close(
+                                            code,
+                                            reason.as_bytes(),
+                                        ),
+                                        None,
+                                    ),
+                                )
+                                .await,
+                                Ok(Ok(()))
+                            )
+                        };
+                        if options.wait_after_local_close && close_reached_wire {
+                            local_close_sent = true;
+                            if let Some(id) = options.socket_id {
+                                cello::js::ws_mark_outgoing_close(id);
+                            }
+                            held = Some((
+                                PipeDirectionEnd::Close(code, reason),
+                                receiver,
+                            ));
+                            write = None;
+                            continue;
                         }
-                        ReadEnd::MessageTooBig => {
-                            close = PumpClose {
-                                state: (
-                                    cello::ws_message::WS_MESSAGE_TOO_BIG_CODE,
-                                    cello::ws_message::WS_MESSAGE_TOO_BIG_REASON.to_string(),
-                                    false,
-                                ),
-                                initiator: CloseInitiator::Application,
-                            };
-                        }
-                        ReadEnd::Transport => {}
+                        let close = PumpClose {
+                            state: if options.wait_after_local_close {
+                                (1006, WS_DISCONNECTED_REASON.to_string(), false)
+                            } else if options.outbound_close_is_clean && close_reached_wire {
+                                (code, reason, true)
+                            } else {
+                                (1006, String::new(), false)
+                            },
+                            initiator: CloseInitiator::Application,
+                        };
+                        return (close, writer, receiver, budget_out);
                     }
-                    // Settle the outbound write before attempting the loud
-                    // close: the attempt needs the writer mutex, which a
-                    // parked outbound write may hold while it waits for the
-                    // peer to read. Poll the forwarder first — its settle
-                    // keeps the in-flight send alive for the remainder of
-                    // the progress bound — and only then attempt the loud
-                    // 1011 or 1009 under the close deadline if the writer is
-                    // still at a frame boundary. Otherwise drop the
-                    // transport instead of writing another frame. The cell
-                    // learns the same code through the close dispatch the
-                    // caller runs after the pump returns.
-                    let _ = shutdown_tx.send(true);
-                    let (write_end, receiver) = write.await;
-                    // Either direction can trip the overload while the other
-                    // wins the race: the forwarder may detect OverLimit and
-                    // settle a parked write while the peer's close ends the
-                    // read first. The joined write outcome still reports the
-                    // loud 1011 — the peer's clean close must not mask an
-                    // outbound flood — and the wire attempt below runs when
-                    // the parked write settled intact.
-                    //
-                    // The marker itself can still be unread: a trip queues it
-                    // behind admitted data while the forwarder is settling a
-                    // parked send, and the shutdown then retires the direction
-                    // with the marker still in the channel. A tripped budget
-                    // means the marker was queued, so the loud 1011 still
-                    // wins; the peer's clean close is preserved only when
-                    // neither direction tripped.
-                    let write_overload = matches!(write_end, PipeDirectionEnd::OverLimit)
-                        || budget_out.is_tripped();
-                    if write_overload {
-                        close = PumpClose {
+                    PipeDirectionEnd::OverLimit => {
+                        let close = PumpClose {
                             state: (
                                 cello::js::WS_PIPE_OVERLOAD_CODE,
                                 cello::js::WS_PIPE_OVERLOAD_REASON.to_string(),
@@ -2190,139 +2329,26 @@ where
                             ),
                             initiator: CloseInitiator::Application,
                         };
-                    }
-                    let loud_1011 = read_loud_1011 || write_overload;
-                    if loud_1011 && !writer.poisoned() {
-                        let _ = cello::asyncrt::timeout(
-                            PUMP_SEND_PROGRESS_TIMEOUT,
-                            write_ws_out(&writer, cello::js::WsOut::Overload),
-                        )
-                        .await;
-                    }
-                    // The same settle-then-write shape as the 1011 above,
-                    // with the direct 1009 frame: the attempt still needs a
-                    // writer at a frame boundary, and a poisoned writer is
-                    // dropped instead of writing after a partial frame. The
-                    // cell learns the same 1009 through the close dispatch
-                    // the caller runs after the pump returns.
-                    if read_loud_1009 && !writer.poisoned() {
-                        let _ = cello::asyncrt::timeout(
-                            PUMP_SEND_PROGRESS_TIMEOUT,
-                            pump_write_frame(
-                                &writer,
-                                fastwebsockets::Frame::close(
-                                    cello::ws_message::WS_MESSAGE_TOO_BIG_CODE,
-                                    cello::ws_message::WS_MESSAGE_TOO_BIG_REASON.as_bytes(),
-                                ),
-                                None,
-                            ),
-                        )
-                        .await;
-                    }
-                    receiver
-                }
-                (write_end, receiver) = &mut write => {
-                    match write_end {
-                        PipeDirectionEnd::Close(code, reason) => {
-                            // The forwarder ends the direction on the close
-                            // without writing it — only data crosses the sink —
-                            // so the pump writes the cell's close frame here,
-                            // behind everything the forwarder flushed ahead of
-                            // it, as the pre-forwarder pump wrote every output
-                            // inline. Without this the peer sees EOF instead of
-                            // the close. Best-effort under the closing progress
-                            // bound, and only at a frame boundary: after a
-                            // timed-out partial write the peer would read the
-                            // terminal as a continuation of the unfinished
-                            // frame, so a poisoned writer is dropped instead.
-                            // The close dispatch below already told the cell,
-                            // and the echo after the drain decides the
-                            // protocol close.
-                            // A close the peer never sees is an abnormal
-                            // closure, not a clean one: a timed-out data
-                            // write poisons the writer so the queued close
-                            // is skipped, and the close write itself can
-                            // time out the same way. Either way the peer
-                            // observes a transport drop, so report 1006 /
-                            // unclean the way every other transport end does
-                            // instead of claiming the handshake completed.
-                            // Only a close that reaches the wire reports the
-                            // clean application close.
-                            let close_reached_wire = if writer.poisoned() {
-                                false
-                            } else {
-                                matches!(
-                                    cello::asyncrt::timeout(
-                                        PUMP_SEND_PROGRESS_TIMEOUT,
-                                        pump_write_frame(
-                                            &writer,
-                                            fastwebsockets::Frame::close(
-                                                code,
-                                                reason.as_bytes(),
-                                            ),
-                                            None,
-                                        ),
-                                    )
-                                    .await,
-                                    Ok(Ok(()))
-                                )
-                            };
-                            close = PumpClose {
-                                state: if outbound_close_is_clean && close_reached_wire {
-                                    (code, reason, true)
-                                } else {
-                                    (1006, String::new(), false)
-                                },
-                                initiator: CloseInitiator::Application,
-                            };
+                        if !writer.poisoned() {
+                            let _ = cello::asyncrt::timeout(
+                                PUMP_SEND_PROGRESS_TIMEOUT,
+                                write_ws_out(&writer, cello::js::WsOut::Overload),
+                            )
+                            .await;
                         }
-                        // A flood staged past the cap, or an admission refusal
-                        // queued behind admitted data: the same loud 1011 the
-                        // forwarder reports for every other pipe, and the same
-                        // loud close on the socket the read path writes — the
-                        // marker cut admitted data, so the peer must observe it.
-                        PipeDirectionEnd::OverLimit => {
-                            close = PumpClose {
-                                state: (
-                                    cello::js::WS_PIPE_OVERLOAD_CODE,
-                                    cello::js::WS_PIPE_OVERLOAD_REASON.to_string(),
-                                    false,
-                                ),
-                                initiator: CloseInitiator::Application,
-                            };
-                            if !writer.poisoned() {
-                                let _ = cello::asyncrt::timeout(
-                                    PUMP_SEND_PROGRESS_TIMEOUT,
-                                    write_ws_out(&writer, cello::js::WsOut::Overload),
-                                )
-                                .await;
-                            }
-                        }
-                        // The socket is gone: fail-closed, default close. The
-                        // read is dropped here. That is safe because the pump
-                        // is over: the stream is never parsed again, only
-                        // drained raw by the lingering close.
-                        PipeDirectionEnd::Retired => {}
+                        return (close, writer, receiver, budget_out);
                     }
-                    receiver
+                    PipeDirectionEnd::Retired => {
+                        let close = PumpClose {
+                            state: (1006, String::new(), false),
+                            initiator: CloseInitiator::Transport,
+                        };
+                        return (close, writer, receiver, budget_out);
+                    }
                 }
             }
-        };
+        }
     }
-    // A peer close the pump could not answer is unclean: a write abandoned
-    // mid-frame — a timed-out parked send, a loud attempt that never
-    // acquired the writer — poisons it, and no further frame may follow, so
-    // the closing handshake never completed on the wire. The cell must see
-    // `wasClean: false`, like the 1011 and 1009 application closes and like
-    // workerd, which reports the abnormal end the peer observes instead of
-    // the clean frame it sent. The code and reason stay the peer's; only a
-    // peer close whose reply can still cross stays clean. This runs before
-    // the return so both callers report it: the cell path dispatches the
-    // close before its echo, and the worker path echoes before it reports.
-    if close.initiator == CloseInitiator::Peer && writer.poisoned() {
-        close.state.2 = false;
-    }
-    (close, writer, receiver, budget_out)
 }
 
 /// Carry a client socket into the top-level Worker request that returned it.
@@ -2350,10 +2376,16 @@ async fn worker_websocket_task<S>(
         outbound,
         cello::js::WsPipeBudget::new(ISOLATE_PIPE_MAX_STAGED_BYTES),
     );
-    let (close, writer, _outputs, _budget) = pump_cell_socket(
+    let options = PumpOptions {
+        outbound_close_is_clean: true,
+        wait_after_local_close: true,
+        auto_reply_to_close: false,
+        socket_id: Some(id),
+    };
+    let (close, writer, mut outputs, budget) = pump_cell_socket_with(
         socket,
         outputs,
-        true,
+        options,
         move |data| {
             let inbound = inbound.clone();
             async move {
@@ -2366,21 +2398,19 @@ async fn worker_websocket_task<S>(
         budget,
     )
     .await;
-    // A peer close whose reply never crossed is unclean: the handshake did
-    // not complete, so the worker observes the abnormal end the peer sees
-    // instead of the clean frame it sent. The code and reason stay the
-    // peer's. The pump already marks the poisoned case; the echo covers a
-    // reply that fails on a live writer — a peer that stopped reading
-    // mid-drain.
-    let mut close = close;
-    if close.initiator == CloseInitiator::Peer
-        && !echo_websocket_close(&writer, &close.state, false).await
-    {
-        close.state.2 = false;
+    let auto_replied = close.initiator == CloseInitiator::Peer && options.auto_reply_now();
+    if close.initiator == CloseInitiator::ProtocolError {
+        let _ = worker.inbound().send_error(close.state.1.clone());
+    } else {
+        let _ = worker
+            .inbound()
+            .send_close(close.state.0, close.state.1.clone(), close.state.2);
     }
-    let _ = worker
-        .inbound()
-        .send_close(close.state.0, close.state.1, close.state.2);
+    // In manual-reply mode the worker's close handler answers with its own
+    // exact code and reason; wait for that frame before lingering.
+    if close.initiator == CloseInitiator::Peer && !auto_replied {
+        await_close_outputs(&writer, &mut outputs, &budget).await;
+    }
     // The close frame the worker or its peer observed is the last write on
     // the socket: linger so a peer still sending cannot answer it with an
     // RST that discards it. The worker already got the close above, and this
@@ -2388,6 +2418,10 @@ async fn worker_websocket_task<S>(
     // lingers too: no further frame may follow the partial one, but the
     // flush, the FIN, and the drain keep whatever did cross readable.
     writer.linger_close(true).await;
+    // Leave the isolate's pull endpoint in place until its waiting __ws_next
+    // consumes the queued terminal; dropping the handoff here would make the
+    // next poll synthesize "socket is not registered" before the close event.
+    worker.drop_handoff();
 }
 
 /// Drain the close handler's queued frames after the pump: the handler runs
@@ -2433,6 +2467,79 @@ where
     handler_sent_close
 }
 
+/// Write one handler-queued frame during close teardown, reporting whether
+/// the frame crossed intact. A Close is written through `pump_write_frame`
+/// directly so its success is observable (`write_ws_out` returns false for a
+/// terminal by design).
+async fn write_close_output<S>(writer: &PumpWriter<S>, output: cello::js::WsOut) -> bool
+where
+    S: tokio::io::AsyncWrite + Unpin,
+{
+    match output {
+        cello::js::WsOut::Text(_) | cello::js::WsOut::Binary(_) => matches!(
+            cello::asyncrt::timeout(PUMP_SEND_PROGRESS_TIMEOUT, write_ws_out(writer, output)).await,
+            Ok(true)
+        ),
+        cello::js::WsOut::Close(code, reason) => matches!(
+            cello::asyncrt::timeout(
+                PUMP_SEND_PROGRESS_TIMEOUT,
+                pump_write_frame(
+                    writer,
+                    fastwebsockets::Frame::close(code, reason.as_bytes()),
+                    None,
+                )
+            )
+            .await,
+            Ok(Ok(()))
+        ),
+        cello::js::WsOut::Overload => matches!(
+            cello::asyncrt::timeout(
+                PUMP_SEND_PROGRESS_TIMEOUT,
+                pump_write_frame(
+                    writer,
+                    fastwebsockets::Frame::close(
+                        cello::js::WS_PIPE_OVERLOAD_CODE,
+                        cello::js::WS_PIPE_OVERLOAD_REASON.as_bytes(),
+                    ),
+                    None,
+                )
+            )
+            .await,
+            Ok(Ok(()))
+        ),
+    }
+}
+
+/// Wait for the application to answer a peer Close in manual-reply mode:
+/// write its queued data frames and the exact close code/reason it chose.
+async fn await_close_outputs<S>(
+    writer: &PumpWriter<S>,
+    outputs: &mut mpsc::UnboundedReceiver<cello::js::WsOut>,
+    budget: &cello::js::WsPipeBudget,
+) -> bool
+where
+    S: tokio::io::AsyncWrite + Unpin,
+{
+    let mut handler_sent_close = false;
+    while !writer.poisoned() {
+        let Some(output) = outputs.recv().await else {
+            break;
+        };
+        if let data @ (cello::js::WsOut::Text(_) | cello::js::WsOut::Binary(_)) = &output {
+            budget.release(cello::js::ws_out_bytes(data));
+        }
+        let is_close = matches!(output, cello::js::WsOut::Close(_, _));
+        if !write_close_output(writer, output).await {
+            break;
+        }
+        if is_close {
+            handler_sent_close = true;
+            break;
+        }
+    }
+    handler_sent_close
+}
+
 pub(super) async fn websocket_task<S>(
     app: AppHandle,
     target: cello::js::WsTarget,
@@ -2455,14 +2562,20 @@ pub(super) async fn websocket_task<S>(
     // A close the cell sends does not become the close state here: the echo
     // below decides what the peer observes, so the pump must not claim the
     // close was clean.
+    let options = PumpOptions {
+        outbound_close_is_clean: false,
+        wait_after_local_close: true,
+        auto_reply_to_close: false,
+        socket_id: Some(target.id),
+    };
     let (close, writer, mut outputs, budget) = {
         let app = &app;
         let route = &route;
         let id = target.id;
-        pump_cell_socket(
+        pump_cell_socket_with(
             socket,
             outputs,
-            false,
+            options,
             move |data| dispatch_ws_message(app, route, id, data),
             budget,
         )
@@ -2532,8 +2645,9 @@ pub(super) async fn websocket_task<S>(
     // already learned the close above, and the write forwarder owns no
     // frames of its own.
     if let Some(writer) = &writer {
-        let handler_sent_close = drain_close_outputs(writer, &mut outputs, &budget).await;
-        echo_websocket_close(writer, &close.state, handler_sent_close).await;
+        // The pump already auto-echoed under the reply policy; in manual or
+        // hibernatable mode the handler's close output is written verbatim.
+        let _handler_sent_close = drain_close_outputs(writer, &mut outputs, &budget).await;
         // The last close frame is on the wire; half-close the write side and
         // drain what the peer still sends, so its kernel does not answer the
         // frame with an RST that can discard it before the peer reads it. A
@@ -3093,7 +3207,10 @@ mod pump_tests {
                 .expect("dropping the peer must end the pump")
                 .expect("pump joins");
             assert_eq!(close.initiator, CloseInitiator::Transport);
-            assert_eq!(close.state, (1006, String::new(), false));
+            assert_eq!(
+                close.state,
+                (1006, WS_DISCONNECTED_REASON.to_string(), false)
+            );
         });
     }
 
@@ -4418,7 +4535,10 @@ mod pump_tests {
                 .expect("the drained EOF must end the pump")
                 .expect("pump joins");
             assert_eq!(close.initiator, CloseInitiator::Transport);
-            assert_eq!(close.state, (1006, String::new(), false));
+            assert_eq!(
+                close.state,
+                (1006, WS_DISCONNECTED_REASON.to_string(), false)
+            );
             assert_eq!(
                 *order.lock().unwrap(),
                 vec![b"aaa".to_vec(), b"bbb".to_vec()],
@@ -4953,7 +5073,10 @@ mod pump_tests {
                 .expect("the bound must end the pump behind the stuck dispatch")
                 .expect("pump joins");
             assert_eq!(close.initiator, CloseInitiator::Transport);
-            assert_eq!(close.state, (1006, String::new(), false));
+            assert_eq!(
+                close.state,
+                (1006, WS_DISCONNECTED_REASON.to_string(), false)
+            );
         });
     }
     /// An outbound overload is preserved when the read side ends first: a

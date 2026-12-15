@@ -205,7 +205,9 @@ fn the_cell_total_closes_the_crossing_socket() {
     }
     let (status, body) = get(&node.public, "/cross").expect("cross");
     assert_eq!(status, 200, "/cross: {body}");
-    assert_eq!(body, "state=CLOSED");
+    // Manual reply (compat 2026-01-01): the local 1009 leaves the socket
+    // CLOSING until its peer answers or the transport ends.
+    assert_eq!(body, "state=CLOSING");
     let start = Instant::now();
     while refused_in(&node, "cross") == 0 {
         assert!(

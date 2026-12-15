@@ -216,6 +216,9 @@ pub enum WsPull {
     Text(String),
     Binary(Vec<u8>),
     Close(u16, String, bool),
+    /// A protocol error: terminate the socket with an error event, not a
+    /// close event (workerd readLoop's non-DISCONNECTED failure).
+    Error(String),
 }
 
 /// Maximum charged bytes for non-terminal frames in one isolate-polled
@@ -228,6 +231,7 @@ const WS_PULL_TAG_TEXT: u8 = 0;
 const WS_PULL_TAG_BINARY: u8 = 1;
 const WS_PULL_TAG_OPEN: u8 = 2;
 const WS_PULL_TAG_CLOSE: u8 = 3;
+const WS_PULL_TAG_ERROR: u8 = 4;
 
 impl WsPull {
     pub(crate) fn encode(self) -> Vec<u8> {
@@ -245,6 +249,7 @@ impl WsPull {
                 .to_string()
                 .into_bytes(),
             ),
+            WsPull::Error(message) => (WS_PULL_TAG_ERROR, message.into_bytes()),
         };
         let mut framed = Vec::with_capacity(body.len() + 1);
         framed.push(tag);
@@ -326,6 +331,7 @@ impl WsPull {
             Self::Open(protocol) | Self::Text(protocol) => protocol.len(),
             Self::Binary(bytes) => bytes.len(),
             Self::Close(_, reason, _) => reason.len(),
+            Self::Error(message) => message.len(),
         };
         std::mem::size_of::<Self>().saturating_add(payload)
     }
@@ -342,6 +348,7 @@ impl WsPullSender {
             WsPull::Close(code, reason, was_clean) => {
                 return self.send_close(code, reason, was_clean);
             }
+            WsPull::Error(message) => return self.send_error(message),
             frame => frame,
         };
         let permit = match self.reserve(Self::permit_bytes(&frame)).await {
@@ -411,7 +418,15 @@ impl WsPullSender {
     /// owns capacity. Closing the semaphore wakes every sender that still waits
     /// for capacity, so a stopped isolate cannot keep a host socket task alive.
     pub fn send_close(&self, code: u16, reason: String, was_clean: bool) -> Result<(), WsPull> {
-        let frame = WsPull::Close(code, reason, was_clean);
+        self.send_terminal(WsPull::Close(code, reason, was_clean))
+    }
+
+    /// Queue the one terminal error event without waiting for data capacity.
+    pub fn send_error(&self, message: String) -> Result<(), WsPull> {
+        self.send_terminal(WsPull::Error(message))
+    }
+
+    fn send_terminal(&self, frame: WsPull) -> Result<(), WsPull> {
         #[cfg(all(test, cello_internal_tests))]
         let bytes = frame.queue_bytes();
         let mut state = self.state.lock().unwrap();
@@ -449,7 +464,7 @@ impl WsPullReceiver {
     ) -> Result<Option<WsPull>, tokio::sync::mpsc::error::TryRecvError> {
         let queued = self.rx.try_recv()?;
         let QueuedWsPull { frame, _charge } = queued;
-        if matches!(&frame, WsPull::Close(..)) {
+        if matches!(&frame, WsPull::Close(..) | WsPull::Error(..)) {
             self.rx.close();
         }
         drop(_charge);
@@ -459,7 +474,7 @@ impl WsPullReceiver {
     pub(crate) async fn recv(&mut self) -> Option<WsPull> {
         let queued = self.rx.recv().await?;
         let QueuedWsPull { frame, _charge } = queued;
-        if matches!(&frame, WsPull::Close(..)) {
+        if matches!(&frame, WsPull::Close(..) | WsPull::Error(..)) {
             // The sender state prevents a frame from entering behind this one.
             // Close the receiver as part of consuming the terminal event, so a
             // later pull observes the end instead of waiting for sender drops.
@@ -840,6 +855,22 @@ pub struct WsRegistry {
     /// Routing keeps the empty scope for isolate-polled sockets; quota must
     /// not share a bucket across deployments solely because of that.
     pub(crate) quota_keys: HashMap<u64, WsQuotaKey>,
+    /// Sockets whose peer has a host-carried transport (a network connection
+    /// or an isolate pipe) that survives the cell's isolate. A hibernatable
+    /// socket with no entry here is a local-only pair end that dies with its
+    /// isolate.
+    pub(crate) transports: std::collections::HashSet<u64>,
+    /// Sockets whose local side has queued or sent a Close frame. This is
+    /// workerd's `closedOutgoingConnection`, preserved across hibernation so
+    /// a revived socket reports CLOSING and refuses send().
+    pub(crate) outgoing_close: std::collections::HashSet<u64>,
+    /// Hibernatable endpoints retired because their local peer died with the
+    /// isolate. Hidden from getWebSockets() while their 1006 close event is
+    /// being delivered.
+    pub(crate) orphaned: std::collections::HashSet<u64>,
+    /// Per-socket `allowHalfOpen` reply policy: true means a received Close
+    /// is not auto-answered (workerd's manual-reply mode).
+    pub(crate) allow_half_open: HashMap<u64, bool>,
 }
 impl WsRegistry {
     #[doc(hidden)]
@@ -875,6 +906,7 @@ impl WsRegistry {
             }
         };
         let pending = if let Some(meta) = self.metadata.get_mut(&id) {
+            self.transports.insert(id);
             std::mem::take(&mut meta.pending)
         } else {
             Vec::new()
@@ -935,6 +967,10 @@ impl WsRegistry {
         self.outputs.remove(&id);
         self.budgets.remove(&id);
         self.quota_keys.remove(&id);
+        self.transports.remove(&id);
+        self.outgoing_close.remove(&id);
+        self.orphaned.remove(&id);
+        self.allow_half_open.remove(&id);
         self.metadata.remove(&id)
     }
 
@@ -1074,7 +1110,12 @@ pub fn ws_auto_response(scope: &str, id: u64, text: &str) -> Option<String> {
     if !meta.hibernatable {
         return None;
     }
-    meta.auto_response_at = Some(unix_ms());
+    let now = unix_ms();
+    let next = match meta.auto_response_at {
+        Some(previous) if now <= previous => previous + 1.0,
+        _ => now,
+    };
+    meta.auto_response_at = Some(next);
     Some(response)
 }
 
@@ -1536,6 +1577,115 @@ pub fn ws_unregister(id: u64) {
     if let Some(meta) = meta.filter(|meta| !meta.hibernatable) {
         decrement_regular_ws(&meta.scope);
     }
+}
+
+/// Record the socket's `allowHalfOpen` close-reply policy.
+pub fn ws_set_allow_half_open(id: u64, allow_half_open: bool) {
+    ws_registry()
+        .lock()
+        .unwrap()
+        .allow_half_open
+        .insert(id, allow_half_open);
+}
+
+/// Forget a socket's reply policy when a dial or upgrade never reached a
+/// host task that would unregister it.
+pub fn ws_clear_allow_half_open(id: u64) {
+    ws_registry().lock().unwrap().allow_half_open.remove(&id);
+}
+
+/// Whether a received Close frame must be answered automatically for this
+/// socket: workerd's `web_socket_auto_reply_to_close` unless the socket is
+/// hibernatable (whose close is always the application's) or its
+/// `accept({ allowHalfOpen })` opted into manual replies.
+pub fn ws_auto_reply_to_close(id: u64) -> bool {
+    let registry = ws_registry();
+    let registry = registry.lock().unwrap();
+    let hibernatable = registry
+        .metadata
+        .get(&id)
+        .is_some_and(|meta| meta.hibernatable);
+    // Unknown sockets default to manual: only a registered/announced socket
+    // ever asks the host to auto-echo, and synthetic closes never do.
+    let allow_half_open = registry.allow_half_open.get(&id).copied().unwrap_or(true);
+    !hibernatable && !allow_half_open
+}
+
+/// Whether the local side already queued/sent a Close frame on `id`.
+pub fn ws_outgoing_close(id: u64) -> bool {
+    ws_registry().lock().unwrap().outgoing_close.contains(&id)
+}
+
+/// Record that the local side queued or sent a Close frame.
+pub fn ws_mark_outgoing_close(id: u64) {
+    let registry = ws_registry();
+    let mut registry = registry.lock().unwrap();
+    if registry.metadata.contains_key(&id) || registry.allow_half_open.contains_key(&id) {
+        registry.outgoing_close.insert(id);
+    }
+}
+
+/// Hide orphaned endpoints from `getWebSockets()`.
+pub fn ws_is_orphaned(id: u64) -> bool {
+    ws_registry().lock().unwrap().orphaned.contains(&id)
+}
+
+/// Mark a cell's local-only hibernatable sockets (no surviving host
+/// transport) orphaned and return their ids so their 1006 close can be
+/// dispatched. The metadata stays until the handler's release removes it,
+/// hidden from listings meanwhile.
+pub fn ws_retire_local_only_hibernatable(scope: &str) -> Vec<u64> {
+    let registry = ws_registry();
+    let mut registry = registry.lock().unwrap();
+    let ids: Vec<u64> = registry
+        .metadata
+        .iter()
+        .filter(|(id, meta)| {
+            meta.hibernatable
+                && (meta.scope == scope
+                    || meta.facet.as_ref().is_some_and(|facet| facet.root == scope))
+                && !registry.transports.contains(*id)
+                && !registry.orphaned.contains(*id)
+                && !registry.outputs.contains_key(*id)
+                && !registry.worker_handoffs.contains_key(*id)
+        })
+        .map(|(id, _)| *id)
+        .collect();
+    for id in &ids {
+        registry.orphaned.insert(*id);
+    }
+    ids
+}
+
+/// One socket's row for getWebSockets()/__socketFromRow, including the
+/// preserved outgoing-close state. Returns None while orphaned: the endpoint
+/// has been retired and only its pending close event remains.
+pub fn ws_socket_row(id: u64, scope: &str) -> Option<serde_json::Value> {
+    ws_socket_row_inner(id, scope, false)
+}
+
+/// The same row even while orphaned, so the pending 1006 close handler
+/// still gets the socket's tags and attachment before release removes it.
+pub fn ws_socket_row_including_orphaned(id: u64, scope: &str) -> Option<serde_json::Value> {
+    ws_socket_row_inner(id, scope, true)
+}
+
+fn ws_socket_row_inner(id: u64, scope: &str, include_orphaned: bool) -> Option<serde_json::Value> {
+    let registry = ws_registry();
+    let registry = registry.lock().unwrap();
+    let meta = registry.metadata.get(&id)?;
+    if !meta.hibernatable
+        || meta.scope != scope
+        || (!include_orphaned && registry.orphaned.contains(&id))
+    {
+        return None;
+    }
+    Some(serde_json::json!({
+        "id": id,
+        "tags": meta.tags,
+        "attachment": meta.attachment,
+        "outgoingClose": registry.outgoing_close.contains(&id),
+    }))
 }
 
 /// Which channel a frame on this socket leaves by.

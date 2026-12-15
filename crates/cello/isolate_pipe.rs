@@ -472,6 +472,7 @@ mod tests {
             }
             WsPull::Text(_) | WsPull::Open(_) => panic!("expected queued data Binary"),
             WsPull::Close(..) => panic!("queued data must arrive before the terminal"),
+            WsPull::Error(_) => panic!("queued data must arrive before the terminal"),
         }
     }
 

@@ -2,5 +2,6 @@
   "name": "ws-close",
   "main": "worker.js",
   "compatibility_date": "2026-09-25",
+  "compatibility_flags": ["web_socket_manual_reply_to_close"],
   "no_bundle": true
 }

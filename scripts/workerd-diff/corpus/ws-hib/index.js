@@ -14,6 +14,7 @@ export class Hib {
     this.events = [];
     this.replyClose = false;
     this.releaseWait = null;
+    this.bigTest = false;
   }
   async fetch(request) {
     const pathname = new URL(request.url).pathname;
@@ -116,6 +117,62 @@ export class Hib {
         events: this.events,
         states: [client.readyState, server.readyState],
         listedAfter: this.state.getWebSockets().length,
+      });
+    }
+    if (pathname === "/pair-big") {
+      this.events = [];
+      this.bigTest = true;
+      const pair = new WebSocketPair();
+      const [client, server] = Object.values(pair);
+      this.state.acceptWebSocket(server, ["big"]);
+      client.accept();
+      this.pair = pair;
+      const BIG = 1024 * 1024;
+      const body = "x".repeat(BIG);
+      for (let i = 0; i < 34; i++) client.send(body);
+      client.send("marker");
+      const deadline = Date.now() + 5000;
+      while (Date.now() < deadline && this.events.length < 35) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      this.bigTest = false;
+      return Response.json({
+        count: this.events.length,
+        marker: this.events.some((event) => event.text === "marker"),
+        last: this.events[this.events.length - 1]?.text ?? null,
+        states: [client.readyState, server.readyState],
+      });
+    }
+    if (pathname === "/pair-auto-times") {
+      this.events = [];
+      const pair = new WebSocketPair();
+      const [client, server] = Object.values(pair);
+      this.state.setWebSocketAutoResponse(
+        new WebSocketRequestResponsePair("ping", "pong"),
+      );
+      this.state.acceptWebSocket(server, ["auto-times"]);
+      client.accept();
+      this.pair = pair;
+      let pongs = 0;
+      client.addEventListener("message", (event) => {
+        if (event.data === "pong") pongs++;
+      });
+      const stamps = [];
+      for (let i = 0; i < 3; i++) {
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        client.send("ping");
+        const deadline = Date.now() + 1000;
+        while (Date.now() < deadline && pongs <= i) {
+          await new Promise((resolve) => setTimeout(resolve, 1));
+        }
+        const stamp = this.state.getWebSocketAutoResponseTimestamp(server);
+        stamps.push(stamp instanceof Date ? stamp.getTime() : null);
+      }
+      return Response.json({
+        count: stamps.length,
+        nonNull: stamps.every((value) => value !== null),
+        distinct: new Set(stamps).size,
+        increasing: stamps[0] <= stamps[1] && stamps[1] <= stamps[2],
       });
     }
     if (pathname === "/pair-delivery") {
@@ -358,6 +415,14 @@ export class Hib {
       this.events.push({ kind: "wait-resumed", state: ws.readyState });
       return;
     }
+    if (this.bigTest) {
+      this.events.push({
+        kind: "message",
+        text: typeof message === "string" && message.length > 1024
+          ? `big:${message.length}` : message,
+      });
+      return;
+    }
     if (message === "release") {
       this.events.push({ kind: "release", state: ws.readyState });
       if (this.releaseWait !== null) {
@@ -419,7 +484,11 @@ export default {
     const pathname = new URL(request.url).pathname;
     // Each pair probe gets its own object, so sockets accepted by an earlier
     // case never leak into a later case's getWebSockets() listing.
-    const name = pathname === "/pair-delivery"
+      const name = pathname === "/pair-big"
+        ? "pair-big"
+        : pathname === "/pair-auto-times"
+          ? "pair-auto-times"
+          : pathname === "/pair-delivery"
       ? "pair-delivery"
       : pathname === "/accept-pair-errors"
         ? "accept-pair-errors"

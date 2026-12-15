@@ -418,6 +418,8 @@ export const cases = [
   { name: "ws-hib-pair-throw", fixture: "ws-hib", path: "/pair-throw" },
   { name: "ws-hib-pair-order", fixture: "ws-hib", path: "/pair-order" },
   { name: "ws-hib-pair-delivery", fixture: "ws-hib", path: "/pair-delivery" },
+  { name: "ws-hib-pair-big-delivery", fixture: "ws-hib", path: "/pair-big" },
+  { name: "ws-hib-pair-auto-times", fixture: "ws-hib", path: "/pair-auto-times" },
   { name: "ws-hib-pair-auto", fixture: "ws-hib", path: "/pair-auto" },
   { name: "ws-hib-pair-close-reply", fixture: "ws-hib", path: "/pair-close-reply" },
   { name: "ws-hib-pair-server-close", fixture: "ws-hib", path: "/pair-server-close" },

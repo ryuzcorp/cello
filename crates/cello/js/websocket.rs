@@ -390,6 +390,9 @@ pub(super) fn op_ws_close(
     if !ws_may_use(&event, id) {
         return;
     }
+    // Preserve the outgoing-close state across hibernation: workerd records
+    // closedOutgoingConnection when close() queues its frame.
+    crate::ws_registry::ws_mark_outgoing_close(id);
     ws_emit(&event, id, WsOut::Close(code, reason));
 }
 pub(super) fn op_ws_alloc(
@@ -661,7 +664,10 @@ pub(super) fn op_ws_next(
         // queued ahead of a close must still deliver that close on the next
         // call instead of finding no queue and reporting a synthetic 1006.
         // The request's retirement cleans up whatever never consumes one.
-        if matches!(&frame, None | Some(WsPull::Close(..))) {
+        if matches!(
+            &frame,
+            None | Some(WsPull::Close(..)) | Some(WsPull::Error(..))
+        ) {
             ws_pull_unregister(id);
         }
         Ok(frame
@@ -1074,14 +1080,15 @@ pub(super) fn op_ws_list(
     } else {
         Some(tag.to_rust_string_lossy(scope))
     };
-    let rows = ws_registry()
-        .lock()
-        .unwrap()
+    let registry = ws_registry();
+    let registry = registry.lock().unwrap();
+    let rows = registry
         .metadata
         .iter()
-        .filter(|(_, meta)| {
+        .filter(|(id, meta)| {
             meta.hibernatable
                 && meta.scope == cell
+                && !registry.orphaned.contains(id)
                 && tag.as_ref().is_none_or(|tag| meta.tags.contains(tag))
         })
         .map(|(id, meta)| {
@@ -1089,11 +1096,54 @@ pub(super) fn op_ws_list(
                 "id": id,
                 "tags": meta.tags,
                 "attachment": meta.attachment,
+                "outgoingClose": registry.outgoing_close.contains(id),
             })
         })
         .collect::<Vec<_>>();
     let json = serde_json::to_string(&rows).unwrap();
     rv.set(v8::String::new(scope, &json).unwrap().into());
+}
+
+/// One hibernatable socket's registry row, including an orphaned endpoint
+/// whose 1006 close is still being delivered. Returns null when the socket
+/// is unknown to the executing cell.
+pub(super) fn op_ws_get(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let id = args
+        .get(0)
+        .to_integer(scope)
+        .map(|n| n.value() as u64)
+        .unwrap_or(0);
+    let cell = args.get(1).to_rust_string_lossy(scope);
+    let Ok(cell) = own_cell_socket(scope, "getWebSockets", cell) else {
+        return;
+    };
+    let json = match crate::ws_registry::ws_socket_row_including_orphaned(id, &cell) {
+        Some(row) => row.to_string(),
+        None => "null".to_string(),
+    };
+    rv.set(v8::String::new(scope, &json).unwrap().into());
+}
+
+/// Record the socket's close-reply policy for the host transport. Workerd's
+/// `accept({ allowHalfOpen })` overrides the deployment's compat default.
+pub(super) fn op_ws_policy(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    let id = args
+        .get(0)
+        .to_integer(scope)
+        .map(|n| n.value() as u64)
+        .unwrap_or(0);
+    let allow_half_open = args.get(1).boolean_value(scope);
+    if id != 0 {
+        crate::ws_registry::ws_set_allow_half_open(id, allow_half_open);
+    }
 }
 pub(super) fn op_ws_attachment_set(
     scope: &mut v8::PinScope,
@@ -1254,6 +1304,7 @@ pub(super) fn op_ws_hibernate_release(
     });
     if remove {
         registry.metadata.remove(&id);
+        registry.orphaned.remove(&id);
     }
 }
 

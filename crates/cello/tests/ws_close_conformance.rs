@@ -14,7 +14,7 @@
 //! sent. The validation now matches workerd's sendable range.
 
 use std::io::{Read, Write};
-use std::net::TcpStream;
+use std::net::{Shutdown, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
 use std::sync::{Arc, Mutex};
@@ -227,6 +227,89 @@ fn await_server_close(addr: &str, path: &str) -> (u16, String) {
     }
 }
 
+fn ws_connect(addr: &str, path: &str) -> TcpStream {
+    let mut stream = TcpStream::connect(addr).expect("connect");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .expect("read timeout");
+    let wire = format!(
+        "GET {path} HTTP/1.1\r\nHost: {addr}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
+         Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+    );
+    stream.write_all(wire.as_bytes()).expect("write handshake");
+    let head = read_head(&mut stream, path);
+    assert!(
+        head.lines().next().is_some_and(|line| line.contains("101")),
+        "{path}: expected 101 upgrade, got: {head}"
+    );
+    stream
+}
+
+fn send_client_frame(stream: &mut TcpStream, opcode: u8, payload: &[u8]) {
+    const MASK: [u8; 4] = [0x11, 0x22, 0x33, 0x44];
+    let mut frame = vec![0x80 | opcode];
+    assert!(payload.len() < 126);
+    frame.push(0x80 | payload.len() as u8);
+    frame.extend_from_slice(&MASK);
+    frame.extend(payload.iter().enumerate().map(|(i, b)| b ^ MASK[i % 4]));
+    stream.write_all(&frame).expect("write client frame");
+}
+
+fn read_server_frame(stream: &mut TcpStream, path: &str) -> (u8, Vec<u8>) {
+    let hdr = read_exact(stream, 2, "frame header", path);
+    let opcode = hdr[0] & 0x0f;
+    let mut len = (hdr[1] & 0x7f) as usize;
+    if len == 126 {
+        let ext = read_exact(stream, 2, "frame length", path);
+        len = u16::from_be_bytes([ext[0], ext[1]]) as usize;
+    } else if len == 127 {
+        let ext = read_exact(stream, 8, "frame length", path);
+        len = u64::from_be_bytes([
+            ext[0], ext[1], ext[2], ext[3], ext[4], ext[5], ext[6], ext[7],
+        ]) as usize;
+    }
+    assert_eq!(hdr[1] & 0x80, 0, "{path}: server frame must not be masked");
+    (opcode, read_exact(stream, len, "frame body", path))
+}
+
+fn events(addr: &str, name: &str) -> Vec<serde_json::Value> {
+    let (status, body) = get(addr, &format!("/events?name={name}"))
+        .unwrap_or_else(|error| panic!("GET /events?name={name}: {error}"));
+    assert_eq!(status, 200, "{name}: {body}");
+    serde_json::from_str(&body).expect("events json")
+}
+
+fn await_events(addr: &str, name: &str) -> Vec<serde_json::Value> {
+    let start = Instant::now();
+    loop {
+        let list = events(addr, name);
+        if !list.is_empty() {
+            return list;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "{name}: no close event arrived"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn socket_state(addr: &str, name: &str) -> serde_json::Value {
+    let (status, body) =
+        get(addr, &format!("/state?name={name}")).unwrap_or_else(|e| panic!("/state: {e}"));
+    assert_eq!(status, 200, "/state: {body}");
+    serde_json::from_str::<serde_json::Value>(&body).expect("state json")["state"].clone()
+}
+
+fn close_code(frame: &(u8, Vec<u8>)) -> (u16, String) {
+    assert_eq!(frame.0, 0x8, "expected a close frame");
+    assert!(frame.1.len() >= 2, "short close frame");
+    (
+        u16::from_be_bytes([frame.1[0], frame.1[1]]),
+        String::from_utf8(frame.1[2..].to_vec()).expect("close reason utf8"),
+    )
+}
+
 #[test]
 fn server_close_reaches_the_client() {
     let fixture = fixture_dir();
@@ -326,4 +409,108 @@ fn large_message_passes_an_idle_pump() {
             _ => continue,
         }
     }
+}
+
+#[test]
+fn local_close_waits_for_peer_close_or_transport_failure() {
+    let fixture = fixture_dir();
+    let project = fixture_tempdir("cello-ws-local-");
+    copy_dir(&fixture, project.path());
+    let node = TestNode::boot(project.path());
+    const DISCONNECT: &str = "WebSocket disconnected without sending Close frame.";
+
+    // A silent peer keeps the server socket CLOSING with no close/error event.
+    let mut silent = ws_connect(&node.public, "/local-close?name=silent");
+    send_client_frame(&mut silent, 0x1, b"hi");
+    assert_eq!(
+        close_code(&read_server_frame(&mut silent, "silent")),
+        (4001, "local".to_string())
+    );
+    assert_eq!(socket_state(&node.public, "silent"), serde_json::json!(2));
+    std::thread::sleep(Duration::from_millis(250));
+    assert!(events(&node.public, "silent").is_empty());
+    drop(silent);
+    let got = await_events(&node.public, "silent");
+    assert_eq!(got.len(), 1, "only the peer's transport failure: {got:?}");
+    assert_eq!(got[0]["event"], "close");
+    assert_eq!(got[0]["code"], 1006);
+    assert_eq!(got[0]["reason"], DISCONNECT);
+    assert_eq!(got[0]["wasClean"], false);
+
+    // A peer that answers with a different code reports the peer's code and
+    // reason, clean.
+    let mut different = ws_connect(&node.public, "/local-close?name=different");
+    send_client_frame(&mut different, 0x1, b"hi");
+    assert_eq!(
+        close_code(&read_server_frame(&mut different, "different")),
+        (4001, "local".to_string())
+    );
+    let mut reply = vec![0x0f, 0xa2]; // 4002
+    reply.extend_from_slice(b"peer");
+    send_client_frame(&mut different, 0x8, &reply);
+    let got = await_events(&node.public, "different");
+    assert_eq!(got.len(), 1, "close only, no error: {got:?}");
+    assert_eq!(got[0]["event"], "close");
+    assert_eq!(got[0]["code"], 4002);
+    assert_eq!(got[0]["reason"], "peer");
+    assert_eq!(got[0]["wasClean"], true);
+}
+
+#[test]
+fn peer_drop_without_close_is_1006_without_an_error_event() {
+    let fixture = fixture_dir();
+    let project = fixture_tempdir("cello-ws-drop-");
+    copy_dir(&fixture, project.path());
+    let node = TestNode::boot(project.path());
+    let mut stream = ws_connect(&node.public, "/peer-drop?name=drop");
+    send_client_frame(&mut stream, 0x1, b"hi");
+    let _ = stream.shutdown(Shutdown::Both);
+    drop(stream);
+    let got = await_events(&node.public, "drop");
+    assert_eq!(got.len(), 1, "no extra error event: {got:?}");
+    assert_eq!(got[0]["event"], "close", "wrong event: {got:?}");
+    assert_eq!(got[0]["code"], 1006);
+    assert_eq!(
+        got[0]["reason"],
+        "WebSocket disconnected without sending Close frame."
+    );
+    assert_eq!(got[0]["wasClean"], false);
+}
+
+#[test]
+fn manual_reply_mode_never_auto_echoes_and_sends_the_app_close() {
+    let fixture = fixture_dir();
+    let project = fixture_tempdir("cello-ws-manual-");
+    copy_dir(&fixture, project.path());
+    let node = TestNode::boot(project.path());
+
+    // The app's close reply replaces the incoming close contents.
+    let mut reply = ws_connect(&node.public, "/manual?name=reply&mode=reply");
+    send_client_frame(&mut reply, 0x8, &[0x0f, 0xa1, b'i', b'n']);
+    assert_eq!(
+        close_code(&read_server_frame(&mut reply, "reply")),
+        (4003, "custom".to_string())
+    );
+    let got = await_events(&node.public, "reply");
+    assert_eq!(got[0]["event"], "close");
+    assert_eq!(got[0]["code"], 4001);
+    assert_eq!(got[0]["reason"], "in");
+
+    // No app reply means no close frame at all, not an automatic echo.
+    let mut silent = ws_connect(&node.public, "/manual?name=silent&mode=silent");
+    send_client_frame(&mut silent, 0x8, &[0x0f, 0xa1, b'i', b'n']);
+    silent
+        .set_read_timeout(Some(Duration::from_millis(350)))
+        .expect("short timeout");
+    let mut byte = [0u8; 1];
+    let read = silent.read(&mut byte);
+    assert!(
+        matches!(
+            &read,
+            Err(error)
+                if error.kind() == std::io::ErrorKind::WouldBlock
+                    || error.kind() == std::io::ErrorKind::TimedOut
+        ),
+        "manual mode auto-echoed a close frame: {read:?}"
+    );
 }

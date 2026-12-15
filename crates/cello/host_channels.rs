@@ -266,8 +266,20 @@ pub fn set_outbound_ws_tx(tx: tokio::sync::mpsc::UnboundedSender<OutboundWsReq>)
 /// crossing the host network. The actor still has to keep the cell resident
 /// while that native WebSocket is alive, the way workerd does.
 pub enum LocalWsPinReq {
-    Open { scope: String, id: u64 },
-    Close { scope: String, id: u64 },
+    Open {
+        scope: String,
+        id: u64,
+    },
+    Close {
+        scope: String,
+        id: u64,
+    },
+    /// A local-only hibernatable pair end whose peer died with the cell's
+    /// isolate: dispatch its abnormal 1006 close and release the endpoint.
+    Retire {
+        scope: String,
+        id: u64,
+    },
 }
 
 static LOCAL_WS_PIN_TX: OnceLock<tokio::sync::mpsc::UnboundedSender<LocalWsPinReq>> =

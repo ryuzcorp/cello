@@ -150,7 +150,13 @@ fn body(node: &TestNode, path: &str) -> String {
 #[test]
 fn a_cell_upgrade_holds_early_messages_and_close_until_accept() {
     let (_dir, node) = boot();
-    assert_eq!(body(&node, "/cell?mode=echo"), "42,ready,echo,1000");
+    // Manual reply (compat before 2026-04-07): the application's own close()
+    // leaves the socket CLOSING because its silent peer never answers; only a
+    // peer-initiated close dispatches the close event.
+    assert_eq!(
+        body(&node, "/cell?mode=echo"),
+        "42,ready,echo,no-close,CLOSING"
+    );
     assert_eq!(body(&node, "/cell?mode=late"), "42,ready,1000");
     // Never accepted: workerd leaves the socket OPEN and holds the close.
     assert_eq!(body(&node, "/cell?mode=state"), "state=OPEN");
@@ -164,7 +170,10 @@ fn a_cell_upgrade_holds_early_messages_and_close_until_accept() {
 #[test]
 fn a_cell_upgrade_pre_accept_backlog_over_the_message_cap_closes_1009() {
     let (_dir, node) = boot();
-    assert_eq!(body(&node, "/cell?mode=overflow"), "42,ready,0,0,1009");
+    assert_eq!(
+        body(&node, "/cell?mode=overflow"),
+        "42,ready,0,0,no-close,CLOSING"
+    );
 }
 
 /// A background Facet's dial takes the host's delivery mode, so the host
@@ -172,7 +181,10 @@ fn a_cell_upgrade_pre_accept_backlog_over_the_message_cap_closes_1009() {
 #[test]
 fn a_background_facet_constructor_receives_host_events_without_polling() {
     let (_dir, node) = boot();
-    assert_eq!(body(&node, "/greet?mode=dial"), "open,42,ready,echo,1000");
+    assert_eq!(
+        body(&node, "/greet?mode=dial"),
+        "open,42,ready,echo,no-close,CLOSING"
+    );
 }
 
 /// The Facet's upgrade socket is host-polled, so it queued the greeting

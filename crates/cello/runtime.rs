@@ -1385,6 +1385,7 @@ impl RuntimeManager {
         // Released, so the placements can go back. Dropping each handle drops
         // its residency, which is what lets the isolate be reclaimed once its
         // last cell has left.
+        Self::retire_local_hibernatable_sockets(cell);
         let mut cells = self.cells.lock().expect("cell registry poisoned");
         let CellRegistry {
             starting,
@@ -1426,6 +1427,7 @@ impl RuntimeManager {
                 .with_context(|| format!("release {cell} from its isolate for idle park"))?;
             crate::js::release_root_facets(cell, epoch, crate::js::RootRelease::Swap).await;
         }
+        Self::retire_local_hibernatable_sockets(cell);
         let mut cells = self.cells.lock().expect("cell registry poisoned");
         let CellRegistry {
             starting,
@@ -1671,6 +1673,7 @@ impl RuntimeManager {
             // the isolate once no cell is left in it.
             drop(handle);
         }
+        Self::retire_local_hibernatable_sockets(cell);
         // After the give-back, so the root cannot start another facet call,
         // and before the facet streams stop, so no write reaches a file that
         // the facet's eviction unlinked.
@@ -1759,6 +1762,23 @@ impl RuntimeManager {
             replication.ltx().forget_dormant_resume(cell, epoch);
         }
         result
+    }
+
+    /// Notify the host to dispatch the abnormal close of every local-only
+    /// hibernatable endpoint whose peer isolate just went away.
+    fn retire_local_hibernatable_sockets(cell: &str) {
+        let ids = crate::ws_registry::ws_retire_local_only_hibernatable(cell);
+        if ids.is_empty() {
+            return;
+        }
+        if let Some(sender) = crate::host_channels::local_ws_pin_tx() {
+            for id in ids {
+                let _ = sender.send(crate::host_channels::LocalWsPinReq::Retire {
+                    scope: cell.to_string(),
+                    id,
+                });
+            }
+        }
     }
 
     pub async fn fetch_cell(
