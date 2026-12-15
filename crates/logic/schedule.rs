@@ -28,9 +28,10 @@ pub fn websocket_close_code_is_allowed(code: u16) -> bool {
 ///
 /// An application-selected close wins. Otherwise RFC 6455 requires a clean
 /// peer close to receive a close response; 1005 is the local sentinel for a
-/// frame with no status and cannot itself appear on the wire, so it becomes
-/// the normal close code 1000. A parsed protocol failure receives its permitted
-/// error code, while an abnormal transport end receives no frame.
+/// frame with no status and is carried through as such so the writer emits an
+/// empty Close payload instead of putting 1005 on the wire. A parsed protocol
+/// failure receives its permitted error code, while an abnormal transport end
+/// receives no frame.
 pub fn websocket_echo_close(
     peer_code: u16,
     peer_was_clean: bool,
@@ -40,8 +41,6 @@ pub fn websocket_echo_close(
         None
     } else if !peer_was_clean {
         matches!(peer_code, 1002 | 1007).then_some(peer_code)
-    } else if peer_code == 1005 {
-        Some(1000)
     } else {
         Some(peer_code)
     }

@@ -1131,6 +1131,21 @@ pub(crate) async fn outbound_websocket_task(
     let auto_replied =
         close.initiator == CloseInitiator::Peer && cello::js::ws_host_auto_replied(id);
     let manual_peer_close = close.initiator == CloseInitiator::Peer && !auto_replied;
+    // A cell-owned outbound socket (a DO's fetch-upgrade dial) that receives
+    // a peer Close with no application reply must not pin its transport after
+    // the owning cell retires. Register the same retirement watch before
+    // dispatching so an eviction racing the close event wakes us as soon as
+    // the handler has completed.
+    let retire = if manual_peer_close && !draining && !writer.poisoned() {
+        match &sink {
+            OutboundWebSocketSink::Cell { socket, .. } => {
+                Some(cello::js::ws_watch_cell_retirement(id, socket.cell()))
+            }
+            OutboundWebSocketSink::Isolate(_) => None,
+        }
+    } else {
+        None
+    };
     let _ = sink
         .closed(
             id,
@@ -1140,19 +1155,43 @@ pub(crate) async fn outbound_websocket_task(
             auto_replied,
         )
         .await;
+    let mut transport_failed = false;
+    let mut cell_retired = false;
     match &sink {
         OutboundWebSocketSink::Cell { .. } => {
             if manual_peer_close && !draining && !writer.poisoned() {
-                await_close_outputs(&writer, &mut outputs, &budget, std::future::pending::<()>())
-                    .await;
+                let (retire_rx, _retire_guard) = match retire {
+                    Some((rx, guard)) => (Some(rx), Some(guard)),
+                    None => (None, None),
+                };
+                let retired = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let retired_signal = retired.clone();
+                let wait_end = await_close_outputs(&writer, &mut outputs, &budget, async move {
+                    if let Some(rx) = retire_rx {
+                        let _ = rx.await;
+                        retired_signal.store(true, std::sync::atomic::Ordering::SeqCst);
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                })
+                .await;
+                cell_retired = retired.load(std::sync::atomic::Ordering::SeqCst);
+                transport_failed = wait_end == CloseWaitEnd::TransportFailed;
             } else if !writer.poisoned() {
                 drain_close_outputs(&writer, &mut outputs, &budget).await;
             }
         }
         OutboundWebSocketSink::Isolate(_) => {
+            drop(retire);
             if manual_peer_close {
-                await_close_outputs(&writer, &mut outputs, &budget, std::future::pending::<()>())
-                    .await;
+                transport_failed = await_close_outputs(
+                    &writer,
+                    &mut outputs,
+                    &budget,
+                    std::future::pending::<()>(),
+                )
+                .await
+                    == CloseWaitEnd::TransportFailed;
             }
         }
     }
@@ -1160,8 +1199,11 @@ pub(crate) async fn outbound_websocket_task(
     // peer still sending cannot answer it with an RST that discards it. A
     // poisoned writer lingers too — no further frame may follow the partial
     // one, but the flush, FIN, and drain keep whatever did cross readable.
-    // A draining node skips the drain.
-    writer.linger_close(!draining).await;
+    // A draining node skips the drain; a retired cell or a transport failure
+    // drops the transport promptly instead.
+    if !transport_failed {
+        writer.linger_close(!draining && !cell_retired).await;
+    }
     cello::js::ws_unregister(id);
     Ok(())
 }
@@ -1691,6 +1733,19 @@ where
     result
 }
 
+/// Build a Close frame without ever putting a reporting sentinel (1005 or
+/// 1006) on the wire. A peer close with no status (reported as 1005) is
+/// answered with a statusless Close payload; 1006 marks an abnormal end and
+/// is never a sendable frame code.
+fn close_frame(code: u16, reason: &[u8]) -> fastwebsockets::Frame<'static> {
+    use fastwebsockets::{Frame, Payload};
+    if matches!(code, 1005 | 1006) {
+        Frame::close_raw(Payload::Owned(Vec::new()))
+    } else {
+        Frame::close(code, reason)
+    }
+}
+
 async fn write_ws_out<S>(ws: &PumpWriter<S>, out: cello::js::WsOut) -> bool
 where
     S: tokio::io::AsyncWrite + Unpin,
@@ -1700,7 +1755,7 @@ where
     let frame = match out {
         cello::js::WsOut::Text(text) => Frame::text(text.into_bytes().into()),
         cello::js::WsOut::Binary(data) => Frame::binary(data.into()),
-        cello::js::WsOut::Close(code, reason) => Frame::close(code, reason.as_bytes()),
+        cello::js::WsOut::Close(code, reason) => close_frame(code, reason.as_bytes()),
         // A pre-registration burst flushes its overload marker into this
         // never-budgeted pipe: end the socket loudly with the 1011 the
         // isolate forwarder would have sent.
@@ -1741,11 +1796,7 @@ where
         matches!(
             cello::asyncrt::timeout(
                 PUMP_SEND_PROGRESS_TIMEOUT,
-                pump_write_frame(
-                    writer,
-                    fastwebsockets::Frame::close(code, close.1.as_bytes()),
-                    None,
-                ),
+                pump_write_frame(writer, close_frame(code, close.1.as_bytes()), None,),
             )
             .await,
             Ok(Ok(()))
@@ -2268,10 +2319,7 @@ where
                                     PUMP_SEND_PROGRESS_TIMEOUT,
                                     pump_write_frame(
                                         &writer,
-                                        fastwebsockets::Frame::close(
-                                            code,
-                                            close.state.1.as_bytes(),
-                                        ),
+                                        close_frame(code, close.state.1.as_bytes()),
                                         None,
                                     ),
                                 )
@@ -2312,10 +2360,7 @@ where
                                     PUMP_SEND_PROGRESS_TIMEOUT,
                                     pump_write_frame(
                                         &writer,
-                                        fastwebsockets::Frame::close(
-                                            code,
-                                            reason.as_bytes(),
-                                        ),
+                                        close_frame(code, reason.as_bytes()),
                                         None,
                                     ),
                                 )
@@ -2442,16 +2487,22 @@ async fn worker_websocket_task<S>(
     // exact code and reason; wait for that frame, ignoring a read-side EOF
     // because a half-closed peer can still receive our reply. Workerd holds
     // the native socket for the handler.
+    let mut transport_failed = false;
     if close.initiator == CloseInitiator::Peer && !auto_replied {
-        await_close_outputs(&writer, &mut outputs, &budget, std::future::pending::<()>()).await;
+        transport_failed =
+            await_close_outputs(&writer, &mut outputs, &budget, std::future::pending::<()>()).await
+                == CloseWaitEnd::TransportFailed;
     }
     // The close frame the worker or its peer observed is the last write on
     // the socket: linger so a peer still sending cannot answer it with an
     // RST that discards it. The worker already got the close above, and this
     // path has no app handle to ask about a node drain. A poisoned writer
     // lingers too: no further frame may follow the partial one, but the
-    // flush, the FIN, and the drain keep whatever did cross readable.
-    writer.linger_close(true).await;
+    // flush, the FIN, and the drain keep whatever did cross readable. A real
+    // transport failure has no readable peer left: drop it and end the hold.
+    if !transport_failed {
+        writer.linger_close(true).await;
+    }
     // Leave the isolate's pull endpoint in place until its waiting __ws_next
     // consumes the queued terminal; dropping the handoff here would make the
     // next poll synthesize "socket is not registered" before the close event.
@@ -2517,11 +2568,7 @@ where
         cello::js::WsOut::Close(code, reason) => matches!(
             cello::asyncrt::timeout(
                 PUMP_SEND_PROGRESS_TIMEOUT,
-                pump_write_frame(
-                    writer,
-                    fastwebsockets::Frame::close(code, reason.as_bytes()),
-                    None,
-                )
+                pump_write_frame(writer, close_frame(code, reason.as_bytes()), None,)
             )
             .await,
             Ok(Ok(()))
@@ -2549,36 +2596,63 @@ where
 /// A read-side EOF alone is not a reason to stop: the peer may have shut down
 /// only its write side and still be waiting for our delayed reply. Workerd
 /// keeps the write side until that reply is written or the write fails.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CloseWaitEnd {
+    /// The application's Close crossed the wire.
+    Replied,
+    /// The owning cell retired or released the socket.
+    Released,
+    /// The transport failed (reset, EPIPE, or a failed write).
+    TransportFailed,
+    /// The output channel closed without a Close.
+    Closed,
+}
+
 async fn await_close_outputs<S, R>(
     writer: &PumpWriter<S>,
     outputs: &mut mpsc::UnboundedReceiver<cello::js::WsOut>,
     budget: &cello::js::WsPipeBudget,
     release: R,
-) -> bool
+) -> CloseWaitEnd
 where
-    S: tokio::io::AsyncWrite + Unpin,
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
     R: std::future::Future<Output = ()>,
 {
     let app_reply = async {
         while !writer.poisoned() {
             let Some(output) = outputs.recv().await else {
-                return false;
+                return CloseWaitEnd::Closed;
             };
             if let data @ (cello::js::WsOut::Text(_) | cello::js::WsOut::Binary(_)) = &output {
                 budget.release(cello::js::ws_out_bytes(data));
             }
             let is_close = matches!(output, cello::js::WsOut::Close(_, _));
             if !write_close_output(writer, output).await {
-                return false;
+                return CloseWaitEnd::TransportFailed;
             }
             if is_close {
-                return true;
+                return CloseWaitEnd::Replied;
             }
         }
-        false
+        CloseWaitEnd::TransportFailed
+    };
+    // A clean read EOF is a half-close: the peer may still receive a delayed
+    // reply, so it never ends the hold. A read error is a real transport
+    // failure (ECONNRESET etc.): release everything and end the hold.
+    let read_failure = async {
+        let mut read = writer.teardown.read.clone();
+        let mut buf = [0u8; 1024];
+        loop {
+            match tokio::io::AsyncReadExt::read(&mut read, &mut buf).await {
+                Ok(0) => std::future::pending::<()>().await,
+                Ok(_) => {}
+                Err(_) => return,
+            }
+        }
     };
     cello::asyncrt::select! {
-        _ = release => false,
+        _ = release => CloseWaitEnd::Released,
+        _ = read_failure => CloseWaitEnd::TransportFailed,
         sent = app_reply => sent,
     }
 }
@@ -2704,6 +2778,7 @@ pub(super) async fn websocket_task<S>(
         // A manual peer close holds the socket open until the handler answers
         // (even after an await), an owning cell retires a hibernatable
         // unanswered socket, or the write side fails.
+        let mut transport_failed = false;
         if manual_peer_close && !app.is_draining() {
             let (retire_rx, _retire_guard) = match retire {
                 Some((rx, guard)) => (Some(rx), Some(guard)),
@@ -2711,7 +2786,7 @@ pub(super) async fn websocket_task<S>(
             };
             let retired = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             let retired_signal = retired.clone();
-            await_close_outputs(writer, &mut outputs, &budget, async move {
+            let wait_end = await_close_outputs(writer, &mut outputs, &budget, async move {
                 if let Some(rx) = retire_rx {
                     let _ = rx.await;
                     retired_signal.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -2721,6 +2796,7 @@ pub(super) async fn websocket_task<S>(
             })
             .await;
             cell_retired = retired.load(std::sync::atomic::Ordering::SeqCst);
+            transport_failed = wait_end == CloseWaitEnd::TransportFailed;
         } else {
             let _handler_sent_close = drain_close_outputs(writer, &mut outputs, &budget).await;
         }
@@ -2731,9 +2807,11 @@ pub(super) async fn websocket_task<S>(
         // (no drain), so the transport and registration release promptly.
         // This is the one call site that does not linger for a poisoned
         // writer: the writer was dropped above before the close handler ran.
-        writer
-            .linger_close(!app.is_draining() && !cell_retired)
-            .await;
+        if !transport_failed {
+            writer
+                .linger_close(!app.is_draining() && !cell_retired)
+                .await;
+        }
     }
     app.websocket_closed(route.cell().to_string(), target.id);
     cello::js::ws_unregister(target.id);

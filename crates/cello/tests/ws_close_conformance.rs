@@ -259,6 +259,28 @@ fn ws_connect(addr: &str, path: &str) -> TcpStream {
     stream
 }
 
+/// Close a client TCP stream with SO_LINGER=0 so the kernel sends RST
+/// instead of FIN: the transport failure the host must distinguish from a
+/// clean half-close.
+fn tcp_reset(stream: TcpStream) {
+    use std::os::fd::AsRawFd;
+    let linger = libc::linger {
+        l_onoff: 1,
+        l_linger: 0,
+    };
+    let result = unsafe {
+        libc::setsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_LINGER,
+            &linger as *const _ as *const libc::c_void,
+            std::mem::size_of::<libc::linger>() as libc::socklen_t,
+        )
+    };
+    assert_eq!(result, 0, "setsockopt SO_LINGER");
+    drop(stream);
+}
+
 fn send_client_frame(stream: &mut TcpStream, opcode: u8, payload: &[u8]) {
     const MASK: [u8; 4] = [0x11, 0x22, 0x33, 0x44];
     let mut frame = vec![0x80 | opcode];
@@ -601,13 +623,18 @@ impl RawDialServer {
         close_reason: &str,
         linger: Duration,
     ) -> Self {
+        let mut payload = close_code.to_be_bytes().to_vec();
+        payload.extend_from_slice(close_reason.as_bytes());
+        Self::start_with_payload(wait_ready, payload, linger)
+    }
+
+    fn start_with_payload(wait_ready: bool, close_payload: Vec<u8>, linger: Duration) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind raw dial server");
         let port = listener.local_addr().expect("dial server addr").port();
         let received = Arc::new(Mutex::new(Vec::new()));
         let sink = received.clone();
         let saw_eof = Arc::new(Mutex::new(false));
         let eof_sink = saw_eof.clone();
-        let close_reason = close_reason.to_string();
         let handle = thread::spawn(move || {
             let (mut stream, _) = listener.accept().expect("accept dial");
             stream
@@ -676,10 +703,8 @@ impl RawDialServer {
                     }
                 }
             }
-            let mut payload = close_code.to_be_bytes().to_vec();
-            payload.extend_from_slice(close_reason.as_bytes());
-            let mut frame = vec![0x88, payload.len() as u8];
-            frame.extend_from_slice(&payload);
+            let mut frame = vec![0x88, close_payload.len() as u8];
+            frame.extend_from_slice(&close_payload);
             stream.write_all(&frame).expect("server close write");
             stream.set_read_timeout(Some(linger)).expect("echo timeout");
             let mut got = Vec::new();
@@ -723,7 +748,7 @@ impl RawDialServer {
         self.received.lock().unwrap().clone()
     }
 
-    fn close_frames(&mut self) -> Vec<(u16, String)> {
+    fn close_payloads(&mut self) -> Vec<Vec<u8>> {
         let raw = self.finish();
         let mut frames = Vec::new();
         let mut index = 0usize;
@@ -767,14 +792,162 @@ impl RawDialServer {
                     *byte ^= mask[offset % 4];
                 }
             }
-            if opcode == 0x8 && body.len() >= 2 {
-                frames.push((
-                    u16::from_be_bytes([body[0], body[1]]),
-                    String::from_utf8_lossy(&body[2..]).to_string(),
-                ));
+            if opcode == 0x8 {
+                frames.push(body);
             }
         }
         frames
+    }
+
+    fn close_frames(&mut self) -> Vec<(u16, String)> {
+        self.close_payloads()
+            .into_iter()
+            .filter(|body| body.len() >= 2)
+            .map(|body| {
+                (
+                    u16::from_be_bytes([body[0], body[1]]),
+                    String::from_utf8_lossy(&body[2..]).to_string(),
+                )
+            })
+            .collect()
+    }
+}
+
+struct RawDialFleet {
+    http_url: String,
+    saw_eofs: Arc<Mutex<Vec<bool>>>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl RawDialFleet {
+    fn start(count: usize, close_code: u16, close_reason: &str, linger: Duration) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind raw dial fleet");
+        let port = listener.local_addr().expect("fleet addr").port();
+        let saw_eofs = Arc::new(Mutex::new(vec![false; count]));
+        let eof_sink = saw_eofs.clone();
+        let close_reason = close_reason.to_string();
+        let handle = thread::spawn(move || {
+            let mut workers = Vec::with_capacity(count);
+            for index in 0..count {
+                let (mut stream, _) = listener.accept().expect("accept fleet dial");
+                let eof_sink = eof_sink.clone();
+                let close_reason = close_reason.clone();
+                workers.push(thread::spawn(move || {
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(5)))
+                        .expect("fleet handshake timeout");
+                    let mut head = Vec::new();
+                    let mut buf = [0u8; 1024];
+                    while !head.windows(4).any(|window| window == b"\r\n\r\n") {
+                        let read = stream.read(&mut buf).expect("fleet read handshake");
+                        if read == 0 {
+                            return;
+                        }
+                        head.extend_from_slice(&buf[..read]);
+                    }
+                    let head = String::from_utf8_lossy(&head);
+                    let key = head
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.eq_ignore_ascii_case("sec-websocket-key")
+                                .then(|| value.trim().to_string())
+                        })
+                        .unwrap_or_default();
+                    let mut hasher = Sha1::new();
+                    hasher.update(key.as_bytes());
+                    hasher.update(b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+                    let accept =
+                        base64::engine::general_purpose::STANDARD.encode(hasher.finalize());
+                    let response = format!(
+                        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\
+                         Connection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+                    );
+                    stream
+                        .write_all(response.as_bytes())
+                        .expect("fleet 101 write");
+                    loop {
+                        let header = read_exact(&mut stream, 2, "fleet frame header", "fleet");
+                        let opcode = header[0] & 0x0f;
+                        let masked = header[1] & 0x80 != 0;
+                        let mut len = (header[1] & 0x7f) as usize;
+                        if len == 126 {
+                            let ext = read_exact(&mut stream, 2, "fleet frame len", "fleet");
+                            len = u16::from_be_bytes([ext[0], ext[1]]) as usize;
+                        } else if len == 127 {
+                            let ext = read_exact(&mut stream, 8, "fleet frame len", "fleet");
+                            len = u64::from_be_bytes([
+                                ext[0], ext[1], ext[2], ext[3], ext[4], ext[5], ext[6], ext[7],
+                            ]) as usize;
+                        }
+                        let mask = if masked {
+                            let raw = read_exact(&mut stream, 4, "fleet mask", "fleet");
+                            [raw[0], raw[1], raw[2], raw[3]]
+                        } else {
+                            [0, 0, 0, 0]
+                        };
+                        let mut body = read_exact(&mut stream, len, "fleet frame body", "fleet");
+                        if masked {
+                            for (offset, byte) in body.iter_mut().enumerate() {
+                                *byte ^= mask[offset % 4];
+                            }
+                        }
+                        if opcode == 0x8 {
+                            return;
+                        }
+                        if opcode == 0x1 && body == b"ready" {
+                            break;
+                        }
+                    }
+                    let mut payload = close_code.to_be_bytes().to_vec();
+                    payload.extend_from_slice(close_reason.as_bytes());
+                    let mut frame = vec![0x88, payload.len() as u8];
+                    frame.extend_from_slice(&payload);
+                    stream.write_all(&frame).expect("fleet close write");
+                    stream
+                        .set_read_timeout(Some(linger))
+                        .expect("fleet echo timeout");
+                    let mut buf = [0u8; 1024];
+                    loop {
+                        match stream.read(&mut buf) {
+                            Ok(0) => {
+                                eof_sink.lock().unwrap()[index] = true;
+                                break;
+                            }
+                            Ok(_) => {}
+                            Err(error)
+                                if matches!(
+                                    error.kind(),
+                                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                                ) =>
+                            {
+                                break;
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                }));
+            }
+            for worker in workers {
+                let _ = worker.join();
+            }
+        });
+        Self {
+            http_url: format!("http://127.0.0.1:{port}/"),
+            saw_eofs,
+            handle: Some(handle),
+        }
+    }
+
+    fn all_eof(&self) -> bool {
+        let eofs = self.saw_eofs.lock().unwrap();
+        !eofs.is_empty() && eofs.iter().all(|saw| *saw)
+    }
+
+    fn finish(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            handle.join().expect("raw dial fleet joins");
+        }
     }
 }
 
@@ -1189,6 +1362,195 @@ fn tcp_half_close_still_receives_delayed_close_reply() {
         log.iter().any(|row| row["event"] == "close-called"),
         "delayed Worker reply ran after client half-close: {log:?}"
     );
+}
+
+#[test]
+fn cell_owned_outbound_peer_close_releases_on_do_eviction() {
+    let fixture = fixture_dir();
+    let project = fixture_tempdir("cello-ws-cell-outbound-evict-");
+    copy_dir(&fixture, project.path());
+    let node = TestNode::boot_with_env(project.path(), &[("CELLO_TEST_WAIT", "1")]);
+
+    let (status, body) = get(&node.public, "/sock/scope?name=dial-many").expect("scope");
+    assert_eq!(status, 200, "{body}");
+    let scope: String = serde_json::from_str::<serde_json::Value>(&body).expect("scope json")
+        ["scope"]
+        .as_str()
+        .expect("scope string")
+        .to_string();
+
+    let mut fleet = RawDialFleet::start(20, 1003, "remote", Duration::from_secs(4));
+    let target = fleet.http_url.replace(':', "%3A").replace('/', "%2F");
+    let path = format!("/sock/dial-many?name=dial-many&n=20&target={target}");
+    let (status, body) = http_get_timeout(&node.public, &path, Duration::from_secs(10))
+        .unwrap_or_else(|error| panic!("GET {path}: {error}"));
+    assert_eq!(status, 200, "dial-many failed: {body}");
+    assert_eq!(body, "{\"accepted\":20}");
+    let start = Instant::now();
+    loop {
+        if sock_log(&node.public, "dial-many").len() >= 20 {
+            break;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "only {} of 20 cell-owned outbound close events ran",
+            sock_log(&node.public, "dial-many").len()
+        );
+        thread::sleep(Duration::from_millis(30));
+    }
+    assert!(
+        !fleet.all_eof(),
+        "cell-owned outbound sockets closed before DO eviction"
+    );
+
+    let (status, response) = get(&node.internal, &format!("/evict/{scope}"))
+        .unwrap_or_else(|error| panic!("evict {scope}: {error}"));
+    assert_eq!(status, 200, "evict {scope}: {response}");
+
+    let start = Instant::now();
+    loop {
+        if fleet.all_eof() {
+            break;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "cell-owned outbound sockets stayed connected after DO eviction; diag={:?}",
+            get(&node.public, "/ws-diagnostics")
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+    let start = Instant::now();
+    loop {
+        let (status, body) = get(&node.public, "/ws-diagnostics").expect("diagnostics");
+        assert_eq!(status, 200, "diagnostics: {body}");
+        let counts: serde_json::Value = serde_json::from_str(&body).expect("diagnostics json");
+        if counts
+            .as_object()
+            .is_some_and(|object| object.values().all(|value| value.as_u64() == Some(0)))
+        {
+            break;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "evicted cell-owned outbound sockets left registry state: {body}"
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+    fleet.finish();
+}
+
+#[test]
+fn peer_reset_after_close_cancels_holds_and_delayed_handlers() {
+    let fixture = fixture_dir();
+    let project = fixture_tempdir("cello-ws-reset-holds-");
+    copy_dir(&fixture, project.path());
+    let node = TestNode::boot_with_env(project.path(), &[("CELLO_TEST_WAIT", "1")]);
+
+    const SOCKETS: usize = 30;
+    let mut streams = Vec::with_capacity(SOCKETS);
+    for index in 0..SOCKETS {
+        let name = format!("reset-{index}");
+        let mut stream = ws_connect(&node.public, &format!("/worker-reset-close?name={name}"));
+        send_client_frame(&mut stream, 0x8, &[0x03, 0xe8, b'o', b'k']);
+        let start = Instant::now();
+        loop {
+            if !events(&node.public, &name).is_empty() {
+                break;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "{name}: close event never arrived"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+        streams.push(stream);
+    }
+    for stream in streams {
+        tcp_reset(stream);
+    }
+
+    // The close handler's 600 ms timer must be cancelled with the hold once
+    // the reset is observed; no delayed continuation may run.
+    thread::sleep(Duration::from_millis(950));
+    for index in 0..SOCKETS {
+        let name = format!("reset-{index}");
+        let log = events(&node.public, &name);
+        assert_eq!(
+            log.len(),
+            1,
+            "{name}: delayed close handler ran after reset: {log:?}"
+        );
+    }
+
+    let start = Instant::now();
+    loop {
+        let (status, body) = get(&node.public, "/ws-diagnostics").expect("diagnostics");
+        assert_eq!(status, 200, "diagnostics: {body}");
+        let counts: serde_json::Value = serde_json::from_str(&body).expect("diagnostics json");
+        if counts
+            .as_object()
+            .is_some_and(|object| object.values().all(|value| value.as_u64() == Some(0)))
+        {
+            break;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "peer reset left registry state: {body}"
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn empty_peer_close_replies_with_statusless_close_payload() {
+    let fixture = fixture_dir();
+    let project = fixture_tempdir("cello-ws-empty-close-");
+    copy_dir(&fixture, project.path());
+    let wrangler = std::fs::read_to_string(project.path().join("wrangler.json"))
+        .expect("read fixture wrangler");
+    let wrangler = wrangler.replace(
+        "  \"compatibility_flags\": [\"web_socket_manual_reply_to_close\"],\n",
+        "",
+    );
+    std::fs::write(project.path().join("wrangler.json"), wrangler).expect("write wrangler");
+    let node = TestNode::boot(project.path());
+
+    // A peer Close with no status arriving before accept reports 1005 in the
+    // close event; the automatic reply must carry an empty Close payload, not
+    // the forbidden 1005 status bytes.
+    let mut server =
+        RawDialServer::start_with_payload(false, Vec::new(), Duration::from_millis(400));
+    let target = server.http_url.replace(':', "%3A").replace('/', "%2F");
+    let path = format!("/worker-preaccept-empty?name=empty-pre&target={target}");
+    let (status, body) =
+        get(&node.public, &path).unwrap_or_else(|error| panic!("GET {path}: {error}"));
+    assert_eq!(status, 200, "pre-accept empty close: {body}");
+    assert!(!body.contains("error"), "pre-accept dial failed: {body}");
+    assert_eq!(
+        server.close_payloads(),
+        vec![Vec::<u8>::new()],
+        "empty pre-accept Close reply must have no status payload"
+    );
+    let log = await_events(&node.public, "empty-pre");
+    assert_eq!(log[0]["event"], "close", "{log:?}");
+    assert_eq!(
+        log[0]["code"], 1005,
+        "event reports statusless 1005: {log:?}"
+    );
+    assert_eq!(log[0]["reason"], "", "statusless close reason: {log:?}");
+
+    // The host pump's auto-echo of a peer Close with no status is statusless
+    // as well.
+    let mut stream = ws_connect(&node.public, "/peer-drop?name=empty-echo");
+    send_client_frame(&mut stream, 0x8, &[]);
+    let frame = read_server_frame(&mut stream, "empty-echo");
+    assert_eq!(frame.0, 0x8, "expected a Close frame");
+    assert!(
+        frame.1.is_empty(),
+        "auto reply put a status on an empty Close: {:?}",
+        frame.1
+    );
+    drop(stream);
 }
 
 #[test]

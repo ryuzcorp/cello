@@ -108,6 +108,31 @@ export class Sock extends DurableObject {
       });
       return new Response(null, { status: 101, webSocket: client });
     }
+    if (path === "/sock/dial-many") {
+      const name = url.searchParams.get("name") || "dial-many";
+      const target = url.searchParams.get("target");
+      const n = Number(url.searchParams.get("n") || "20");
+      this.logs.set(name, []);
+      const list = [];
+      for (let i = 0; i < n; i++) {
+        const response = await fetch(target, { headers: { Upgrade: "websocket" } });
+        const ws = response.webSocket;
+        ws.accept({ allowHalfOpen: true });
+        ws.addEventListener("close", (event) => {
+          this.log(name, {
+            event: "close",
+            index: i,
+            code: event.code,
+            reason: event.reason,
+            wasClean: event.wasClean,
+          });
+        });
+        list.push(ws);
+        ws.send("ready");
+      }
+      this.sockets.set(name, list);
+      return Response.json({ accepted: n });
+    }
     if (path === "/sock/hold") {
       const name = url.searchParams.get("name") || "hold";
       this.logs.set(name, []);
@@ -296,6 +321,46 @@ export default {
             state: ws.readyState,
           });
         });
+        return Response.json({ accepted: true });
+      } catch (error) {
+        return Response.json({ error: String(error?.message ?? error) });
+      }
+    }
+    if (url.pathname === "/worker-reset-close") {
+      const name = url.searchParams.get("name") || "worker-reset";
+      return open(name, (server) => {
+        server.addEventListener("close", () => {
+          (async () => {
+            await sleep(600);
+            record(name, { event: "timer-fired" });
+            try {
+              server.close(1003, "late");
+              record(name, { event: "close-called", state: server.readyState });
+            } catch (error) {
+              record(name, { event: "close-error", message: String(error?.message ?? error) });
+            }
+          })();
+        });
+      });
+    }
+    if (url.pathname === "/worker-preaccept-empty") {
+      const name = url.searchParams.get("name") || "empty-preaccept";
+      const target = url.searchParams.get("target");
+      events.set(name, []);
+      try {
+        const response = await fetch(target, { headers: { Upgrade: "websocket" } });
+        const ws = response.webSocket;
+        ws.addEventListener("close", (event) => {
+          record(name, {
+            event: "close",
+            code: event.code,
+            reason: event.reason,
+            wasClean: event.wasClean,
+            state: ws.readyState,
+          });
+        });
+        await sleep(150);
+        ws.accept();
         return Response.json({ accepted: true });
       } catch (error) {
         return Response.json({ error: String(error?.message ?? error) });
