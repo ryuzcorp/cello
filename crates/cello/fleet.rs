@@ -873,6 +873,30 @@ pub async fn run_deploy(arguments: Vec<String>) -> anyhow::Result<()> {
              (or CELLO_BUCKET)"
         );
     }
+    let store = if options.dry_run {
+        None
+    } else {
+        let bucket = options.bucket.clone().expect("validated deployment bucket");
+        let store = bucket_client(&bucket, options.endpoint.as_deref(), &region)?;
+        validate_bucket(&store).await?;
+        let mut explicit = std::collections::BTreeMap::new();
+        match std::mem::replace(&mut options.vars, deploy::VarOverrides::None) {
+            deploy::VarOverrides::Secrets {
+                explicit: entries, ..
+            } => explicit = entries,
+            deploy::VarOverrides::None => {}
+            other => options.vars = other,
+        }
+        let script_name = deploy::project_script_name(options.config.clone())?;
+        let inherited = deploy::inherited_secrets(&store, &script_name).await?;
+        if !explicit.is_empty() || !inherited.is_empty() {
+            options.vars = deploy::VarOverrides::Secrets {
+                explicit,
+                inherited,
+            };
+        }
+        Some(store)
+    };
     let built = deploy::build(&options)?;
     built.report();
     // A local file, before anything reaches the bucket: a bad path fails the
@@ -894,9 +918,7 @@ pub async fn run_deploy(arguments: Vec<String>) -> anyhow::Result<()> {
         return out.finish();
     }
 
-    let bucket = options.bucket.expect("validated deployment bucket");
-    let store = bucket_client(&bucket, options.endpoint.as_deref(), &region)?;
-    validate_bucket(&store).await?;
+    let store = store.expect("deployment bucket opened before the build");
     crate::wake_format::ensure_ready(&store).await?;
     let started = std::time::Instant::now();
     if options.no_activate {
@@ -1484,6 +1506,7 @@ fn service_bindings(manifest: &Manifest) -> Vec<(String, String, Option<String>)
 
 fn worker_vars(manifest: &Manifest) -> Vec<(String, String)> {
     bindings(manifest, "plain_text")
+        .chain(bindings(manifest, "secret_text"))
         .filter_map(|binding| {
             Some((
                 binding.get("name")?.as_str()?.to_string(),

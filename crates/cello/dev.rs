@@ -730,12 +730,14 @@ fn read_dev_vars(config: &Path) -> anyhow::Result<deploy::VarOverrides> {
     // as in Wrangler, so an entry that the project keeps in `.env` for
     // another tool does not reach the Worker beside it.
     if let Some(contents) = read_optional(&config.with_file_name(".dev.vars"))? {
-        return Ok(deploy::VarOverrides::DevVars(parse_dotenv(&contents)));
+        return Ok(deploy::VarOverrides::DevVars(
+            crate::env_vars::parse_dotenv(&contents),
+        ));
     }
     let mut vars = BTreeMap::new();
     for name in [".env", ".env.local"] {
         if let Some(contents) = read_optional(&config.with_file_name(name))? {
-            vars.extend(parse_dotenv(&contents));
+            vars.extend(crate::env_vars::parse_dotenv(&contents));
         }
     }
     Ok(deploy::VarOverrides::DotEnv(vars))
@@ -751,71 +753,6 @@ fn read_optional(path: &Path) -> anyhow::Result<Option<String>> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error).with_context(|| format!("read {}", path.display())),
     }
-}
-
-fn parse_dotenv(contents: &str) -> BTreeMap<String, String> {
-    let mut vars = BTreeMap::new();
-    let mut lines = contents.lines();
-    while let Some(line) = lines.next() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        // dotenv accepts the `export NAME=value` form of a shell-sourced
-        // file. Without the strip, the name `export NAME` fails binding
-        // validation, and a `.env` that loaded before stops the build.
-        let line = line.strip_prefix("export ").map_or(line, str::trim_start);
-        let Some((name, value)) = line.split_once('=') else {
-            continue;
-        };
-        let (name, value) = (name.trim(), value.trim());
-        if name.is_empty() {
-            continue;
-        }
-        let value = match quoted_lines(value, &mut lines) {
-            Some(value) => value,
-            // One matched pair of quotes comes off; a lone quote is part of
-            // the value, as in dotenv, so a secret that ends in one survives.
-            None => ['"', '\'']
-                .into_iter()
-                .find_map(|quote| value.strip_prefix(quote)?.strip_suffix(quote))
-                .unwrap_or(value)
-                .to_string(),
-        };
-        vars.insert(name.to_string(), value);
-    }
-    vars
-}
-
-/// A quoted value that continues on the following lines, as dotenv reads a
-/// PEM key, joined by newlines without its quotes. Line by line, each base64
-/// line of the key became a variable of its own or a name that fails binding
-/// validation. `None` leaves `lines` untouched: the value ends on its own
-/// line, or no later line closes the quote, so the opening quote is a lone
-/// character of a one-line value.
-fn quoted_lines(value: &str, lines: &mut std::str::Lines<'_>) -> Option<String> {
-    let quote = value
-        .chars()
-        .next()
-        .filter(|quote| matches!(quote, '"' | '\''))?;
-    let first = &value[1..];
-    if first.ends_with(quote) {
-        return None;
-    }
-    let mut rest = lines.clone();
-    let mut joined = first.to_string();
-    while let Some(line) = rest.next() {
-        joined.push('\n');
-        match line.trim_end().strip_suffix(quote) {
-            Some(last) => {
-                joined.push_str(last);
-                *lines = rest;
-                return Some(joined);
-            }
-            None => joined.push_str(line),
-        }
-    }
-    None
 }
 
 async fn deploy_project(config: &Path, store: &Store, logs: bool) -> anyhow::Result<()> {

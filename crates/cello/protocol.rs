@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 /// `deploy/<script>/<version>/manifest.json` — the normalized thing cello reads
 /// to know what to run. The script name is deployment identity, not a fleet
 /// selector: one fleet has one current application.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Manifest {
     #[serde(default = "legacy_manifest_schema_version")]
     pub schema_version: u32,
@@ -55,6 +55,53 @@ pub struct Manifest {
     pub raw_metadata: serde_json::Value,
 }
 
+impl std::fmt::Debug for Manifest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Manifest")
+            .field("schema_version", &self.schema_version)
+            .field("version", &self.version)
+            .field("script_name", &self.script_name)
+            .field("main_module", &self.main_module)
+            .field("do_classes", &self.do_classes)
+            .field("sqlite_classes", &self.sqlite_classes)
+            .field("modules", &self.modules)
+            .field("assets", &self.assets)
+            .field("crons", &self.crons)
+            .field("queue_consumers", &self.queue_consumers)
+            .field("containers", &self.containers)
+            .field("fence_image", &self.fence_image)
+            .field("required_features", &self.required_features)
+            .field("raw_metadata", &redacted_metadata(&self.raw_metadata))
+            .finish()
+    }
+}
+
+/// Metadata safe to print or log: every `secret_text` binding's value is
+/// replaced with Wrangler's mask, so a deployment's secrets never reach
+/// stderr, logs, or a debug dump. Serialization still carries the real
+/// value: the bucket manifest is how a node reads the bound secret.
+pub fn redacted_metadata(metadata: &serde_json::Value) -> serde_json::Value {
+    let mut redacted = metadata.clone();
+    if let Some(bindings) = redacted
+        .get_mut("bindings")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        for binding in bindings {
+            if binding.get("type").and_then(serde_json::Value::as_str) != Some("secret_text") {
+                continue;
+            }
+            if let Some(fields) = binding.as_object_mut() {
+                for key in ["text", "value"] {
+                    if fields.contains_key(key) {
+                        fields.insert(key.to_string(), serde_json::json!("********"));
+                    }
+                }
+            }
+        }
+    }
+    redacted
+}
+
 fn legacy_manifest_schema_version() -> u32 {
     1
 }
@@ -75,6 +122,7 @@ pub const SUPPORTED_DEPLOYMENT_FEATURES: &[&str] = &[
     FEATURE_WASM_V1,
     FEATURE_WORKFLOWS_V1,
     FEATURE_PYTHON_WORKERS_V1,
+    FEATURE_SECRET_TEXT_V1,
 ];
 
 pub const FEATURE_ASSETS_V1: &str = "assets-v1";
@@ -116,6 +164,12 @@ pub const FEATURE_WORKFLOWS_V1: &str = "workflows-v1";
 /// because its reserved class is in `do_classes` and the loader refuses a
 /// class it does not know.
 pub const FEATURE_KV_V1: &str = "kv-v1";
+
+/// A deployment with `secret_text` bindings from `cello deploy --secrets-file`.
+/// Required because an older node ignores the type when building `env` and
+/// would serve the Worker with its secrets missing, only for the first read
+/// to throw at request time.
+pub const FEATURE_SECRET_TEXT_V1: &str = "secret-text-v1";
 
 /// A deployment with a Queue producer or consumer. A node without the broker
 /// would otherwise omit a producer binding or silently stop consuming.

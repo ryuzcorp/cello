@@ -48,7 +48,7 @@ A durable `log/<session>.bundle-*.loss.json` names acknowledged rows a session d
 ## Deploy and release
 
 ```sh
-cello deploy [PROJECT] --bucket NAME [--dry-run] [--no-activate] [--sourcemap PATH] [--read-root DIR]... [--config PATH] [--json]
+cello deploy [PROJECT] --bucket NAME [--dry-run] [--no-activate] [--sourcemap PATH] [--read-root DIR]... [--secrets-file PATH] [--config PATH] [--json]
 cello versions [SCRIPT] --bucket NAME [--json]
 cello activate SCRIPT=VERSION... --bucket NAME [--primary SCRIPT] [--json]
 cello discard SCRIPT=VERSION... --bucket NAME [--json]
@@ -56,6 +56,8 @@ cello invoke SCRIPT=VERSION... --path PATH --bucket NAME [--target SCRIPT] [--me
 ```
 
 `PROJECT` is a directory or a Wrangler config, defaulting to the working directory. `--dry-run` bundles and prints the version without writing. `--no-activate` uploads and validates without moving any pointer. `--sourcemap PATH` writes the Worker's source map to a file; the deployed bytes are identical with or without it. `--read-root DIR` (repeatable) names a directory beyond the project that build inputs may come from; only the operator sets it, on the command line.
+
+`--secrets-file PATH` reads a JSON object of string values or dotenv `NAME=value` lines and deploys each entry as a `secret_text` binding readable as `env.NAME`. An entry overrides a config `vars` entry of the same name, collides with any other binding, and inherits unmentioned secrets from the currently active deployment; values are never printed or included in `--dry-run`/`--json` output or errors. See [Deploy an application](../guides/deploy.md).
 
 `versions` lists the immutable deployments in the bucket, marking the serving generation `current`; an optional `SCRIPT` narrows the rows. It then lists every node lease with the deployment that node actually adopted — `stale` when the node is behind the pointer, `unknown` when its lease predates serving reports — so an orchestrator can tell a correct deploy from a stale fleet. `activate` replaces the fleet-wide pointer in one write, so nodes adopt the whole generation at once. Never run `activate` concurrently with another `activate` or `deploy`. `discard` deletes staged versions no pointer names; shared content-addressed objects stay.
 

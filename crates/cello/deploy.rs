@@ -1,4 +1,4 @@
-// Modified by Ryuz Corp (Cello): idempotent content-tagged image create; tag-race tests run the fake engine through sh; deploy --sourcemap writes the bundle's external map; service binding targets validated at deploy; staged activation; deploy --sourcemap collects the no_bundle sibling map; staged invoke shares the version-ref parsing; deploy reads stay inside the project; deploy --read-root bounds bundling and container builds; durable object bindings with a foreign script_name are refused (upstream #312); image tars upload multipart (upstream #307); cello versions lists deployed versions (upstream #181); CELLO_NODE binding reservation (upstream #219).
+// Modified by Ryuz Corp (Cello): idempotent content-tagged image create; tag-race tests run the fake engine through sh; deploy --sourcemap writes the bundle's external map; service binding targets validated at deploy; staged activation; deploy --sourcemap collects the no_bundle sibling map; staged invoke shares the version-ref parsing; deploy reads stay inside the project; deploy --read-root bounds bundling and container builds; durable object bindings with a foreign script_name are refused (upstream #312); image tars upload multipart (upstream #307); cello versions lists deployed versions (upstream #181); CELLO_NODE binding reservation (upstream #219); deploy --secrets-file secret_text bindings (upstream #403).
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
 
 // Deployment is an operator control-plane path outside the Actor execution
@@ -20,8 +20,8 @@ use crate::protocol::{
     DeployPointer, Manifest, ModuleKind, ModuleRef, QueueConsumerAttachment, QueueConsumerConfig,
     QueueConsumerDeployment, Rollout, RunWorkerFirst, FEATURE_ASSETS_V1, FEATURE_CONTAINERS_V1,
     FEATURE_CRON_V1, FEATURE_D1_V1, FEATURE_KV_V1, FEATURE_PYTHON_WORKERS_V1, FEATURE_QUEUES_V1,
-    FEATURE_R2_V1, FEATURE_SQLITE_VEC_V1, FEATURE_WASM_V1, FEATURE_WORKFLOWS_V1,
-    QUEUE_CONSUMER_ATTACHMENT_SCHEMA_VERSION,
+    FEATURE_R2_V1, FEATURE_SECRET_TEXT_V1, FEATURE_SQLITE_VEC_V1, FEATURE_WASM_V1,
+    FEATURE_WORKFLOWS_V1, QUEUE_CONSUMER_ATTACHMENT_SCHEMA_VERSION,
 };
 use anyhow::{anyhow, bail, Context};
 use flate2::write::GzEncoder;
@@ -215,8 +215,10 @@ pub struct Options {
     pub dry_run: bool,
     pub json: bool,
     /// Worker variables that override the `vars` of the config. `cello dev`
-    /// reads them from `.dev.vars` or the dotenv files; `cello deploy`
-    /// supplies none, so a local credential cannot reach a fleet.
+    /// reads them from `.dev.vars` or the dotenv files; `cello deploy` carries
+    /// `secret_text` bindings from `--secrets-file` and the script's
+    /// currently active deployment, so a local `.dev.vars` still cannot reach
+    /// a fleet unless the operator names it with `--secrets-file`.
     pub vars: VarOverrides,
     /// Keep container images in the local engine instead of saving them to
     /// the bucket. `cello dev` runs its node on the same engine that built
@@ -256,6 +258,16 @@ pub enum VarOverrides {
     /// instead stops a `cello dev` that `wrangler dev` runs, and the only
     /// workaround is an empty `.dev.vars`.
     DotEnv(BTreeMap<String, String>),
+    /// Deploy-time secrets. `explicit` comes from `--secrets-file`; its
+    /// entries become `secret_text` bindings and replace a config var of the
+    /// same name, as Wrangler does. `inherited` comes from the script's
+    /// currently active deployment and yields to any binding the config now
+    /// declares, mirroring Wrangler's `keep_secrets` behavior for secrets the
+    /// deploy does not mention. Values are never printed.
+    Secrets {
+        explicit: BTreeMap<String, String>,
+        inherited: BTreeMap<String, String>,
+    },
 }
 
 pub fn print_help() {
@@ -263,13 +275,13 @@ pub fn print_help() {
 USAGE:\n  cello deploy [PROJECT] --bucket [s3://|gs://|az://]NAME[/PREFIX] [OPTIONS]\n\n\
 PROJECT is a directory or a Wrangler config; it defaults to the working\n\
 directory, where cello looks for wrangler.jsonc or wrangler.json.\n\n\
-OPTIONS:\n  --sourcemap PATH       Write the Worker's source map to PATH: the bundled JS\n                         entry's external map, or the `no_bundle` entry's sibling\n                         `<entry>.map`; never wasm siblings. Asset-only and Python\n                         projects, and `no_bundle` entries without a sibling map,\n                         warn and write nothing. The deployed bytes are identical\n                         with or without it\n  --read-root DIR        A directory beyond the project that build inputs may\n                         come from: esbuild's inputs and `containers[].image`\n                         Dockerfiles with their build contexts. Repeatable\n  --config PATH          Same as passing PROJECT positionally\n  --bucket [s3://|gs://|az://]NAME[/PREFIX]\n                         Fleet bucket and prefix; defaults to CELLO_BUCKET.\n                         gs:// selects a Google Cloud Storage bucket, az://\n                         an Azure Blob Storage container with its account in\n                         AZURE_STORAGE_ACCOUNT_NAME; cello then rejects\n                         --endpoint and ignores --region\n  --endpoint URL         S3-compatible endpoint; defaults to S3_ENDPOINT\n  --region REGION        Storage region; defaults to AWS_REGION\n  --dry-run              Bundle and print the version without writing\n  --no-activate          Upload and validate without moving any pointer;\n                         the staged version serves only once `cello activate`\n                         names it\n  --json                 Print the deployment as one JSON object\n  -h, --help             Show this help\n\n\
+OPTIONS:\n  --sourcemap PATH       Write the Worker's source map to PATH: the bundled JS\n                         entry's external map, or the `no_bundle` entry's sibling\n                         `<entry>.map`; never wasm siblings. Asset-only and Python\n                         projects, and `no_bundle` entries without a sibling map,\n                         warn and write nothing. The deployed bytes are identical\n                         with or without it\n  --read-root DIR        A directory beyond the project that build inputs may\n                         come from: esbuild's inputs and `containers[].image`\n                         Dockerfiles with their build contexts. Repeatable\n  --secrets-file PATH    Read deploy secrets from PATH: a JSON object of string\n                         values or dotenv `NAME=value` lines. Each becomes a\n                         `secret_text` binding readable as `env.NAME`, and\n                         overrides a config var of the same name. Secrets of the\n                         currently active deployment that PATH does not mention\n                         are inherited; values are never printed\n  --config PATH          Same as passing PROJECT positionally\n  --bucket [s3://|gs://|az://]NAME[/PREFIX]\n                         Fleet bucket and prefix; defaults to CELLO_BUCKET.\n                         gs:// selects a Google Cloud Storage bucket, az://\n                         an Azure Blob Storage container with its account in\n                         AZURE_STORAGE_ACCOUNT_NAME; cello then rejects\n                         --endpoint and ignores --region\n  --endpoint URL         S3-compatible endpoint; defaults to S3_ENDPOINT\n  --region REGION        Storage region; defaults to AWS_REGION\n  --dry-run              Bundle and print the version without writing\n  --no-activate          Upload and validate without moving any pointer;\n                         the staged version serves only once `cello activate`\n                         names it\n  --json                 Print the deployment as one JSON object\n  -h, --help             Show this help\n\n\
 Credentials come from the standard AWS credential chain, from Google\n\
 Application Default Credentials for a gs:// bucket, or from an Azure storage\n\
 account key, managed identity, or workload identity for an az:// bucket.\n\n\
 Worker projects require `esbuild` on PATH; asset-only projects do not. Static\n\
-assets, service bindings, and string vars are supported. Routes are not; use\n\
-Wrangler for route configuration.\n\
+assets, service bindings, string vars, and deploy-time secrets (--secrets-file)\n\
+are supported. Routes are not; use Wrangler for route configuration.\n\
 A running node polls the deployment pointer and adopts the new version in\n\
 place; nothing restarts. Never run deploy concurrently with another deploy\n\
 or activate."
@@ -329,6 +341,16 @@ pub fn options_from_arguments(
                     arguments.next().context("--read-root requires a value")?,
                 ));
             }
+            "--secrets-file" => {
+                let value = arguments
+                    .next()
+                    .context("--secrets-file requires a value")?;
+                let explicit = parse_secrets_file(Path::new(&value))?;
+                options.vars = VarOverrides::Secrets {
+                    explicit,
+                    inherited: BTreeMap::new(),
+                };
+            }
             other if other.starts_with('-') => {
                 bail!("unknown argument for `cello deploy`: {other}")
             }
@@ -337,6 +359,84 @@ pub fn options_from_arguments(
         }
     }
     Ok(Some(options))
+}
+
+/// Read `cello deploy --secrets-file`: a JSON object of string values or a
+/// dotenv file of `NAME=value` lines, matching Wrangler's accepted formats.
+/// Every error names the path, key, or line number only — never a value.
+pub fn parse_secrets_file(path: &Path) -> anyhow::Result<BTreeMap<String, String>> {
+    let contents = std::fs::read_to_string(path)
+        .with_context(|| format!("read secrets file {}", path.display()))?;
+    parse_secrets_contents(path, &contents)
+}
+
+fn parse_secrets_contents(path: &Path, contents: &str) -> anyhow::Result<BTreeMap<String, String>> {
+    match serde_json::from_str::<Value>(contents) {
+        Ok(value) => parse_json_secrets(path, value),
+        Err(json_error) => {
+            let trimmed = contents.trim_start();
+            if trimmed.starts_with('{') || trimmed.starts_with('[') {
+                return Err(json_error)
+                    .with_context(|| format!("parse secrets file {} as JSON", path.display()));
+            }
+            let secrets = crate::env_vars::parse_dotenv_strict(contents)
+                .with_context(|| format!("parse secrets file {}", path.display()))?;
+            if secrets.is_empty() {
+                bail!(
+                    "secrets file {} is not valid: expected a JSON object or dotenv \
+                     NAME=value lines",
+                    path.display()
+                );
+            }
+            Ok(secrets)
+        }
+    }
+}
+
+fn parse_json_secrets(path: &Path, value: Value) -> anyhow::Result<BTreeMap<String, String>> {
+    let Some(object) = value.as_object() else {
+        bail!(
+            "secrets file {} must be a JSON object of string values",
+            path.display()
+        );
+    };
+    let mut secrets = BTreeMap::new();
+    for (name, value) in object {
+        let Some(value) = value.as_str() else {
+            bail!(
+                "secrets file {}: the value for {name:?} must be a string, not {}",
+                path.display(),
+                json_kind(value)
+            );
+        };
+        secrets.insert(name.clone(), value.to_string());
+    }
+    Ok(secrets)
+}
+
+fn json_kind(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "a boolean",
+        Value::Number(_) => "a number",
+        Value::String(_) => "a string",
+        Value::Array(_) => "an array",
+        Value::Object(_) => "an object",
+    }
+}
+
+/// The script name of a Wrangler project, for reading its active deployment
+/// before the build computes with inherited secrets.
+pub fn project_script_name(config: Option<PathBuf>) -> anyhow::Result<String> {
+    let (path, root) = resolve_project_config(config)?;
+    let source =
+        std::fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
+    let config: Value = serde_json::from_str(&strip_jsonc(&source))
+        .with_context(|| format!("parse {}", path.display()))?;
+    let object = config
+        .as_object()
+        .ok_or_else(|| anyhow!("{} is not a JSON object", path.display()))?;
+    read_script_name(object, &root, false)
 }
 
 #[derive(Debug)]
@@ -609,6 +709,59 @@ pub async fn list_versions(
     entries
         .sort_by(|left, right| (&left.script, &left.version).cmp(&(&right.script, &right.version)));
     Ok(entries)
+}
+
+/// The `secret_text` bindings of the script's currently active deployment.
+///
+/// A deploy inherits every secret its own file or config does not mention,
+/// matching Wrangler's `keep_secrets` behavior: secrets are never deleted by
+/// a deployment. A missing named pointer or manifest means there is no
+/// previous deployment, so nothing is inherited.
+pub async fn inherited_secrets(
+    bucket: &Bucket,
+    script_name: &str,
+) -> anyhow::Result<BTreeMap<String, String>> {
+    let pointer_key = format!("deploy/{script_name}/current.json");
+    let Some((pointer_body, _)) = bucket.get(&pointer_key).await? else {
+        return Ok(BTreeMap::new());
+    };
+    let pointer: DeployPointer =
+        serde_json::from_slice(&pointer_body).with_context(|| format!("decode {pointer_key}"))?;
+    anyhow::ensure!(
+        pointer.script_name.as_deref() == Some(script_name),
+        "named deployment pointer {pointer_key} does not identify script {script_name:?}"
+    );
+    let manifest_key = format!("{}/manifest.json", pointer.prefix);
+    let (manifest_body, _) = bucket
+        .get(&manifest_key)
+        .await?
+        .with_context(|| format!("read {manifest_key}"))?;
+    let manifest: Manifest =
+        serde_json::from_slice(&manifest_body).with_context(|| format!("decode {manifest_key}"))?;
+    anyhow::ensure!(
+        manifest.script_name == script_name,
+        "named deployment pointer {pointer_key} resolved script {:?}",
+        manifest.script_name
+    );
+    Ok(secret_text_bindings(&manifest))
+}
+
+/// Every `secret_text` binding in a manifest, by environment name.
+pub fn secret_text_bindings(manifest: &Manifest) -> BTreeMap<String, String> {
+    manifest
+        .raw_metadata
+        .get("bindings")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|binding| binding.get("type").and_then(Value::as_str) == Some("secret_text"))
+        .filter_map(|binding| {
+            Some((
+                binding.get("name")?.as_str()?.to_string(),
+                binding.get("text")?.as_str()?.to_string(),
+            ))
+        })
+        .collect()
 }
 
 /// What a config resolves to once the allowlist has been applied.
@@ -894,6 +1047,9 @@ impl Built {
                         format!("env.{name} (Text)"),
                         "Environment Variable".to_string(),
                     )),
+                    Some("secret_text") => {
+                        Some((format!("env.{name} (Secret)"), "Secret".to_string()))
+                    }
                     _ => None,
                 }
             })
@@ -1102,6 +1258,15 @@ fn build_inner(options: &Options, allow_missing_name: bool) -> anyhow::Result<Bu
         // partially deserializing the manifest and failing at worker load.
         required_features: {
             let mut features = Vec::new();
+            let has_secrets = project
+                .metadata
+                .get("bindings")
+                .and_then(Value::as_array)
+                .is_some_and(|bindings| {
+                    bindings.iter().any(|binding| {
+                        binding.get("type").and_then(Value::as_str) == Some("secret_text")
+                    })
+                });
             if built_assets.is_some() {
                 features.push(FEATURE_ASSETS_V1.to_string());
             }
@@ -1134,6 +1299,9 @@ fn build_inner(options: &Options, allow_missing_name: bool) -> anyhow::Result<Bu
             }
             if python_runtime {
                 features.push(FEATURE_PYTHON_WORKERS_V1.to_string());
+            }
+            if has_secrets {
+                features.push(FEATURE_SECRET_TEXT_V1.to_string());
             }
             features
         },
@@ -3068,6 +3236,32 @@ pub(crate) fn resolve_config(given: Option<PathBuf>) -> anyhow::Result<PathBuf> 
     )
 }
 
+fn read_script_name(
+    object: &Map<String, Value>,
+    root: &Path,
+    allow_missing_name: bool,
+) -> anyhow::Result<String> {
+    let script_name = match object.get("name") {
+        // `cello dev` serves a nameless project under a stable local
+        // default; every other path still requires `name`, so a nameless
+        // project cannot reach a fleet. Only a missing key falls back: a
+        // present `name` of the wrong type is refused on every path, with
+        // the deploy wording unchanged.
+        None if allow_missing_name => local_default_name(root),
+        None => bail!("config has no `name`"),
+        Some(Value::String(name)) => name.clone(),
+        Some(_) if allow_missing_name => bail!("config `name` must be a string"),
+        Some(_) => bail!("config has no `name`"),
+    };
+    if !valid_script_name(&script_name) {
+        bail!(
+            "config `name` must contain 1 to {MAX_SCRIPT_NAME_BYTES} bytes of lowercase \
+             ASCII letters, digits, or internal hyphens: {script_name:?}"
+        );
+    }
+    Ok(script_name)
+}
+
 fn read_project(
     path: &Path,
     root: &Path,
@@ -3095,24 +3289,7 @@ fn read_project(
         );
     }
 
-    let script_name = match object.get("name") {
-        // `cello dev` serves a nameless project under a stable local
-        // default; every other path still requires `name`, so a nameless
-        // project cannot reach a fleet. Only a missing key falls back: a
-        // present `name` of the wrong type is refused on every path, with
-        // the deploy wording unchanged.
-        None if allow_missing_name => local_default_name(root),
-        None => bail!("config has no `name`"),
-        Some(Value::String(name)) => name.clone(),
-        Some(_) if allow_missing_name => bail!("config `name` must be a string"),
-        Some(_) => bail!("config has no `name`"),
-    };
-    if !valid_script_name(&script_name) {
-        bail!(
-            "config `name` must contain 1 to {MAX_SCRIPT_NAME_BYTES} bytes of lowercase \
-             ASCII letters, digits, or internal hyphens: {script_name:?}"
-        );
-    }
+    let script_name = read_script_name(object, root, allow_missing_name)?;
     let main = object
         .get("main")
         .map(|value| {
@@ -3729,14 +3906,22 @@ fn read_project(
         }
         Some(_) => bail!("config `vars` must be an object"),
     }
-    // An asset-only project has no Worker to hand a variable to, so `vars`
-    // and dotenv files beside it are accepted and ignored — as wrangler
-    // serves them — and never become bindings: pushing them below would
-    // leak their values into the generated deployment. Every other
-    // binding kind stays refused by the guard below.
+    // An asset-only project has no Worker to hand a variable to, so `vars`,
+    // dotenv files, and deploy-time secrets beside it are accepted and
+    // ignored — as wrangler serves them — and never become bindings: pushing
+    // them below would leak their values into the generated deployment. Every
+    // other binding kind stays refused by the guard below.
     if main.is_some() {
+        let empty_secrets = BTreeMap::new();
+        let (explicit_secrets, inherited_secrets) = match overrides {
+            VarOverrides::Secrets {
+                explicit,
+                inherited,
+            } => (explicit, inherited),
+            _ => (&empty_secrets, &empty_secrets),
+        };
         match overrides {
-            VarOverrides::None => {}
+            VarOverrides::None | VarOverrides::Secrets { .. } => {}
             VarOverrides::DevVars(entries) => vars.extend(
                 entries
                     .iter()
@@ -3771,12 +3956,58 @@ fn read_project(
                 }
             }
         }
+        // Wrangler's `--secrets-file` overwrites a var of the same name in
+        // the upload's binding map; a binding of any other kind keeps its
+        // name and fails the uniqueness check below.
+        for name in explicit_secrets.keys() {
+            vars.remove(name.as_str());
+        }
+        let mut taken: BTreeSet<String> = bindings
+            .iter()
+            .filter_map(|binding| {
+                binding
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            })
+            .chain(
+                assets
+                    .as_ref()
+                    .and_then(|assets| assets.config.binding.clone()),
+            )
+            .collect();
+        taken.extend(vars.keys().map(|name| name.to_string()));
         for (name, value) in &vars {
             if !valid_binding(name) {
                 bail!("invalid var binding name: {name:?}");
             }
             bindings.push(json!({
                 "type": "plain_text",
+                "name": name,
+                "text": value,
+            }));
+        }
+        for (name, value) in inherited_secrets {
+            // A binding the config now declares owns its name: Wrangler's
+            // keep_secrets only preserves secrets the deploy does not replace.
+            if explicit_secrets.contains_key(name) || taken.contains(name) {
+                continue;
+            }
+            if !valid_binding(name) {
+                bail!("invalid secret binding name: {name:?}");
+            }
+            bindings.push(json!({
+                "type": "secret_text",
+                "name": name,
+                "text": value,
+            }));
+        }
+        for (name, value) in explicit_secrets {
+            if !valid_binding(name) {
+                bail!("invalid secret binding name: {name:?}");
+            }
+            bindings.push(json!({
+                "type": "secret_text",
                 "name": name,
                 "text": value,
             }));
@@ -5586,6 +5817,382 @@ mod tests {
                 "the refusal must name the reservation: {error:?}"
             ),
         }
+    }
+
+    fn deploy_secrets_project(dir: &Path, extra_config: &str) -> PathBuf {
+        std::fs::write(
+            dir.join("wrangler.json"),
+            format!(
+                "{{\"name\": \"secret-app\", \"main\": \"index.js\", \
+                  \"compatibility_date\": \"2026-01-01\"{extra_config}}}"
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("index.js"),
+            "export default { fetch() { return new Response('ok'); } }",
+        )
+        .unwrap();
+        dir.join("wrangler.json")
+    }
+
+    fn secret_binding<'a>(project: &'a Project, name: &str, kind: &str) -> Option<&'a Value> {
+        project.metadata["bindings"]
+            .as_array()?
+            .iter()
+            .find(|binding| {
+                binding.get("name").and_then(Value::as_str) == Some(name)
+                    && binding.get("type").and_then(Value::as_str) == Some(kind)
+            })
+    }
+
+    #[test]
+    fn deploy_options_parse_secrets_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("secrets.json");
+        std::fs::write(&file, r#"{"TOKEN":"s3cr3t"}"#).unwrap();
+        let options = options_from_arguments(
+            ["app", "--dry-run", "--secrets-file", file.to_str().unwrap()].map(str::to_string),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(options.dry_run);
+        assert_eq!(options.config, Some(PathBuf::from("app")));
+        match options.vars {
+            VarOverrides::Secrets {
+                explicit,
+                inherited,
+            } => {
+                assert_eq!(explicit.get("TOKEN").map(String::as_str), Some("s3cr3t"));
+                assert!(inherited.is_empty());
+            }
+            _ => panic!("--secrets-file must produce Secrets overrides"),
+        }
+        let error = match options_from_arguments(["app", "--secrets-file"].map(str::to_string)) {
+            Err(error) => error,
+            Ok(_) => panic!("a missing path is refused"),
+        };
+        assert!(
+            format!("{error:#}").contains("--secrets-file requires a value"),
+            "unexpected error: {error:#}"
+        );
+    }
+
+    #[test]
+    fn secrets_file_reads_json_and_dotenv() {
+        let dir = tempfile::tempdir().unwrap();
+        let json = dir.path().join("secrets.json");
+        std::fs::write(&json, r#"{"TOKEN":"s3cr3t","EMPTY":"","QUOTED":"a=b"}"#).unwrap();
+        assert_eq!(
+            parse_secrets_file(&json).unwrap(),
+            BTreeMap::from([
+                ("TOKEN".to_string(), "s3cr3t".to_string()),
+                ("EMPTY".to_string(), String::new()),
+                ("QUOTED".to_string(), "a=b".to_string()),
+            ])
+        );
+        let dotenv = dir.path().join("secrets.env");
+        std::fs::write(
+            &dotenv,
+            "# comment\nexport TOKEN=\"s3cr3t\"\nOTHER='p@ss'\nPEM=\"line1\nline2\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            parse_secrets_file(&dotenv).unwrap(),
+            BTreeMap::from([
+                ("TOKEN".to_string(), "s3cr3t".to_string()),
+                ("OTHER".to_string(), "p@ss".to_string()),
+                ("PEM".to_string(), "line1\nline2".to_string()),
+            ])
+        );
+        let plain = dir.path().join("plain.env");
+        std::fs::write(&plain, "TOKEN=s3cr3t\n").unwrap();
+        assert_eq!(
+            parse_secrets_file(&plain).unwrap(),
+            BTreeMap::from([("TOKEN".to_string(), "s3cr3t".to_string())])
+        );
+        let empty_json = dir.path().join("empty.json");
+        std::fs::write(&empty_json, "{}").unwrap();
+        assert!(parse_secrets_file(&empty_json).unwrap().is_empty());
+    }
+
+    #[test]
+    fn secrets_file_rejects_bad_input_without_echoing_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing.json");
+        let error = format!("{:#}", parse_secrets_file(&missing).unwrap_err());
+        assert!(
+            error.contains("read secrets file") && error.contains("missing.json"),
+            "missing file must name the path: {error}"
+        );
+
+        let cases = [
+            (
+                "bad.json",
+                r#"{"TOKEN": "do-not-echo"#,
+                "parse secrets file",
+            ),
+            ("array.json", r#"["do-not-echo"]"#, "must be a JSON object"),
+        ];
+        for (name, contents, expected) in cases {
+            let file = dir.path().join(name);
+            std::fs::write(&file, contents).unwrap();
+            let error = format!("{:#}", parse_secrets_file(&file).unwrap_err());
+            assert!(
+                error.contains(expected),
+                "{name}: unexpected error: {error}"
+            );
+            assert!(
+                !error.contains("do-not-echo"),
+                "{name}: error echoed a value: {error}"
+            );
+        }
+
+        let number = dir.path().join("number.json");
+        std::fs::write(&number, r#"{"TOKEN": 987654321}"#).unwrap();
+        let error = format!("{:#}", parse_secrets_file(&number).unwrap_err());
+        assert!(
+            error.contains("value for \"TOKEN\"") && error.contains("must be a string"),
+            "unexpected error: {error}"
+        );
+        assert!(
+            !error.contains("987654321"),
+            "error echoed a value: {error}"
+        );
+
+        let null = dir.path().join("null.json");
+        std::fs::write(&null, r#"{"TOKEN": null}"#).unwrap();
+        let error = format!("{:#}", parse_secrets_file(&null).unwrap_err());
+        assert!(
+            error.contains("must be a string, not null"),
+            "unexpected error: {error}"
+        );
+
+        let malformed = dir.path().join("malformed.env");
+        std::fs::write(&malformed, "TOKEN=s3cr3t-value\nBROKEN-LINE\n").unwrap();
+        let error = format!("{:#}", parse_secrets_file(&malformed).unwrap_err());
+        assert!(
+            error.contains("line 2: expected NAME=value"),
+            "unexpected error: {error}"
+        );
+        assert!(
+            !error.contains("s3cr3t-value"),
+            "error echoed a value: {error}"
+        );
+
+        let comments = dir.path().join("comments.env");
+        std::fs::write(&comments, "# only a comment\n").unwrap();
+        let error = format!("{:#}", parse_secrets_file(&comments).unwrap_err());
+        assert!(error.contains("is not valid"), "unexpected error: {error}");
+    }
+
+    #[test]
+    fn secret_bindings_override_config_vars_and_inherit_unmentioned() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = deploy_secrets_project(
+            dir.path(),
+            r#", "vars": {"PLAIN": "from-config", "OVERRIDE": "from-config", "CONFIG_WINS": "from-config"},
+               "kv_namespaces": [{"binding": "KV", "id": "kv-id"}]"#,
+        );
+        let project = read_project(
+            &config,
+            dir.path(),
+            &VarOverrides::Secrets {
+                explicit: BTreeMap::from([
+                    ("OVERRIDE".to_string(), "secret-value".to_string()),
+                    ("NEW_SECRET".to_string(), "new-value".to_string()),
+                ]),
+                inherited: BTreeMap::from([
+                    ("OLD_SECRET".to_string(), "old-value".to_string()),
+                    ("CONFIG_WINS".to_string(), "inherited".to_string()),
+                    ("KV".to_string(), "inherited".to_string()),
+                ]),
+            },
+            false,
+        )
+        .expect("secrets must deploy");
+        assert_eq!(
+            secret_binding(&project, "OVERRIDE", "secret_text")
+                .and_then(|binding| binding.get("text"))
+                .and_then(Value::as_str),
+            Some("secret-value"),
+            "an explicit secret overrides a config var"
+        );
+        assert!(
+            secret_binding(&project, "OVERRIDE", "plain_text").is_none(),
+            "the overridden var must not remain beside the secret"
+        );
+        assert_eq!(
+            secret_binding(&project, "PLAIN", "plain_text")
+                .and_then(|binding| binding.get("text"))
+                .and_then(Value::as_str),
+            Some("from-config")
+        );
+        assert_eq!(
+            secret_binding(&project, "NEW_SECRET", "secret_text")
+                .and_then(|binding| binding.get("text"))
+                .and_then(Value::as_str),
+            Some("new-value")
+        );
+        assert_eq!(
+            secret_binding(&project, "OLD_SECRET", "secret_text")
+                .and_then(|binding| binding.get("text"))
+                .and_then(Value::as_str),
+            Some("old-value"),
+            "an unmentioned secret is inherited"
+        );
+        assert_eq!(
+            secret_binding(&project, "CONFIG_WINS", "plain_text")
+                .and_then(|binding| binding.get("text"))
+                .and_then(Value::as_str),
+            Some("from-config"),
+            "a binding the config now declares owns its name"
+        );
+        assert!(
+            secret_binding(&project, "CONFIG_WINS", "secret_text").is_none(),
+            "the inherited secret must yield to the config var"
+        );
+        assert!(secret_binding(&project, "KV", "kv").is_some());
+        assert!(
+            secret_binding(&project, "KV", "secret_text").is_none(),
+            "the inherited secret must yield to the KV binding"
+        );
+    }
+
+    #[test]
+    fn secret_names_and_collisions_are_refused_without_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = deploy_secrets_project(
+            dir.path(),
+            r#", "kv_namespaces": [{"binding": "KV", "id": "kv-id"}]"#,
+        );
+        let error = match read_project(
+            &config,
+            dir.path(),
+            &VarOverrides::Secrets {
+                explicit: BTreeMap::from([("bad-name".to_string(), "marker-value".to_string())]),
+                inherited: BTreeMap::new(),
+            },
+            false,
+        ) {
+            Err(error) => error,
+            Ok(_) => panic!("an invalid secret name is refused"),
+        };
+        let message = format!("{error:?}");
+        assert!(
+            message.contains("invalid secret binding name") && message.contains("bad-name"),
+            "unexpected error: {message}"
+        );
+        assert!(!message.contains("marker-value"));
+
+        let error = match read_project(
+            &config,
+            dir.path(),
+            &VarOverrides::Secrets {
+                explicit: BTreeMap::from([("CELLO_NODE".to_string(), "marker-value".to_string())]),
+                inherited: BTreeMap::new(),
+            },
+            false,
+        ) {
+            Err(error) => error,
+            Ok(_) => panic!("CELLO_NODE is reserved"),
+        };
+        let message = format!("{error:?}");
+        assert!(
+            message.contains("reserved for the node's own identity"),
+            "unexpected error: {message}"
+        );
+        assert!(!message.contains("marker-value"));
+
+        let error = match read_project(
+            &config,
+            dir.path(),
+            &VarOverrides::Secrets {
+                explicit: BTreeMap::from([("KV".to_string(), "marker-value".to_string())]),
+                inherited: BTreeMap::new(),
+            },
+            false,
+        ) {
+            Err(error) => error,
+            Ok(_) => panic!("a secret colliding with a non-var binding is refused"),
+        };
+        let message = format!("{error:?}");
+        assert!(
+            message.contains("binding name \"KV\" is declared by both")
+                && message.contains("secret_text"),
+            "unexpected error: {message}"
+        );
+        assert!(!message.contains("marker-value"));
+    }
+
+    #[test]
+    fn asset_only_project_ignores_secrets_like_vars() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("public")).unwrap();
+        std::fs::write(dir.path().join("public/index.html"), "<h1>hi</h1>").unwrap();
+        std::fs::write(
+            dir.path().join("wrangler.json"),
+            "{\"name\": \"static-secrets\", \"compatibility_date\": \"2026-01-01\", \
+              \"assets\": {\"directory\": \"public\"}}",
+        )
+        .unwrap();
+        let config = dir.path().join("wrangler.json");
+        let project = read_project(
+            &config,
+            dir.path(),
+            &VarOverrides::Secrets {
+                explicit: BTreeMap::from([("TOKEN".to_string(), "marker-value".to_string())]),
+                inherited: BTreeMap::new(),
+            },
+            false,
+        )
+        .expect("secrets on an asset-only project are ignored, as vars are");
+        let bindings = project.metadata["bindings"]
+            .as_array()
+            .expect("bindings metadata");
+        assert!(
+            bindings.iter().all(|binding| {
+                binding.get("type").and_then(Value::as_str) != Some("secret_text")
+            }),
+            "no secret may reach an asset-only deployment: {bindings:?}"
+        );
+    }
+
+    #[test]
+    fn secret_deployment_requires_feature_and_redacts_debug() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = deploy_secrets_project(dir.path(), r#", "no_bundle": true"#);
+        let built = build(&Options {
+            config: Some(config),
+            bucket: None,
+            endpoint: None,
+            region: None,
+            dry_run: true,
+            json: false,
+            vars: VarOverrides::Secrets {
+                explicit: BTreeMap::from([(
+                    "TOKEN".to_string(),
+                    "do-not-print-this-value".to_string(),
+                )]),
+                inherited: BTreeMap::new(),
+            },
+            local_images: true,
+            sourcemap: None,
+            no_activate: false,
+            read_roots: Vec::new(),
+        })
+        .expect("secret deployment builds");
+        assert!(built
+            .manifest
+            .required_features
+            .iter()
+            .any(|feature| feature == FEATURE_SECRET_TEXT_V1));
+        let debug = format!("{:?}", built.manifest);
+        assert!(
+            !debug.contains("do-not-print-this-value"),
+            "Manifest Debug leaked a secret: {debug}"
+        );
+        assert!(debug.contains("********"), "secret was not masked: {debug}");
     }
 
     /// A `CELLO_NODE` entry in `.env`/`.env.local` is skipped with a warning,

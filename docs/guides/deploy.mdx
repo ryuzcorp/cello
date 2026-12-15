@@ -16,7 +16,23 @@ cello deploy . \
   --region "$AWS_REGION"
 ```
 
-`cello deploy` supports module Workers, Durable Object bindings, service bindings, variables, cron triggers, D1, KV, queues, R2, workflows, WebAssembly modules, and static assets. Unknown Wrangler keys stop the deploy. Every node verifies each module's SHA-256 digest before building. See [Cloudflare compatibility](/reference/cloudflare-compat) for the full list.
+`cello deploy` supports module Workers, Durable Object bindings, service bindings, variables, deploy-time secrets, cron triggers, D1, KV, queues, R2, workflows, WebAssembly modules, and static assets. Unknown Wrangler keys stop the deploy. Every node verifies each module's SHA-256 digest before building. See [Cloudflare compatibility](/reference/cloudflare-compat) for the full list.
+
+### Deploy-time secrets
+
+Pass `--secrets-file PATH` to upload secrets without committing them to your Wrangler config. The file is either a JSON object of string values or a dotenv file of `NAME=value` lines (matching Wrangler's accepted formats):
+
+```sh
+cello deploy . --secrets-file .secrets.env --bucket "$CELLO_BUCKET"
+```
+
+Each entry becomes a `secret_text` binding readable as `env.NAME`, exactly like a variable. An entry overrides a config `vars` entry of the same name; a collision with any other binding stops the deploy. Missing or unreadable files, malformed JSON or dotenv, non-string JSON values, invalid binding names, and `CELLO_NODE` stop the deploy with an error that names only the path, key, or line number.
+
+Secrets of the currently active deployment that the file does not mention are inherited, matching Wrangler's `keep_secrets` behavior: deploying without `--secrets-file` keeps existing secrets, and a binding your config now declares owns its name. Values are never printed: `--dry-run`, `--json`, progress reports, and error messages show secret binding names only. Asset-only projects ignore deploy-time secrets as they do `vars`.
+
+:::warning[Upgrade every node before deploying secrets]
+A deployment carrying `secret_text` bindings requires the `secret-text-v1` feature (Cello `0.4.3+`). Upgrade every fleet node first.
+:::
 
 ### Read confinement and monorepos
 

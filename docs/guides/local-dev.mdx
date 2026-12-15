@@ -35,7 +35,7 @@ Set `NO_COLOR` to disable ANSI colors, or `FORCE_COLOR` to force color in non-TT
 Lines may start with `export`, and quoted values may span multiple lines (useful for PEM keys). Inline comments after values and variable expansion (`$VAR`) are not supported.
 
 :::warning[Do not commit local files]
-Add `.dev.vars`, `.env`, `.env.local`, and `.cello/` to `.gitignore`. `cello deploy` never reads `.dev.vars` or `.env*` files.
+Add `.dev.vars`, `.env`, `.env.local`, and `.cello/` to `.gitignore`. `cello deploy` never reads `.dev.vars` or `.env*` files; to deploy secrets, name a file explicitly with `cello deploy --secrets-file PATH` (see [Deploy an application](/guides/deploy)).
 :::
 
 In `.env` files, invalid binding names or collisions log a warning and are skipped. In `.dev.vars`, they fail the build.

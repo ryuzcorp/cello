@@ -370,10 +370,10 @@ service; the [KV](../services/kv.md), [R2](../services/r2.md) and
 `env` additionally carries `CELLO_NODE`: the name of the node running your
 code, injected by the host after every deployment binding. A bundle that
 must refuse a credential minted for another region reads this, not
-placement. No deployment may bind the name — `vars`, `.dev.vars`, and
-every other binding kind are refused at deploy time — and a loaded
-Worker's props cannot smuggle it past the host value of an isolate that
-has one.
+placement. No deployment may bind the name — `vars`, `.dev.vars`,
+`--secrets-file`, and every other binding kind are refused at deploy
+time — and a loaded Worker's props cannot smuggle it past the host value
+of an isolate that has one.
 
 In a Worker Loader bundle (`env.LOADER`), a `cloudflare:workers` name
 imported only by a non-entry chunk still resolves: external stubs cover
@@ -1168,6 +1168,14 @@ give one extension different types stop the deployment. Cello already
 applies `CompiledWasm` to `**/*.wasm`, so only that type is valid for
 `.wasm`. `no_bundle` skips esbuild, so `no_bundle` with `define` or
 `rules` stops the deployment.
+
+Deploy-time secrets come from `cello deploy --secrets-file PATH` (a JSON
+object of string values or dotenv `NAME=value` lines). Each entry becomes a
+`secret_text` binding readable as `env.NAME`; an explicit entry replaces a
+config var of the same name, a collision with any other binding stops the
+deploy, and unmentioned secrets are inherited from the currently active
+deployment. Secret values are never printed. Deployments carrying secrets
+require the `secret-text-v1` node feature.
 
 An asset-only project can omit `main`. `cello deploy` refuses an unsafe
 asset path, and `.assetsignore` requires Wrangler.

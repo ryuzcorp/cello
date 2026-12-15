@@ -8,6 +8,7 @@
 //! configuration of a running node.
 
 use anyhow::{anyhow, bail};
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 
 pub const DEFAULT_SHUTDOWN_TOTAL_MS: u64 = 40_000;
@@ -190,7 +191,7 @@ const REMOVED: &[Removed] = &[
     },
     Removed {
         name: "CELLO_VARS_FILE",
-        replacement: "set `vars` in the Wrangler config, or `.dev.vars` for `cello dev`",
+        replacement: "set `vars` in the Wrangler config, `cello deploy --secrets-file PATH` for deploy secrets, or `.dev.vars` for `cello dev`",
         // The former reader used the path verbatim, so `CELLO_VARS_FILE=`
         // selected an empty path and failed instead of doing nothing. An
         // operator must therefore delete the empty setting.
@@ -204,7 +205,7 @@ const REMOVED: &[Removed] = &[
 /// which reads inside a Worker as a missing secret with nothing in the log.
 const REMOVED_PREFIX: (&str, &str) = (
     "CELLO_VAR_",
-    "set `vars` in the Wrangler config, or `.dev.vars` for `cello dev`",
+    "set `vars` in the Wrangler config, `cello deploy --secrets-file PATH` for deploy secrets, or `.dev.vars` for `cello dev`",
 );
 
 /// The pre-rename `CELLD_*` family. Cello 0.1.0 renamed every `CELLD_*`
@@ -446,6 +447,96 @@ fn deploy_credentials_from(
             Ok(Some((access_key_id, secret_access_key, session_token)))
         }
     }
+}
+
+/// Parse a dotenv file for `cello dev`. Malformed lines are skipped, because
+/// `.env` and `.env.local` also serve other tools; the caller validates names
+/// and collisions.
+pub(crate) fn parse_dotenv(contents: &str) -> BTreeMap<String, String> {
+    parse_dotenv_entries(contents, false).expect("lenient dotenv parsing never fails")
+}
+
+/// Parse a dotenv secrets file for `cello deploy --secrets-file`. Every
+/// non-empty, non-comment line must be `NAME=value`; errors name the line
+/// number only, never the line, because the file carries secret values.
+pub(crate) fn parse_dotenv_strict(contents: &str) -> anyhow::Result<BTreeMap<String, String>> {
+    parse_dotenv_entries(contents, true)
+}
+
+fn parse_dotenv_entries(contents: &str, strict: bool) -> anyhow::Result<BTreeMap<String, String>> {
+    let lines: Vec<&str> = contents.lines().collect();
+    let mut vars = BTreeMap::new();
+    let mut index = 0;
+    while index < lines.len() {
+        let line_number = index + 1;
+        let line = lines[index].trim();
+        index += 1;
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        // dotenv accepts the `export NAME=value` form of a shell-sourced
+        // file. Without the strip, the name `export NAME` fails binding
+        // validation, and a `.env` that loaded before stops the build.
+        let line = line.strip_prefix("export ").map_or(line, str::trim_start);
+        let Some((name, value)) = line.split_once('=') else {
+            if strict {
+                bail!("line {line_number}: expected NAME=value");
+            }
+            continue;
+        };
+        let (name, value) = (name.trim(), value.trim());
+        if name.is_empty() {
+            if strict {
+                bail!("line {line_number}: missing variable name");
+            }
+            continue;
+        }
+        let value = match quoted_lines(value, &lines, &mut index) {
+            Some(value) => value,
+            // One matched pair of quotes comes off; a lone quote is part of
+            // the value, as in dotenv, so a secret that ends in one survives.
+            None => ['"', '\'']
+                .into_iter()
+                .find_map(|quote| value.strip_prefix(quote)?.strip_suffix(quote))
+                .unwrap_or(value)
+                .to_string(),
+        };
+        vars.insert(name.to_string(), value);
+    }
+    Ok(vars)
+}
+
+/// A quoted value that continues on the following lines, as dotenv reads a
+/// PEM key, joined by newlines without its quotes. Line by line, each base64
+/// line of the key became a variable of its own or a name that fails binding
+/// validation. `None` leaves `index` untouched: the value ends on its own
+/// line, or no later line closes the quote, so the opening quote is a lone
+/// character of a one-line value.
+fn quoted_lines(value: &str, lines: &[&str], index: &mut usize) -> Option<String> {
+    let quote = value
+        .chars()
+        .next()
+        .filter(|quote| matches!(quote, '"' | '\''))?;
+    let first = &value[1..];
+    if first.ends_with(quote) {
+        return None;
+    }
+    let mut rest = *index;
+    let mut joined = first.to_string();
+    while rest < lines.len() {
+        let line = lines[rest];
+        rest += 1;
+        joined.push('\n');
+        match line.trim_end().strip_suffix(quote) {
+            Some(last) => {
+                joined.push_str(last);
+                *index = rest;
+                return Some(joined);
+            }
+            None => joined.push_str(line),
+        }
+    }
+    None
 }
 
 pub fn value(name: &str) -> anyhow::Result<Option<String>> {
