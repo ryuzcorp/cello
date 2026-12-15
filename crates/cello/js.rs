@@ -7921,6 +7921,9 @@ impl Worker {
         isolate.set_allow_wasm_code_generation_callback(deny_wasm_code_generation);
         // Dynamic `import()` of builtin specifiers; per-import()-call only.
         isolate.set_host_import_module_dynamically_callback(host_import_module_dynamically);
+        // Populates import.meta for the new module registry; the legacy
+        // registry leaves it empty, as V8 does without a callback.
+        isolate.set_host_initialize_import_meta_object_callback(initialize_import_meta);
         let original_heap_limit = isolate.get_heap_statistics().heap_size_limit();
         let heap_limit_state = Arc::new(HeapLimitState {
             excessively_exceeded: AtomicBool::new(false),
@@ -7944,7 +7947,7 @@ impl Worker {
             Arc::as_ptr(&heap_limit_state) as *mut HeapLimitState as *mut std::ffi::c_void;
         isolate.set_slot(heap_limit_state);
         isolate.set_slot(runtime_state.clone());
-        isolate.set_slot(Arc::new(ModuleRegistry::default()));
+        isolate.set_slot(Arc::new(ModuleRegistry::new(compat)));
         isolate.set_slot(loader_owner.clone());
         isolate.set_slot(crate::generation::GenerationTag(config.generation));
         // Retains the config so `/bundle` can project it later. Nothing is
@@ -7990,7 +7993,7 @@ impl Worker {
             populate_process_env(scope, &config)?;
             populate_loader_process_env(scope, &config)?;
 
-            let module = match compile_module(scope, &config.main_module_name, src) {
+            let module = match compile_bundle_module(scope, &config.main_module_name, src) {
                 Some(m) => m,
                 None => return Err(anyhow!("compile: {}", exc!(scope))),
             };
@@ -17291,9 +17294,9 @@ use bootstrap::{
     register_entrypoints, validate_workflow_classes, EmbeddedStartup,
 };
 use modules::{
-    compile_module, host_import_module_dynamically, install_lazy_globals, op_builtin_module,
-    register_loader_modules, register_stubs, register_wasm_modules, resolve_external,
-    ModuleRegistry,
+    compile_bundle_module, host_import_module_dynamically, initialize_import_meta,
+    install_lazy_globals, op_builtin_module, register_loader_modules, register_stubs,
+    register_wasm_modules, resolve_external, ModuleRegistry,
 };
 use v8_strings::key as static_key;
 /// Like `make_request`, but marks the request as incoming. Its signal is
@@ -18099,6 +18102,299 @@ export default { fetch() { return Response.json({ ok: true }); } };
             assert_eq!(
                 errors[0], errors[1],
                 "compile paths must report the same error"
+            );
+        });
+    }
+
+    const MODULE_REGISTRY_NESTED: &str = r#"
+export function probe() {
+  let stack = null;
+  try { throw new Error("nested boom"); } catch (error) { stack = error.stack; }
+  const meta = import.meta;
+  return {
+    url: meta.url === undefined ? "<undefined>" : meta.url,
+    main: meta.main === undefined ? "<undefined>" : meta.main,
+    filename: meta.filename === undefined ? "<undefined>" : meta.filename,
+    dirname: meta.dirname === undefined ? "<undefined>" : meta.dirname,
+    keys: Object.keys(meta).sort(),
+    stack,
+  };
+}
+export async function loadDeep() {
+  const mod = await import("./deep.js");
+  return mod.deep();
+}
+export async function loadBare() {
+  const mod = await import("deep.js");
+  return mod.deep();
+}
+"#;
+
+    const MODULE_REGISTRY_DEEP: &str = r#"
+export function deep() {
+  let stack = null;
+  try { throw new Error("deep boom"); } catch (error) { stack = error.stack; }
+  const m = import.meta;
+  return { url: m.url === undefined ? "<undefined>" : m.url, stack };
+}
+"#;
+
+    const MODULE_REGISTRY_DYNAMIC: &str = r#"
+export function probe() {
+  let stack = null;
+  try { throw new Error("dynamic boom"); } catch (error) { stack = error.stack; }
+  const m = import.meta;
+  return {
+    url: m.url === undefined ? "<undefined>" : m.url,
+    main: m.main === undefined ? "<undefined>" : m.main,
+    stack,
+  };
+}
+"#;
+
+    const MODULE_REGISTRY_PROBE: &str = r#"
+import { probe, loadDeep, loadBare } from "./lib/nested.js";
+const mainMeta = () => {
+  let stack = null;
+  try { throw new Error("main boom"); } catch (error) { stack = error.stack; }
+  const meta = import.meta;
+  return {
+    url: meta.url === undefined ? "<undefined>" : meta.url,
+    main: meta.main === undefined ? "<undefined>" : meta.main,
+    filename: meta.filename === undefined ? "<undefined>" : meta.filename,
+    dirname: meta.dirname === undefined ? "<undefined>" : meta.dirname,
+    resolve: typeof meta.resolve,
+    keys: Object.keys(meta).sort(),
+    stack,
+  };
+};
+export default {
+  async fetch() {
+    const out = { main: mainMeta(), nested: probe(), deep: await loadDeep() };
+    const first = await import("./lib/dynamic.js");
+    out.dynamic = first.probe();
+    if (typeof import.meta.resolve === "function") {
+      out.bare = await loadBare();
+      const second = await import("./lib/dynamic.js?q=1");
+      out.resolved = import.meta.resolve("./lib/nested.js?x#y");
+      out.resolveBare = import.meta.resolve("fs");
+      out.query = second.probe();
+      out.distinct = first !== second;
+    }
+    return Response.json(out);
+  },
+};
+"#;
+
+    fn module_registry_modules() -> Vec<(String, ModuleSource)> {
+        vec![
+            (
+                "lib/nested.js".to_string(),
+                ModuleSource::EsModule(MODULE_REGISTRY_NESTED.to_string()),
+            ),
+            (
+                "lib/deep.js".to_string(),
+                ModuleSource::EsModule(MODULE_REGISTRY_DEEP.to_string()),
+            ),
+            (
+                "lib/dynamic.js".to_string(),
+                ModuleSource::EsModule(MODULE_REGISTRY_DYNAMIC.to_string()),
+            ),
+        ]
+    }
+
+    fn name_of(value: &serde_json::Value) -> &str {
+        value.as_str().expect("string")
+    }
+
+    #[test]
+    fn module_urls_follow_the_new_module_registry() {
+        on_engine_thread(|| {
+            let enabled = Compat {
+                new_module_registry: true,
+                ..Compat::default()
+            };
+            let mut worker = load_with(MODULE_REGISTRY_PROBE, module_registry_modules(), enabled);
+            let answer = fetch(&mut worker, "/");
+            let main = &answer["main"];
+            assert_eq!(name_of(&main["url"]), "file:///bundle/worker.js");
+            assert_eq!(main["main"], serde_json::json!(true));
+            assert_eq!(name_of(&main["filename"]), "/bundle/worker.js");
+            assert_eq!(name_of(&main["dirname"]), "/bundle");
+            assert_eq!(name_of(&main["resolve"]), "function");
+            assert_eq!(
+                main["keys"],
+                serde_json::json!(["dirname", "filename", "main", "resolve", "url"])
+            );
+            let main_stack = name_of(&main["stack"]);
+            assert!(
+                main_stack.contains("(file:///bundle/worker.js:"),
+                "{main_stack}"
+            );
+
+            let nested = &answer["nested"];
+            assert_eq!(name_of(&nested["url"]), "file:///bundle/lib/nested.js");
+            assert_eq!(nested["main"], serde_json::json!(false));
+            assert_eq!(name_of(&nested["filename"]), "/bundle/lib/nested.js");
+            assert_eq!(name_of(&nested["dirname"]), "/bundle/lib");
+            let nested_stack = name_of(&nested["stack"]);
+            assert!(
+                nested_stack.contains("(file:///bundle/lib/nested.js:"),
+                "{nested_stack}"
+            );
+
+            // Bare and relative specifiers resolve against the importer URL.
+            let deep = &answer["deep"];
+            assert_eq!(name_of(&deep["url"]), "file:///bundle/lib/deep.js");
+            let deep_stack = name_of(&deep["stack"]);
+            assert!(
+                deep_stack.contains("(file:///bundle/lib/deep.js:"),
+                "{deep_stack}"
+            );
+
+            let bare = &answer["bare"];
+            assert_eq!(name_of(&bare["url"]), "file:///bundle/lib/deep.js");
+            let bare_stack = name_of(&bare["stack"]);
+            assert!(
+                bare_stack.contains("(file:///bundle/lib/deep.js:"),
+                "{bare_stack}"
+            );
+
+            let dynamic = &answer["dynamic"];
+            assert_eq!(name_of(&dynamic["url"]), "file:///bundle/lib/dynamic.js");
+            assert_eq!(dynamic["main"], serde_json::json!(false));
+            let dynamic_stack = name_of(&dynamic["stack"]);
+            assert!(
+                dynamic_stack.contains("(file:///bundle/lib/dynamic.js:"),
+                "{dynamic_stack}"
+            );
+
+            // A query creates a distinct instance whose import.meta.url keeps
+            // it while its stack frames use the canonical definition URL.
+            let query = &answer["query"];
+            assert_eq!(name_of(&query["url"]), "file:///bundle/lib/dynamic.js?q=1");
+            assert_eq!(answer["distinct"], serde_json::json!(true));
+            assert_eq!(
+                name_of(&answer["resolved"]),
+                "file:///bundle/lib/nested.js?x#y"
+            );
+            assert_eq!(name_of(&answer["resolveBare"]), "node:fs");
+        });
+    }
+
+    #[test]
+    fn module_urls_stay_legacy_without_the_new_module_registry() {
+        on_engine_thread(|| {
+            for compat in [
+                Compat::default(),
+                Compat {
+                    new_module_registry: false,
+                    ..Compat::default()
+                },
+            ] {
+                let mut worker =
+                    load_with(MODULE_REGISTRY_PROBE, module_registry_modules(), compat);
+                let answer = fetch(&mut worker, "/");
+                let main = &answer["main"];
+                assert_eq!(name_of(&main["url"]), "<undefined>");
+                assert_eq!(name_of(&main["main"]), "<undefined>");
+                assert_eq!(main["keys"], serde_json::json!([]));
+                assert_eq!(name_of(&main["resolve"]), "undefined");
+                let main_stack = name_of(&main["stack"]);
+                assert!(main_stack.contains("(worker.js:"), "{main_stack}");
+
+                let nested = &answer["nested"];
+                assert_eq!(name_of(&nested["url"]), "<undefined>");
+                assert_eq!(nested["keys"], serde_json::json!([]));
+                let nested_stack = name_of(&nested["stack"]);
+                assert!(nested_stack.contains("(lib/nested.js:"), "{nested_stack}");
+
+                let deep = &answer["deep"];
+                assert_eq!(name_of(&deep["url"]), "<undefined>");
+                let deep_stack = name_of(&deep["stack"]);
+                assert!(deep_stack.contains("(lib/deep.js:"), "{deep_stack}");
+
+                let dynamic = &answer["dynamic"];
+                assert_eq!(name_of(&dynamic["url"]), "<undefined>");
+                let dynamic_stack = name_of(&dynamic["stack"]);
+                assert!(
+                    dynamic_stack.contains("(lib/dynamic.js:"),
+                    "{dynamic_stack}"
+                );
+            }
+        });
+    }
+
+    const MODULE_REGISTRY_MISSING_PROBE: &str = r#"
+import { meta as queried } from "./lib/static.js?v=1";
+export default {
+  async fetch() {
+    const out = { queried: queried() };
+    try { await import("./missing.js"); } catch (e) { out.missing = String(e.message ?? e); }
+    try { await import("https://[bad"); } catch (e) { out.invalid = { name: e.name, message: e.message }; }
+    try { import.meta.resolve(); } catch (e) { out.noArg = { name: e.name, message: e.message }; }
+    try { import.meta.resolve("https://[bad"); } catch (e) { out.invalidResolve = { name: e.name, message: e.message }; }
+    out.resolvePercent = import.meta.resolve("./%66oo.js");
+    return Response.json(out);
+  },
+};
+"#;
+
+    const MODULE_REGISTRY_STATIC: &str = r#"
+export function meta() {
+  let stack = null;
+  try { throw new Error("static boom"); } catch (error) { stack = error.stack; }
+  const m = import.meta;
+  return { url: m.url, main: m.main, stack };
+}
+"#;
+
+    #[test]
+    fn new_module_registry_reports_missing_and_invalid_specifiers() {
+        on_engine_thread(|| {
+            let compat = Compat {
+                new_module_registry: true,
+                ..Compat::default()
+            };
+            let modules = vec![(
+                "lib/static.js".to_string(),
+                ModuleSource::EsModule(MODULE_REGISTRY_STATIC.to_string()),
+            )];
+            let mut worker = load_with(MODULE_REGISTRY_MISSING_PROBE, modules, compat);
+            let answer = fetch(&mut worker, "/");
+            let queried = &answer["queried"];
+            assert_eq!(name_of(&queried["url"]), "file:///bundle/lib/static.js?v=1");
+            assert_eq!(queried["main"], serde_json::json!(false));
+            let stack = name_of(&queried["stack"]);
+            assert!(stack.contains("(file:///bundle/lib/static.js:"), "{stack}");
+            assert_eq!(
+                name_of(&answer["missing"]),
+                "Module not found: file:///bundle/missing.js"
+            );
+            assert_eq!(
+                answer["invalid"],
+                serde_json::json!({
+                    "name": "TypeError",
+                    "message": "Invalid module specifier: https://[bad",
+                })
+            );
+            assert_eq!(
+                answer["noArg"],
+                serde_json::json!({
+                    "name": "TypeError",
+                    "message": "import.meta.resolve requires a specifier argument",
+                })
+            );
+            assert_eq!(
+                answer["invalidResolve"],
+                serde_json::json!({
+                    "name": "TypeError",
+                    "message": "Invalid module specifier: https://[bad",
+                })
+            );
+            assert_eq!(
+                name_of(&answer["resolvePercent"]),
+                "file:///bundle/%66oo.js"
             );
         });
     }

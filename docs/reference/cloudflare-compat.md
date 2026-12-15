@@ -913,6 +913,25 @@ compatibility setting (including its module registry flag) and recompiles the
 module when that setting differs.
 See [WebAssembly](wasm.md).
 
+### Module identities and `import.meta`
+
+With `new_module_registry`, on by default for compatibility dates on or after
+2026-11-17 and when no date is set, bundle modules are identified by
+percent-encoded `file:///bundle/<module>` URLs, matching workerd. Stack frames
+name their module by that URL (`at file:///bundle/worker.js:L:C`), and relative
+or bare import specifiers, dynamic `import()`, and query/fragment-bearing
+imports resolve against the importing module's URL. `import.meta` exposes
+`url`, `main` (true for the main module), `filename` and `dirname` for `file:`
+URLs, and `resolve(specifier)` (equivalent to `new URL(specifier,
+import.meta.url).href`, mapping bare Node builtin names to `node:`).
+
+`legacy_module_registry` opts out on a dated Worker, and compatibility dates
+before 2026-11-17 keep the legacy behavior: stack frames use bare module names
+(`worker.js:L:C`) and `import.meta` is an empty object. Durable Objects and
+service-binding Workers use their own compatibility settings, and a Worker
+Loader loaded Worker uses its own date and flags with the same
+`file:///bundle/` base and its `mainModule` name.
+
 ### [Performance and timers](https://developers.cloudflare.com/workers/runtime-apis/performance/)
 
 `performance.timeOrigin` is `0`, and `performance.now()` matches
@@ -1086,10 +1105,11 @@ Cello honors these compatibility flags:
   2026-12-01; `no_wasm_source_url_support` opts out. Bundled Wasm stack
   frames use the module's source URL instead of `wasm://wasm/<hash>`.
 - `new_module_registry`, implied for compatibility dates on or after
-  2026-11-17; `legacy_module_registry` opts out. Bundled Wasm source URLs
-  are percent-encoded `file:///bundle/...` URLs under the new registry and
-  bare module names under the legacy registry (when
-  `wasm_source_url_support` is enabled).
+  2026-11-17 and when no compatibility date is set; `legacy_module_registry`
+  opts out. JS module stack frames, `import.meta.url`, module resolution and
+  bundled Wasm source URLs use percent-encoded `file:///bundle/...` URLs under
+  the new registry, and bare module names (with an empty `import.meta`) under
+  the legacy registry.
 - `rpc_dispose_cancels_call`, implied for compatibility dates on or after
   2027-01-12; `no_rpc_dispose_cancels_call` opts out. Disposing an in-flight
   RPC call promise (and `Fetcher.scheduled()` when installed) cancels it and

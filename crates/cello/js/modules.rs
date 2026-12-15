@@ -104,6 +104,19 @@ pub(super) fn compile_module<'s>(
     v8::script_compiler::compile_module(scope, &mut src)
 }
 
+/// Compile a bundle module with the identity workerd's selected module
+/// registry gives it: the canonical `file:///bundle/...` URL under the new
+/// registry, or the bare module name under the legacy one. The script origin
+/// names stack frames and is the default module URL.
+pub(super) fn compile_bundle_module<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    name: &str,
+    src: &str,
+) -> Option<v8::Local<'s, v8::Module>> {
+    let origin = modreg(scope).bundle_id(name);
+    compile_module(scope, &origin, src)
+}
+
 /// specifier -> pre-compiled module. Plain keys serve static resolution, and
 /// `dyn:` keys serve dynamic resolution and cache full-surface builtins.
 ///
@@ -114,12 +127,20 @@ pub(super) fn compile_module<'s>(
 /// stubs, and `dynamic_namespace` could localise a handle belonging to a
 /// different isolate — not a wrong answer but an invalid one. The registry
 /// belongs to the isolate because its contents do.
-#[derive(Default)]
+#[derive(Clone)]
+struct ModuleDefinition {
+    source: String,
+    trusted: bool,
+}
+
 pub(super) struct ModuleRegistry {
+    new_module_registry: bool,
     modules: Mutex<HashMap<String, v8::Global<v8::Module>>>,
     /// Canonical names for source modules. V8 passes only the referrer module
     /// to the static resolve callback, so the registry must retain the name
-    /// that relative imports use as their base.
+    /// that relative imports use as their base. Under the new registry this is
+    /// the module's full URL (including any query or fragment); under the
+    /// legacy registry it is the bare module name.
     source_names: Mutex<Vec<(v8::Global<v8::Module>, String)>>,
     /// The host-generated stubs: the only modules whose `cello:internals`
     /// import resolves. A user module that names the specifier is refused
@@ -127,9 +148,57 @@ pub(super) struct ModuleRegistry {
     /// of every bundle and every loaded worker.
     trusted: Mutex<Vec<v8::Global<v8::Module>>>,
     internals: Mutex<Option<v8::Global<v8::Module>>>,
+    /// Bundle module sources keyed by canonical URL, so a specifier carrying a
+    /// query or fragment can instantiate a distinct module under the new
+    /// registry (the canonical module registered at load is the no-query
+    /// instance).
+    definitions: Mutex<HashMap<String, ModuleDefinition>>,
+    /// Canonical id of the bundle's main module, for `import.meta.main`.
+    main_id: Mutex<Option<String>>,
+}
+
+impl Default for ModuleRegistry {
+    fn default() -> Self {
+        Self::new(Compat::default())
+    }
 }
 
 impl ModuleRegistry {
+    pub(super) fn new(compat: Compat) -> Self {
+        Self {
+            new_module_registry: compat.new_module_registry,
+            modules: Mutex::new(HashMap::new()),
+            source_names: Mutex::new(Vec::new()),
+            trusted: Mutex::new(Vec::new()),
+            internals: Mutex::new(None),
+            definitions: Mutex::new(HashMap::new()),
+            main_id: Mutex::new(None),
+        }
+    }
+
+    /// The canonical id workerd's registry assigns a bundle module name.
+    fn bundle_id(&self, name: &str) -> String {
+        if self.new_module_registry {
+            bundle_module_url(name)
+        } else {
+            name.to_string()
+        }
+    }
+
+    fn set_main_id(&self, name: &str) {
+        *self.main_id.lock().unwrap() = Some(self.bundle_id(name));
+    }
+
+    fn is_main_id(&self, href: &str) -> bool {
+        let Some(main) = self.main_id.lock().unwrap().clone() else {
+            return false;
+        };
+        if main == href {
+            return true;
+        }
+        strip_url_query_and_fragment(href) == main
+    }
+
     /// Register `module` under every spec in `specs`. `trusted` admits it to
     /// `cello:internals`, and is the only way in: every host-generated stub
     /// registers here, and a user module never passes `true`.
@@ -633,6 +702,8 @@ pub(super) fn register_stubs(scope: &mut v8::PinScope, config: &WorkerConfig) {
     let registry = modreg(scope);
     registry.modules.lock().unwrap().clear();
     registry.trusted.lock().unwrap().clear();
+    registry.definitions.lock().unwrap().clear();
+    registry.source_names.lock().unwrap().clear();
     for (spec, names) in &config.main_imports {
         install_lazy_module(scope, spec);
         // `import * as x` binds the whole namespace, so the stub's exports
@@ -654,8 +725,14 @@ pub(super) fn register_stubs(scope: &mut v8::PinScope, config: &WorkerConfig) {
             "export default {};",
             serde_json::to_string(content).unwrap()
         );
-        match compile_module(scope, spec, &s) {
-            Some(m) => modreg(scope).register(scope, [spec.clone()], m, false, None),
+        match compile_bundle_module(scope, spec, &s) {
+            Some(m) => {
+                if modreg(scope).new_module_registry {
+                    register_named_module(scope, spec, m, &s, false);
+                } else {
+                    modreg(scope).register(scope, [spec.clone()], m, false, None);
+                }
+            }
             None => tracing::warn!(%spec, "text module failed to compile"),
         }
     }
@@ -666,28 +743,45 @@ pub(super) fn register_stubs(scope: &mut v8::PinScope, config: &WorkerConfig) {
 }
 
 /// Compile `source` and insert it into the isolate's module registry under
-/// both `name` and `./name`, so bare and relative sibling imports resolve to
-/// one module.
+/// its canonical bundle id (legacy: both `name` and `./name`), so sibling
+/// imports resolve to one module.
 fn register_sibling_module(scope: &mut v8::PinScope, name: &str, source: &str, trusted: bool) {
-    let Some(m) = compile_module(scope, name, source) else {
+    let Some(m) = compile_bundle_module(scope, name, source) else {
         tracing::warn!(%name, "sibling module failed to compile");
         return;
     };
-    register_named_module(scope, name, m, trusted);
+    register_named_module(scope, name, m, source, trusted);
 }
 
 fn register_named_module(
     scope: &mut v8::PinScope,
     name: &str,
     module: v8::Local<v8::Module>,
+    source: &str,
     trusted: bool,
 ) {
+    let registry = modreg(scope);
+    if registry.new_module_registry {
+        let id = registry.bundle_id(name);
+        registry.definitions.lock().unwrap().insert(
+            id.clone(),
+            ModuleDefinition {
+                source: source.to_string(),
+                trusted,
+            },
+        );
+        // The canonical URL is the static id; the `dyn:` key lets import()
+        // serve the same instance without treating it as a narrow builtin stub.
+        let specs = [id.clone(), format!("dyn:{id}")];
+        registry.register(scope, specs, module, trusted, Some(&id));
+        return;
+    }
     // The dynamic key makes the same module available to import() without
     // making a narrow static builtin stub look like a full namespace.
     let specs = [name.to_string(), format!("./{name}")]
         .into_iter()
         .flat_map(|spec| [format!("dyn:{spec}"), spec]);
-    modreg(scope).register(scope, specs, module, trusted, Some(name));
+    registry.register(scope, specs, module, trusted, Some(name));
 }
 
 /// A compiled module's identity: the wire bytes plus the source URL it
@@ -747,11 +841,18 @@ static BUNDLE_BASE_URL: LazyLock<url::Url> =
 /// normalization and percent-encoding (query and fragment dropped, matching
 /// workerd's `processModuleName`). Leading slashes cannot escape the bundle.
 fn bundle_module_url(name: &str) -> String {
+    // WHATWG URL parsing trims leading/trailing C0 controls and spaces.
+    let name = name.trim_matches(|c: char| c <= ' ');
     let mut url = BUNDLE_BASE_URL
         .join(name)
         .unwrap_or_else(|_| (*BUNDLE_BASE_URL).clone());
     url.set_query(None);
     url.set_fragment(None);
+    // Workerd accepts an absolute non-file module URL as its own identity;
+    // only file: URLs are forced under the bundle base.
+    if url.scheme() != "file" {
+        return url.into();
+    }
     if !url.path().starts_with("/bundle/") {
         let path = url.path().trim_start_matches('/');
         url = BUNDLE_BASE_URL
@@ -967,7 +1068,8 @@ pub(super) fn register_loader_modules(
         };
         register_internal_stub(scope, spec, &s);
     }
-    register_named_module(scope, &config.main_module_name, main, false);
+    modreg(scope).set_main_id(&config.main_module_name);
+    register_named_module(scope, &config.main_module_name, main, &config.src, false);
     for (name, source, _imports) in config.es_modules() {
         register_sibling_module(scope, name, source, false);
     }
@@ -996,6 +1098,43 @@ pub(super) fn resolve_external<'s>(
         scope.throw_exception(exception);
         return None;
     }
+    if registry.new_module_registry {
+        // External specifiers (node:*, cloudflare:*, bare node builtins and
+        // cello's own host module) keep their canonical specifier as the key.
+        if is_external(&spec) {
+            let m = registry
+                .modules
+                .lock()
+                .unwrap()
+                .get(&spec)
+                .map(|module| v8::Local::new(scope, module));
+            if m.is_none() {
+                tracing::warn!(%spec, "resolve: no stub for specifier");
+            }
+            return m;
+        }
+        let referrer = registry.source_name(scope, referrer).unwrap_or_default();
+        let resolved = match resolve_url_specifier(&referrer, &spec) {
+            Ok(url) => url,
+            Err(()) => {
+                let message =
+                    v8::String::new(scope, &format!("Invalid module specifier: {spec}")).unwrap();
+                let exception = v8::Exception::type_error(scope, message);
+                scope.throw_exception(exception);
+                return None;
+            }
+        };
+        if let Some(module) = lookup_registered(scope, &resolved) {
+            return Some(module);
+        }
+        if let Some(module) = instantiate_module_variant(scope, &registry, &resolved) {
+            return Some(module);
+        }
+        let message = v8::String::new(scope, &format!("Module not found: {resolved}")).unwrap();
+        let exception = v8::Exception::error(scope, message);
+        scope.throw_exception(exception);
+        return None;
+    }
     let resolved = registry
         .source_name(scope, referrer)
         .and_then(|referrer| resolve_relative_specifier(&referrer, &spec));
@@ -1010,6 +1149,78 @@ pub(super) fn resolve_external<'s>(
         tracing::warn!(%spec, resolved = key, "resolve: no stub for specifier");
     }
     m
+}
+
+/// Resolve a specifier against a module URL the way workerd's new registry
+/// does: relative references (including bare paths) join the referrer URL,
+/// while absolute URLs keep their own origin. A referrer that is not a URL
+/// falls back to the bundle base, as workerd does for scripts outside the
+/// module registry.
+fn resolve_url_specifier(referrer: &str, spec: &str) -> Result<String, ()> {
+    let base = if referrer.is_empty() {
+        (*BUNDLE_BASE_URL).clone()
+    } else {
+        url::Url::parse(referrer).unwrap_or_else(|_| (*BUNDLE_BASE_URL).clone())
+    };
+    base.join(spec).map(String::from).map_err(|_| ())
+}
+
+/// Drop the query and fragment from a module URL, keeping its canonical
+/// definition id.
+fn strip_url_query_and_fragment(href: &str) -> String {
+    match url::Url::parse(href) {
+        Ok(mut url) => {
+            url.set_query(None);
+            url.set_fragment(None);
+            url.into()
+        }
+        Err(_) => href.to_string(),
+    }
+}
+
+fn lookup_registered<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    key: &str,
+) -> Option<v8::Local<'s, v8::Module>> {
+    modreg(scope)
+        .modules
+        .lock()
+        .unwrap()
+        .get(key)
+        .map(|module| v8::Local::new(scope, module))
+}
+
+/// Instantiate a bundle module under a specifier URL that was not registered
+/// at load time, e.g. `./module.js?query` or `./module.js#fragment`. Workerd
+/// resolves the query-free definition and instantiates it under the full URL,
+/// so its `import.meta.url` carries the query while its script origin remains
+/// the canonical definition URL.
+fn instantiate_module_variant<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    registry: &Arc<ModuleRegistry>,
+    full_url: &str,
+) -> Option<v8::Local<'s, v8::Module>> {
+    let definition_id = strip_url_query_and_fragment(full_url);
+    let definition = registry
+        .definitions
+        .lock()
+        .unwrap()
+        .get(&definition_id)
+        .cloned()?;
+    let module = compile_module(scope, &definition_id, &definition.source)?;
+    let global = v8::Global::new(scope, module);
+    if definition.trusted {
+        registry.trusted.lock().unwrap().push(global.clone());
+    }
+    registry
+        .source_names
+        .lock()
+        .unwrap()
+        .push((global.clone(), full_url.to_string()));
+    let mut modules = registry.modules.lock().unwrap();
+    modules.insert(full_url.to_string(), global.clone());
+    modules.insert(format!("dyn:{full_url}"), global);
+    Some(module)
 }
 
 /// Resolve a relative module specifier against the importing module's name.
@@ -1136,7 +1347,7 @@ fn dynamic_module<'s>(
         .unwrap()
         .get(&key)
         .map(|module| v8::Local::new(scope, module));
-    let module = match cached {
+    Ok(match cached {
         Some(module) => module,
         None => {
             let src = full_surface_source(scope, spec, &Default::default())
@@ -1146,14 +1357,33 @@ fn dynamic_module<'s>(
             modreg(scope).register(scope, [key], module, true, None);
             module
         }
+    })
+}
+
+/// Resolve a dynamic import from the new registry: `url` is already resolved
+/// against the importer's canonical URL. A bundle module returns its registered
+/// instance (or a query/fragment variant instantiated from its definition);
+/// anything else is reported the way workerd reports a missing module.
+fn dynamic_bundle_module<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    url: &str,
+) -> Result<v8::Local<'s, v8::Module>> {
+    let registry = modreg(scope);
+    let key = format!("dyn:{url}");
+    let cached = {
+        let modules = registry.modules.lock().unwrap();
+        modules
+            .get(&key)
+            .or_else(|| modules.get(url))
+            .map(|module| v8::Local::new(scope, module))
     };
-    if module.get_status() == v8::ModuleStatus::Uninstantiated {
-        module
-            .instantiate_module(scope, resolve_external)
-            .filter(|linked| *linked)
-            .ok_or_else(|| anyhow!("dynamic module for {spec} did not link"))?;
+    if let Some(module) = cached {
+        return Ok(module);
     }
-    Ok(module)
+    if let Some(module) = instantiate_module_variant(scope, &registry, url) {
+        return Ok(module);
+    }
+    Err(anyhow!("Module not found: {url}"))
 }
 
 fn return_callback_data(
@@ -1164,27 +1394,43 @@ fn return_callback_data(
     rv.set(args.data());
 }
 
-/// Evaluate a dynamic module and translate V8's evaluation promise into the
-/// namespace promise that import() requires. The chain preserves a top-level
-/// await delay and forwards its rejection.
+/// Instantiate and evaluate a dynamic module, translating V8's evaluation
+/// promise into the namespace promise that import() requires.
+fn evaluate_dynamic_module_value<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    label: &str,
+    module: v8::Local<'s, v8::Module>,
+) -> Result<v8::Local<'s, v8::Promise>> {
+    if module.get_status() == v8::ModuleStatus::Uninstantiated {
+        module
+            .instantiate_module(scope, resolve_external)
+            .filter(|linked| *linked)
+            .ok_or_else(|| anyhow!("dynamic module for {label} did not link"))?;
+    }
+    let evaluated = module
+        .evaluate(scope)
+        .ok_or_else(|| anyhow!("dynamic module for {label} threw"))?
+        .try_cast::<v8::Promise>()
+        .map_err(|_| anyhow!("dynamic module for {label} returned no promise"))?;
+    let namespace = module.get_module_namespace();
+    let return_namespace = v8::Function::builder(return_callback_data)
+        .data(namespace)
+        .build(scope)
+        .ok_or_else(|| anyhow!("dynamic module for {label} created no namespace callback"))?;
+    evaluated
+        .then(scope, return_namespace)
+        .ok_or_else(|| anyhow!("dynamic module for {label} created no namespace promise"))
+}
+
+/// Evaluate a dynamic module by specifier for the legacy registry (which
+/// resolves siblings and builtins by their bare names). The chain preserves a
+/// top-level await delay and forwards its rejection.
 fn evaluate_dynamic_module<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     spec: &str,
 ) -> Result<v8::Local<'s, v8::Promise>> {
     let module = dynamic_module(scope, spec)?;
-    let evaluated = module
-        .evaluate(scope)
-        .ok_or_else(|| anyhow!("dynamic module for {spec} threw"))?
-        .try_cast::<v8::Promise>()
-        .map_err(|_| anyhow!("dynamic module for {spec} returned no promise"))?;
-    let namespace = module.get_module_namespace();
-    let return_namespace = v8::Function::builder(return_callback_data)
-        .data(namespace)
-        .build(scope)
-        .ok_or_else(|| anyhow!("dynamic module for {spec} created no namespace callback"))?;
-    evaluated
-        .then(scope, return_namespace)
-        .ok_or_else(|| anyhow!("dynamic module for {spec} created no namespace promise"))
+    evaluate_dynamic_module_value(scope, spec, module)
 }
 
 /// Dynamic `import()` host hook. A loaded Worker's registered siblings resolve
@@ -1201,6 +1447,36 @@ pub(super) fn host_import_module_dynamically<'s>(
     let promise = resolver.get_promise(scope);
     let spec = specifier.to_rust_string_lossy(scope);
     let referrer = resource_name.to_rust_string_lossy(scope);
+    let new_registry = modreg(scope).new_module_registry;
+    if new_registry && spec != INTERNALS_SPECIFIER && !is_external(&spec) {
+        let resolved = match resolve_url_specifier(&referrer, &spec) {
+            Ok(url) => url,
+            Err(()) => {
+                let message =
+                    v8::String::new(scope, &format!("Invalid module specifier: {spec}")).unwrap();
+                let exception = v8::Exception::type_error(scope, message);
+                resolver.reject(scope, exception);
+                return Some(promise);
+            }
+        };
+        let tc = std::pin::pin!(v8::TryCatch::new(scope));
+        let tc = &mut tc.init();
+        match dynamic_bundle_module(tc, &resolved)
+            .and_then(|module| evaluate_dynamic_module_value(tc, &resolved, module))
+        {
+            Ok(import) => return Some(import),
+            Err(error) => {
+                let caught = tc.exception();
+                tc.reset();
+                let exception = caught.unwrap_or_else(|| {
+                    let message = v8::String::new(tc, &error.to_string()).unwrap();
+                    v8::Exception::error(tc, message)
+                });
+                resolver.reject(tc, exception);
+            }
+        }
+        return Some(promise);
+    }
     let resolved = resolve_relative_specifier(&referrer, &spec);
     let spec = resolved.as_deref().unwrap_or(&spec);
     let tc = std::pin::pin!(v8::TryCatch::new(scope));
@@ -1218,6 +1494,104 @@ pub(super) fn host_import_module_dynamically<'s>(
         }
     }
     Some(promise)
+}
+
+fn throw_type_error(scope: &mut v8::PinScope, message: &str) {
+    let message = v8::String::new(scope, message).unwrap();
+    let exception = v8::Exception::type_error(scope, message);
+    scope.throw_exception(exception);
+}
+
+/// `import.meta.resolve(specifier)` for the new registry: equivalent to
+/// `new URL(specifier, import.meta.url).href`, with bare Node builtin names
+/// mapped to their canonical `node:` URL as workerd's node compat does.
+fn import_meta_resolve(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    if args.length() < 1 {
+        throw_type_error(scope, "import.meta.resolve requires a specifier argument");
+        return;
+    }
+    let original = args.get(0).to_rust_string_lossy(scope);
+    let spec = if original == "sys" || original == "node:sys" {
+        "node:util".to_string()
+    } else if original.starts_with("node:") {
+        original.clone()
+    } else if !original.contains(':') && is_external(&original) {
+        format!("node:{original}")
+    } else {
+        original.clone()
+    };
+    let href = args.data().to_rust_string_lossy(scope);
+    let Ok(base) = url::Url::parse(&href) else {
+        throw_type_error(scope, &format!("Invalid module specifier: {spec}"));
+        return;
+    };
+    match base.join(&spec) {
+        Ok(resolved) => {
+            let value = v8::String::new(scope, resolved.as_str()).unwrap();
+            rv.set(value.into());
+        }
+        Err(_) => throw_type_error(scope, &format!("Invalid module specifier: {spec}")),
+    }
+}
+
+fn set_meta_property(
+    scope: &mut v8::PinScope<'_, '_>,
+    meta: v8::Local<v8::Object>,
+    name: &str,
+    value: v8::Local<v8::Value>,
+) {
+    let key = v8::String::new(scope, name).unwrap();
+    let _ = meta.create_data_property(scope, key.into(), value);
+}
+
+/// Host callback that populates `import.meta` for the new module registry.
+/// Workerd exposes `url`, `main`, and `resolve` (plus `filename`/`dirname`
+/// for `file:` URLs); the legacy registry leaves `import.meta` empty, which
+/// V8's default behavior already matches.
+pub(super) extern "C" fn initialize_import_meta(
+    context: v8::Local<v8::Context>,
+    module: v8::Local<v8::Module>,
+    meta: v8::Local<v8::Object>,
+) {
+    v8::callback_scope!(unsafe scope, context);
+    let registry = modreg(scope);
+    if !registry.new_module_registry {
+        return;
+    }
+    let Some(href) = registry.source_name(scope, module) else {
+        return;
+    };
+    let Ok(url) = url::Url::parse(&href) else {
+        return;
+    };
+    let is_main = registry.is_main_id(&href);
+    let main_value: v8::Local<v8::Value> = v8::Boolean::new(scope, is_main).into();
+    set_meta_property(scope, meta, "main", main_value);
+    let url_value = v8::String::new(scope, &href).unwrap();
+    set_meta_property(scope, meta, "url", url_value.into());
+    if url.scheme() == "file" {
+        let pathname = url.path().to_string();
+        let filename = v8::String::new(scope, &pathname).unwrap();
+        set_meta_property(scope, meta, "filename", filename.into());
+        let dirname = match pathname.rfind('/') {
+            Some(0) => "/".to_string(),
+            Some(index) => pathname[..index].to_string(),
+            None => pathname,
+        };
+        let dirname = v8::String::new(scope, &dirname).unwrap();
+        set_meta_property(scope, meta, "dirname", dirname.into());
+    }
+    let data = v8::String::new(scope, &href).unwrap();
+    if let Some(resolve) = v8::Function::builder(import_meta_resolve)
+        .data(data.into())
+        .build(scope)
+    {
+        set_meta_property(scope, meta, "resolve", resolve.into());
+    }
 }
 
 #[cfg(test)]
@@ -1247,6 +1621,14 @@ mod bundle_url_tests {
         assert_eq!(
             bundle_module_url("/lib/trap.wasm"),
             "file:///bundle/lib/trap.wasm"
+        );
+        assert_eq!(
+            bundle_module_url("  ./lib/trap.wasm  "),
+            "file:///bundle/lib/trap.wasm"
+        );
+        assert_eq!(
+            bundle_module_url("https://example.com/mod?x#y"),
+            "https://example.com/mod"
         );
     }
 }

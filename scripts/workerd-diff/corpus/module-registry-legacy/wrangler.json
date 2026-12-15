@@ -1,0 +1,14 @@
+{
+  "name": "module-registry-legacy",
+  "main": "worker.js",
+  "compatibility_date": "2026-12-14",
+  "no_bundle": true,
+  "worker_loaders": [
+    {
+      "binding": "LOADER"
+    }
+  ],
+  "compatibility_flags": [
+    "legacy_module_registry"
+  ]
+}

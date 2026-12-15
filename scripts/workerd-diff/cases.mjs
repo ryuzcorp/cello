@@ -586,6 +586,11 @@ export const cases = [
     path: "/wasm",
     minWorkerd: "1.20261211.1",
   },
+  // #397: JS module identities, import.meta and stack-frame URLs under the
+  // new module registry (2026-12-14 default, legacy flag, and 2026-11-16).
+  { name: "module-registry-new", fixture: "module-registry-new", path: "/new" },
+  { name: "module-registry-legacy", fixture: "module-registry-legacy", path: "/legacy" },
+  { name: "module-registry-predate", fixture: "module-registry-predate", path: "/predate" },
   // #233: storage refuses a URL/URLSearchParams instead of storing `{}`.
   { name: "do-storage-refusals", fixture: "do", path: "/storage-refusals" },
   // #396: node:util.MIMEType.parse, Blob.slice [Clamp] rounding, DO
