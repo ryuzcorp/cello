@@ -361,11 +361,189 @@ pub fn options_from_arguments(
     Ok(Some(options))
 }
 
+/// Which `cello secret` subcommand an invocation names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SecretCommand {
+    List,
+    Put,
+    Delete,
+}
+
+impl SecretCommand {
+    pub fn name(self) -> &'static str {
+        match self {
+            SecretCommand::List => "list",
+            SecretCommand::Put => "put",
+            SecretCommand::Delete => "delete",
+        }
+    }
+}
+
+/// Options for `cello secret list|put|delete`.
+#[derive(Debug, Clone)]
+pub struct SecretOptions {
+    pub command: SecretCommand,
+    pub key: Option<String>,
+    pub script: Option<String>,
+    pub config: Option<PathBuf>,
+    pub bucket: Option<String>,
+    pub endpoint: Option<String>,
+    pub region: Option<String>,
+    pub json: bool,
+}
+
+pub fn print_secret_help() {
+    let text = concat!(
+        "cello secret — manage deploy-time secrets on the active Worker deployment\n\n",
+        "USAGE:\n",
+        "  cello secret list [SCRIPT] [--name SCRIPT] [--script SCRIPT] [--config PATH] ",
+        "--bucket [s3://|gs://|az://]NAME[/PREFIX] [OPTIONS]\n",
+        "  cello secret put KEY [--name SCRIPT] [--script SCRIPT] [--config PATH] ",
+        "--bucket [s3://|gs://|az://]NAME[/PREFIX] [OPTIONS]\n",
+        "  cello secret delete KEY [--name SCRIPT] [--script SCRIPT] [--config PATH] ",
+        "--bucket [s3://|gs://|az://]NAME[/PREFIX] [OPTIONS]\n\n",
+        "The script is selected with --name/--script, a positional SCRIPT for `list`,\n",
+        "--config PATH, or the Wrangler config in the working directory. The active\n",
+        "deployment is resolved exactly as serving resolves it: the fleet pointer's\n",
+        "primary or activated generation, then the legacy named pointer.\n\n",
+        "`list` prints secret names only. `put` reads the value from stdin (never an\n",
+        "argument; trailing whitespace is trimmed) and creates and activates a new\n",
+        "version. `delete` removes that `secret_text` binding and creates and\n",
+        "activates a new version identical to the active one minus that binding.\n",
+        "Old immutable versions still contain a deleted value until discarded.\n",
+        "Values are stored plaintext in fleet-bucket manifests; never printed here.\n\n",
+        "OPTIONS:\n",
+        "  --bucket [s3://|gs://|az://]NAME[/PREFIX]\n",
+        "                         Fleet bucket and prefix; defaults to CELLO_BUCKET\n",
+        "  --endpoint URL         S3-compatible endpoint; defaults to S3_ENDPOINT\n",
+        "  --region REGION        Storage region; defaults to AWS_REGION\n",
+        "  --name SCRIPT          Worker/script name (Wrangler spelling)\n",
+        "  --script SCRIPT        Worker/script name\n",
+        "  --config PATH          Wrangler config or project directory\n",
+        "  --json                 Print one JSON object per row (list prints names)\n",
+        "  --format json|pretty   List output format; `json` matches --json\n",
+        "  -h, --help             Show this help\n",
+    );
+    let _ = crate::cli_output::Output::new(crate::cli_output::Format::Text).help(text);
+}
+
+pub fn secret_options_from_arguments(
+    arguments: impl IntoIterator<Item = String>,
+) -> anyhow::Result<Option<SecretOptions>> {
+    let mut arguments = arguments.into_iter();
+    let Some(verb) = arguments.next() else {
+        return Ok(None);
+    };
+    let command = match verb.as_str() {
+        "list" => SecretCommand::List,
+        "put" => SecretCommand::Put,
+        "delete" => SecretCommand::Delete,
+        "-h" | "--help" | "help" => return Ok(None),
+        other => bail!("unknown `cello secret` command: {other}; expected list, put, or delete"),
+    };
+    let mut options = SecretOptions {
+        command,
+        key: None,
+        script: None,
+        config: None,
+        bucket: None,
+        endpoint: None,
+        region: None,
+        json: false,
+    };
+    while let Some(argument) = arguments.next() {
+        match argument.as_str() {
+            "--help" | "-h" => return Ok(None),
+            "--json" => options.json = true,
+            "--format" => {
+                let value = arguments.next().context("--format requires a value")?;
+                match value.as_str() {
+                    "json" => options.json = true,
+                    "pretty" => options.json = false,
+                    other => bail!("`--format` must be json or pretty, not {other:?}"),
+                }
+            }
+            "--bucket" => {
+                options.bucket = Some(arguments.next().context("--bucket requires a value")?);
+            }
+            "--endpoint" => {
+                options.endpoint = Some(arguments.next().context("--endpoint requires a value")?);
+            }
+            "--region" => {
+                options.region = Some(arguments.next().context("--region requires a value")?);
+            }
+            "--config" => {
+                options.config = Some(PathBuf::from(
+                    arguments.next().context("--config requires a value")?,
+                ));
+            }
+            "--script" | "--name" => {
+                let value = arguments.next().context("--script requires a value")?;
+                if options.script.is_some() {
+                    bail!(
+                        "script name given twice for `cello secret {}`",
+                        command.name()
+                    );
+                }
+                anyhow::ensure!(
+                    valid_script_name(&value),
+                    "invalid script name {value:?}: lowercase ASCII letters, digits, and \
+                     internal hyphens, at most {MAX_SCRIPT_NAME_BYTES} bytes"
+                );
+                options.script = Some(value);
+            }
+            other if other.starts_with('-') => {
+                bail!(
+                    "unknown argument for `cello secret {}`: {other}",
+                    command.name()
+                )
+            }
+            other => match command {
+                SecretCommand::List => {
+                    if options.script.is_some() {
+                        bail!("`cello secret list` takes one script, and already has one: {other}");
+                    }
+                    anyhow::ensure!(
+                        valid_script_name(other),
+                        "invalid script name {other:?}: lowercase ASCII letters, digits, and \
+                             internal hyphens, at most {MAX_SCRIPT_NAME_BYTES} bytes"
+                    );
+                    options.script = Some(other.to_string());
+                }
+                SecretCommand::Put | SecretCommand::Delete => {
+                    if options.key.is_some() {
+                        bail!(
+                            "`cello secret {}` takes one KEY, and already has one: {other}",
+                            command.name()
+                        );
+                    }
+                    validate_secret_name(other)?;
+                    options.key = Some(other.to_string());
+                }
+            },
+        }
+    }
+    if matches!(command, SecretCommand::Put | SecretCommand::Delete) && options.key.is_none() {
+        bail!("`cello secret {}` names one KEY", command.name());
+    }
+    Ok(Some(options))
+}
+
+/// The script `cello secret` acts on: an explicit `--name`/`--script`, else
+/// the `name` of `--config` or the working directory's Wrangler config.
+pub fn secret_target_script(options: &SecretOptions) -> anyhow::Result<String> {
+    if let Some(script) = &options.script {
+        return Ok(script.clone());
+    }
+    project_script_name(options.config.clone())
+}
+
 /// Read `cello deploy --secrets-file`: a JSON object of string values or a
 /// Wrangler-compatible dotenv file (comments, quotes, and variable expansion
-/// from earlier entries and the process environment). Every error names the
-/// path, key, or line number only — never a value. A dotenv file with no
-/// parseable entries is rejected, as Wrangler does.
+/// from earlier entries and the process environment). JSON `null` entries are
+/// dropped, as Wrangler does; every error names the path, key, or line
+/// number only — never a value. A dotenv file with no parseable entries is
+/// rejected, as Wrangler does.
 pub fn parse_secrets_file(path: &Path) -> anyhow::Result<BTreeMap<String, String>> {
     let contents = std::fs::read_to_string(path)
         .with_context(|| format!("read secrets file {}", path.display()))?;
@@ -406,6 +584,11 @@ fn parse_json_secrets(path: &Path, value: Value) -> anyhow::Result<BTreeMap<Stri
     };
     let mut secrets = BTreeMap::new();
     for (name, value) in object {
+        // Wrangler validates that a value is a string or null, then drops
+        // null entries before uploading (`includeNull: false`).
+        if value.is_null() {
+            continue;
+        }
         let Some(value) = value.as_str() else {
             bail!(
                 "secrets file {}: the value for {name:?} must be a string, not {}",
@@ -923,6 +1106,335 @@ pub fn secret_text_bindings(manifest: &Manifest) -> BTreeMap<String, String> {
             ))
         })
         .collect()
+}
+
+/// What a `cello secret put|delete` changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SecretAction {
+    Put,
+    Delete,
+}
+
+impl SecretAction {
+    pub fn name(self) -> &'static str {
+        match self {
+            SecretAction::Put => "put",
+            SecretAction::Delete => "delete",
+        }
+    }
+}
+
+/// The result of one secret mutation: the new serving version for the
+/// script. Values are never part of this value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SecretChange {
+    pub script: String,
+    pub name: String,
+    pub version: String,
+    pub prefix: String,
+    pub action: SecretAction,
+}
+
+/// A secret binding name under the same rules as config vars: a valid
+/// binding name, and never the host-injected `CELLO_NODE` identity.
+pub(crate) fn validate_secret_name(name: &str) -> anyhow::Result<()> {
+    if !valid_binding(name) {
+        bail!("invalid secret binding name: {name:?}");
+    }
+    if name == NODE_IDENTITY_ENV {
+        bail!(
+            "binding name {name:?} is reserved for the node's own identity \
+             (`env.{name}` names the node the Worker runs on); rename the binding"
+        );
+    }
+    Ok(())
+}
+
+fn validate_secret_script(script_name: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        valid_script_name(script_name),
+        "invalid script name {script_name:?}: lowercase ASCII letters, digits, and \
+         internal hyphens, at most {MAX_SCRIPT_NAME_BYTES} bytes"
+    );
+    Ok(())
+}
+
+async fn require_active_deployment(
+    bucket: &Bucket,
+    script_name: &str,
+) -> anyhow::Result<ActiveDeployment> {
+    validate_secret_script(script_name)?;
+    let Some(active) = active_deployment(bucket, script_name).await? else {
+        bail!(
+            "script {script_name:?} has no active deployment in this fleet; \
+             deploy it with `cello deploy` first"
+        );
+    };
+    Ok(active)
+}
+
+fn ensure_worker_active(active: &ActiveDeployment, script_name: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        active.manifest.main_module.is_some(),
+        "script {script_name:?} is asset-only and has no Worker module; secrets cannot be changed"
+    );
+    Ok(())
+}
+
+/// The secret names of the script's active deployment, exactly as serving
+/// resolves it. Names only: values never leave the bucket through this API.
+pub async fn list_secrets(bucket: &Bucket, script_name: &str) -> anyhow::Result<Vec<String>> {
+    let active = require_active_deployment(bucket, script_name).await?;
+    let mut names: Vec<String> = secret_text_bindings(&active.manifest).into_keys().collect();
+    names.sort();
+    Ok(names)
+}
+
+fn secret_bindings_mut(manifest: &mut Manifest) -> anyhow::Result<&mut Vec<Value>> {
+    let metadata = manifest
+        .raw_metadata
+        .as_object_mut()
+        .context("active deployment manifest raw_metadata is not an object")?;
+    if !metadata.contains_key("bindings") {
+        metadata.insert("bindings".to_string(), Value::Array(Vec::new()));
+    }
+    metadata
+        .get_mut("bindings")
+        .and_then(Value::as_array_mut)
+        .context("active deployment manifest bindings is not an array")
+}
+
+fn sync_secret_feature(manifest: &mut Manifest) {
+    let has_secret = manifest
+        .raw_metadata
+        .get("bindings")
+        .and_then(Value::as_array)
+        .is_some_and(|bindings| {
+            bindings
+                .iter()
+                .any(|binding| binding.get("type").and_then(Value::as_str) == Some("secret_text"))
+        });
+    if has_secret {
+        if !manifest
+            .required_features
+            .iter()
+            .any(|feature| feature == FEATURE_SECRET_TEXT_V1)
+        {
+            manifest
+                .required_features
+                .push(FEATURE_SECRET_TEXT_V1.to_string());
+        }
+    } else {
+        manifest
+            .required_features
+            .retain(|feature| feature != FEATURE_SECRET_TEXT_V1);
+    }
+}
+
+fn set_secret_binding(manifest: &mut Manifest, name: &str, value: &str) -> anyhow::Result<()> {
+    validate_secret_name(name)?;
+    let bindings = secret_bindings_mut(manifest)?;
+    for binding in bindings.iter_mut() {
+        if binding.get("name").and_then(Value::as_str) != Some(name) {
+            continue;
+        }
+        let Some(kind) = binding
+            .get("type")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+        else {
+            bail!("active deployment binding {name:?} has no type");
+        };
+        match kind.as_str() {
+            "secret_text" => {
+                let object = binding.as_object_mut().with_context(|| {
+                    format!("active deployment binding {name:?} is not an object")
+                })?;
+                object.insert("text".to_string(), Value::String(value.to_string()));
+                return Ok(());
+            }
+            // A deploy-time secret replaces a config var of the same name,
+            // as `cello deploy --secrets-file` does.
+            "plain_text" => {
+                *binding = json!({
+                    "type": "secret_text",
+                    "name": name,
+                    "text": value,
+                });
+                return Ok(());
+            }
+            _ => bail!(
+                "binding name {name:?} is already a {kind} binding; a secret cannot replace it"
+            ),
+        }
+    }
+    bindings.push(json!({
+        "type": "secret_text",
+        "name": name,
+        "text": value,
+    }));
+    Ok(())
+}
+
+fn remove_secret_binding(manifest: &mut Manifest, name: &str) -> anyhow::Result<()> {
+    validate_secret_name(name)?;
+    let bindings = secret_bindings_mut(manifest)?;
+    if let Some(position) = bindings.iter().position(|binding| {
+        binding.get("type").and_then(Value::as_str) == Some("secret_text")
+            && binding.get("name").and_then(Value::as_str) == Some(name)
+    }) {
+        bindings.remove(position);
+        return Ok(());
+    }
+    if let Some(binding) = bindings
+        .iter()
+        .find(|binding| binding.get("name").and_then(Value::as_str) == Some(name))
+    {
+        let kind = binding
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown");
+        bail!("no secret named {name:?}; {name:?} is a {kind} binding, not a secret");
+    }
+    bail!("no secret named {name:?}")
+}
+
+/// Re-stage an active manifest with mutated bindings: fetch the active
+/// version's modules and asset index verbatim (digest-verified), recompute
+/// the content-addressed deployment version from the mutated metadata, and
+/// rebuild the [`Built`] the existing write path uploads. Shared
+/// content-addressed objects (asset bodies, container images) already exist
+/// in the bucket from the active deployment and are not re-uploaded.
+async fn staged_secret_mutation(
+    bucket: &Bucket,
+    active: &ActiveDeployment,
+    mut manifest: Manifest,
+) -> anyhow::Result<Built> {
+    let mut modules = Vec::with_capacity(active.manifest.modules.len());
+    for module in &active.manifest.modules {
+        let key = format!("{}/{}", active.prefix, module.name);
+        let (body, _) = bucket
+            .get(&key)
+            .await?
+            .with_context(|| format!("read active deployment module {key}"))?;
+        module.verify(&body)?;
+        modules.push((module.name.clone(), body.to_vec()));
+    }
+    let assets = match &active.manifest.assets {
+        Some(reference) => {
+            anyhow::ensure!(
+                reference.index == "assets.json",
+                "unsupported asset index name: {}",
+                reference.index
+            );
+            let key = format!("{}/{}", active.prefix, reference.index);
+            let (body, _) = bucket
+                .get(&key)
+                .await?
+                .with_context(|| format!("read active deployment asset index {key}"))?;
+            let digest = format!("{:x}", Sha256::digest(&body));
+            anyhow::ensure!(
+                digest == reference.sha256,
+                "active deployment asset index {key} checksum mismatch"
+            );
+            Some(BuiltAssets {
+                index: body.to_vec(),
+                blobs: BTreeMap::new(),
+                file_count: reference.file_count,
+                total_bytes: reference.total_bytes,
+            })
+        }
+        None => None,
+    };
+    let asset_index = assets.as_ref().map(|assets| assets.index.as_slice());
+    let metadata_json = serde_json::to_vec(&manifest.raw_metadata)?;
+    let version = crate::protocol::deployment_version(&modules, &metadata_json, asset_index);
+    let prefix = format!("deploy/{}/{version}", active.script_name);
+    manifest.version = version.clone();
+    Ok(Built {
+        script_name: active.script_name.clone(),
+        version,
+        prefix,
+        manifest,
+        modules,
+        assets,
+        bundled_in: Duration::ZERO,
+        images: Vec::new(),
+        fence_image: active.manifest.fence_image.clone(),
+        upload_images: false,
+        sourcemap: None,
+    })
+}
+
+async fn mutate_active_secret(
+    bucket: &Bucket,
+    script_name: &str,
+    secret_name: &str,
+    action: SecretAction,
+    mutate: impl FnOnce(&mut Manifest) -> anyhow::Result<()>,
+) -> anyhow::Result<SecretChange> {
+    validate_secret_name(secret_name)?;
+    let active = require_active_deployment(bucket, script_name).await?;
+    ensure_worker_active(&active, script_name)?;
+    let mut manifest = active.manifest.clone();
+    mutate(&mut manifest).with_context(|| format!("script {script_name:?}"))?;
+    sync_secret_feature(&mut manifest);
+    let built = staged_secret_mutation(bucket, &active, manifest).await?;
+    // The existing version-write path, then the existing activation:
+    // staged upload first (nothing serving reads it), then `activate`'s
+    // compare-and-swap on the fleet pointer, queue convergence, and named
+    // pointers. A concurrent writer that lands first wins the CAS and
+    // this mutation heals toward it; never run writers concurrently.
+    write_staged(bucket, &built).await?;
+    activate(
+        bucket,
+        &[VersionRef {
+            script: script_name.to_string(),
+            version: built.version.clone(),
+        }],
+        None,
+    )
+    .await?;
+    Ok(SecretChange {
+        script: script_name.to_string(),
+        name: secret_name.to_string(),
+        version: built.version.clone(),
+        prefix: built.prefix.clone(),
+        action,
+    })
+}
+
+/// Create or update one `secret_text` binding on the active deployment and
+/// activate the resulting version. The value travels only into the bucket
+/// manifest; it is never part of the returned change or any error.
+pub async fn put_secret(
+    bucket: &Bucket,
+    script_name: &str,
+    name: &str,
+    value: &str,
+) -> anyhow::Result<SecretChange> {
+    mutate_active_secret(bucket, script_name, name, SecretAction::Put, |manifest| {
+        set_secret_binding(manifest, name, value)
+    })
+    .await
+}
+
+/// Remove one `secret_text` binding from the active deployment and activate
+/// a new version identical to it minus that binding. Older immutable
+/// versions still contain the value until discarded.
+pub async fn delete_secret(
+    bucket: &Bucket,
+    script_name: &str,
+    name: &str,
+) -> anyhow::Result<SecretChange> {
+    mutate_active_secret(
+        bucket,
+        script_name,
+        name,
+        SecretAction::Delete,
+        |manifest| remove_secret_binding(manifest, name),
+    )
+    .await
 }
 
 /// What a config resolves to once the allowlist has been applied.
@@ -6007,6 +6519,142 @@ mod tests {
             })
     }
 
+    fn secret_build_options(config: &Path, explicit: BTreeMap<String, String>) -> Options {
+        Options {
+            config: Some(config.to_path_buf()),
+            bucket: None,
+            endpoint: None,
+            region: None,
+            dry_run: false,
+            json: false,
+            vars: VarOverrides::Secrets {
+                explicit,
+                inherited: BTreeMap::new(),
+            },
+            local_images: true,
+            sourcemap: None,
+            no_activate: false,
+            read_roots: Vec::new(),
+        }
+    }
+
+    async fn write_secret_build(
+        bucket: &Bucket,
+        config: &Path,
+        explicit: BTreeMap<String, String>,
+    ) -> Built {
+        let built =
+            build(&secret_build_options(config, explicit)).expect("build secret deployment");
+        write(bucket, &built)
+            .await
+            .expect("write secret deployment");
+        built
+    }
+
+    #[test]
+    fn secret_options_parse_commands_flags_and_script_selection() {
+        let listed = secret_options_from_arguments(
+            ["list", "app", "--bucket", "s3://fleet", "--json"].map(str::to_string),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(listed.command, SecretCommand::List);
+        assert_eq!(listed.script.as_deref(), Some("app"));
+        assert_eq!(listed.bucket.as_deref(), Some("s3://fleet"));
+        assert!(listed.json);
+
+        let aliased = secret_options_from_arguments(
+            [
+                "list",
+                "--name",
+                "app2",
+                "--format",
+                "json",
+                "--bucket",
+                "s3://fleet",
+            ]
+            .map(str::to_string),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(aliased.script.as_deref(), Some("app2"));
+        assert!(aliased.json);
+
+        let put = secret_options_from_arguments(
+            [
+                "put",
+                "TOKEN",
+                "--config",
+                "project/wrangler.json",
+                "--bucket",
+                "s3://fleet",
+                "--endpoint",
+                "http://localhost:9000",
+                "--region",
+                "eu-west-1",
+            ]
+            .map(str::to_string),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(put.command, SecretCommand::Put);
+        assert_eq!(put.key.as_deref(), Some("TOKEN"));
+        assert_eq!(put.config, Some(PathBuf::from("project/wrangler.json")));
+        assert_eq!(put.endpoint.as_deref(), Some("http://localhost:9000"));
+        assert_eq!(put.region.as_deref(), Some("eu-west-1"));
+
+        let deleted = secret_options_from_arguments(
+            [
+                "delete",
+                "TOKEN",
+                "--script",
+                "app",
+                "--bucket",
+                "s3://fleet",
+            ]
+            .map(str::to_string),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(deleted.command, SecretCommand::Delete);
+        assert_eq!(deleted.key.as_deref(), Some("TOKEN"));
+        assert_eq!(deleted.script.as_deref(), Some("app"));
+
+        for (arguments, expected) in [
+            (vec!["rotate"], "unknown `cello secret` command"),
+            (vec!["delete"], "names one KEY"),
+            (vec!["put", "A", "B"], "takes one KEY"),
+            (vec!["put", "bad-name"], "invalid secret binding name"),
+            (
+                vec!["delete", "CELLO_NODE"],
+                "reserved for the node's own identity",
+            ),
+            (
+                vec!["list", "--format", "yaml"],
+                "`--format` must be json or pretty",
+            ),
+            (
+                vec!["list", "--nope"],
+                "unknown argument for `cello secret list`",
+            ),
+            (vec!["list", "app", "other"], "takes one script"),
+        ] {
+            let error =
+                secret_options_from_arguments(arguments.iter().map(|value| value.to_string()))
+                    .unwrap_err();
+            assert!(
+                format!("{error:#}").contains(expected),
+                "expected {expected:?} in {error:#}"
+            );
+        }
+        assert!(
+            secret_options_from_arguments(Vec::<String>::new())
+                .unwrap()
+                .is_none(),
+            "no subcommand prints secret help"
+        );
+    }
+
     #[test]
     fn deploy_options_parse_secrets_file() {
         let dir = tempfile::tempdir().unwrap();
@@ -6119,6 +6767,28 @@ mod tests {
     }
 
     #[test]
+    fn secrets_file_drops_json_null_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let mixed = dir.path().join("mixed-null.json");
+        std::fs::write(
+            &mixed,
+            r#"{"TOKEN": null, "KEEP": "kept-value", "ALSO_NULL": null}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            parse_secrets_file(&mixed).unwrap(),
+            BTreeMap::from([("KEEP".to_string(), "kept-value".to_string())]),
+            "Wrangler drops JSON null entries instead of rejecting them"
+        );
+        let only_null = dir.path().join("only-null.json");
+        std::fs::write(&only_null, r#"{"TOKEN": null}"#).unwrap();
+        assert!(
+            parse_secrets_file(&only_null).unwrap().is_empty(),
+            "a file whose only entry is null drops to no secrets"
+        );
+    }
+
+    #[test]
     fn secrets_file_rejects_bad_input_without_echoing_values() {
         let dir = tempfile::tempdir().unwrap();
         let missing = dir.path().join("missing.json");
@@ -6160,14 +6830,6 @@ mod tests {
         assert!(
             !error.contains("987654321"),
             "error echoed a value: {error}"
-        );
-
-        let null = dir.path().join("null.json");
-        std::fs::write(&null, r#"{"TOKEN": null}"#).unwrap();
-        let error = format!("{:#}", parse_secrets_file(&null).unwrap_err());
-        assert!(
-            error.contains("must be a string, not null"),
-            "unexpected error: {error}"
         );
 
         // dotenv itself skips lines that do not match its grammar, so a
@@ -6391,6 +7053,219 @@ mod tests {
             "Manifest Debug leaked a secret: {debug}"
         );
         assert!(debug.contains("********"), "secret was not masked: {debug}");
+    }
+
+    #[tokio::test]
+    async fn secret_put_list_and_delete_mutate_the_active_deployment() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = deploy_secrets_project(
+            dir.path(),
+            r#", "no_bundle": true, "vars": {"PLAIN": "plain-value"},
+               "kv_namespaces": [{"binding": "KV", "id": "kv-id"}]"#,
+        );
+        let bucket = Bucket::for_test();
+        let first = write_secret_build(
+            &bucket,
+            &config,
+            BTreeMap::from([
+                ("TOKEN".to_string(), "old-secret-value".to_string()),
+                ("KEEP".to_string(), "keep-secret-value".to_string()),
+            ]),
+        )
+        .await;
+
+        let names = list_secrets(&bucket, "secret-app").await.unwrap();
+        assert_eq!(names, vec!["KEEP".to_string(), "TOKEN".to_string()]);
+        assert!(
+            !format!("{names:?}").contains("old-secret-value")
+                && !format!("{names:?}").contains("keep-secret-value"),
+            "list must carry names only: {names:?}"
+        );
+
+        let error = delete_secret(&bucket, "secret-app", "NOPE")
+            .await
+            .expect_err("deleting an unknown secret must fail");
+        assert!(
+            format!("{error:#}").contains("no secret named \"NOPE\""),
+            "unexpected error: {error:#}"
+        );
+
+        let changed = put_secret(&bucket, "secret-app", "TOKEN", "new-secret-value")
+            .await
+            .unwrap();
+        assert_eq!(changed.action, SecretAction::Put);
+        assert_ne!(changed.version, first.version);
+        assert_eq!(
+            inherited_secrets(&bucket, "secret-app").await.unwrap(),
+            BTreeMap::from([
+                ("KEEP".to_string(), "keep-secret-value".to_string()),
+                ("TOKEN".to_string(), "new-secret-value".to_string()),
+            ]),
+            "put updates the active deployment's secret"
+        );
+
+        // A secret put replaces a plain_text config var of the same name, as
+        // deploy-time secrets do; a non-var binding of the same name refuses.
+        put_secret(&bucket, "secret-app", "PLAIN", "secret-plain-value")
+            .await
+            .unwrap();
+        let active = active_deployment(&bucket, "secret-app")
+            .await
+            .unwrap()
+            .unwrap();
+        let bindings = active.manifest.raw_metadata["bindings"].as_array().unwrap();
+        assert!(
+            bindings.iter().any(|binding| {
+                binding.get("name").and_then(Value::as_str) == Some("PLAIN")
+                    && binding.get("type").and_then(Value::as_str) == Some("secret_text")
+            }),
+            "the put secret replaced the plain var: {bindings:?}"
+        );
+        assert!(
+            bindings.iter().all(|binding| {
+                !(binding.get("name").and_then(Value::as_str) == Some("PLAIN")
+                    && binding.get("type").and_then(Value::as_str) == Some("plain_text"))
+            }),
+            "the replaced plain var must not remain beside the secret"
+        );
+        for (name, expected) in [
+            ("KV", "already a kv binding"),
+            ("bad-name", "invalid secret binding name"),
+            ("CELLO_NODE", "reserved for the node's own identity"),
+        ] {
+            let error = put_secret(&bucket, "secret-app", name, "marker-value")
+                .await
+                .expect_err("an invalid or colliding secret put must fail");
+            let message = format!("{error:#}");
+            assert!(
+                message.contains(expected),
+                "{name}: expected {expected:?} in {message}"
+            );
+            assert!(
+                !message.contains("marker-value"),
+                "{name}: leaked a value: {message}"
+            );
+        }
+
+        let deleted = delete_secret(&bucket, "secret-app", "TOKEN").await.unwrap();
+        assert_eq!(deleted.action, SecretAction::Delete);
+        assert_eq!(
+            list_secrets(&bucket, "secret-app").await.unwrap(),
+            vec!["KEEP".to_string(), "PLAIN".to_string()],
+            "delete removes the name from the active deployment"
+        );
+        let inherited = inherited_secrets(&bucket, "secret-app").await.unwrap();
+        assert!(
+            !inherited.contains_key("TOKEN"),
+            "a deleted secret must not be inherited by the next deploy"
+        );
+        assert_eq!(
+            inherited.get("KEEP").map(String::as_str),
+            Some("keep-secret-value")
+        );
+
+        let error = delete_secret(&bucket, "secret-app", "TOKEN")
+            .await
+            .expect_err("deleting twice must fail");
+        assert!(
+            format!("{error:#}").contains("no secret named \"TOKEN\""),
+            "unexpected error: {error:#}"
+        );
+
+        delete_secret(&bucket, "secret-app", "KEEP").await.unwrap();
+        delete_secret(&bucket, "secret-app", "PLAIN").await.unwrap();
+        assert!(list_secrets(&bucket, "secret-app")
+            .await
+            .unwrap()
+            .is_empty());
+        let active = active_deployment(&bucket, "secret-app")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            !active
+                .manifest
+                .required_features
+                .iter()
+                .any(|feature| feature == FEATURE_SECRET_TEXT_V1),
+            "removing the last secret drops the secret-text feature gate"
+        );
+    }
+
+    #[tokio::test]
+    async fn secret_mutations_refuse_missing_and_asset_only_deployments() {
+        let bucket = Bucket::for_test();
+        for error in [
+            list_secrets(&bucket, "app").await.unwrap_err(),
+            delete_secret(&bucket, "app", "TOKEN").await.unwrap_err(),
+            put_secret(&bucket, "app", "TOKEN", "marker-value")
+                .await
+                .unwrap_err(),
+        ] {
+            let message = format!("{error:#}");
+            assert!(
+                message.contains("has no active deployment"),
+                "unexpected error: {message}"
+            );
+            assert!(
+                !message.contains("marker-value"),
+                "error leaked a value: {message}"
+            );
+        }
+
+        // An asset-only active deployment lists no names and refuses
+        // mutations with the reason named, instead of staging a Worker
+        // version that cannot be served.
+        let manifest = Manifest {
+            schema_version: 2,
+            version: "aaaaaaaaaaaaaaaa".to_string(),
+            script_name: "app".to_string(),
+            main_module: None,
+            do_classes: Vec::new(),
+            sqlite_classes: Vec::new(),
+            modules: Vec::new(),
+            assets: Some(AssetManifestRef {
+                index: "assets.json".to_string(),
+                sha256: "0".repeat(64),
+                file_count: 0,
+                total_bytes: 0,
+            }),
+            crons: Vec::new(),
+            queue_consumers: Vec::new(),
+            containers: Vec::new(),
+            fence_image: None,
+            required_features: Vec::new(),
+            raw_metadata: json!({ "bindings": [] }),
+        };
+        bucket
+            .put(
+                "deploy/app/aaaaaaaaaaaaaaaa/manifest.json",
+                serde_json::to_vec(&manifest).unwrap(),
+            )
+            .await
+            .unwrap();
+        let pointer = deployment_pointer("app", "aaaaaaaaaaaaaaaa", None);
+        put_pointer(&bucket, crate::fleet::CURRENT_POINTER_KEY, &pointer).await;
+        assert!(
+            list_secrets(&bucket, "app").await.unwrap().is_empty(),
+            "an asset-only deployment has no secret names to list"
+        );
+        for error in [
+            delete_secret(&bucket, "app", "TOKEN").await.unwrap_err(),
+            put_secret(&bucket, "app", "TOKEN", "marker-value")
+                .await
+                .unwrap_err(),
+        ] {
+            let message = format!("{error:#}");
+            assert!(
+                message.contains("asset-only"),
+                "unexpected error: {message}"
+            );
+            assert!(
+                !message.contains("marker-value"),
+                "error leaked a value: {message}"
+            );
+        }
     }
 
     /// A `CELLO_NODE` entry in `.env`/`.env.local` is skipped with a warning,

@@ -4531,6 +4531,7 @@ async fn async_main(
         Action::Discard(arguments) => return fleet::run_discard(arguments).await,
         Action::Versions(arguments) => return fleet::run_versions(arguments).await,
         Action::Invoke(arguments) => return cello::invoke_cli::run(arguments).await,
+        Action::Secret(arguments) => return fleet::run_secret(arguments).await,
         Action::Dev(arguments) => return cello::dev::run(arguments).await,
         Action::Cell(arguments) => return cello::cell_cli::run(arguments).await,
         Action::D1(arguments) => return cello::d1_cli::run(arguments).await,

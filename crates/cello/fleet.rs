@@ -138,6 +138,58 @@ impl Record for Versioned {
     }
 }
 
+/// One secret name on the active deployment. Names only: a listing can
+/// never carry a value.
+pub(crate) struct SecretName {
+    name: String,
+}
+
+impl Record for SecretName {
+    fn json(&self) -> serde_json::Value {
+        serde_json::json!({ "name": self.name })
+    }
+
+    fn text(&self) -> Cow<'_, str> {
+        Cow::Borrowed(&self.name)
+    }
+}
+
+/// What a `cello secret put|delete` activated.
+pub(crate) struct SecretChanged {
+    script: String,
+    name: String,
+    version: String,
+    action: deploy::SecretAction,
+}
+
+impl Record for SecretChanged {
+    fn json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "script": self.script,
+            "name": self.name,
+            "version": self.version,
+            "action": self.action.name(),
+        })
+    }
+
+    fn text(&self) -> Cow<'_, str> {
+        Cow::Owned(match self.action {
+            deploy::SecretAction::Put => {
+                format!(
+                    "Set secret {} in {}={}",
+                    self.name, self.script, self.version
+                )
+            }
+            deploy::SecretAction::Delete => {
+                format!(
+                    "Deleted secret {} from {}={}",
+                    self.name, self.script, self.version
+                )
+            }
+        })
+    }
+}
+
 /// What one fleet node is actually serving, from its lease — never the
 /// pointer. A node behind the pointer is stale; a node whose lease predates
 /// the `serving` field is unknown, not current.
@@ -1070,6 +1122,80 @@ pub async fn run_versions(arguments: Vec<String>) -> anyhow::Result<()> {
         out.header("nodes:")?;
         for node in &nodes {
             out.row(node)?;
+        }
+    }
+    out.finish()
+}
+
+pub async fn run_secret(arguments: Vec<String>) -> anyhow::Result<()> {
+    let Some(mut options) = deploy::secret_options_from_arguments(arguments)? else {
+        deploy::print_secret_help();
+        return Ok(());
+    };
+    let region = resolve_storage_location(
+        &mut options.bucket,
+        &mut options.endpoint,
+        options.region.as_deref(),
+    );
+    if options.bucket.is_none() {
+        bail!(
+            "cello secret requires --bucket s3://NAME, gs://NAME or az://CONTAINER \
+             (or CELLO_BUCKET)"
+        );
+    }
+    let bucket = options.bucket.clone().expect("validated secret bucket");
+    let store = bucket_client(&bucket, options.endpoint.as_deref(), &region)?;
+    validate_bucket(&store).await?;
+    let script_name = deploy::secret_target_script(&options)?;
+    let mut out = Output::new(if options.json {
+        Format::Json
+    } else {
+        Format::Text
+    });
+    match options.command {
+        deploy::SecretCommand::List => {
+            let names = deploy::list_secrets(&store, &script_name).await?;
+            if names.is_empty() {
+                note!("No secrets.");
+            }
+            for name in names {
+                out.row(&SecretName { name })?;
+            }
+        }
+        deploy::SecretCommand::Delete => {
+            let key = options.key.clone().expect("parser requires one KEY");
+            let change = deploy::delete_secret(&store, &script_name, &key).await?;
+            out.row(&SecretChanged {
+                script: change.script,
+                name: change.name,
+                version: change.version,
+                action: change.action,
+            })?;
+            note!("Nodes adopt this version at their next pointer poll, without a restart.");
+        }
+        deploy::SecretCommand::Put => {
+            use std::io::{IsTerminal as _, Read as _};
+            let key = options.key.clone().expect("parser requires one KEY");
+            if std::io::stdin().is_terminal() {
+                bail!(
+                    "cello secret put reads the value from stdin; pipe it, for example \
+                     `printf %s \"$VALUE\" | cello secret put {key} ...`"
+                );
+            }
+            let mut value = String::new();
+            std::io::stdin()
+                .read_to_string(&mut value)
+                .context("read secret value from stdin")?;
+            // Wrangler trims trailing whitespace from a piped secret value.
+            let value = value.trim_end().to_string();
+            let change = deploy::put_secret(&store, &script_name, &key, &value).await?;
+            out.row(&SecretChanged {
+                script: change.script,
+                name: change.name,
+                version: change.version,
+                action: change.action,
+            })?;
+            note!("Nodes adopt this version at their next pointer poll, without a restart.");
         }
     }
     out.finish()

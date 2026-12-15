@@ -495,3 +495,105 @@ fn deployed_secrets_are_readable_and_inherited() {
     assert_eq!(reply["pb"], "second-b", "process.env.SECRET_B: {reply}");
     assert_eq!(reply["pc"], "new-c", "process.env.SECRET_C: {reply}");
 }
+
+#[test]
+fn secret_put_and_delete_change_the_served_environment() {
+    let project = tempfile::tempdir().unwrap();
+    write_project(
+        project.path(),
+        r#", "compatibility_flags": ["nodejs_compat"]"#,
+        r#"export default {
+  fetch(request, env) {
+    return Response.json({
+      a: env.SECRET_A ?? null,
+      b: env.SECRET_B ?? null,
+      c: env.SECRET_C ?? null,
+      pa: globalThis.process?.env?.SECRET_A ?? null,
+      pb: globalThis.process?.env?.SECRET_B ?? null,
+      pc: globalThis.process?.env?.SECRET_C ?? null,
+    });
+  },
+};"#,
+    );
+    let state = project.path().join(".cello/dev");
+    std::fs::create_dir_all(&state).unwrap();
+    let database = state.join("objects.sqlite3");
+
+    let after = block_on(async {
+        let bucket = cello::dev::open_local_bucket(&database).expect("open dev bucket");
+        cello::fleet::validate_bucket(&bucket)
+            .await
+            .expect("validate bucket");
+        bucket.probe_cas().await.expect("probe cas");
+        cello::wake_format::ensure_ready(&bucket)
+            .await
+            .expect("ensure ready");
+        let first = build_secrets(
+            project.path(),
+            BTreeMap::from([
+                ("SECRET_A".to_string(), "first-a".to_string()),
+                ("SECRET_B".to_string(), "first-b".to_string()),
+            ]),
+            BTreeMap::new(),
+        );
+        cello::deploy::write(&bucket, &first)
+            .await
+            .expect("deploy first");
+
+        let names = cello::deploy::list_secrets(&bucket, SCRIPT)
+            .await
+            .expect("list secrets");
+        assert_eq!(names, vec!["SECRET_A".to_string(), "SECRET_B".to_string()]);
+        assert!(
+            !format!("{names:?}").contains("first-a") && !format!("{names:?}").contains("first-b"),
+            "list must carry names only: {names:?}"
+        );
+
+        let deleted = cello::deploy::delete_secret(&bucket, SCRIPT, "SECRET_B")
+            .await
+            .expect("delete secret");
+        assert_eq!(deleted.action, cello::deploy::SecretAction::Delete);
+        assert_ne!(deleted.version, first.version);
+        let after_delete = cello::deploy::inherited_secrets(&bucket, SCRIPT)
+            .await
+            .expect("read secrets after delete");
+        assert!(
+            !after_delete.contains_key("SECRET_B"),
+            "a deleted secret must not be inherited by the next deploy: {after_delete:?}"
+        );
+
+        let put = cello::deploy::put_secret(&bucket, SCRIPT, "SECRET_C", "put-c")
+            .await
+            .expect("put secret");
+        assert_eq!(put.action, cello::deploy::SecretAction::Put);
+        cello::deploy::inherited_secrets(&bucket, SCRIPT)
+            .await
+            .expect("read secrets after put")
+    });
+    assert_eq!(
+        after,
+        BTreeMap::from([
+            ("SECRET_A".to_string(), "first-a".to_string()),
+            ("SECRET_C".to_string(), "put-c".to_string()),
+        ])
+    );
+
+    let node = Node::boot(project.path(), &database);
+    let (status, body) = get(&node.public, "/").expect("GET /");
+    assert_eq!(status, 200, "GET /: {body}");
+    let reply: Value = serde_json::from_str(&body).expect("JSON body");
+    assert_eq!(reply["a"], "first-a", "env.SECRET_A: {reply}");
+    assert_eq!(
+        reply["b"],
+        Value::Null,
+        "deleted secret must leave env: {reply}"
+    );
+    assert_eq!(reply["c"], "put-c", "env.SECRET_C: {reply}");
+    assert_eq!(reply["pa"], "first-a", "process.env.SECRET_A: {reply}");
+    assert_eq!(
+        reply["pb"],
+        Value::Null,
+        "deleted secret must leave process.env: {reply}"
+    );
+    assert_eq!(reply["pc"], "put-c", "process.env.SECRET_C: {reply}");
+}

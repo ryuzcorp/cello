@@ -26,11 +26,48 @@ Pass `--secrets-file PATH` to upload secrets without committing them to your Wra
 cello deploy . --secrets-file .secrets.json --bucket "$CELLO_BUCKET"
 ```
 
-Each entry becomes a `secret_text` binding readable as `env.NAME`, exactly like a variable. An entry overrides a config `vars` entry of the same name; a collision with any other binding stops the deploy. Missing or unreadable files, malformed JSON, files with no parseable dotenv entries, non-string JSON values, invalid binding names, and `CELLO_NODE` stop the deploy with an error that names only the path, key, or line number.
+Each entry becomes a `secret_text` binding readable as `env.NAME`, exactly like a variable. An entry overrides a config `vars` entry of the same name; a collision with any other binding stops the deploy. Missing or unreadable files, malformed JSON, files with no parseable dotenv entries, non-string non-null JSON values, invalid binding names, and `CELLO_NODE` stop the deploy with an error that names only the path, key, or line number. JSON `null` entries are dropped, matching Wrangler.
 
 Dotenv files accept `export`, `KEY=value` or `KEY: value`, quoted values, inline comments, and `$VAR`/`${VAR}` expansion (including `:-`/`-`/`:+`/`+` defaults) from earlier entries and the process environment. The process environment overrides same-named file entries, so only pass a trusted dotenv file and prefer JSON when values must stay literal.
 
-Secrets of the currently active deployment that the file does not mention are inherited, matching Wrangler's `keep_secrets` behavior: deploying without `--secrets-file` keeps existing secrets, and a binding your config now declares owns its name. Values are never printed: `--dry-run`, `--json`, progress reports, and error messages show secret binding names only. Asset-only projects ignore deploy-time secrets as they do `vars`.
+Secrets of the currently active deployment that the file does not mention are inherited, matching Wrangler's `keep_secrets` behavior: deploying without `--secrets-file` keeps existing secrets, and a binding your config now declares owns its name. Values are never printed: `--dry-run`, `--json`, progress reports, and error messages show secret binding names only.
+
+Asset-only projects ignore deploy-time secrets as they do `vars`, and an asset-only deployment carries no `secret_text` bindings. In a worker → asset-only → worker sequence, the next worker deploy inherits from the currently active asset-only deployment, so earlier secrets are dropped instead of being resurrected; redeploy them with `--secrets-file` or activate an older worker version.
+
+### Manage and remove secrets
+
+`cello secret` edits the script's active deployment in the fleet bucket (the same resolution serving uses). Select the script with `--name SCRIPT` or `--script SCRIPT`, else from `--config PATH` or the Wrangler config in the working directory:
+
+```sh
+cello secret list --name app --bucket "$CELLO_BUCKET"
+printf %s "$TOKEN" | cello secret put TOKEN --name app --bucket "$CELLO_BUCKET"
+cello secret delete TOKEN --name app --bucket "$CELLO_BUCKET"
+```
+
+- `list` prints secret names only, never values. It accepts an optional positional `SCRIPT`, `--format json|pretty`, and `--json`.
+- `put KEY` reads the value from stdin, never from an argument; trailing whitespace is trimmed as in Wrangler. It creates and activates a new immutable version with the value updated or added. `put` replaces a `plain_text` config var of the same name, and refuses collisions with any other binding kind.
+- `delete KEY` creates and activates a new version identical to the active deployment except that the `secret_text` binding is removed. Deleting an unknown name, an asset-only deployment, or a script with no active deployment fails cleanly. The next deploy no longer inherits the deleted secret.
+
+:::warning[Secret values are stored in plaintext in the fleet bucket]
+Cello stores each secret value in plaintext in the `secret_text` binding's `text` field of the version manifest: `deploy/<script>/<version>/manifest.json` (`raw_metadata.bindings`). Anyone with bucket read access — including every serving node's deployment credential — can read those values. Cello adds no separate encryption: configure bucket encryption, access policy, logging, replication, and backups as secret-bearing infrastructure.
+
+Immutable versions are never rewritten. `cello secret put` and `cello secret delete` create new versions, and **old versions still contain the old value** until discarded. To purge a value from the fleet bucket, delete it from the serving version and discard every retained version whose manifest contains it:
+
+```sh
+# 1. Activate a serving version without the value.
+cello secret delete TOKEN --name app --bucket "$CELLO_BUCKET"
+
+# 2. List retained versions, including older ones that still contain TOKEN.
+cello versions app --bucket "$CELLO_BUCKET"
+
+# 3. Discard every older version that contained the value (repeat per VERSION).
+cello discard app=VERSION --bucket "$CELLO_BUCKET"
+```
+
+`cello discard` refuses a version any pointer still names. If it refuses an older version, first activate the clean version (`cello activate app=<clean-version> --bucket "$CELLO_BUCKET"`), let nodes adopt it, then discard and re-check. Bucket-provider versioning, replication, backups, and copies outside Cello are not scrubbed by `cello discard`.
+:::
+
+`cello activate app=<older-version>` serves exactly that immutable version, including its snapshot of secret values — rollback re-exposes deleted or rotated secrets from the older manifest. `cello secret list` shows the names in the active deployment; review version history before rolling back.
 
 :::warning[Upgrade every node before deploying secrets]
 A deployment carrying `secret_text` bindings requires the `secret-text-v1` feature (Cello `0.4.3+`). Upgrade every fleet node first.

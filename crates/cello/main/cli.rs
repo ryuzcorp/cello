@@ -50,6 +50,7 @@ pub(crate) enum Action {
     Discard(Vec<String>),
     Versions(Vec<String>),
     Invoke(Vec<String>),
+    Secret(Vec<String>),
     Dev(Vec<String>),
     Cell(Vec<String>),
     D1(Vec<String>),
@@ -102,6 +103,7 @@ pub(crate) fn action_from_process() -> anyhow::Result<Action> {
             "discard" => return Ok(Action::Discard(arguments)),
             "versions" => return Ok(Action::Versions(arguments)),
             "invoke" => return Ok(Action::Invoke(arguments)),
+            "secret" => return Ok(Action::Secret(arguments)),
             "dev" => return Ok(Action::Dev(arguments)),
             "cell" => return Ok(Action::Cell(arguments)),
             "d1" => return Ok(Action::D1(arguments)),
@@ -315,6 +317,7 @@ USAGE:
   cello discard SCRIPT=VERSION... --bucket [s3://|gs://|az://]NAME[/PREFIX] [OPTIONS]
   cello versions [SCRIPT] --bucket [s3://|gs://|az://]NAME[/PREFIX] [OPTIONS]
   cello invoke SCRIPT=VERSION... --path PATH --bucket [s3://|gs://|az://]NAME[/PREFIX]
+  cello secret list|put|delete [KEY] [--name SCRIPT] [--config PATH] --bucket [s3://|gs://|az://]NAME[/PREFIX]
   cello dev [PROJECT] [--host IP] [--port PORT] [--logs] [--state DIR]
   cello cell list [CLASS] --bucket [s3://|gs://|az://]NAME[/PREFIX] [OPTIONS]
   cello cell gc --dry-run [CLASS] --bucket [s3://|gs://|az://]NAME[/PREFIX] [OPTIONS]
@@ -535,6 +538,7 @@ mod action_serving_tests {
             Action::Discard(Vec::new()),
             Action::Versions(Vec::new()),
             Action::Invoke(Vec::new()),
+            Action::Secret(Vec::new()),
             Action::Cell(Vec::new()),
             Action::D1(Vec::new()),
             Action::Kv(Vec::new()),

@@ -1171,12 +1171,24 @@ applies `CompiledWasm` to `**/*.wasm`, so only that type is valid for
 
 Deploy-time secrets come from `cello deploy --secrets-file PATH` (a JSON
 object of string values or Wrangler-compatible dotenv lines, with dotenv
-variable expansion from earlier entries and the process environment). Each
-entry becomes a `secret_text` binding readable as `env.NAME`; an explicit
-entry replaces a config var of the same name, a collision with any other
-binding stops the deploy, and unmentioned secrets are inherited from the
-currently active deployment. Secret values are never printed. Deployments
-carrying secrets require the `secret-text-v1` node feature.
+variable expansion from earlier entries and the process environment; JSON
+`null` entries are dropped). Each entry becomes a `secret_text` binding
+readable as `env.NAME`; an explicit entry replaces a config var of the same
+name, a collision with any other binding stops the deploy, and unmentioned
+secrets are inherited from the currently active deployment. `cello secret list`
+prints names only from the active deployment, `cello secret put KEY` reads a
+value from stdin and activates a new version, and `cello secret delete KEY`
+activates a new version with that binding removed. Secret values are never
+printed, but they are stored in plaintext in every immutable version manifest
+in the fleet bucket, readable by anyone with bucket read access (including
+every serving node's credential). Purging a value requires first
+`cello secret delete KEY --name SCRIPT --bucket BUCKET`, then
+`cello versions SCRIPT --bucket BUCKET` and
+`cello discard SCRIPT=VERSION --bucket BUCKET` for each version containing it.
+Activating an older version serves that version's secret snapshot; an
+asset-only intermediate deployment has no secrets, so a worker → asset-only →
+worker deploy sequence drops earlier inherited secrets. Deployments carrying
+secrets require the `secret-text-v1` node feature.
 
 An asset-only project can omit `main`. `cello deploy` refuses an unsafe
 asset path, and `.assetsignore` requires Wrangler.
