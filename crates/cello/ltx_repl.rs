@@ -7664,6 +7664,14 @@ mod evict_trim_tests {
         hold_gets: AtomicBool,
         gets_entered: Notify,
         gets_released: Notify,
+        /// How many GETs are parked on the hold right now. Persistent so a
+        /// waiter that starts after a parked GET's `gets_entered`
+        /// notification still observes it.
+        gets_parked: AtomicUsize,
+        /// One-shot signal fired after a GET parks and notifies
+        /// `gets_entered`, so a test can order work strictly after the
+        /// notification.
+        get_parked_signal: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
     }
 
     impl CountingStore {
@@ -7683,6 +7691,8 @@ mod evict_trim_tests {
                 hold_gets: AtomicBool::new(false),
                 gets_entered: Notify::new(),
                 gets_released: Notify::new(),
+                gets_parked: AtomicUsize::new(0),
+                get_parked_signal: Mutex::new(None),
             }
         }
 
@@ -7727,15 +7737,24 @@ mod evict_trim_tests {
             self.hold_gets.store(true, Ordering::SeqCst);
         }
 
-        /// Resolves once a GET is parked on the hold.
+        /// Resolves once a GET parks on the hold and fires its notification.
+        fn watch_get_parked(&self) -> tokio::sync::oneshot::Receiver<()> {
+            let (signal, parked) = tokio::sync::oneshot::channel();
+            *self.get_parked_signal.lock().unwrap() = Some(signal);
+            parked
+        }
+
+        /// Resolves once a GET is parked on the hold, whether it parked
+        /// before this call or after it. The persistent count covers a GET
+        /// that parked and notified before a `Notified` was created; a
+        /// fresh notification covers one that parks after the count check.
         async fn wait_get_entered(&self) {
             loop {
                 let entered = self.gets_entered.notified();
-                if self.hold_gets.load(Ordering::SeqCst) {
-                    entered.await;
+                if self.gets_parked.load(Ordering::SeqCst) > 0 {
                     return;
                 }
-                tokio::task::yield_now().await;
+                entered.await;
             }
         }
 
@@ -7803,8 +7822,13 @@ mod evict_trim_tests {
                     if !self.hold_gets.load(Ordering::SeqCst) {
                         break;
                     }
+                    self.gets_parked.fetch_add(1, Ordering::SeqCst);
                     self.gets_entered.notify_waiters();
+                    if let Some(signal) = self.get_parked_signal.lock().unwrap().take() {
+                        let _ = signal.send(());
+                    }
                     released.await;
+                    self.gets_parked.fetch_sub(1, Ordering::SeqCst);
                 }
             }
             self.inner.get_opts(location, options).await
@@ -8652,6 +8676,37 @@ mod evict_trim_tests {
             }
             notified.await;
         }
+    }
+
+    /// A GET that parks and fires its notification before `wait_get_entered`
+    /// is called must still satisfy it. Regression: `wait_get_entered` checked
+    /// only the hold flag, so a GET that parked before the wait created its
+    /// `Notified` left the waiter asleep forever (the CI amd64 hang).
+    #[test]
+    fn wait_get_entered_sees_a_get_parked_before_the_wait() {
+        let runtime = asyncrt::shared_test_runtime();
+        runtime.block_on(async {
+            let store = Arc::new(CountingStore::new("cells/c/ltx/"));
+            store.hold_gets();
+            let parked = store.watch_get_parked();
+            let getting = {
+                let store = store.clone();
+                tokio::spawn(async move {
+                    store
+                        .get_opts(
+                            &ObjPath::from("cells/c/ltx/e2/db.sqlite"),
+                            GetOptions::default(),
+                        )
+                        .await
+                })
+            };
+            parked.await.expect("the GET parks on the hold");
+            tokio::time::timeout(Duration::from_secs(2), store.wait_get_entered())
+                .await
+                .expect("wait_get_entered must see a GET parked before it waited");
+            store.release_gets();
+            let _ = getting.await.expect("the GET completes");
+        });
     }
 
     /// A clean reload's prune keeps only the core's resident cells and
