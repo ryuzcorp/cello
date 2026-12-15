@@ -15,6 +15,17 @@ use cello::isolate_pipe::{
 };
 use std::future::Future;
 
+/// Releases the isolate-polled socket's close-handler hold when its host
+/// socket task finishes (after the final close frame is written and lingered,
+/// or the transport ended). Dropped on every return path so a failed dial
+/// cannot leave a close handler waiting forever.
+struct WsHoldGuard(u64);
+impl Drop for WsHoldGuard {
+    fn drop(&mut self) {
+        cello::js::ws_release_hold(self.0);
+    }
+}
+
 /// Where the events of one socket go.
 ///
 /// Resolved once, when the socket's task starts, and passed to every event of
@@ -537,6 +548,7 @@ async fn local_isolate_websocket_pipe(
 ) -> anyhow::Result<()> {
     let inbound = worker.inbound();
     let loaded_id = worker.id();
+    let _loaded_hold = WsHoldGuard(loaded_id);
     // Both registrations flush whatever each end queued before it had
     // anywhere to send, as in the cell pipe above. Each direction carries
     // an admission budget for its output channel, so neither the backlog
@@ -922,6 +934,7 @@ pub(crate) async fn outbound_websocket_task(
         facet,
         reply,
     } = request;
+    let _hold = WsHoldGuard(id);
     if let Some(target) = target {
         return local_websocket_pipe(app, id, target, pull, reply).await;
     }
@@ -2368,6 +2381,7 @@ async fn worker_websocket_task<S>(
 {
     socket.set_auto_close(false);
     let id = worker.id();
+    let _hold = WsHoldGuard(id);
     let inbound = worker.inbound();
     let (outbound, outputs) = mpsc::unbounded_channel();
     // Same admission cap as every other pipe direction: an isolate that

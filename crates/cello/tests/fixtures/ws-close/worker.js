@@ -204,6 +204,53 @@ export default {
       const name = url.searchParams.get("name") || "drop";
       return open(name);
     }
+    if (url.pathname === "/worker-manual-close") {
+      const name = url.searchParams.get("name") || "worker-delay";
+      return open(name, (server) => {
+        server.addEventListener("close", (event) => {
+          record(name, {
+            event: "close",
+            code: event.code,
+            reason: event.reason,
+            wasClean: event.wasClean,
+            state: server.readyState,
+          });
+          (async () => {
+            await sleep(600);
+            try {
+              server.close(1003, "delayed-reply");
+              record(name, { event: "close-called", state: server.readyState });
+            } catch (error) {
+              record(name, { event: "close-error", message: String(error?.message ?? error) });
+            }
+          })();
+        });
+      });
+    }
+    if (url.pathname === "/worker-dial") {
+      const name = url.searchParams.get("name") || "worker-dial";
+      const target = url.searchParams.get("target");
+      events.set(name, []);
+      try {
+        const response = await fetch(target, { headers: { Upgrade: "websocket" } });
+        const ws = response.webSocket;
+        ws.accept({ allowHalfOpen: true });
+        ws.addEventListener("close", (event) => {
+          record(name, {
+            event: "close",
+            code: event.code,
+            reason: event.reason,
+            wasClean: event.wasClean,
+            state: ws.readyState,
+          });
+          ws.close(1003, "custom");
+          record(name, { event: "close-called", state: ws.readyState });
+        });
+        return Response.json({ accepted: true });
+      } catch (error) {
+        return Response.json({ error: String(error?.message ?? error) });
+      }
+    }
     if (url.pathname === "/manual") {
       const name = url.searchParams.get("name") || "manual";
       const mode = url.searchParams.get("mode") || "reply";

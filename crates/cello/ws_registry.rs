@@ -17,6 +17,8 @@ use crate::js::IoContext;
 use anyhow::Result;
 use rand::RngCore;
 use std::collections::HashMap;
+use std::collections::VecDeque;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -286,6 +288,7 @@ struct QueuedWsPull {
 struct WsPullSendState {
     tx: tokio::sync::mpsc::UnboundedSender<QueuedWsPull>,
     terminal_sent: bool,
+    terminal_queued: Arc<AtomicBool>,
 }
 
 #[derive(Clone)]
@@ -298,12 +301,14 @@ pub struct WsPullSender {
 
 pub struct WsPullReceiver {
     rx: tokio::sync::mpsc::UnboundedReceiver<QueuedWsPull>,
+    terminal_queued: Arc<AtomicBool>,
     #[cfg(all(test, cello_internal_tests))]
     queued_bytes: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 pub fn ws_pull_channel() -> (WsPullSender, WsPullReceiver) {
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let terminal_queued = Arc::new(AtomicBool::new(false));
     #[cfg(all(test, cello_internal_tests))]
     let queued_bytes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let capacity = Arc::new(tokio::sync::Semaphore::new(WS_PULL_QUEUE_MAX_BYTES));
@@ -312,6 +317,7 @@ pub fn ws_pull_channel() -> (WsPullSender, WsPullReceiver) {
             state: Arc::new(std::sync::Mutex::new(WsPullSendState {
                 tx,
                 terminal_sent: false,
+                terminal_queued: terminal_queued.clone(),
             })),
             #[cfg(all(test, cello_internal_tests))]
             queued_bytes: queued_bytes.clone(),
@@ -319,6 +325,7 @@ pub fn ws_pull_channel() -> (WsPullSender, WsPullReceiver) {
         },
         WsPullReceiver {
             rx,
+            terminal_queued,
             #[cfg(all(test, cello_internal_tests))]
             queued_bytes,
         },
@@ -434,6 +441,7 @@ impl WsPullSender {
             return Err(frame);
         }
         state.terminal_sent = true;
+        state.terminal_queued.store(true, Ordering::Release);
         self.capacity.close();
         #[cfg(all(test, cello_internal_tests))]
         self.queued_bytes
@@ -511,6 +519,11 @@ pub struct WsPullEntry {
     /// next poll runs outside the joining cell, and hid queued frames
     /// behind a synthetic 1006 once output metadata was gone.
     pub cleanup_scope: Option<String>,
+    /// Set when the sender has queued the terminal Close/Error, until the
+    /// receiver consumes it and unregisters the endpoint. A request retiring
+    /// while its peer's terminal is queued must let the pump deliver it
+    /// instead of overwriting the close with 1001 "request ended".
+    terminal_queued: Arc<AtomicBool>,
 }
 type WsPullRegistry = std::sync::Mutex<HashMap<u64, WsPullEntry>>;
 
@@ -520,14 +533,25 @@ pub(crate) fn ws_pull() -> Arc<WsPullRegistry> {
 }
 
 pub fn ws_pull_register(id: u64, rx: WsPullReceiver, owner: WsOwner) {
+    let terminal_queued = rx.terminal_queued.clone();
     ws_pull().lock().unwrap().insert(
         id,
         WsPullEntry {
             queue: Arc::new(tokio::sync::Mutex::new(rx)),
             owner,
             cleanup_scope: None,
+            terminal_queued,
         },
     );
+}
+
+/// Whether an isolate-polled socket has an unconsumed terminal frame queued.
+pub(crate) fn ws_pull_terminal_pending(id: u64) -> bool {
+    ws_pull()
+        .lock()
+        .unwrap()
+        .get(&id)
+        .is_some_and(|entry| entry.terminal_queued.load(Ordering::Acquire))
 }
 
 pub fn ws_pull_unregister(id: u64) {
@@ -842,6 +866,12 @@ impl WsPipeBudget {
 }
 
 #[derive(Default)]
+struct WsHoldState {
+    released: bool,
+    waiters: Vec<tokio::sync::oneshot::Sender<()>>,
+}
+
+#[derive(Default)]
 #[doc(hidden)]
 pub struct WsRegistry {
     pub(crate) outputs: HashMap<u64, tokio::sync::mpsc::UnboundedSender<WsOut>>,
@@ -871,6 +901,17 @@ pub struct WsRegistry {
     /// Per-socket `allowHalfOpen` reply policy: true means a received Close
     /// is not auto-answered (workerd's manual-reply mode).
     pub(crate) allow_half_open: HashMap<u64, bool>,
+    /// Isolate-polled sockets whose close event keeps their request event
+    /// context alive until the host socket task finishes.
+    holds: HashMap<u64, WsHoldState>,
+    /// Released holds nobody has awaited yet, bounded by insertion order so a
+    /// socket whose close event is never pumped cannot grow the map forever.
+    hold_tombstones: VecDeque<u64>,
+    /// Isolate-polled sockets whose terminal pull frame was consumed by
+    /// `__ws_next` but whose JS close/error event has not yet installed its
+    /// hold. Request retirement must not race in with a 1001 close during that
+    /// window.
+    terminal_unhandled: std::collections::HashSet<u64>,
 }
 impl WsRegistry {
     #[doc(hidden)]
@@ -971,6 +1012,7 @@ impl WsRegistry {
         self.outgoing_close.remove(&id);
         self.orphaned.remove(&id);
         self.allow_half_open.remove(&id);
+        self.terminal_unhandled.remove(&id);
         self.metadata.remove(&id)
     }
 
@@ -1592,6 +1634,140 @@ pub fn ws_set_allow_half_open(id: u64, allow_half_open: bool) {
 /// host task that would unregister it.
 pub fn ws_clear_allow_half_open(id: u64) {
     ws_registry().lock().unwrap().allow_half_open.remove(&id);
+}
+
+const WS_HOLD_TOMBSTONE_CAP: usize = 4096;
+
+/// Keep an isolate-polled close handler's request context alive until the
+/// host socket task releases it. `None` when the host already finished (the
+/// operation resolves immediately); otherwise the future waits on release.
+pub(crate) fn ws_hold_begin(id: u64) -> Option<tokio::sync::oneshot::Receiver<()>> {
+    let registry = ws_registry();
+    let mut registry = registry.lock().unwrap();
+    registry.terminal_unhandled.remove(&id);
+    if let Some(state) = registry.holds.get_mut(&id) {
+        if state.released {
+            registry.holds.remove(&id);
+            return None;
+        }
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        state.waiters.push(tx);
+        return Some(rx);
+    }
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    registry.holds.insert(
+        id,
+        WsHoldState {
+            released: false,
+            waiters: vec![tx],
+        },
+    );
+    Some(rx)
+}
+
+pub(crate) fn ws_hold_finish(id: u64) {
+    ws_registry().lock().unwrap().holds.remove(&id);
+}
+
+/// Release the host-side hold for `id`: its isolate close handler may now
+/// retire its request event context. Called by the host socket task once the
+/// socket is fully written, lingered, and unregistered.
+pub fn ws_release_hold(id: u64) {
+    let wake = {
+        let registry = ws_registry();
+        let mut registry = registry.lock().unwrap();
+        if let Some(state) = registry.holds.get_mut(&id) {
+            state.released = true;
+            std::mem::take(&mut state.waiters)
+        } else {
+            registry.holds.insert(
+                id,
+                WsHoldState {
+                    released: true,
+                    waiters: Vec::new(),
+                },
+            );
+            registry.hold_tombstones.push_back(id);
+            while registry.hold_tombstones.len() > WS_HOLD_TOMBSTONE_CAP {
+                if let Some(old) = registry.hold_tombstones.pop_front() {
+                    registry.holds.remove(&old);
+                }
+            }
+            Vec::new()
+        }
+    };
+    for tx in wake {
+        let _ = tx.send(());
+    }
+}
+
+/// Whether `id` has an awaited hold keeping its request event context live.
+pub(crate) fn ws_hold_active(id: u64) -> bool {
+    ws_registry()
+        .lock()
+        .unwrap()
+        .holds
+        .get(&id)
+        .is_some_and(|state| !state.released)
+}
+
+/// Mark a consumed terminal pull frame that has not yet reached its JS
+/// dispatch (and thus not yet called `__ws_hold`).
+pub(crate) fn ws_mark_terminal_unhandled(id: u64) {
+    ws_registry().lock().unwrap().terminal_unhandled.insert(id);
+}
+
+/// Whether a terminal pull frame was consumed but its JS event has not
+/// installed its close-handler hold yet.
+pub(crate) fn ws_terminal_unhandled(id: u64) -> bool {
+    ws_registry()
+        .lock()
+        .unwrap()
+        .terminal_unhandled
+        .contains(&id)
+}
+
+/// Whether this request context owns a consumed terminal pull frame whose JS
+/// close/error event is still being delivered. The event must not retire
+/// between the native promise resolution and the handler's first turn, or
+/// the continuation runs with no live context and `close()` cannot reach its
+/// socket.
+pub(crate) fn ws_context_has_terminal_unhandled(context: &Arc<IoContext>) -> bool {
+    let registry = ws_registry();
+    let registry = registry.lock().unwrap();
+    let unhandled = registry.terminal_unhandled.iter().any(|id| {
+        registry.metadata.get(id).is_some_and(|meta| {
+            matches!(
+                &meta.owner,
+                WsOwner::Request(owner)
+                    if owner.upgrade().is_some_and(|owner| Arc::ptr_eq(&owner, context))
+            )
+        })
+    });
+    if unhandled {
+        return true;
+    }
+    drop(registry);
+    let pull = ws_pull();
+    let pull = pull.lock().unwrap();
+    pull.values().any(|entry| {
+        entry.terminal_queued.load(Ordering::Acquire)
+            && matches!(
+                &entry.owner,
+                WsOwner::Request(owner)
+                    if owner.upgrade().is_some_and(|owner| Arc::ptr_eq(&owner, context))
+            )
+    })
+}
+
+/// Whether `accept()` (or an established dial) has announced `id`'s reply
+/// policy, meaning its isolate pump is live and may deliver a queued close.
+pub(crate) fn ws_reply_policy_known(id: u64) -> bool {
+    ws_registry()
+        .lock()
+        .unwrap()
+        .allow_half_open
+        .contains_key(&id)
 }
 
 /// Whether a received Close frame must be answered automatically for this

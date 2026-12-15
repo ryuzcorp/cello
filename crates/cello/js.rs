@@ -4950,7 +4950,9 @@ impl InFlight {
 
     /// Done when the response is sent and no referenced work remains.
     pub fn finished(&self) -> bool {
-        self.retired() && !self.has_refed_ops()
+        self.retired()
+            && !self.has_refed_ops()
+            && !crate::ws_registry::ws_context_has_terminal_unhandled(&self.context)
     }
 
     /// Whether an operation can keep this event alive.
@@ -9018,6 +9020,7 @@ ops! { OP_NAMES, install_op_functions,
         "__ws_connect" => websocket::op_ws_connect,
         "__ws_bind_target" => websocket::op_ws_bind_target,
         "__ws_next" => websocket::op_ws_next,
+        "__ws_hold" => websocket::op_ws_hold,
         "__ws_upgrade" => websocket::op_ws_upgrade,
         "__hr_create" => html_rewriter::op_hr_create,
         "__hr_write" => html_rewriter::op_hr_write,

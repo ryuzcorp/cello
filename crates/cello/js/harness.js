@@ -16556,6 +16556,7 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
       // `closedIncoming` is the peer's close (or a transport end);
       // `errorClosed` is a connection error. `connecting` is AwaitingConnection.
       outgoingClose: false,
+      closeHold: false,
       closedIncoming: false,
       errorClosed: false,
       aborted: false,
@@ -17308,6 +17309,12 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
     state.errorClosed = true;
     __wsSyncState(state);
     if (__sockets.get(state.id) === this) __sockets.delete(state.id);
+    if (state.polled && !state.closeHold) {
+      state.closeHold = true;
+      try {
+        __ws_hold(state.id).catch(() => {});
+      } catch {}
+    }
     this.dispatchEvent(new ErrorEvent("error", { message }));
   }
   #dispatchClose(code, reason, wasClean, failedConnection = false, autoReplyTo = null) {
@@ -17366,6 +17373,17 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
     // host sends protocol failures through #dispatchError instead.
     if (!wasClean && failedConnection) {
       this.dispatchEvent(new ErrorEvent("error", __wsDialError()));
+    }
+    // Keep the request event context alive while an isolate-polled close
+    // handler runs. Workerd's request context stays resident until the native
+    // socket task ends, so a handler that awaits before close() still has a
+    // live event to issue the reply; the host releases this once the final
+    // frame is written and the socket task finishes.
+    if (state.polled && !state.closeHold) {
+      state.closeHold = true;
+      try {
+        __ws_hold(state.id).catch(() => {});
+      } catch {}
     }
     const event = new CloseEvent("close", { code, reason, wasClean });
     __cello.$$trustEvent(event);

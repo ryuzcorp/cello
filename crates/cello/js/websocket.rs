@@ -144,6 +144,21 @@ pub(super) fn ws_close_request_sockets(context: &IoContext, opened: Vec<u64>) {
         let registry = ws_registry();
         let handoff = registry.lock().unwrap().worker_handoffs.remove(&id);
         drop(handoff);
+        // A socket that is still answering a close handler owns its own
+        // teardown. Retirement must not overwrite an application Close that
+        // is already queued, must not race a peer Close/Error already queued
+        // in the pull channel, and must not drop an accepted fetch-upgrade
+        // socket whose early close is about to replay. Its host task writes
+        // the handler's frame and unregisters it; the hold op keeps the
+        // request event context alive until then.
+        let defer = crate::ws_registry::ws_hold_active(id)
+            || crate::ws_registry::ws_terminal_unhandled(id)
+            || crate::ws_registry::ws_outgoing_close(id)
+            || (crate::ws_registry::ws_pull_terminal_pending(id)
+                && crate::ws_registry::ws_reply_policy_known(id));
+        if defer {
+            continue;
+        }
         // A socket whose remote already hung up has no output sender left,
         // and that is the ordinary case rather than an error. `ws_emit` logs
         // a dropped frame for an unknown id, so ask before sending.
@@ -564,6 +579,10 @@ pub(super) fn op_ws_upgrade(
     }
     let pull = cell.is_empty().then(|| {
         let recording = ws_recording_owner("", &owner);
+        // Keep the request owner in metadata too: the pull endpoint drops
+        // when its terminal frame is consumed, but the close event still has
+        // to authorize the handler's reply.
+        ws_register_outbound(id, "", None, recording.clone());
         let (pull_tx, pull_rx) = ws_pull_channel();
         ws_pull_register(id, pull_rx, recording);
         owner.sockets.lock().unwrap().push(id);
@@ -669,10 +688,40 @@ pub(super) fn op_ws_next(
             None | Some(WsPull::Close(..)) | Some(WsPull::Error(..))
         ) {
             ws_pull_unregister(id);
+            crate::ws_registry::ws_mark_terminal_unhandled(id);
         }
         Ok(frame
             .unwrap_or_else(|| WsPull::Close(1006, String::new(), false))
             .encode())
+    });
+    rv.set(promise_for(scope, async_id));
+}
+
+/// Hold an isolate-polled socket's request event context while its close
+/// handler runs. The host socket task releases this after it has written and
+/// lingered the final close frame (or the transport ended), so a delayed
+/// `close()` call still runs with a live event context instead of being
+/// retired before its timer fires.
+pub(super) fn op_ws_hold(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let id = args
+        .get(0)
+        .to_integer(scope)
+        .map(|n| n.value() as u64)
+        .unwrap_or(0);
+    if event_context(scope).is_none() {
+        return retired_event_throw(scope);
+    }
+    let wait = ws_hold_begin(id);
+    let async_id = asyncrt::enqueue_io_context(async move {
+        if let Some(wait) = wait {
+            let _ = wait.await;
+            ws_hold_finish(id);
+        }
+        Ok(String::new())
     });
     rv.set(promise_for(scope, async_id));
 }
@@ -733,6 +782,7 @@ pub(super) fn op_ws_connect(
     // queue here on the JS thread and track it against the running request.
     let pull = cell.is_empty().then(|| {
         let recording = ws_recording_owner("", &owner);
+        ws_register_outbound(id, "", None, recording.clone());
         let (pull_tx, pull_rx) = ws_pull_channel();
         ws_pull_register(id, pull_rx, recording);
         owner.sockets.lock().unwrap().push(id);

@@ -890,6 +890,50 @@ fn outbound_fetch_dial_allow_half_open_does_not_auto_echo_default_compat() {
 }
 
 #[test]
+fn worker_manual_close_reply_survives_async_handler() {
+    let fixture = fixture_dir();
+    let project = fixture_tempdir("cello-ws-worker-delay-");
+    copy_dir(&fixture, project.path());
+    let node = TestNode::boot(project.path());
+
+    let mut stream = ws_connect(&node.public, "/worker-manual-close?name=worker-delay");
+    stream
+        .set_read_timeout(Some(Duration::from_millis(2300)))
+        .expect("handler deadline");
+    send_client_frame(&mut stream, 0x8, &[0x03, 0xe8, b'p', b'e', b'e', b'r']);
+    let frame = read_server_frame(&mut stream, "worker-delay");
+    assert_eq!(close_code(&frame), (1003, "delayed-reply".to_string()));
+    let log = await_events(&node.public, "worker-delay");
+    assert!(
+        log.iter().any(|row| row["event"] == "close-called"),
+        "async close continuation did not run: {log:?}"
+    );
+}
+
+#[test]
+fn worker_fetch_upgrade_dial_custom_close_survives_retirement() {
+    let fixture = fixture_dir();
+    let project = fixture_tempdir("cello-ws-worker-dial-");
+    copy_dir(&fixture, project.path());
+    let node = TestNode::boot(project.path());
+
+    let mut server = RawDialServer::start_with(false);
+    let target = server.http_url.replace(':', "%3A").replace('/', "%2F");
+    let path = format!("/worker-dial?name=worker-dial&target={target}");
+    let (status, body) =
+        get(&node.public, &path).unwrap_or_else(|error| panic!("GET {path}: {error}"));
+    assert_eq!(status, 200, "{body}");
+    assert!(!body.contains("error"), "dial failed: {body}");
+    let log = events(&node.public, "worker-dial");
+    let echoed = server.close_frames();
+    assert_eq!(
+        echoed,
+        vec![(1003, "custom".to_string())],
+        "custom close reply must survive request retirement (log={log:?})"
+    );
+}
+
+#[test]
 fn gated_pair_flood_completes_without_payload_conversion() {
     let fixture = fixture_dir();
     let project = fixture_tempdir("cello-ws-do-flood-");
