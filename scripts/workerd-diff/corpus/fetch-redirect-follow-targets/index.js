@@ -345,6 +345,21 @@ export default {
       }
       return Response.json(out);
     }
+    if (path === "/fetch-shape") {
+      let constructable = true;
+      try {
+        new fetch();
+      } catch {
+        constructable = false;
+      }
+      const response = await fetch(`${env.HELPER}/target`, undefined, 1);
+      return Response.json({
+        length: fetch.length,
+        name: fetch.name,
+        constructable,
+        body: await response.text(),
+      });
+    }
     if (path === "/service-stream") {
       const base = "https://svc.test";
       return Response.json({

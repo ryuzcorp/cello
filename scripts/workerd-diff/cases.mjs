@@ -484,6 +484,7 @@ export const cases = [
   { name: "fetch-redirect-follow-targets/wrapper", fixture: "fetch-redirect-follow-targets", path: "/wrapper" },
   { name: "fetch-redirect-follow-targets/loader-global-wrapper", fixture: "fetch-redirect-follow-targets", path: "/loader-global-wrapper" },
   { name: "fetch-redirect-follow-targets/direct-invalid", fixture: "fetch-redirect-follow-targets", path: "/direct-invalid" },
+  { name: "fetch-redirect-follow-targets/fetch-shape", fixture: "fetch-redirect-follow-targets", path: "/fetch-shape" },
   { name: "fetch-redirect-follow-targets/service-stream", fixture: "fetch-redirect-follow-targets", path: "/service-stream" },
   { name: "fetch-redirect-follow-targets/service-cf", fixture: "fetch-redirect-follow-targets", path: "/service-cf" },
   { name: "fetch-cf-option", fixture: "fetchapi", path: "/fetch/cf-option" },

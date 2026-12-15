@@ -231,6 +231,10 @@ fn serve_origin(listener: TcpListener, hold: Duration) {
                 write_chunk(&mut stream, CHUNK_BODY);
                 let _ = stream.flush();
                 std::thread::sleep(hold);
+            } else if head.starts_with(b"GET /ok ") {
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                );
             } else if head.starts_with(b"GET /chain") {
                 // Every hop answers well inside the two-second fetch budget,
                 // but the whole chain lasts longer than it.
@@ -328,6 +332,43 @@ fn fetch_budget_bounds_the_head_and_not_a_live_body() {
     assert!(
         chain_error.contains("no response head within 2 s"),
         "the chain timed out with {chain_error:?}"
+    );
+
+    // The chain budget is measured by the host, not from the worker's clock:
+    // past mocked Date.now must not make a plain fetch fail, while the chain
+    // still times out on the host budget.
+    let (status, body) = get(&node.public, "/mocked-date").expect("GET /mocked-date");
+    assert_eq!(status, 200, "GET /mocked-date: {body}");
+    let out = json_of(&body);
+    let plain = field(&out, "plain");
+    assert_eq!(
+        plain.get("ok").and_then(serde_json::Value::as_bool),
+        Some(true),
+        "a mocked Date.now must not fail a plain fetch: {body}"
+    );
+    assert_eq!(
+        plain.get("body").and_then(serde_json::Value::as_str),
+        Some("ok"),
+        "the plain fetch body: {body}"
+    );
+    let mocked_chain = field(&out, "chain");
+    assert_eq!(
+        mocked_chain.get("ok").and_then(serde_json::Value::as_bool),
+        Some(false),
+        "a mocked Date.now must not bypass the chain budget: {body}"
+    );
+    let mocked_ms = millis(mocked_chain, "ms");
+    assert!(
+        (FETCH_BUDGET_S * 500..=FETCH_BUDGET_S * 1500).contains(&mocked_ms),
+        "the mocked-clock chain fired at {mocked_ms} ms, not around {FETCH_BUDGET_S} s: {body}"
+    );
+    let mocked_error = mocked_chain
+        .get("error")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    assert!(
+        mocked_error.contains("no response head within 2 s"),
+        "the mocked-clock chain timed out with {mocked_error:?}"
     );
 
     // A live body outlives the fetch budget: every chunk arrives, and the

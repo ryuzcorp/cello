@@ -12455,11 +12455,13 @@ fn op_fetch(
             && length.fract() == 0.0)
             .then_some(length as u64)
     });
-    // The harness carries the redirect chain's start timestamp across every
-    // follow-up hop, so one CELLO_FETCH_TIMEOUT_S budget bounds the whole
-    // chain instead of restarting for each hop.
-    let chain_start_ms = args.get(8).number_value(scope).and_then(|start| {
-        (start.is_finite() && start > 0.0 && start <= i64::MAX as f64).then_some(start as i64)
+    // The host issues a deadline on the first hop and the harness echoes that
+    // opaque value back on every follow-up hop, so one
+    // CELLO_FETCH_TIMEOUT_S budget bounds the whole chain without trusting the
+    // worker's clock.
+    let chain_deadline_ms = args.get(8).number_value(scope).and_then(|deadline| {
+        (deadline.is_finite() && deadline > 0.0 && deadline <= i64::MAX as f64)
+            .then_some(deadline as i64)
     });
     let mut body_guard = match body.as_ref().and_then(RequestBody::stream_id) {
         Some(stream_id) => match transfer_own_body_stream(scope, stream_id) {
@@ -12689,18 +12691,16 @@ fn op_fetch(
             // a caller that skipped it from storing a bound that never fires.
             .min(crate::env_vars::MAX_TIMEOUT_SECONDS);
         let timeout_error = format!("fetch: no response head within {fetch_timeout} s");
-        let head_timeout = match chain_start_ms {
-            Some(start) => {
-                let elapsed_ms = unix_now_ms().saturating_sub(start).max(0) as u64;
-                let budget_ms = fetch_timeout.saturating_mul(1_000);
-                if elapsed_ms >= budget_ms {
-                    finish(false, None, Some(timeout_error.clone()));
-                    return Err(timeout_error);
-                }
-                std::time::Duration::from_millis(budget_ms - elapsed_ms)
-            }
-            None => std::time::Duration::from_secs(fetch_timeout),
-        };
+        let now_ms = unix_now_ms();
+        let budget_ms = fetch_timeout.saturating_mul(1_000) as i64;
+        let fetch_deadline_ms =
+            chain_deadline_ms.unwrap_or_else(|| now_ms.saturating_add(budget_ms));
+        let remaining_ms = fetch_deadline_ms.saturating_sub(now_ms).max(0);
+        if remaining_ms == 0 {
+            finish(false, None, Some(timeout_error.clone()));
+            return Err(timeout_error);
+        }
+        let head_timeout = std::time::Duration::from_millis(remaining_ms as u64);
         // This host op sends one hop; the harness owns the redirect chain and
         // derives `Response.redirected`/`url` from the final hop's URL.
         let requested_url = reqwest::Url::parse(&url).ok();
@@ -12845,6 +12845,7 @@ fn op_fetch(
                             "headers": headers,
                             "url": final_url.as_str(),
                             "redirected": redirected,
+                            "fetchDeadlineMs": fetch_deadline_ms,
                             "bodyBytes": [],
                         })
                         .to_string(),
@@ -12875,6 +12876,7 @@ fn op_fetch(
                         "headers": headers,
                         "url": final_url.as_str(),
                         "redirected": redirected,
+                        "fetchDeadlineMs": fetch_deadline_ms,
                     })
                     .to_string(),
                 ))

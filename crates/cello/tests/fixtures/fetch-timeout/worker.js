@@ -50,6 +50,39 @@ const redirectChain = async () => {
   }
 };
 
+/// A mocked Date.now in the past must not make a plain fetch time out, and
+/// a redirect chain must still time out on the host's one budget.
+const mockedClock = async () => {
+  const original = Date.now;
+  Date.now = () => 1000;
+  try {
+    const plainStarted = original();
+    let plain;
+    try {
+      const response = await fetch(ORIGIN + "/ok");
+      plain = {
+        ok: true,
+        status: response.status,
+        body: await response.text(),
+        ms: original() - plainStarted,
+      };
+    } catch (error) {
+      plain = { ok: false, ms: original() - plainStarted, error: message(error) };
+    }
+    const chainStarted = original();
+    let chain;
+    try {
+      const response = await fetch(ORIGIN + "/chain?n=4");
+      chain = { ok: true, status: response.status, ms: original() - chainStarted };
+    } catch (error) {
+      chain = { ok: false, ms: original() - chainStarted, error: message(error) };
+    }
+    return { plain, chain };
+  } finally {
+    Date.now = original;
+  }
+};
+
 /// A body that starts and then stalls: the first chunk arrives, then the
 /// read has to end at the stream idle deadline instead of pinning the
 /// isolate.
@@ -90,6 +123,9 @@ export default {
     }
     if (p === "/chain") {
       return Response.json(await redirectChain());
+    }
+    if (p === "/mocked-date") {
+      return Response.json(await mockedClock());
     }
     return Response.json({ ok: false, error: `unknown path ${p}` });
   },

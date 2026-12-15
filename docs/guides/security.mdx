@@ -88,7 +88,7 @@ CELLO_EGRESS=public CELLO_EGRESS_ALLOW=10.89.0.7:9000,10.89.0.0/24
 
 How enforcement works:
 - **Connect-time DNS checks:** Hostnames resolve and validate on every dial and every redirect hop, defeating DNS rebinding.
-- **Allowlist (`CELLO_EGRESS_ALLOW`):** Comma-separated CIDRs (any port) or `host:port` pairs (port-scoped on every hop). Redirects to bare IPs match only IP/CIDR/`ip:port` entries—never hostname entries. Invalid values prevent startup.
+- **Allowlist (`CELLO_EGRESS_ALLOW`):** Comma-separated CIDRs (any port) or `host:port` pairs (port-scoped on every hop). Every redirect hop gets the same first-request check as the initial URL, including bare IP targets, which match by resolved address and port against CIDR, `ip:port`, or `hostname:port` entries whose hostname resolves to that address. Invalid values prevent startup.
 - **No tenant proxies in `public` mode:** `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` are ignored for Worker dials so proxies cannot bypass policy. Cello's own bucket, peer, telemetry, and container clients keep normal proxy handling.
 - **Container exemption:** Ports published by `getTcpPort()` on the local node are exempt node-wide.
 - **Refusal behavior:** `fetch()` rejects with `TypeError: fetch failed: egress policy refused ...`; `connect()` rejects `opened`/`closed`; WebSockets emit `error` and close with `1006`. Cello logs `egress_refused` with scheme, host, port, address, and reason (never full URLs or query strings).

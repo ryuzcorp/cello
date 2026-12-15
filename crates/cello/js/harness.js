@@ -1742,7 +1742,7 @@ const __fetchRequest = (input, init) => {
     if (__requestState(req).takeInputBody) __fetchTakeBody(input, usedBefore);
   } };
 };
-const __fetchImpl = async (input, init, chainStart) => {
+const __fetchImpl = async (input, init, chainDeadline) => {
   // Whose section this call belongs to: a nested section that is still open
   // when the response arrives holds the response until it drains (#268).
   const hold = __captureNestedHold();
@@ -1797,18 +1797,14 @@ const __fetchImpl = async (input, init, chainStart) => {
   // match workerd and a user wrapper around `globalThis.fetch` runs only for
   // the call it was handed.
   const hostRedirect = req.redirect === "follow" ? "manual" : req.redirect;
-  // One CELLO_FETCH_TIMEOUT_S budget bounds the whole redirect chain: every
-  // follow-up hop carries the chain's start timestamp to the host so the
-  // remaining head budget shrinks with elapsed time.
-  const followChainStart = req.redirect === "follow"
-    ? (chainStart ?? Date.now())
-    : chainStart;
+  // The host issues one CELLO_FETCH_TIMEOUT_S deadline on the first hop and
+  // returns it in the reply; follow-up hops echo only that host value back.
   let raw;
   try {
     const dispatch = __op_fetch(
       req.method, req.url, body,
       JSON.stringify(__cello.$$headerList(req.headers)), hostRedirect,
-      streamId, signal != null, expectedLength, followChainStart,
+      streamId, signal != null, expectedLength, chainDeadline,
     );
     if (signal) {
       // An abort and the response can cross, leaving a body stream nobody
@@ -1867,16 +1863,26 @@ const __fetchImpl = async (input, init, chainStart) => {
     r.url !== undefined ? r.url : __requestState(req).url;
   __cello.$$responseState(response).redirected = r.redirected === true;
   if (!__SERVICE_REDIRECT_STATUSES.has(response.status)) return response;
+  const hostDeadline =
+    typeof r.fetchDeadlineMs === "number" && Number.isFinite(r.fetchDeadlineMs)
+      ? r.fetchDeadlineMs
+      : chainDeadline;
   return await __followServiceRedirect(
     response,
     req,
     req.redirect === "follow" ? () => __serviceRedirectState(req) : null,
-    (url, nextInit, nextChainStart) =>
-      __fetchImpl(url, nextInit, nextChainStart),
-    followChainStart,
+    (url, nextInit, nextChainDeadline) =>
+      __fetchImpl(url, nextInit, nextChainDeadline),
+    hostDeadline,
   );
 };
-globalThis.fetch = __fetchImpl;
+globalThis.fetch = {
+  // Method shorthand keeps fetch non-constructable like workerd, with length
+  // 0; only the two public arguments are forwarded.
+  fetch() {
+    return __fetchImpl(arguments[0], arguments[1]);
+  },
+}.fetch;
 const __fetchWebSocketUpgrade = __cello.__fetchWebSocketUpgrade =
   async (req) => {
   const scope = __currentActorScope();
@@ -5841,7 +5847,7 @@ const __serviceRedirectState = (req) => {
 // `replay` is the request state captured before the first dispatch, or a
 // function that captures it lazily when the first redirect is followed.
 const __followServiceRedirect = async (
-  response, req, replay, dispatch, chainStart,
+  response, req, replay, dispatch, chainDeadline,
 ) => {
   if (!__SERVICE_REDIRECT_STATUSES.has(response.status)) return response;
   if (req.redirect === "error") return __rejectRedirectError(response, req);
@@ -5868,6 +5874,14 @@ const __followServiceRedirect = async (
   let url = req.url;
   const visited = [url];
   let followed = 0;
+  const discardCurrentBody = async () => {
+    // Nobody can consume the redirect response after this branch. Cancelling
+    // it releases a cross-isolate body stream instead of waiting for its idle
+    // TTL.
+    if (current.body !== null) {
+      try { await current.body.cancel(); } catch { /* the redirect still wins */ }
+    }
+  };
   for (;;) {
     if (!__SERVICE_REDIRECT_STATUSES.has(current.status)) return current;
     const nextLocation = current.headers.get("location");
@@ -5880,20 +5894,17 @@ const __followServiceRedirect = async (
       }
       nextUrl = parsed.href;
     } catch {
+      await discardCurrentBody();
       throw new TypeError(__INVALID_LOCATION_MESSAGE);
     }
     if (followed >= __MAX_REDIRECTS) {
+      await discardCurrentBody();
       throw new TypeError("Too many redirects." + visited.join(", "));
     }
+    await discardCurrentBody();
     if (!initialized) initializeReplay();
     if (body === null && current.status !== 303) {
       throw new TypeError(__ONE_TIME_BODY_MESSAGE);
-    }
-    // Nobody can consume the redirect response after this branch. Cancelling
-    // it releases a cross-isolate body stream instead of waiting for its idle
-    // TTL.
-    if (current.body !== null) {
-      try { await current.body.cancel(); } catch { /* the redirect still wins */ }
     }
     if ((current.status === 301 || current.status === 302) && method === "POST" ||
         current.status === 303 && method !== "GET" && method !== "HEAD") {
@@ -5913,7 +5924,7 @@ const __followServiceRedirect = async (
     if (cf !== undefined) init.cf = cf;
     followed += 1;
     visited.push(nextUrl);
-    const next = await dispatch(nextUrl, init, chainStart);
+    const next = await dispatch(nextUrl, init, chainDeadline);
     __cello.$$responseState(next).redirected = true;
     current = next;
     url = nextUrl;

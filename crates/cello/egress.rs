@@ -38,11 +38,10 @@
 //!   resolution can substitute an unchecked address between check and
 //!   connect.
 //!
-//! One deliberate limit follows from those APIs: a hostname allowlist
-//! entry cannot be consulted where no DNS is possible, so a redirect to
-//! a bare IP literal matches only IP, CIDR, and IP:port entries, and an
-//! operator whose redirect targets are literals must allowlist them in
-//! one of those forms.
+//! Every redirect hop gets the same first-request check before it is
+//! sent: a bare IP target is judged by resolved address and port, so it
+//! can match CIDR, IP, `ip:port`, or `hostname:port` entries whose
+//! hostname resolves to that address on the same port.
 //!
 //! Tenant clients never use a proxy in public mode: through a proxy the
 //! target would resolve with the proxy's DNS instead of the checked one,
