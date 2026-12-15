@@ -41,7 +41,10 @@ const modInverse = (a, m) => {
   if (oldR !== 1n) throw new Error("no inverse");
   return ((oldS % m) + m) % m;
 };
-// Cello-only stricter RSA JWK refusals (workerd accepts these inputs).
+const RSA_TINY200_PKCS8_B64 = "MIGiAgEAMA0GCSqGSIb3DQEBAQUABIGNMIGKAgEAAhoAr0SRDnsMnCv+g7NmwQgfu1k7ZQt5x6GXYwIDAQABAhkFb9oUGesVOSQnD7yidANeB7x7OHJw9R8RAg0Ncexct5sF7nR9jijpAg0NCTC4RmTxEPmHE85rAg0HAMf0o04EEOhsXZfBAg0Efo2oisSUhFizZHW/Ag0GHPPyCz7ZuWE9tkp1";
+const RSA_TINY200_SPKI_B64 = "MDUwDQYJKoZIhvcNAQEBBQADJAAwIQIaAK9EkQ57DJwr/oOzZsEIH7tZO2ULecehl2MCAwEAAQ==";
+// Cello-only stricter RSA JWK refusals (workerd accepts these inputs), plus
+// subtle DER keys whose moduli are below the 256-bit policy floor.
 async function strictJwkCases() {
   const out = {};
   const pair = await crypto.subtle.generateKey(
@@ -82,6 +85,16 @@ async function strictJwkCases() {
   };
   out.pqEqual = await attempt(async () =>
     (await importJwk(pq, ["decrypt"])).type);
+  out.spkiBits200 = await attempt(async () => {
+    const der = Uint8Array.from(atob(RSA_TINY200_SPKI_B64),
+      (char) => char.charCodeAt(0));
+    return (await crypto.subtle.importKey("spki", der, alg, true, ["encrypt"])).type;
+  });
+  out.pkcs8Bits200 = await attempt(async () => {
+    const der = Uint8Array.from(atob(RSA_TINY200_PKCS8_B64),
+      (char) => char.charCodeAt(0));
+    return (await crypto.subtle.importKey("pkcs8", der, alg, true, ["decrypt"])).type;
+  });
   return out;
 }
 function seed(length) {

@@ -1592,7 +1592,7 @@
         } catch {
           throw new DOMException("Invalid JWK oct key", "DataError");
         }
-        if (raw.byteLength === 0) {
+        if (name !== "HMAC" && raw.byteLength === 0) {
           throw new DOMException("Invalid JWK oct key", "DataError");
         }
         // AES keys are 128, 192, or 256 bits: any other length has no
@@ -1621,10 +1621,18 @@
         // one imports; anything else (including an `alg` for a length with
         // no JOSE name) is a mismatch.
         if (keyData?.alg !== undefined) {
-          const expected = _secretJwkAlg(
-            name, raw, name === "HMAC"
-              ? hmacHash
-              : _hashName(algorithm?.hash));
+          let expected;
+          if (name === "HMAC") {
+            if (!hmacHash.startsWith("SHA-")) {
+              throw _notSupported(
+                "Unrecognized or unimplemented hash algorithm requested" +
+                  keyData.alg);
+            }
+            expected = `HS${hmacHash.slice(4)}`;
+          } else {
+            expected = _secretJwkAlg(
+              name, raw, _hashName(algorithm?.hash));
+          }
           if (keyData.alg !== expected) {
             throw new DOMException(
               "JWK alg mismatch: " + keyData.alg, "DataError");
@@ -1907,7 +1915,7 @@
         } catch (error) {
           let message = String(error?.message ?? error).replace(/^crypto: /, "");
           let errorName = "DataError";
-          if (format === "jwk" && isRsa &&
+          if (isRsa &&
               (message.startsWith(
                 "The modulus length must be a multiple of 8 and between 256 " +
                   "and 16k, but ") ||

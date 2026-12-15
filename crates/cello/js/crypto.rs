@@ -124,6 +124,134 @@ fn rsa_private_key_from_pkcs8(der: &[u8]) -> Result<rsa::RsaPrivateKey> {
     rsa_private_key_from_pkcs1_value(key)
 }
 
+struct RsaOsRng;
+
+impl rand_core::TryRng for RsaOsRng {
+    type Error = core::convert::Infallible;
+
+    fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
+        let mut bytes = [0u8; 4];
+        getrandom::fill(&mut bytes).expect("OS random source unavailable");
+        Ok(u32::from_le_bytes(bytes))
+    }
+
+    fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
+        let mut bytes = [0u8; 8];
+        getrandom::fill(&mut bytes).expect("OS random source unavailable");
+        Ok(u64::from_le_bytes(bytes))
+    }
+
+    fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), Self::Error> {
+        getrandom::fill(dst).expect("OS random source unavailable");
+        Ok(())
+    }
+}
+
+impl rand_core::TryCryptoRng for RsaOsRng {}
+
+fn random_rsa_prime_with_stop(
+    bits: usize,
+    rng: &mut RsaOsRng,
+    stop: &std::sync::atomic::AtomicBool,
+) -> Result<Option<crypto_bigint::BoxedUint>> {
+    use crypto_primes::hazmat::{SetBits, SieveFactory, SmallFactorsSieveFactory};
+    use std::sync::atomic::Ordering;
+    let mut factory = SmallFactorsSieveFactory::<crypto_bigint::BoxedUint>::new(
+        crypto_primes::Flavor::Any,
+        bits as u32,
+        SetBits::TwoMsb,
+    )
+    .map_err(|_| anyhow!("RSA modulusLength is too small"))?;
+    let mut sieve = factory
+        .make_sieve(rng, None)
+        .map_err(|_| anyhow!("RSA prime generation failed"))?
+        .ok_or_else(|| anyhow!("RSA prime generation failed"))?;
+    loop {
+        for candidate in sieve.by_ref() {
+            if stop.load(Ordering::Relaxed) {
+                return Ok(None);
+            }
+            if crypto_primes::is_prime(crypto_primes::Flavor::Any, &candidate) {
+                return Ok(Some(candidate));
+            }
+        }
+        sieve = match factory
+            .make_sieve(rng, Some(&sieve))
+            .map_err(|_| anyhow!("RSA prime generation failed"))?
+        {
+            Some(sieve) => sieve,
+            None => return Ok(None),
+        };
+    }
+}
+
+fn random_rsa_prime(bits: usize) -> Result<crypto_bigint::BoxedUint> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let desired = if bits <= 1024 {
+        1
+    } else if bits <= 2048 {
+        2
+    } else if bits <= 4096 {
+        4
+    } else {
+        8
+    };
+    let available = std::thread::available_parallelism()
+        .map(|count| count.get())
+        .unwrap_or(1);
+    let threads = desired.min(available);
+    if threads <= 1 {
+        let mut rng = RsaOsRng;
+        let stop = AtomicBool::new(false);
+        return random_rsa_prime_with_stop(bits, &mut rng, &stop)?
+            .ok_or_else(|| anyhow!("RSA prime generation failed"));
+    }
+    let stop = AtomicBool::new(false);
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        for _ in 0..threads {
+            let sender = sender.clone();
+            let stop = &stop;
+            scope.spawn(move || {
+                let mut rng = RsaOsRng;
+                let result = random_rsa_prime_with_stop(bits, &mut rng, stop);
+                if sender.send(result).is_ok() {
+                    stop.store(true, Ordering::Relaxed);
+                }
+            });
+        }
+        drop(sender);
+        receiver
+            .recv()
+            .map_err(|_| anyhow!("RSA prime generation failed"))?
+    })?
+    .ok_or_else(|| anyhow!("RSA prime generation failed"))
+}
+
+fn generate_rsa_key(bits: usize) -> Result<rsa::RsaPrivateKey> {
+    use rsa::traits::PublicKeyParts;
+    if bits < 128 || !bits.is_multiple_of(2) {
+        return Err(anyhow!("unsupported RSA modulus length {bits}"));
+    }
+    let p_bits = bits / 2;
+    let q_bits = bits - p_bits;
+    loop {
+        let p = random_rsa_prime(p_bits)?;
+        let q = random_rsa_prime(q_bits)?;
+        if p == q {
+            continue;
+        }
+        let p = rsa::BigUint::from_bytes_be(&p.to_be_bytes_trimmed_vartime());
+        let q = rsa::BigUint::from_bytes_be(&q.to_be_bytes_trimmed_vartime());
+        let Ok(key) = rsa::RsaPrivateKey::from_p_q(p, q, rsa::BigUint::from(65537u32)) else {
+            continue;
+        };
+        if key.n().bits() == bits {
+            return Ok(key);
+        }
+    }
+}
+
 fn rsa_oaep_padding(hash: &str, label: Vec<u8>) -> Result<rsa::Oaep> {
     let label = if label.is_empty() {
         None
@@ -394,11 +522,11 @@ fn describe_key(der: &[u8], private: bool) -> Result<ParsedKey> {
             let (modulus, exponent) = if private {
                 let key = rsa_private_key_from_pkcs8(der)
                     .map_err(|_| anyhow!("invalid RSA private key"))?;
-                (key.n().bits(), key.e().clone())
+                (key.n().bits().div_ceil(8) * 8, key.e().clone())
             } else {
                 let key =
                     rsa_public_key_from_spki(der).map_err(|_| anyhow!("invalid RSA public key"))?;
-                (key.n().bits(), key.e().clone())
+                (key.n().bits().div_ceil(8) * 8, key.e().clone())
             };
             Ok(ParsedKey {
                 kind: "rsa",
@@ -1209,13 +1337,12 @@ fn crypto_operation(operation: &str, args: &serde_json::Value) -> Result<serde_j
                 .get("visibility")
                 .and_then(serde_json::Value::as_str)
                 .is_some_and(|visibility| visibility == "private");
-
+            let webcrypto = args
+                .get("webcrypto")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
             let (der, is_private) = if format == "jwk" {
                 let jwk = args.get("key").ok_or_else(|| anyhow!("missing JWK"))?;
-                let webcrypto = args
-                    .get("webcrypto")
-                    .and_then(serde_json::Value::as_bool)
-                    .unwrap_or(false);
                 (key_from_jwk(jwk, want_private, webcrypto)?, want_private)
             } else if format == "raw" {
                 let key = crypto_bytes(args, "key")?;
@@ -1322,6 +1449,17 @@ fn crypto_operation(operation: &str, args: &serde_json::Value) -> Result<serde_j
                 ));
             }
             let parsed = describe_key(&der, is_private)?;
+            if webcrypto && format != "jwk" && parsed.kind == "rsa" {
+                use rsa::traits::PublicKeyParts;
+                let (n, e) = if is_private {
+                    let key = rsa_private_key_from_pkcs8(&der)?;
+                    (key.n().clone(), key.e().clone())
+                } else {
+                    let key = rsa_public_key_from_spki(&der)?;
+                    (key.n().clone(), key.e().clone())
+                };
+                validate_rsa_jwk_params(&n, &e)?;
+            }
             Ok(serde_json::json!({
                 "keyType": parsed.kind,
                 "der": parsed.der,
@@ -1393,7 +1531,7 @@ fn crypto_operation(operation: &str, args: &serde_json::Value) -> Result<serde_j
                         .and_then(serde_json::Value::as_u64)
                         .ok_or_else(|| anyhow!("missing modulusLength"))?
                         as usize;
-                    let mut key = rsa::RsaPrivateKey::new(&mut rng, bits)?;
+                    let mut key = generate_rsa_key(bits)?;
                     key.precompute()?;
                     let public = rsa::RsaPublicKey::from(&key);
                     (

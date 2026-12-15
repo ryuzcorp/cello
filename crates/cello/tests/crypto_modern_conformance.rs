@@ -254,6 +254,10 @@ fn rsa_jwk_strict_refusals() {
         "ERR:DataError:RSA JWK dp does not match key",
     );
     assert_str(&out, &["pqEqual"], "ERR:DataError:invalid prime value");
+    let modulus_error = "ERR:OperationError:The modulus length must be a \
+        multiple of 8 and between 256 and 16k, but 200 was requested.";
+    assert_str(&out, &["spkiBits200"], modulus_error);
+    assert_str(&out, &["pkcs8Bits200"], modulus_error);
 }
 
 #[test]

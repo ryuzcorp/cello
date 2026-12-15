@@ -38,6 +38,38 @@ codegen-units = 16
 incremental = false
 debug = false
 
+# RSA key generation is dominated by num-bigint-dig modular arithmetic and
+# Miller-Rabin; size-tuned dependency code makes an 8192-bit key take tens of
+# seconds. Keep those crates fully optimized in shipped and CI builds.
+[profile.release.package.rsa]
+opt-level = 3
+[profile.release.package.num-bigint-dig]
+opt-level = 3
+[profile.release.package.num-integer]
+opt-level = 3
+[profile.release.package.num-traits]
+opt-level = 3
+[profile.release.package.num-iter]
+opt-level = 3
+[profile.ci.package.rsa]
+opt-level = 3
+[profile.ci.package.num-bigint-dig]
+opt-level = 3
+[profile.ci.package.num-integer]
+opt-level = 3
+[profile.ci.package.num-traits]
+opt-level = 3
+[profile.ci.package.num-iter]
+opt-level = 3
+[profile.release.package.crypto-bigint]
+opt-level = 3
+[profile.release.package.crypto-primes]
+opt-level = 3
+[profile.ci.package.crypto-bigint]
+opt-level = 3
+[profile.ci.package.crypto-primes]
+opt-level = 3
+
 [profile.dev.package.sha2]
 opt-level = 3
 [profile.dev.package.rsa]
@@ -143,6 +175,12 @@ rand = "0.8"
 regex = "1"
 reqwest = { version = "0.12", default-features = false }
 rsa = { version = "0.9", features = ["sha2"] }
+# Fast RSA prime generation: BPSW on crypto-bigint's boxed Montgomery form,
+# with a 2048-prime small-factor sieve. Same pure-Rust family rsa 0.10 uses,
+# without changing the rsa 0.9 signing/encryption API.
+crypto-bigint = { version = "0.7.11", default-features = false, features = ["alloc", "rand_core"] }
+crypto-primes = { version = "0.7.2", default-features = false, features = ["alloc"] }
+rand_core = "0.10"
 rusqlite = "0.31"
 rustls-native-certs = "0.8"
 # 0.23.45 fixes GHSA-2mjx-qc3c-rqvc, where rustls accepts a TLS 1.3
