@@ -5439,6 +5439,10 @@ class DurableObjectState {
         "Failed to execute 'getTags' on 'DurableObjectState': parameter 1 " +
         "is not of type 'WebSocket'.");
     const state = __wsState(ws);
+    if (state.hibernationReleased)
+      throw new Error(
+        "you must call 'acceptWebSocket()' before attempting to access " +
+        "the tags of a WebSocket.");
     if (!state.hibernatable) {
       if (state.accepted)
         throw new Error("only hibernatable websockets can have tags.");
@@ -5449,18 +5453,26 @@ class DurableObjectState {
     return Array.from(state.tags);
   }
   acceptWebSocket(ws, tags = []) {
-    const accepted = __wsState(ws).accepted ||
-      __wsState(ws).hibernationAccepted;
+    const wsState = __wsState(ws);
+    const accepted = wsState.accepted || wsState.hibernationAccepted;
     if (accepted)
       throw new Error(
         "Cannot call `acceptWebSocket()` if the WebSocket was already " +
         "accepted via `accept()`");
+    const peerState = wsState.peer ? __wsState(wsState.peer) : null;
+    // Pair and outbound sockets have no awaiting peer to couple. Synthetic
+    // internal sockets skip this so the host op still reports their owner.
+    if ((wsState.outbound || peerState) &&
+        (!peerState || peerState.accepted || peerState.hibernationAccepted ||
+         peerState.released || peerState.hibernationReleased))
+      throw new Error(
+        "Cannot call `acceptWebSocket()` on this WebSocket because its pair " +
+        "has already been accepted or used in a Response.");
     if (__heap_over_admission_share())
       throw new Error(
         "the isolate is near its V8 heap limit, so it refused a " +
         "WebSocket (see CELLO_V8_HEAP_LIMIT_MB)");
     const acceptedTags = Array.from(tags, String);
-    const wsState = __wsState(ws);
     __ws_accept(wsState.id, this._scope, JSON.stringify(acceptedTags));
     if (wsState.pendingAttachment !== undefined) {
       __ws_attachment_set(wsState.id, wsState.pendingAttachment);
@@ -5533,8 +5545,18 @@ class DurableObjectState {
     return new WebSocketRequestResponsePair(pair[0], pair[1]);
   }
   getWebSocketAutoResponseTimestamp(ws) {
-    const ms = __ws_auto_response_ts(__wsState(ws).id);
-    return ms === null ? null : new Date(ms);
+    const state = __wsState(ws);
+    if (state.autoResponseAt === null &&
+        (state.hibernatable || state.hibernationAccepted) &&
+        !state.hibernationReleased) {
+      try {
+        state.autoResponseAt = __ws_auto_response_ts(state.id);
+      } catch {
+        state.autoResponseAt = null;
+      }
+    }
+    return state.autoResponseAt === null
+      ? null : new Date(state.autoResponseAt);
   }
   waitUntil(promise) {
     __registerWaitUntil(promise);
@@ -10074,6 +10096,10 @@ const __dispatchTo = __cello.__dispatchTo = async (
         socketState.target = target;
         if (!socketState.hibernatable)
           __ws_accept_regular(socketState.id, scope);
+        // The response's 101 handoff registers this id with the host, which
+        // owns its close notification from here; do not also release the
+        // local pair pin when the worker end finishes its close.
+        socketState.pinScope = "";
         __sockets.set(socketState.id, socket);
         __wsHooks.flushPending(socket);
       }
@@ -10892,6 +10918,86 @@ __cello.__dispatchEntrypointRpc =
 // A hibernatable socket this isolate does not hold: a real WebSocket bound
 // to the id, accepted and targeted at the host queue, so send/close and the
 // shape are the interface's own (no own `_hibernatable` marker, #206).
+const __wsLocalHibInvoke = (scope, wsId, kind, payload) => {
+  const actorEvent = __beginActorEvent(scope);
+  const ctxId = __ctxNext();
+  return (async () => {
+    let inst;
+    try {
+      inst = await _readyInstance(scope);
+    } catch (error) {
+      __ctxEnd(ctxId);
+      __endActorEvent(actorEvent);
+      throw error;
+    }
+    const socket = __stateSocket(inst.__celloState, wsId);
+    const socketState = __wsState(socket);
+    let outcome;
+    try {
+      outcome = __ctxRun(ctxId, () => {
+        if (kind === "close") {
+          if (!socketState.hibernatable && socket instanceof WebSocket) {
+            __wsHooks.dispatchClose(socket, payload[0], payload[1], payload[2]);
+            return undefined;
+          }
+          return (async () => {
+            if (!socketState.closedIncoming) {
+              socketState.closedIncoming = true;
+              __wsSyncState(socketState);
+            }
+            if (socketState.autoResponseAt === null) {
+              try {
+                const ms = __ws_auto_response_ts(wsId);
+                if (ms !== null) socketState.autoResponseAt = ms;
+              } catch {}
+            }
+            try {
+              if (!payload[2] && typeof inst.webSocketError === "function")
+                await inst.webSocketError(
+                  socket,
+                  new Error(payload[1] ? `WebSocket closed abnormally: ${payload[1]}` : "WebSocket closed abnormally"),
+                );
+              else if (typeof inst.webSocketClose === "function")
+                await inst.webSocketClose(socket, payload[0], payload[1], payload[2]);
+            } finally {
+              __ws_hibernate_release(wsId, scope);
+              if (__sockets.get(Number(wsId)) === socket)
+                __sockets.delete(Number(wsId));
+              if (socketState.outgoingClose) socketState.hibernationReleased = true;
+            }
+          })();
+        }
+        const binary = kind === "binary";
+        const value = binary
+          ? payload.buffer.slice(payload.byteOffset, payload.byteOffset + payload.byteLength)
+          : payload;
+        if (!socketState.hibernatable && socket instanceof WebSocket) {
+          __wsHooks.dispatchMessage(socket, value);
+          return undefined;
+        }
+        if (typeof inst.webSocketMessage === "function")
+          return inst.webSocketMessage(socket, value);
+        return undefined;
+      });
+    } catch (error) {
+      __ctxEnd(ctxId);
+      __endActorEvent(actorEvent);
+      reportError(error);
+      return;
+    }
+    if (outcome && typeof outcome.then === "function") {
+      outcome.then(undefined, (error) => {
+        reportError(error);
+      }).finally(() => {
+        __ctxEnd(ctxId);
+        __endActorEvent(actorEvent);
+      });
+    } else {
+      __ctxEnd(ctxId);
+      __endActorEvent(actorEvent);
+    }
+  })();
+};
 const __wsStub = __cello.__wsStub = (wsId) => {
   const socket = new WebSocket(Number(wsId), [], null, __wsInternalToken);
   const state = __wsState(socket);
@@ -10909,14 +11015,8 @@ __cello.__wsOpen = async (scope, wsId, protocol) => {
   try {
     const inst = await _readyInstance(scope);
     const socket = __stateSocket(inst.__celloState, wsId);
-    if (socket.readyState !== WebSocket.READY_STATE_CONNECTING) return;
     await __ctxRun(ctxId, async () => {
-      // Both are prototype accessors now, so the host writes the private
-      // socket state (#206).
-      const socketState = __wsState(socket);
-      socketState.protocol = protocol;
-      socketState.readyState = WebSocket.READY_STATE_OPEN;
-      socket.dispatchEvent(new Event("open"));
+      __wsHooks.open(socket, protocol);
     });
   } finally {
     __ctxEnd(ctxId);
@@ -10976,21 +11076,31 @@ __cello.__wsClosed = async (scope, wsId, code, reason, wasClean) => {
           socketState.closedIncoming = true;
           __wsSyncState(socketState);
         }
-        if (!wasClean && typeof inst.webSocketError === "function")
-          // A hibernatable socket reports an abnormal closure through
-          // webSocketError, which cello listed as a handler name and never
-          // called.
-          await inst.webSocketError(
-            socket,
-            new Error(reason ? `WebSocket closed abnormally: ${reason}` : "WebSocket closed abnormally"),
-          );
-        else if (typeof inst.webSocketClose === "function")
-          await inst.webSocketClose(socket, code, reason, wasClean);
-        // The manager drops the socket once the close event completes; a
-        // host-carried socket's output is released by the host right after.
-        __ws_hibernate_release(wsId, scope);
-        if (__sockets.get(Number(wsId)) === socket)
-          __sockets.delete(Number(wsId));
+        try {
+          if (socketState.autoResponseAt === null) {
+            const ms = __ws_auto_response_ts(wsId);
+            if (ms !== null) socketState.autoResponseAt = ms;
+          }
+        } catch {}
+        try {
+          if (!wasClean && typeof inst.webSocketError === "function")
+            // A hibernatable socket reports an abnormal closure through
+            // webSocketError, which cello listed as a handler name and never
+            // called.
+            await inst.webSocketError(
+              socket,
+              new Error(reason ? `WebSocket closed abnormally: ${reason}` : "WebSocket closed abnormally"),
+            );
+          else if (typeof inst.webSocketClose === "function")
+            await inst.webSocketClose(socket, code, reason, wasClean);
+        } finally {
+          // The manager drops the socket once the close event completes; a
+          // host-carried socket's output is released by the host right after.
+          __ws_hibernate_release(wsId, scope);
+          if (__sockets.get(Number(wsId)) === socket)
+            __sockets.delete(Number(wsId));
+          if (socketState.outgoingClose) socketState.hibernationReleased = true;
+        }
       }
     });
   } finally {
@@ -16364,6 +16474,7 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
   #s;
   static #expose = (__wsHooks = {
     state: (ws) => ws.#s,
+    open: (ws, protocol) => ws.#open(protocol),
     dispatchMessage: (ws, data) => ws.#dispatchMessage(data),
     dispatchClose: (ws, code, reason, wasClean) =>
       ws.#dispatchClose(code, reason, wasClean),
@@ -16422,9 +16533,16 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
       aborted: false,
       connecting: outbound,
       allowHalfOpen: __cell.compat?.websocketAutoReplyToClose === false,
-      // Pending deliveries to a hibernation-accepted end, run one at a time
-      // in pipe order (workerd's hibernation read loop awaits each event).
-      hibQueue: null,
+      // Pending deliveries to a hibernation-accepted end. Each event waits
+      // for its handler to start, not finish, preserving dispatch order
+      // while allowing a handler to await a later event.
+      hibEvents: [],
+      hibBytes: 0,
+      hibDraining: false,
+      hibClosing: false,
+      autoResponseAt: null,
+      hibernationReleased: false,
+      pinScope: "",
       // The other end of an in-isolate upgrade (a WebSocketPair served over
       // a same-script service binding); frames route to it directly instead
       // of through the host connection.
@@ -16560,11 +16678,7 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
           return;
         }
         if (!state.connecting) return;
-        __wsSetOpenProtocol(state, protocol);
-        state.connecting = false;
-        state.accepted = true;
-        __wsSyncState(state);
-        this.dispatchEvent(new Event("open"));
+        this.#open(protocol);
       }), held((error) => {
         if (state.released) {
           this.#dispatchClose(1006, __WS_FAILED_CLOSE_REASON, false, true);
@@ -16585,6 +16699,17 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
         this.dispatchEvent(event);
       }));
     }
+  }
+  #open(protocol) {
+    const state = this.#s;
+    if (!state.connecting) return;
+    __wsSetOpenProtocol(state, protocol);
+    state.connecting = false;
+    // An established dial is already accepted; a fetch upgrade waits for the
+    // application's accept() to flush its pre-accept backlog and claim it.
+    if (state.dialed) state.accepted = true;
+    __wsSyncState(state);
+    this.dispatchEvent(new Event("open"));
   }
   get readyState() { return this.#s.readyState; }
   // Frames sent while a dial was cancelled before it connected are counted
@@ -16627,13 +16752,7 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
           body.buffer.slice(body.byteOffset, body.byteOffset + body.byteLength),
         );
       } else if (tag === 2) {
-        if (state.connecting) {
-          __wsSetOpenProtocol(state, new TextDecoder().decode(body));
-          state.connecting = false;
-          state.accepted = true;
-          __wsSyncState(state);
-          this.dispatchEvent(new Event("open"));
-        }
+        this.#open(new TextDecoder().decode(body));
       } else {
         const info = JSON.parse(new TextDecoder().decode(body));
         this.#dispatchClose(info.code, info.reason, info.wasClean);
@@ -16682,18 +16801,42 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
     }
     // workerd's AcceptOptions: `allowHalfOpen` overrides the compat default
     // for whether a received Close frame is answered automatically.
+    let allowHalfOpen = state.allowHalfOpen;
     if (options !== undefined && options !== null) {
       const opts = __bindingOptions(
         options, "accept", "WebSocket", 1, "AcceptOptions");
       if (opts.allowHalfOpen !== undefined)
-        state.allowHalfOpen = Boolean(opts.allowHalfOpen);
+        allowHalfOpen = Boolean(opts.allowHalfOpen);
     }
+    if (state.hibernationAccepted || state.hibernatable) {
+      if (state.hibernationReleased || state.released)
+        throw new TypeError(
+          "Can't accept() WebSocket that was already used in a response.");
+      throw new TypeError(
+        "Can't accept() WebSocket after enabling hibernation.");
+    }
+    if (state.released)
+      throw new TypeError(
+        "Can't accept() WebSocket that was already used in a response.");
+    // A repeated accept() is idempotent in workerd: it returns before
+    // reading options, so a later call cannot change allowHalfOpen.
+    if (state.accepted) return;
+    state.allowHalfOpen = allowHalfOpen;
     state.accepted = true;
     state.pendingAttachment = undefined;
     // A pair used directly, without being returned through a 101 response,
     // still has to carry frames once both ends are accepted. cello only
     // linked a pair on the upgrade path, so such a pair queued forever.
     const peerState = state.peer ? __wsState(state.peer) : null;
+    if (!state.outbound && peerState) {
+      const scope = __currentActorScope();
+      if (scope) {
+        try {
+          __ws_local_pin(state.id, scope, 1);
+          state.pinScope = scope;
+        } catch {}
+      }
+    }
     if (peerState && (peerState.accepted || peerState.hibernationAccepted) &&
         !peerState.released && !state.loopback) {
       state.loopback = state.peer;
@@ -16916,6 +17059,7 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
       } else {
         state.pending.push(["close", wanted, reasonText]);
       }
+      if (state.closedIncoming) this.#releaseLocalPin();
       return;
     }
     if (state.accepted && !state.target) {
@@ -16960,38 +17104,83 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
   }
   deserializeAttachment() { return this.#s.attachment; }
   // Deliver one frame arriving on a hibernation-accepted end (this socket's
-  // own acceptance decides). Workerd's hibernation read loop awaits each
-  // event before reading the next, checks the auto-response pair first, and
-  // never auto-replies to a Close frame.
+  // own acceptance decides). Workerd's hibernation read loop dispatches
+  // events in order, checking the auto-response pair before each message and
+  // never auto-replying to a Close frame. Handlers may await a later event,
+  // so only the start of each handler is ordered; queued payload bytes are
+  // bounded per socket.
   #deliverHibernatable(kind, payload) {
     const state = this.#s;
     const scope = state.target?.scope || state.scope || __currentActorScope();
     if (!scope) return Promise.resolve();
-    if (!state.hibQueue) state.hibQueue = Promise.resolve();
-    const task = async () => {
-      if (kind === "message") {
-        const response = __ws_auto_response_match(state.id, scope, payload);
-        if (response !== null) {
-          if (state.loopback) {
-            const peer = state.loopback;
-            queueMicrotask(() => __wsHooks.dispatchMessage(peer, response));
-          } else if (state.peer) {
-            state.pending.push(["send", response]);
+    if (kind === "close") {
+      if (state.hibClosing || state.closedIncoming) return Promise.resolve();
+      state.hibClosing = true;
+    } else if (state.hibClosing || state.closedIncoming) {
+      return Promise.resolve();
+    }
+    const bytes = kind === "binary"
+      ? (payload?.byteLength ?? 0)
+      : kind === "message" ? payload.length * 2 : 0;
+    if (state.hibBytes + bytes > __wsCellBacklogLimit()) {
+      reportError(new Error("WebSocket event backlog exceeded its memory cap"));
+      return Promise.resolve();
+    }
+    state.hibBytes += bytes;
+    state.hibEvents.push({ kind, payload, bytes });
+    if (!state.hibDraining) {
+      state.hibDraining = true;
+      this.#drainHibernatable(scope, state);
+    }
+    return Promise.resolve();
+  }
+  async #drainHibernatable(scope, state) {
+    try {
+      while (state.hibEvents.length > 0) {
+        const event = state.hibEvents.shift();
+        state.hibBytes -= event.bytes;
+        if (event.kind === "message") {
+          let response = null;
+          try {
+            response = __ws_auto_response_match(state.id, scope, event.payload);
+          } catch (error) {
+            reportError(error);
           }
-          return;
+          if (response !== null) {
+            state.autoResponseAt = Date.now();
+            if (!state.outgoingClose && !state.hibernationReleased) {
+              if (state.loopback) {
+                const peer = state.loopback;
+                queueMicrotask(() => __wsHooks.dispatchMessage(peer, response));
+              } else if (state.peer) {
+                state.pending.push(["send", response]);
+              } else {
+                __ws_send(state.id, response);
+              }
+            }
+            continue;
+          }
         }
-        await __cello.__wsMessage(scope, state.id, payload);
-      } else if (kind === "binary") {
-        await __cello.__wsBinary(scope, state.id, payload);
-      } else {
-        await __cello.__wsClosed(
-          scope, state.id, payload[0], payload[1], payload[2]);
+        try {
+          await __wsLocalHibInvoke(scope, state.id, event.kind, event.payload);
+        } catch (error) {
+          reportError(error);
+        }
       }
-    };
-    state.hibQueue = state.hibQueue.then(task, task).catch((error) => {
-      reportError(error);
-    });
-    return state.hibQueue;
+    } finally {
+      state.hibDraining = false;
+      if (state.hibEvents.length > 0) {
+        state.hibDraining = true;
+        this.#drainHibernatable(scope, state);
+      }
+    }
+  }
+  #releaseLocalPin() {
+    const state = this.#s;
+    if (!state.pinScope) return;
+    const scope = state.pinScope;
+    state.pinScope = "";
+    try { __ws_local_pin(state.id, scope, 0); } catch {}
   }
   #dispatchMessage(data) {
     const state = this.#s;
@@ -16999,7 +17188,7 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
     // (the host-driven path reaches the same handlers through
     // `__cello.__wsMessage`/`__wsBinary` directly).
     if (state.hibernationAccepted || state.hibernatable) {
-      if (state.closedIncoming) return;
+      if (state.closedIncoming || state.hibClosing) return;
       if (typeof data === "string") {
         this.#deliverHibernatable("message", data);
       } else {
@@ -17059,15 +17248,16 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
       if (!pending.messages.length) __wsRetainClosed(this);
       return;
     }
-    state.closedIncoming = true;
     // A hibernation-accepted pair end dispatches to webSocketClose (or
-    // webSocketError when unclean) from its own queue; the manager marks the
-    // socket closed-incoming first and never auto-replies in JS.
+    // webSocketError when unclean) from its own queue; closedIncoming is
+    // applied when that close event starts, after the preceding message
+    // dispatches, and the manager never auto-replies in JS.
     if (state.hibernationAccepted || state.hibernatable) {
-      __wsSyncState(state);
+      if (state.hibClosing) return;
       this.#deliverHibernatable("close", [code, reason, wasClean]);
       return;
     }
+    state.closedIncoming = true;
     // Workerd's read loop queues the reciprocal Close before dispatching the
     // close event when auto-reply is on (compat date >= 2026-04-07, and not
     // half-open). Hibernatable sockets have no auto-reply: the application
@@ -17100,6 +17290,8 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
       queueMicrotask(() =>
         __wsHooks.receiveClose(autoReplyTo, code, reason, true, null));
     }
+    if (state.pinScope && (state.outgoingClose || state.errorClosed || state.aborted))
+      this.#releaseLocalPin();
   }
 };
 // Workerd also carries the state constants on the prototype, enumerable.

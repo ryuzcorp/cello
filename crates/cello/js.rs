@@ -80,6 +80,7 @@ pub use crate::host_channels::set_asset_call_tx;
 pub use crate::host_channels::set_facet_tx;
 pub use crate::host_channels::set_gate_tx;
 pub use crate::host_channels::set_kv_blob_store;
+pub use crate::host_channels::set_local_ws_pin_tx;
 pub use crate::host_channels::set_outbound_ws_tx;
 pub use crate::host_channels::set_queue_dispatch_tx;
 pub use crate::host_channels::set_rpc_call_tx;
@@ -89,6 +90,7 @@ pub use crate::host_channels::set_svc_rpc_tx;
 pub use crate::host_channels::AssetCallReq;
 pub use crate::host_channels::FacetReq;
 pub use crate::host_channels::GateReq;
+pub use crate::host_channels::LocalWsPinReq;
 pub use crate::host_channels::QueueDispatchReq;
 pub use crate::host_channels::QueueLeaseRef;
 pub use crate::host_channels::RpcCallReq;
@@ -9003,6 +9005,7 @@ ops! { OP_NAMES, install_op_functions,
         "__ws_prepare_worker_handoff" => websocket::op_ws_prepare_worker_handoff,
         "__ws_accept" => websocket::op_ws_accept,
         "__ws_accept_regular" => websocket::op_ws_accept_regular,
+        "__ws_local_pin" => websocket::op_ws_local_pin,
         "__ws_list" => websocket::op_ws_list,
         "__ws_attachment_set" => websocket::op_ws_attachment_set,
         "__ws_auto_response_set" => websocket::op_ws_auto_response_set,

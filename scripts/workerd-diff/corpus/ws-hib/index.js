@@ -13,6 +13,7 @@ export class Hib {
     this.state = state;
     this.events = [];
     this.replyClose = false;
+    this.releaseWait = null;
   }
   async fetch(request) {
     const pathname = new URL(request.url).pathname;
@@ -67,6 +68,54 @@ export class Hib {
         getTagsHibernatable: attemptGetTags(pair[1]),
         getTagsRegular: attemptGetTags(regular[0]),
         getTagsNotSocket: attemptGetTags({}),
+      });
+    }
+    if (pathname === "/accept-pair-errors") {
+      const attempt = (fn) => {
+        try {
+          const value = fn();
+          return { ok: true, value };
+        } catch (error) {
+          return { ok: false, ...errorInfo(error) };
+        }
+      };
+      const pair = new WebSocketPair();
+      pair[0].accept();
+      const peerAccepted = attempt(() => this.state.acceptWebSocket(pair[1]));
+      const alreadyAccepted = attempt(() => this.state.acceptWebSocket(pair[0]));
+      const fresh = new WebSocketPair();
+      const accepted = attempt(() => this.state.acceptWebSocket(fresh[0], ["fresh"]));
+      const tags = attempt(() => this.state.getTags(fresh[0]));
+      const peerAfter = attempt(() => this.state.acceptWebSocket(fresh[1]));
+      return Response.json({
+        peerAccepted,
+        alreadyAccepted,
+        accepted,
+        tags,
+        peerAfter,
+        listed: this.state.getWebSockets().length,
+      });
+    }
+    if (pathname === "/pair-order") {
+      this.events = [];
+      this.releaseWait = null;
+      const pair = new WebSocketPair();
+      const [client, server] = Object.values(pair);
+      this.state.acceptWebSocket(server, ["order"]);
+      client.accept();
+      this.pair = pair;
+      client.send("wait");
+      client.send("release");
+      client.send("after");
+      client.close(1000, "order-done");
+      const deadline = Date.now() + 1000;
+      while (Date.now() < deadline && this.events.length < 5) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      return Response.json({
+        events: this.events,
+        states: [client.readyState, server.readyState],
+        listedAfter: this.state.getWebSockets().length,
       });
     }
     if (pathname === "/pair-delivery") {
@@ -251,11 +300,19 @@ export class Hib {
         clientClosed,
         new Promise((resolve) => setTimeout(resolve, 1000)),
       ]);
+      const tagsAfter = (() => {
+        try {
+          return this.state.getTags(server);
+        } catch (error) {
+          return { error: String(error?.message ?? error) };
+        }
+      })();
       return Response.json({
         events: this.events,
         clientEvents,
         finalStates: [client.readyState, server.readyState],
         listedAfter: this.state.getWebSockets().length,
+        tagsAfter,
       });
     }
     if (pathname === "/pair-throw") {
@@ -295,6 +352,21 @@ export class Hib {
       this.events.push({ kind: "attempt", text: message });
       throw new Error("handler failed");
     }
+    if (message === "wait") {
+      this.events.push({ kind: "wait-start", state: ws.readyState });
+      await new Promise((resolve) => { this.releaseWait = resolve; });
+      this.events.push({ kind: "wait-resumed", state: ws.readyState });
+      return;
+    }
+    if (message === "release") {
+      this.events.push({ kind: "release", state: ws.readyState });
+      if (this.releaseWait !== null) {
+        const release = this.releaseWait;
+        this.releaseWait = null;
+        release();
+      }
+      return;
+    }
     const reply = JSON.stringify({
       binaryType: ws.binaryType,
       tag: Object.prototype.toString.call(message),
@@ -309,6 +381,7 @@ export class Hib {
         kind: "message",
         text: typeof message === "string" ? message : null,
         bytes: message instanceof ArrayBuffer ? [...new Uint8Array(message)] : null,
+        state: ws.readyState,
       });
     }
     // The broadcast shape real code uses: every socket `getWebSockets()`
@@ -348,6 +421,10 @@ export default {
     // case never leak into a later case's getWebSockets() listing.
     const name = pathname === "/pair-delivery"
       ? "pair-delivery"
+      : pathname === "/accept-pair-errors"
+        ? "accept-pair-errors"
+        : pathname === "/pair-order"
+          ? "pair-order"
       : pathname === "/pair-auto"
         ? "pair-auto"
         : pathname === "/pair-throw"

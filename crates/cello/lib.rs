@@ -609,6 +609,32 @@ pub fn reject_unsupported_compat(_date: Option<&str>, flags: &[&str]) -> anyhow:
             "webcrypto_ed25519_spec_verify",
             "no_webcrypto_ed25519_spec_verify",
         ),
+        (
+            "websocket_standard_binary_type",
+            "no_websocket_standard_binary_type",
+        ),
+        (
+            "websocket_standard_url_and_extensions",
+            "websocket_legacy_url_and_extensions",
+        ),
+        (
+            "web_socket_auto_reply_to_close",
+            "web_socket_manual_reply_to_close",
+        ),
+        ("sql_boolean_text", "no_sql_boolean_text"),
+        (
+            "pipe_to_backward_propagation",
+            "no_pipe_to_backward_propagation",
+        ),
+        ("fetch_redirect_error", "no_fetch_redirect_error"),
+        (
+            "fetch_invalid_response_type_error",
+            "fetch_invalid_response_legacy_error",
+        ),
+        ("temporal", "no_temporal"),
+        ("nodejs_process_version_24", "no_nodejs_process_version_24"),
+        ("wasm_source_url_support", "no_wasm_source_url_support"),
+        ("new_module_registry", "legacy_module_registry"),
     ] {
         if has_flag(enable) && has_flag(disable) {
             anyhow::bail!("Compatibility flags are mutually contradictory: {enable} vs {disable}");
@@ -1041,6 +1067,12 @@ mod compat_tests {
             ],
         )
         .expect("implemented and opt-in flags are accepted");
+        let error = reject_unsupported_compat(None, &["temporal", "no_temporal"])
+            .expect_err("contradictory flags are refused on the metadata path too");
+        assert!(
+            error.to_string().contains("mutually contradictory"),
+            "{error}"
+        );
         let error = reject_unsupported_compat(None, &["udp_ingress", "no_udp_ingress"])
             .expect_err("contradictory udp flags are refused");
         assert!(

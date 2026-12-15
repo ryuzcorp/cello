@@ -5416,6 +5416,28 @@ async fn async_main(
     cello::js::set_asset_call_tx(asset_call_tx);
     let (outbound_ws_tx, mut outbound_ws_rx) = mpsc::unbounded_channel();
     cello::js::set_outbound_ws_tx(outbound_ws_tx);
+    let (local_ws_pin_tx, mut local_ws_pin_rx) = mpsc::unbounded_channel();
+    cello::js::set_local_ws_pin_tx(local_ws_pin_tx);
+    {
+        let app = app.clone();
+        tokio::spawn(async move {
+            while let Some(pin) = local_ws_pin_rx.recv().await {
+                match pin {
+                    cello::js::LocalWsPinReq::Open { scope, id } => {
+                        if let Err(error) = app
+                            .websocket_opened(scope, id, WebSocketKind::Regular)
+                            .await
+                        {
+                            cello::diagnostic!("local WebSocket pin open failed: {error:#}");
+                        }
+                    }
+                    cello::js::LocalWsPinReq::Close { scope, id } => {
+                        app.websocket_closed(scope, id);
+                    }
+                }
+            }
+        });
+    }
     // KV large values live in the fleet bucket. The cloneable handle follows
     // the R2 binding's startup pattern, so independent cells issue bucket I/O
     // independently instead of queueing behind one task. Blob I/O takes no

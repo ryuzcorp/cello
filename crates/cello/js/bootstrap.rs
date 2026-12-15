@@ -707,6 +707,11 @@ pub(super) fn inject_compatibility_flags(scope: &mut v8::PinScope, compat: Compa
     set_flag(scope, "nodejs_compat_v2", compat.nodejs_compat_v2);
     set_flag(
         scope,
+        "web_socket_auto_reply_to_close",
+        compat.websocket_auto_reply_to_close,
+    );
+    set_flag(
+        scope,
         "webcrypto_modern_algorithms",
         compat.webcrypto_modern_algorithms,
     );

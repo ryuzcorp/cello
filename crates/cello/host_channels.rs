@@ -262,6 +262,24 @@ pub fn set_outbound_ws_tx(tx: tokio::sync::mpsc::UnboundedSender<OutboundWsReq>)
     let _ = OUTBOUND_WS_TX.set(tx);
 }
 
+/// A local WebSocketPair's accepted regular end opens and closes in JS without
+/// crossing the host network. The actor still has to keep the cell resident
+/// while that native WebSocket is alive, the way workerd does.
+pub enum LocalWsPinReq {
+    Open { scope: String, id: u64 },
+    Close { scope: String, id: u64 },
+}
+
+static LOCAL_WS_PIN_TX: OnceLock<tokio::sync::mpsc::UnboundedSender<LocalWsPinReq>> =
+    OnceLock::new();
+pub fn set_local_ws_pin_tx(tx: tokio::sync::mpsc::UnboundedSender<LocalWsPinReq>) {
+    let _ = LOCAL_WS_PIN_TX.set(tx);
+}
+
+pub(crate) fn local_ws_pin_tx() -> Option<tokio::sync::mpsc::UnboundedSender<LocalWsPinReq>> {
+    LOCAL_WS_PIN_TX.get().cloned()
+}
+
 #[cfg(cello_internal_tests)]
 /// An outbound connector scoped to the current internal-test JS thread.
 ///

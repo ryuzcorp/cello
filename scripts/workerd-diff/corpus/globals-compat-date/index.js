@@ -56,6 +56,7 @@ export default {
         nodejs_process_version_24: flags.nodejs_process_version_24,
         wasm_source_url_support: flags.wasm_source_url_support,
         new_module_registry: flags.new_module_registry,
+        web_socket_auto_reply_to_close: flags.web_socket_auto_reply_to_close,
       },
     });
   },

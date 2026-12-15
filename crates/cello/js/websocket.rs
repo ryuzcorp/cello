@@ -1028,6 +1028,37 @@ pub(super) fn op_ws_accept_regular(
     }
     tracing::info!(ws_id = id, scope = %cell, "accepted regular WebSocket");
 }
+pub(super) fn op_ws_local_pin(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    let id = args
+        .get(0)
+        .to_integer(scope)
+        .map(|n| n.value() as u64)
+        .unwrap_or(0);
+    let cell = args.get(1).to_rust_string_lossy(scope);
+    let Ok(cell) = own_cell_socket(scope, "local WebSocket", cell) else {
+        return;
+    };
+    let open = args
+        .get(2)
+        .to_integer(scope)
+        .map(|n| n.value())
+        .unwrap_or(0)
+        != 0;
+    let Some(sender) = crate::host_channels::local_ws_pin_tx() else {
+        return;
+    };
+    let request = if open {
+        crate::host_channels::LocalWsPinReq::Open { scope: cell, id }
+    } else {
+        crate::host_channels::LocalWsPinReq::Close { scope: cell, id }
+    };
+    let _ = sender.send(request);
+}
+
 pub(super) fn op_ws_list(
     scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
