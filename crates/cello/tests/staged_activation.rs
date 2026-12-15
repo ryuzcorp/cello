@@ -2247,3 +2247,116 @@ fn unrelated_plain_deploy_does_not_heal_cross_script_residue() {
         .expect("attached after heal");
     assert_eq!(attachment.version, consumer_v3.version);
 }
+
+fn set_consumer_queue(project: &Path, queue: &str) {
+    let path = project.join("wrangler.json");
+    let mut config: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).expect("read wrangler"))
+            .expect("parse wrangler");
+    config["queues"] = serde_json::json!({
+        "consumers": [{ "queue": queue }],
+    });
+    std::fs::write(
+        &path,
+        serde_json::to_string_pretty(&config).expect("render wrangler"),
+    )
+    .expect("write wrangler");
+}
+
+#[test]
+fn first_deploy_loser_restores_its_distinct_queue_attachment() {
+    let fleet = Fleet::new();
+    let project_one = fleet.project_renamed("consumer-one", "consumer", "staged-consumer");
+    set_consumer_queue(&project_one, "queue-one");
+    let project_two = fleet.project_renamed("consumer-two", "consumer", "staged-consumer");
+    set_consumer_queue(&project_two, "queue-two");
+    let built_one = Fleet::build(&project_one);
+    let built_two = Fleet::build(&project_two);
+    assert_ne!(built_one.version, built_two.version);
+
+    let baseline = cello::deploy::PointerBaseline::Absent;
+    fleet
+        .block(cello::deploy::write_with_baseline(
+            &fleet.bucket,
+            &built_one,
+            &baseline,
+        ))
+        .expect("first deploy commits");
+    let error = fleet
+        .block(cello::deploy::write_with_baseline(
+            &fleet.bucket,
+            &built_two,
+            &baseline,
+        ))
+        .expect_err("the competing first deploy must lose the fleet CAS");
+    assert!(
+        format!("{error:#}").contains("lost a race"),
+        "unexpected race error: {error:#}"
+    );
+    assert_eq!(
+        fleet
+            .attachment("queue-one")
+            .map(|consumer| consumer.version),
+        Some(built_one.version.clone()),
+        "the winning queue stays attached"
+    );
+    assert!(
+        fleet.attachment("queue-two").is_none(),
+        "the loser-only queue must not stay attached to the losing version"
+    );
+    fleet.graph();
+    fleet
+        .block(cello::deploy::discard(
+            &fleet.bucket,
+            &[cello::deploy::VersionRef {
+                script: "staged-consumer".to_string(),
+                version: built_two.version,
+            }],
+        ))
+        .expect("the losing version must be discardable once its queue is detached");
+}
+
+#[test]
+fn secret_delete_convergence_failure_recommends_activate_committed_version() {
+    let fleet = Fleet::new();
+    let consumer = fleet.project("consumer");
+    let built = Fleet::build(&consumer);
+    fleet
+        .block(cello::deploy::write(&fleet.bucket, &built))
+        .expect("deploy consumer");
+    fleet
+        .block(cello::deploy::put_secret(
+            &fleet.bucket,
+            "staged-consumer",
+            "TOKEN",
+            "secret-value",
+        ))
+        .expect("put secret");
+    let error = block_on_with_env(
+        "CELLO_TEST_NAMED_POINTER_FAIL",
+        cello::deploy::delete_secret(&fleet.bucket, "staged-consumer", "TOKEN"),
+    )
+    .expect_err("named pointer convergence is injected to fail");
+    let pointer: cello::protocol::DeployPointer =
+        serde_json::from_slice(&fleet.fleet_pointer_body()).expect("decode pointer");
+    let expected = format!("cello activate staged-consumer={}", pointer.version);
+    let message = format!("{error:#}");
+    assert!(
+        message.contains(&expected),
+        "the committed delete must point at activate of its committed version: {message}"
+    );
+    assert!(
+        !message.contains("cello secret delete"),
+        "repeating the delete would fail with no such secret: {message}"
+    );
+    assert!(
+        fleet
+            .block(cello::deploy::list_secrets(
+                &fleet.bucket,
+                "staged-consumer"
+            ))
+            .expect("list active secrets")
+            .is_empty(),
+        "the delete committed even though its named pointer did not converge"
+    );
+}

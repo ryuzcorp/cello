@@ -2747,8 +2747,188 @@ impl PaginatedListStore for TestUnpaginated {
     }
 }
 
+/// An in-memory test store whose CAS tokens are content hashes, like S3
+/// ETags: rewriting byte-identical bytes keeps the same token, so a writer
+/// that must invalidate a baseline has to change the bytes (for example with
+/// a unique pointer revision). It translates those tokens to the version
+/// tokens InMemory enforces internally.
+#[cfg(test)]
+#[derive(Debug)]
+struct ContentEtagStore {
+    inner: object_store::memory::InMemory,
+}
+
+#[cfg(test)]
+fn content_etag(bytes: &Bytes) -> String {
+    use sha2::Digest as _;
+    format!("content-{:x}", sha2::Sha256::digest(bytes))
+}
+
+#[cfg(test)]
+impl ContentEtagStore {
+    fn new() -> Self {
+        Self {
+            inner: object_store::memory::InMemory::new(),
+        }
+    }
+}
+
+#[cfg(test)]
+impl std::fmt::Display for ContentEtagStore {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("content-etag-store")
+    }
+}
+
+#[cfg(test)]
+#[async_trait::async_trait]
+impl ObjectStore for ContentEtagStore {
+    async fn put_opts(
+        &self,
+        location: &Path,
+        payload: PutPayload,
+        opts: PutOptions,
+    ) -> object_store::Result<object_store::PutResult> {
+        let bytes: Bytes = payload.clone().into();
+        let token = content_etag(&bytes);
+        match opts.mode {
+            PutMode::Create | PutMode::Overwrite => {
+                self.inner.put_opts(location, payload, opts).await?;
+                Ok(object_store::PutResult {
+                    e_tag: Some(token),
+                    version: None,
+                })
+            }
+            PutMode::Update(update) => {
+                let current = self.inner.get(location).await?.bytes().await?;
+                let current_token = content_etag(&current);
+                let expected = update.e_tag.or(update.version);
+                if expected.as_deref() != Some(current_token.as_str()) {
+                    return Err(Error::Precondition {
+                        path: location.to_string(),
+                        source: "content etag mismatch".into(),
+                    });
+                }
+                let meta = self.inner.head(location).await?;
+                let inner_update = UpdateVersion {
+                    e_tag: meta.e_tag,
+                    version: None,
+                };
+                self.inner
+                    .put_opts(
+                        location,
+                        payload,
+                        PutOptions {
+                            mode: PutMode::Update(inner_update),
+                            ..opts
+                        },
+                    )
+                    .await?;
+                Ok(object_store::PutResult {
+                    e_tag: Some(token),
+                    version: None,
+                })
+            }
+        }
+    }
+
+    async fn put_multipart(
+        &self,
+        location: &Path,
+    ) -> object_store::Result<Box<dyn MultipartUpload>> {
+        self.inner.put_multipart(location).await
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        location: &Path,
+        opts: PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn MultipartUpload>> {
+        self.inner.put_multipart_opts(location, opts).await
+    }
+
+    async fn get_opts(
+        &self,
+        location: &Path,
+        _options: GetOptions,
+    ) -> object_store::Result<object_store::GetResult> {
+        let result = self.inner.get(location).await?;
+        let meta = result.meta.clone();
+        let bytes = result.bytes().await?;
+        let len = bytes.len() as u64;
+        let token = content_etag(&bytes);
+        let payload = object_store::GetResultPayload::Stream(Box::pin(futures_util::stream::once(
+            async move { Ok(bytes) },
+        )));
+        Ok(object_store::GetResult {
+            payload,
+            meta: ObjectMeta {
+                location: meta.location,
+                last_modified: meta.last_modified,
+                size: meta.size,
+                e_tag: Some(token),
+                version: None,
+            },
+            range: 0..len,
+            attributes: Attributes::default(),
+        })
+    }
+
+    async fn head(&self, location: &Path) -> object_store::Result<ObjectMeta> {
+        let meta = self.inner.head(location).await?;
+        let bytes = self.inner.get(location).await?.bytes().await?;
+        Ok(ObjectMeta {
+            location: meta.location,
+            last_modified: meta.last_modified,
+            size: meta.size,
+            e_tag: Some(content_etag(&bytes)),
+            version: None,
+        })
+    }
+
+    async fn delete(&self, location: &Path) -> object_store::Result<()> {
+        self.inner.delete(location).await
+    }
+
+    fn list(
+        &self,
+        prefix: Option<&Path>,
+    ) -> futures_util::stream::BoxStream<'static, object_store::Result<ObjectMeta>> {
+        self.inner.list(prefix)
+    }
+
+    async fn list_with_delimiter(
+        &self,
+        prefix: Option<&Path>,
+    ) -> object_store::Result<object_store::ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+
+    async fn copy(&self, from: &Path, to: &Path) -> object_store::Result<()> {
+        self.inner.copy(from, to).await
+    }
+
+    async fn copy_if_not_exists(&self, from: &Path, to: &Path) -> object_store::Result<()> {
+        self.inner.copy_if_not_exists(from, to).await
+    }
+}
+
 #[cfg(test)]
 impl Bucket {
+    /// An in-memory bucket whose CAS tokens are content hashes like S3 ETags.
+    pub(crate) fn for_test_content_etags() -> Self {
+        let store = Arc::new(ContentEtagStore::new());
+        Self {
+            store: store.clone(),
+            paginated: Arc::new(TestUnpaginated),
+            cas_store: store,
+            backend: StorageBackend::S3,
+            name: "content-etag-test".to_string(),
+            prefix: String::new(),
+            read_deploy: None,
+        }
+    }
+
     /// An in-memory bucket for listing tests. `r2_store` shares it, so the
     /// binding path and the operator path test against one store shape.
     pub(crate) fn for_test() -> Self {

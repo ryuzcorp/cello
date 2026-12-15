@@ -275,7 +275,7 @@ pub fn print_help() {
 USAGE:\n  cello deploy [PROJECT] --bucket [s3://|gs://|az://]NAME[/PREFIX] [OPTIONS]\n\n\
 PROJECT is a directory or a Wrangler config; it defaults to the working\n\
 directory, where cello looks for wrangler.jsonc or wrangler.json.\n\n\
-OPTIONS:\n  --sourcemap PATH       Write the Worker's source map to PATH: the bundled JS\n                         entry's external map, or the `no_bundle` entry's sibling\n                         `<entry>.map`; never wasm siblings. Asset-only and Python\n                         projects, and `no_bundle` entries without a sibling map,\n                         warn and write nothing. The deployed bytes are identical\n                         with or without it\n  --read-root DIR        A directory beyond the project that build inputs may\n                         come from: esbuild's inputs and `containers[].image`\n                         Dockerfiles with their build contexts. Repeatable\n  --secrets-file PATH    Read deploy secrets from PATH: a JSON object of string\n                         values or dotenv `NAME=value` lines. Dotenv expands\n                         $VAR/${VAR} from earlier entries and process env, and\n                         process env overrides same-named file entries; use JSON\n                         for literal values. Each entry becomes a `secret_text`\n                         binding readable as `env.NAME`, and overrides a config\n                         var of the same name. Secrets of the currently active\n                         deployment that PATH does not mention are inherited;\n                         values are never printed\n  --config PATH          Same as passing PROJECT positionally\n  --bucket [s3://|gs://|az://]NAME[/PREFIX]\n                         Fleet bucket and prefix; defaults to CELLO_BUCKET.\n                         gs:// selects a Google Cloud Storage bucket, az://\n                         an Azure Blob Storage container with its account in\n                         AZURE_STORAGE_ACCOUNT_NAME; cello then rejects\n                         --endpoint and ignores --region\n  --endpoint URL         S3-compatible endpoint; defaults to S3_ENDPOINT\n  --region REGION        Storage region; defaults to AWS_REGION\n  --dry-run              Bundle and print the version without writing; pass\n                         --bucket to include inherited secrets in the version\n  --no-activate          Upload and validate without moving any pointer;\n                         the staged version serves only once `cello activate`\n                         names it\n  --json                 Print the deployment as one JSON object\n  -h, --help             Show this help\n\n\
+OPTIONS:\n  --sourcemap PATH       Write the Worker's source map to PATH: the bundled JS\n                         entry's external map, or the `no_bundle` entry's sibling\n                         `<entry>.map`; never wasm siblings. Asset-only and Python\n                         projects, and `no_bundle` entries without a sibling map,\n                         warn and write nothing. The deployed bytes are identical\n                         with or without it\n  --read-root DIR        A directory beyond the project that build inputs may\n                         come from: esbuild's inputs and `containers[].image`\n                         Dockerfiles with their build contexts. Repeatable\n  --secrets-file PATH    Read deploy secrets from PATH: a JSON object of string\n                         values or dotenv `NAME=value` lines. Dotenv expands\n                         $VAR/${VAR} from earlier entries and process env, and\n                         process env overrides same-named file entries; use JSON\n                         for literal values. Each entry becomes a `secret_text`\n                         binding readable as `env.NAME`, and overrides a config\n                         var of the same name. Secrets of the currently active\n                         deployment that PATH does not mention are inherited;\n                         values are never printed\n  --config PATH          Same as passing PROJECT positionally\n  --bucket [s3://|gs://|az://]NAME[/PREFIX]\n                         Fleet bucket and prefix; defaults to CELLO_BUCKET.\n                         gs:// selects a Google Cloud Storage bucket, az://\n                         an Azure Blob Storage container with its account in\n                         AZURE_STORAGE_ACCOUNT_NAME; cello then rejects\n                         --endpoint and ignores --region\n  --endpoint URL         S3-compatible endpoint; defaults to S3_ENDPOINT\n  --region REGION        Storage region; defaults to AWS_REGION\n  --dry-run              Bundle and print the version without writing; pass\n                         --bucket or set CELLO_BUCKET to include inherited\n                         secrets in the version\n  --no-activate          Upload and validate without moving any pointer;\n                         the staged version serves only once `cello activate`\n                         names it\n  --json                 Print the deployment as one JSON object\n  -h, --help             Show this help\n\n\
 Credentials come from the standard AWS credential chain, from Google\n\
 Application Default Credentials for a gs:// bucket, or from an Azure storage\n\
 account key, managed identity, or workload identity for an az:// bucket.\n\n\
@@ -609,18 +609,42 @@ fn json_kind(value: &Value) -> &'static str {
     }
 }
 
-/// The script name of a Wrangler project, for reading its active deployment
-/// before the build computes with inherited secrets.
-pub fn project_script_name(config: Option<PathBuf>) -> anyhow::Result<String> {
+/// One read of the project config, shared by inheritance discovery and the
+/// build. A config edited from script A to script B mid-deploy must not land
+/// A's inherited secrets in B's deployment: both steps parse these bytes.
+#[derive(Clone)]
+pub(crate) struct ConfigSnapshot {
+    path: PathBuf,
+    root: PathBuf,
+    source: String,
+}
+
+pub(crate) fn snapshot_config(config: Option<PathBuf>) -> anyhow::Result<ConfigSnapshot> {
     let (path, root) = resolve_project_config(config)?;
     let source =
         std::fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
-    let config: Value = serde_json::from_str(&strip_jsonc(&source))
-        .with_context(|| format!("parse {}", path.display()))?;
-    let object = config
-        .as_object()
-        .ok_or_else(|| anyhow!("{} is not a JSON object", path.display()))?;
-    read_script_name(object, &root, false)
+    Ok(ConfigSnapshot { path, root, source })
+}
+
+impl ConfigSnapshot {
+    fn parse(&self) -> anyhow::Result<Value> {
+        serde_json::from_str(&strip_jsonc(&self.source))
+            .with_context(|| format!("parse {}", self.path.display()))
+    }
+
+    fn script_name(&self) -> anyhow::Result<String> {
+        let config = self.parse()?;
+        let object = config
+            .as_object()
+            .ok_or_else(|| anyhow!("{} is not a JSON object", self.path.display()))?;
+        read_script_name(object, &self.root, false)
+    }
+}
+
+/// The script name of a Wrangler project, for reading its active deployment
+/// before the build computes with inherited secrets.
+pub fn project_script_name(config: Option<PathBuf>) -> anyhow::Result<String> {
+    snapshot_config(config)?.script_name()
 }
 
 #[derive(Debug)]
@@ -1133,6 +1157,18 @@ pub async fn prepare_deploy_overrides(
     bucket: &Bucket,
     options: &mut Options,
 ) -> anyhow::Result<PointerBaseline> {
+    let snapshot = snapshot_config(options.config.clone())?;
+    prepare_deploy_overrides_from_snapshot(bucket, options, &snapshot).await
+}
+
+/// [`prepare_deploy_overrides`] against a config snapshot the caller will
+/// also hand to [`build_from_snapshot`], so inheritance and build cannot see
+/// different script names if the config file changes mid-deploy.
+pub(crate) async fn prepare_deploy_overrides_from_snapshot(
+    bucket: &Bucket,
+    options: &mut Options,
+    snapshot: &ConfigSnapshot,
+) -> anyhow::Result<PointerBaseline> {
     let (explicit, fold) = match std::mem::replace(&mut options.vars, VarOverrides::None) {
         VarOverrides::Secrets {
             explicit: entries, ..
@@ -1143,7 +1179,7 @@ pub async fn prepare_deploy_overrides(
             (BTreeMap::new(), false)
         }
     };
-    let script_name = project_script_name(options.config.clone())?;
+    let script_name = snapshot.script_name()?;
     let (active, baseline) = active_deployment_snapshot(bucket, &script_name).await?;
     if fold {
         let inherited = active
@@ -1429,8 +1465,7 @@ async fn staged_secret_mutation(
         None => None,
     };
     let asset_index = assets.as_ref().map(|assets| assets.index.as_slice());
-    let metadata_json = serde_json::to_vec(&manifest.raw_metadata)?;
-    let version = crate::protocol::deployment_version(&modules, &metadata_json, asset_index);
+    let version = crate::protocol::manifest_version(&manifest, &modules, asset_index)?;
     let prefix = format!("deploy/{}/{version}", active.script_name);
     manifest.version = version.clone();
     Ok(Built {
@@ -1885,10 +1920,33 @@ pub(crate) fn build_for_dev(options: &Options) -> anyhow::Result<Built> {
     build_inner(options, true)
 }
 
+/// Build a fleet deployment from the same config snapshot inheritance read.
+pub(crate) fn build_from_snapshot(
+    options: &Options,
+    snapshot: &ConfigSnapshot,
+) -> anyhow::Result<Built> {
+    build_inner_with_snapshot(options, false, snapshot)
+}
+
 fn build_inner(options: &Options, allow_missing_name: bool) -> anyhow::Result<Built> {
-    let (config_path, root) = resolve_project_config(options.config.clone())?;
-    let bounds = ReadBounds::new(&root, &options.read_roots)?;
-    let mut project = read_project(&config_path, &root, &options.vars, allow_missing_name)?;
+    let snapshot = snapshot_config(options.config.clone())?;
+    build_inner_with_snapshot(options, allow_missing_name, &snapshot)
+}
+
+fn build_inner_with_snapshot(
+    options: &Options,
+    allow_missing_name: bool,
+    snapshot: &ConfigSnapshot,
+) -> anyhow::Result<Built> {
+    let (config_path, root) = (&snapshot.path, &snapshot.root);
+    let bounds = ReadBounds::new(root, &options.read_roots)?;
+    let mut project = read_project_source(
+        config_path,
+        root,
+        &snapshot.source,
+        &options.vars,
+        allow_missing_name,
+    )?;
     // Resolve every image before the version is computed: the id is part of
     // the deployment's identity, so a rebuilt image is a new deployment.
     // A fleet deploy builds for the platform the nodes run, which Wrangler
@@ -1939,7 +1997,7 @@ fn build_inner(options: &Options, allow_missing_name: bool) -> anyhow::Result<Bu
         .as_deref()
         .map(|entry| {
             if let Some(compat) = &project.python {
-                let (output, descriptor) = python::build(&root, entry, compat)?;
+                let (output, descriptor) = python::build(root, entry, compat)?;
                 project.metadata["python_runtime"] = descriptor;
                 Ok(output)
             } else if project.no_bundle {
@@ -1948,7 +2006,7 @@ fn build_inner(options: &Options, allow_missing_name: bool) -> anyhow::Result<Bu
                 // The read goes through the contained path, not the raw join:
                 // a directory link above the entry would otherwise redirect
                 // both this read and the wasm scan below out of the project.
-                let path = contained_entry(&root, entry)?;
+                let path = contained_entry(root, entry)?;
                 let bundle = std::fs::read(&path)
                     .with_context(|| format!("read entry point {}", path.display()))?;
                 let mut wasm = Vec::new();
@@ -1967,7 +2025,7 @@ fn build_inner(options: &Options, allow_missing_name: bool) -> anyhow::Result<Bu
                 let sourcemap = options
                     .sourcemap
                     .is_some()
-                    .then(|| sibling_sourcemap(&path, &root))
+                    .then(|| sibling_sourcemap(&path, root))
                     .flatten();
                 Ok(BundleOutput {
                     bundle,
@@ -1977,9 +2035,9 @@ fn build_inner(options: &Options, allow_missing_name: bool) -> anyhow::Result<Bu
             } else {
                 // esbuild resolves the entry itself, so it is handed the
                 // contained path rather than the raw config value.
-                let path = contained_entry(&root, entry)?;
+                let path = contained_entry(root, entry)?;
                 run_esbuild(
-                    &root,
+                    root,
                     &bounds,
                     &path,
                     &project.bundle,
@@ -2010,15 +2068,6 @@ fn build_inner(options: &Options, allow_missing_name: bool) -> anyhow::Result<Bu
     }
     let wasm_names: BTreeSet<String> = wasm_modules.iter().map(|(name, _)| name.clone()).collect();
     modules.extend(wasm_modules);
-    // Identity is over the exact metadata bytes the manifest retains, so the
-    // serialization happens once and is reused for both.
-    let metadata_json = serde_json::to_vec(&project.metadata)?;
-    let version = crate::protocol::deployment_version(
-        &modules,
-        &metadata_json,
-        built_assets.as_ref().map(|assets| assets.index.as_slice()),
-    );
-    let prefix = format!("deploy/{}/{}", project.script_name, version);
     let asset_reference = built_assets.as_ref().map(|assets| AssetManifestRef {
         index: "assets.json".to_string(),
         sha256: format!("{:x}", Sha256::digest(&assets.index)),
@@ -2034,7 +2083,7 @@ fn build_inner(options: &Options, allow_missing_name: bool) -> anyhow::Result<Bu
     let python_runtime = project.python.is_some();
     let manifest = Manifest {
         schema_version: if asset_reference.is_some() { 2 } else { 1 },
-        version: version.clone(),
+        version: String::new(),
         script_name: project.script_name.clone(),
         main_module: project.entry.as_ref().map(|_| module_name.clone()),
         do_classes: project.do_classes,
@@ -2107,6 +2156,14 @@ fn build_inner(options: &Options, allow_missing_name: bool) -> anyhow::Result<Bu
         },
         raw_metadata: project.metadata,
     };
+    let version = crate::protocol::manifest_version(
+        &manifest,
+        &modules,
+        built_assets.as_ref().map(|assets| assets.index.as_slice()),
+    )?;
+    let prefix = format!("deploy/{}/{}", project.script_name, version);
+    let mut manifest = manifest;
+    manifest.version = version.clone();
     Ok(Built {
         script_name: project.script_name,
         version,
@@ -2399,8 +2456,9 @@ pub async fn write_with_baseline(
     // first: the current pointer is re-read and the attachments and named
     // pointers converge toward it before the error returns. A lost commit
     // race therefore heals toward the winner instead of wedging it.
+    let mut queue_changes = Vec::new();
     let commit: anyhow::Result<Vec<u8>> = async {
-        publish_queue_attachments(
+        queue_changes = publish_queue_attachments(
             bucket,
             &built.manifest,
             &built.prefix,
@@ -2416,7 +2474,7 @@ pub async fn write_with_baseline(
             rollout: Rollout { percent: 100 },
             components: None,
         };
-        let encoded = serde_json::to_vec_pretty(&pointer)?;
+        let encoded = encode_pointer(&pointer)?;
         commit_pointer(
             bucket,
             crate::fleet::CURRENT_POINTER_KEY,
@@ -2430,7 +2488,14 @@ pub async fn write_with_baseline(
     .await;
     let encoded = match commit {
         Ok(encoded) => encoded,
-        Err(error) => return Err(heal_on_error(bucket, error, "deploy").await),
+        Err(error) => {
+            if is_confirmed_lost_race(&error) {
+                if let Err(restore) = restore_queue_attachments(bucket, &queue_changes).await {
+                    note!("warning: restoring queue attachments after losing the fleet-pointer race failed: {restore:#}");
+                }
+            }
+            return Err(heal_on_error(bucket, error, "deploy").await);
+        }
     };
     // The named pointer resolves service-binding components; it moves
     // AFTER the commit, so a deploy that never commits leaves every
@@ -2737,9 +2802,12 @@ async fn activate_with_expected(
     // named pointers converge toward it before the error returns. A
     // lost commit race therefore heals toward the winner instead of
     // wedging it.
+    let mut queue_changes = Vec::new();
     let commit: anyhow::Result<bool> = async {
-        publish_activation_queues(bucket, activation_queues, command).await?;
-        converge_carried_queues(bucket, &carried).await?;
+        let mut published = publish_activation_queues(bucket, activation_queues, command).await?;
+        queue_changes.append(&mut published);
+        let mut carried_changes = converge_carried_queues(bucket, &carried).await?;
+        queue_changes.append(&mut carried_changes);
         if std::env::var("CELLO_TEST_ACTIVATE_ABORT").as_deref() == Ok("1") {
             bail!("injected activate abort after convergence, before the fleet-pointer commit");
         }
@@ -2778,7 +2846,7 @@ async fn activate_with_expected(
             commit_pointer(
                 bucket,
                 crate::fleet::CURRENT_POINTER_KEY,
-                serde_json::to_vec_pretty(&desired)?,
+                encode_pointer(&desired)?,
                 commit_token.as_deref(),
                 command,
             )
@@ -2789,7 +2857,14 @@ async fn activate_with_expected(
     .await;
     let unchanged = match commit {
         Ok(unchanged) => unchanged,
-        Err(error) => return Err(heal_on_error(bucket, error, command).await),
+        Err(error) => {
+            if is_confirmed_lost_race(&error) {
+                if let Err(restore) = restore_queue_attachments(bucket, &queue_changes).await {
+                    note!("warning: restoring queue attachments after losing the fleet-pointer race failed: {restore:#}");
+                }
+            }
+            return Err(heal_on_error(bucket, error, command).await);
+        }
     };
 
     // The named pointers converge AFTER the commit. A generation's
@@ -2803,15 +2878,25 @@ async fn activate_with_expected(
         if let Err(heal) = heal_derivative_state(bucket, command).await {
             note!("warning: healing toward the serving pointer failed: {heal:#}");
         }
+        let rerun = if command.starts_with("secret ") {
+            let committed = scripts
+                .iter()
+                .map(|reference| format!("{}={}", reference.script, reference.version))
+                .collect::<Vec<_>>()
+                .join(" ");
+            format!("re-run `cello activate {committed}` to converge them")
+        } else {
+            format!("re-run `cello {command}` to converge them")
+        };
         if unchanged {
             anyhow::bail!(
                 "the serving generation's named pointers did not converge: {error:#}; \
-                 re-run `cello {command}` to converge them"
+                 {rerun}"
             );
         }
         anyhow::bail!(
             "the generation committed, but its named pointers did not converge: {error:#}; \
-             re-run `cello {command}` to converge them"
+             {rerun}"
         );
     }
 
@@ -2959,20 +3044,41 @@ async fn publish_activation_queues(
     bucket: &Bucket,
     states: Vec<ActivationQueueState>,
     command: &str,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Vec<QueueAttachmentChange>> {
+    let mut changes = Vec::new();
     for state in states {
         let next = QueueConsumerAttachment {
             schema_version: QUEUE_CONSUMER_ATTACHMENT_SCHEMA_VERSION,
-            queue: state.queue,
+            queue: state.queue.clone(),
             consumer: state.final_consumer,
         };
         if state.current.as_ref() == Some(&next) {
             continue;
         }
-        publish_one_queue_attachment(bucket, &state.key, state.token.as_deref(), &next, command)
-            .await?;
+        match publish_one_queue_attachment(
+            bucket,
+            &state.key,
+            state.token.as_deref(),
+            &next,
+            command,
+        )
+        .await
+        {
+            Ok(token) => changes.push(QueueAttachmentChange {
+                key: state.key,
+                queue: state.queue,
+                previous: state.current,
+                written_token: token,
+            }),
+            Err(error) => {
+                if let Err(restore) = restore_queue_attachments(bucket, &changes).await {
+                    note!("warning: restoring queue attachments after a failed activation publish did not converge: {restore:#}");
+                }
+                return Err(error);
+            }
+        }
     }
-    Ok(())
+    Ok(changes)
 }
 
 /// A script's manifest at one version prefix, when it reads and
@@ -3084,12 +3190,21 @@ async fn verify_precommit_manifests(
 async fn converge_carried_queues(
     bucket: &Bucket,
     carried: &[(String, String, Manifest)],
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Vec<QueueAttachmentChange>> {
+    let mut changes = Vec::new();
     for (_, prefix, manifest) in carried {
         let states = prepare_queue_attachments(bucket, manifest).await?;
-        publish_queue_attachments(bucket, manifest, prefix, states, "activate").await?;
+        match publish_queue_attachments(bucket, manifest, prefix, states, "activate").await {
+            Ok(mut published) => changes.append(&mut published),
+            Err(error) => {
+                if let Err(restore) = restore_queue_attachments(bucket, &changes).await {
+                    note!("warning: restoring queue attachments after a failed carried convergence did not converge: {restore:#}");
+                }
+                return Err(error);
+            }
+        }
     }
-    Ok(())
+    Ok(changes)
 }
 
 /// Move one named pointer to its activated version, unless it already
@@ -3104,6 +3219,9 @@ async fn converge_named_pointer(
     component: &ComponentRef,
     command: &str,
 ) -> anyhow::Result<()> {
+    if std::env::var("CELLO_TEST_NAMED_POINTER_FAIL").as_deref() == Ok("1") {
+        bail!("injected named pointer convergence failure for script {script:?}");
+    }
     let key = format!("deploy/{script}/current.json");
     if let Some((body, _)) = bucket.get(&key).await? {
         let pointer: DeployPointer =
@@ -3122,7 +3240,7 @@ async fn converge_named_pointer(
         rollout: Rollout { percent: 100 },
         components: None,
     };
-    put_pointer(bucket, &key, serde_json::to_vec_pretty(&pointer)?, command).await
+    put_pointer(bucket, &key, encode_pointer(&pointer)?, command).await
 }
 
 /// Converge every serving script's named pointer. A script that fails
@@ -3255,7 +3373,9 @@ async fn heal_script_queues(
         return Ok(());
     };
     let states = prepare_queue_attachments(bucket, &manifest).await?;
-    publish_queue_attachments(bucket, &manifest, &component.prefix, states, command).await
+    publish_queue_attachments(bucket, &manifest, &component.prefix, states, command)
+        .await
+        .map(|_| ())
 }
 
 /// Run [`heal_derivative_state`] after a writer error, returning the
@@ -3610,9 +3730,81 @@ async fn ensure_discard_manifest(
     Ok(())
 }
 
+/// Refuse to change an existing version manifest: versions are immutable and
+/// the version id hashes the whole manifest, so bytes at one prefix can only
+/// differ on a hash collision or a legacy identity. Every writer calls this
+/// before putting objects under the version prefix.
+pub(crate) async fn verify_version_manifest(
+    bucket: &Bucket,
+    prefix: &str,
+    manifest: &Manifest,
+    bytes: &[u8],
+) -> anyhow::Result<bool> {
+    let key = format!("{prefix}/manifest.json");
+    let Some((existing, _)) = bucket.get(&key).await? else {
+        return Ok(false);
+    };
+    if existing.as_ref() != bytes {
+        bail!(
+            "deployment version {:?} of script {:?} already exists with a different manifest; \
+             versions are immutable — change the config so it hashes to a new version",
+            manifest.version,
+            manifest.script_name
+        );
+    }
+    Ok(true)
+}
+
+/// Publish a version manifest without ever replacing different bytes. A
+/// concurrent identical writer is idempotent; a concurrent different manifest
+/// is refused by the create-only CAS.
+pub(crate) async fn publish_version_manifest(
+    bucket: &Bucket,
+    prefix: &str,
+    manifest: &Manifest,
+    bytes: &[u8],
+) -> anyhow::Result<()> {
+    if verify_version_manifest(bucket, prefix, manifest, bytes).await? {
+        return Ok(());
+    }
+    let key = format!("{prefix}/manifest.json");
+    match bucket.put_cas(&key, bytes.to_vec(), None).await {
+        Ok(Some(_)) => Ok(()),
+        Ok(None) => {
+            let Some((existing, _)) = bucket.get(&key).await? else {
+                bail!(
+                    "manifest {key} vanished while publishing version {:?}; re-run the deploy",
+                    manifest.version
+                );
+            };
+            if existing.as_ref() != bytes {
+                bail!(
+                    "deployment version {:?} of script {:?} already exists with a different manifest; \
+                     versions are immutable — change the config so it hashes to a new version",
+                    manifest.version,
+                    manifest.script_name
+                );
+            }
+            Ok(())
+        }
+        Err(error) => match bucket.get(&key).await {
+            Ok(Some((existing, _))) if existing.as_ref() == bytes => Ok(()),
+            Ok(Some(_)) => bail!(
+                "deployment version {:?} of script {:?} already exists with a different manifest; \
+                 versions are immutable — change the config so it hashes to a new version",
+                manifest.version,
+                manifest.script_name
+            ),
+            _ => Err(error).with_context(|| format!("publish manifest {key}")),
+        },
+    }
+}
+
 /// The immutable half of [`write`]: everything under the version prefix
 /// plus the shared content-addressed objects it references.
 async fn upload_version(bucket: &Bucket, built: &Built) -> anyhow::Result<()> {
+    let manifest_bytes = serde_json::to_vec_pretty(&built.manifest)?;
+    verify_version_manifest(bucket, &built.prefix, &built.manifest, &manifest_bytes).await?;
     // Images are fleet-wide and content-addressed like asset bodies, and
     // they are what a node loads before a container class can start.
     if built.upload_images {
@@ -3643,12 +3835,7 @@ async fn upload_version(bucket: &Bucket, built: &Built) -> anyhow::Result<()> {
             )
             .await?;
     }
-    bucket
-        .put(
-            &format!("{}/manifest.json", built.prefix),
-            serde_json::to_vec_pretty(&built.manifest)?,
-        )
-        .await?;
+    publish_version_manifest(bucket, &built.prefix, &built.manifest, &manifest_bytes).await?;
     Ok(())
 }
 
@@ -3744,18 +3931,67 @@ async fn current_queue_consumers(
         .collect())
 }
 
+/// One queue attachment a writer changed, with the state before it and the
+/// token of the state it wrote. A writer whose fleet-pointer CAS fails uses
+/// this to put the attachment back only if it still names this attempt,
+/// instead of leaving a loser-only queue attached to a version nothing serves.
+#[derive(Clone)]
+pub(crate) struct QueueAttachmentChange {
+    key: String,
+    queue: String,
+    previous: Option<QueueConsumerAttachment>,
+    written_token: String,
+}
+
+pub(crate) async fn restore_queue_attachments(
+    bucket: &Bucket,
+    changes: &[QueueAttachmentChange],
+) -> anyhow::Result<()> {
+    let mut first = None;
+    for change in changes.iter().rev() {
+        let previous = change
+            .previous
+            .clone()
+            .unwrap_or_else(|| QueueConsumerAttachment {
+                schema_version: QUEUE_CONSUMER_ATTACHMENT_SCHEMA_VERSION,
+                queue: change.queue.clone(),
+                consumer: None,
+            });
+        let body = serde_json::to_vec_pretty(&previous)?;
+        match bucket
+            .put_cas(&change.key, body, Some(&change.written_token))
+            .await
+        {
+            Ok(Some(_)) | Ok(None) => {}
+            Err(error) => {
+                if first.is_none() {
+                    first = Some(error.context(format!(
+                        "restore queue attachment {} after a lost pointer race",
+                        change.key
+                    )));
+                }
+            }
+        }
+    }
+    match first {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
+}
+
 pub(crate) async fn publish_queue_attachments(
     bucket: &Bucket,
     manifest: &Manifest,
     prefix: &str,
     states: Vec<QueueAttachmentState>,
     command: &str,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Vec<QueueAttachmentChange>> {
     let consumer = QueueConsumerDeployment {
         script_name: manifest.script_name.clone(),
         version: manifest.version.clone(),
         prefix: prefix.to_string(),
     };
+    let mut changes = Vec::new();
     for state in states {
         let next_consumer = if state.desired {
             Some(consumer.clone())
@@ -3771,31 +4007,52 @@ pub(crate) async fn publish_queue_attachments(
         };
         let next = QueueConsumerAttachment {
             schema_version: QUEUE_CONSUMER_ATTACHMENT_SCHEMA_VERSION,
-            queue: state.queue,
+            queue: state.queue.clone(),
             consumer: next_consumer,
         };
         if state.current.as_ref() == Some(&next) {
             continue;
         }
-        publish_one_queue_attachment(bucket, &state.key, state.token.as_deref(), &next, command)
-            .await?;
+        match publish_one_queue_attachment(
+            bucket,
+            &state.key,
+            state.token.as_deref(),
+            &next,
+            command,
+        )
+        .await
+        {
+            Ok(token) => changes.push(QueueAttachmentChange {
+                key: state.key,
+                queue: state.queue,
+                previous: state.current,
+                written_token: token,
+            }),
+            Err(error) => {
+                if let Err(restore) = restore_queue_attachments(bucket, &changes).await {
+                    note!("warning: restoring queue attachments after a failed publish did not converge: {restore:#}");
+                }
+                return Err(error);
+            }
+        }
     }
-    Ok(())
+    Ok(changes)
 }
 
 /// One queue attachment's conditional write, against the token its
 /// prepare read. `command` names the re-run — `deploy` or `activate` —
-/// because the hint must repair the path that failed.
+/// because the hint must repair the path that failed. Returns the token of
+/// the attachment this write stored.
 async fn publish_one_queue_attachment(
     bucket: &Bucket,
     key: &str,
     token: Option<&str>,
     next: &QueueConsumerAttachment,
     command: &str,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<String> {
     let body = serde_json::to_vec_pretty(next)?;
     match bucket.put_cas(key, body, token).await {
-        Ok(Some(_)) => Ok(()),
+        Ok(Some(token)) => Ok(token),
         Ok(None) => Err(anyhow!(
             "queue consumer attachment {key} lost a race; another deploy or activate may have \
              landed first; re-run `cello {command}`"
@@ -3842,13 +4099,54 @@ async fn put_pointer(
     }
 }
 
+/// A commit decision the store cleanly rejected: the pointer changed since
+/// the baseline, so the caller knows nothing it wrote committed.
+#[derive(Debug)]
+struct ConfirmedLostRace {
+    message: String,
+}
+
+impl std::fmt::Display for ConfirmedLostRace {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for ConfirmedLostRace {}
+
 fn lost_pointer_race(bucket: &Bucket, key: &str, command: &str) -> anyhow::Error {
-    anyhow!(
-        "write {}://{}/{key} lost a race\n\
-         Another deploy or activate landed first; re-run `cello {command}`.",
-        bucket.scheme(),
-        bucket.name
-    )
+    anyhow::Error::new(ConfirmedLostRace {
+        message: format!(
+            "write {}://{}/{key} lost a race\n\
+             Another deploy or activate landed first; re-run `cello {command}`.",
+            bucket.scheme(),
+            bucket.name
+        ),
+    })
+}
+
+fn is_confirmed_lost_race(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<ConfirmedLostRace>().is_some()
+}
+
+/// Encode a deployment pointer with a fresh revision nonce. S3-family ETags
+/// are content hashes, so rewriting byte-identical pointer JSON would leave
+/// the CAS token unchanged and let a second writer pass every guard; the
+/// nonce makes every commit a distinct object version. Older readers ignore
+/// the unknown field.
+pub(crate) fn encode_pointer(pointer: &DeployPointer) -> anyhow::Result<Vec<u8>> {
+    let mut value = serde_json::to_value(pointer)?;
+    let mut nonce = [0_u8; 16];
+    rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut nonce);
+    let revision = nonce
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    value
+        .as_object_mut()
+        .context("deployment pointer is not a JSON object")?
+        .insert("revision".to_string(), Value::String(revision));
+    Ok(serde_json::to_vec_pretty(&value)?)
 }
 
 /// The fleet-pointer commit: a compare-and-swap on `token`, the token of
@@ -4113,6 +4411,7 @@ fn read_script_name(
     Ok(script_name)
 }
 
+#[cfg(test)]
 fn read_project(
     path: &Path,
     root: &Path,
@@ -4121,7 +4420,17 @@ fn read_project(
 ) -> anyhow::Result<Project> {
     let source =
         std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
-    let config: Value = serde_json::from_str(&strip_jsonc(&source))
+    read_project_source(path, root, &source, overrides, allow_missing_name)
+}
+
+fn read_project_source(
+    path: &Path,
+    root: &Path,
+    source: &str,
+    overrides: &VarOverrides,
+    allow_missing_name: bool,
+) -> anyhow::Result<Project> {
+    let config: Value = serde_json::from_str(&strip_jsonc(source))
         .with_context(|| format!("parse {}", path.display()))?;
     let object = config
         .as_object()
@@ -4749,6 +5058,12 @@ fn read_project(
         None => {}
         Some(Value::Object(object)) => {
             for (name, value) in object {
+                if name == "__proto__" {
+                    note!(
+                        "warning: skipped config var {name:?}, which JavaScript objects do not expose as an env property"
+                    );
+                    continue;
+                }
                 let value = value
                     .as_str()
                     .ok_or_else(|| anyhow!("var binding {name} must be a string"))?;
@@ -4827,8 +5142,18 @@ fn read_project(
                     .and_then(|assets| assets.config.binding.clone()),
             )
             .collect();
-        taken.extend(vars.keys().map(|name| name.to_string()));
+        taken.extend(
+            vars.keys()
+                .filter(|name| **name != "__proto__")
+                .map(|name| (*name).to_string()),
+        );
         for (name, value) in &vars {
+            if *name == "__proto__" {
+                note!(
+                    "warning: skipped var {name:?}, which JavaScript objects do not expose as an env property"
+                );
+                continue;
+            }
             if !valid_binding(name) {
                 bail!("invalid var binding name: {name:?}");
             }
@@ -6863,6 +7188,33 @@ mod tests {
         );
 
         let bogus = format!("--bogus={CANARY}");
+        let deploy_bogus = match options_from_arguments([
+            "app".to_string(),
+            "--secrets-file".to_string(),
+            file.to_str().unwrap().to_string(),
+            bogus.clone(),
+        ]) {
+            Err(error) => error,
+            Ok(_) => panic!("unknown deploy flag must be refused"),
+        };
+        assert!(
+            !format!("{deploy_bogus:#}").contains(CANARY),
+            "deploy unknown-flag error echoed a canary: {deploy_bogus:#}"
+        );
+        let deploy_unknown = match options_from_arguments([
+            "app".to_string(),
+            "--secrets-file".to_string(),
+            file.to_str().unwrap().to_string(),
+            "--bogus".to_string(),
+            CANARY.to_string(),
+        ]) {
+            Err(error) => error,
+            Ok(_) => panic!("unknown deploy flag must be refused"),
+        };
+        assert!(
+            !format!("{deploy_unknown:#}").contains(CANARY),
+            "deploy unknown-flag error echoed a canary: {deploy_unknown:#}"
+        );
         let cases: Vec<Vec<&str>> = vec![
             vec!["put", "TOKEN", CANARY],
             vec!["delete", "TOKEN", CANARY],
@@ -6873,7 +7225,7 @@ mod tests {
             vec!["put", CANARY],
             vec!["list", CANARY],
             vec!["list", "--script", CANARY],
-            vec!["CANARY"],
+            vec![CANARY],
         ];
         for arguments in cases {
             let owned: Vec<String> = arguments.iter().map(|value| value.to_string()).collect();
@@ -6887,43 +7239,44 @@ mod tests {
     }
 
     #[test]
-    fn proto_binding_name_is_refused_for_vars_and_secrets() {
+    fn proto_vars_are_omitted_and_explicit_secrets_are_refused() {
         let dir = tempfile::tempdir().unwrap();
         let marker = "proto-marker-value";
         let config = deploy_secrets_project(
             dir.path(),
-            &format!(r#", "vars": {{"__proto__": "{marker}"}}"#),
+            &format!(r#", "vars": {{"__proto__": "{marker}", "KEEP": "kept"}}"#),
         );
-        let error = match read_project(&config, dir.path(), &VarOverrides::None, false) {
-            Err(error) => error,
-            Ok(_) => panic!("__proto__ must be refused as a var"),
-        };
-        let message = format!("{error:#}");
+        let project = read_project(&config, dir.path(), &VarOverrides::None, false)
+            .expect("wrangler accepts vars.__proto__");
         assert!(
-            message.contains("invalid var binding name"),
-            "unexpected var error: {message}"
+            secret_binding(&project, "__proto__", "plain_text").is_none(),
+            "vars.__proto__ must be omitted from the bindings"
         );
         assert!(
-            !message.contains(marker),
-            "var error echoed a value: {message}"
+            secret_binding(&project, "KEEP", "plain_text").is_some(),
+            "the other vars must remain"
+        );
+        assert!(
+            !serde_json::to_string(&project.metadata)
+                .unwrap()
+                .contains(marker),
+            "an omitted var value must not enter the manifest"
         );
 
         let config = deploy_secrets_project(dir.path(), "");
         let mut dev_vars = BTreeMap::new();
         dev_vars.insert("__proto__".to_string(), marker.to_string());
-        let error = match read_project(&config, dir.path(), &VarOverrides::DevVars(dev_vars), false)
-        {
-            Err(error) => error,
-            Ok(_) => panic!("__proto__ must be refused as a dev var"),
-        };
-        let message = format!("{error:#}");
+        let project = read_project(&config, dir.path(), &VarOverrides::DevVars(dev_vars), false)
+            .expect("dev vars __proto__ is omitted like a config var");
         assert!(
-            message.contains("invalid var binding name"),
-            "unexpected dev-var error: {message}"
+            secret_binding(&project, "__proto__", "plain_text").is_none(),
+            "dev vars __proto__ must be omitted from the bindings"
         );
         assert!(
-            !message.contains(marker),
-            "dev-var error echoed a value: {message}"
+            !serde_json::to_string(&project.metadata)
+                .unwrap()
+                .contains(marker),
+            "an omitted dev var value must not enter the manifest"
         );
 
         let mut explicit = BTreeMap::new();
@@ -6938,7 +7291,7 @@ mod tests {
             false,
         ) {
             Err(error) => error,
-            Ok(_) => panic!("__proto__ must be refused as a secret"),
+            Ok(_) => panic!("__proto__ must be refused as an explicit secret"),
         };
         let message = format!("{error:#}");
         assert!(
@@ -7604,8 +7957,8 @@ mod tests {
     async fn concurrent_deploys_have_one_winner() {
         let dir = tempfile::tempdir().unwrap();
         let config = deploy_secrets_project(dir.path(), r#", "no_bundle": true"#);
-        let bucket = Bucket::for_test();
-        write_secret_build(
+        let bucket = Bucket::for_test_content_etags();
+        let initial = write_secret_build(
             &bucket,
             &config,
             BTreeMap::from([("TOKEN".to_string(), "old-secret".to_string())]),
@@ -7613,13 +7966,17 @@ mod tests {
         .await;
 
         let mut options_one = plain_deploy_options(&config);
+        options_one.vars = VarOverrides::Secrets {
+            explicit: BTreeMap::from([("ONE".to_string(), "one-value".to_string())]),
+            inherited: BTreeMap::new(),
+        };
         let baseline_one = prepare_deploy_overrides(&bucket, &mut options_one)
             .await
             .unwrap();
         let built_one = build(&options_one).unwrap();
         let mut options_two = plain_deploy_options(&config);
         options_two.vars = VarOverrides::Secrets {
-            explicit: BTreeMap::from([("EXTRA".to_string(), "extra-value".to_string())]),
+            explicit: BTreeMap::from([("TWO".to_string(), "two-value".to_string())]),
             inherited: BTreeMap::new(),
         };
         let baseline_two = prepare_deploy_overrides(&bucket, &mut options_two)
@@ -7627,6 +7984,8 @@ mod tests {
             .unwrap();
         let built_two = build(&options_two).unwrap();
         assert_eq!(baseline_one, baseline_two);
+        assert_ne!(built_one.version, initial.version);
+        assert_ne!(built_two.version, built_one.version);
 
         write_with_baseline(&bucket, &built_one, &baseline_one)
             .await
@@ -7641,10 +8000,185 @@ mod tests {
         );
         let secrets = inherited_secrets(&bucket, "secret-app").await.unwrap();
         assert_eq!(secrets.get("TOKEN").map(String::as_str), Some("old-secret"));
+        assert_eq!(secrets.get("ONE").map(String::as_str), Some("one-value"));
         assert!(
-            !secrets.contains_key("EXTRA"),
+            !secrets.contains_key("TWO"),
             "the losing deploy must not be applied: {secrets:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn identical_pointer_writes_invalidate_content_etag_baselines() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = deploy_secrets_project(dir.path(), r#", "no_bundle": true"#);
+        let bucket = Bucket::for_test_content_etags();
+        let built = write_secret_build(
+            &bucket,
+            &config,
+            BTreeMap::from([("TOKEN".to_string(), "old-secret".to_string())]),
+        )
+        .await;
+        // Confirm the store really is content-addressed: rewriting identical
+        // pointer bytes keeps the same ETag, unlike InMemory's version tokens.
+        let (pointer_body, before) = bucket
+            .get(crate::fleet::CURRENT_POINTER_KEY)
+            .await
+            .unwrap()
+            .unwrap();
+        bucket
+            .put(crate::fleet::CURRENT_POINTER_KEY, pointer_body.clone())
+            .await
+            .unwrap();
+        let (_, after) = bucket
+            .get(crate::fleet::CURRENT_POINTER_KEY)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(before, after, "identical bytes must keep one content ETag");
+
+        let mut options = plain_deploy_options(&config);
+        let baseline = prepare_deploy_overrides(&bucket, &mut options)
+            .await
+            .unwrap();
+        let rebuilt = build(&options).unwrap();
+        assert_eq!(rebuilt.version, built.version);
+        write_with_baseline(&bucket, &rebuilt, &baseline)
+            .await
+            .expect("identical rebuild commits with a fresh pointer revision");
+        let error = write_with_baseline(&bucket, &rebuilt, &baseline)
+            .await
+            .expect_err("a second writer on the old content ETag must lose");
+        assert!(
+            format!("{error:#}").contains("lost a race"),
+            "unexpected race error: {error:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn inheritance_and_build_share_one_config_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = deploy_secrets_project(dir.path(), r#", "no_bundle": true"#);
+        let bucket = Bucket::for_test();
+        write_secret_build(
+            &bucket,
+            &config,
+            BTreeMap::from([("TOKEN".to_string(), "old-secret".to_string())]),
+        )
+        .await;
+
+        let snapshot = snapshot_config(Some(config.clone())).unwrap();
+        let mut options = plain_deploy_options(&config);
+        let baseline = prepare_deploy_overrides_from_snapshot(&bucket, &mut options, &snapshot)
+            .await
+            .unwrap();
+        let source = std::fs::read_to_string(&config).unwrap();
+        std::fs::write(&config, source.replace("\"secret-app\"", "\"other-app\"")).unwrap();
+        assert_eq!(
+            project_script_name(Some(config.clone())).unwrap(),
+            "other-app"
+        );
+        let built = build_from_snapshot(&options, &snapshot).unwrap();
+        assert_eq!(built.script_name, "secret-app");
+        assert_eq!(
+            secret_text_bindings(&built.manifest)
+                .get("TOKEN")
+                .map(String::as_str),
+            Some("old-secret")
+        );
+        write_with_baseline(&bucket, &built, &baseline)
+            .await
+            .unwrap();
+        assert!(
+            active_deployment_snapshot(&bucket, "other-app")
+                .await
+                .unwrap()
+                .0
+                .is_none(),
+            "the other script must not receive the inherited secret"
+        );
+        assert_eq!(
+            inherited_secrets(&bucket, "secret-app")
+                .await
+                .unwrap()
+                .get("TOKEN")
+                .map(String::as_str),
+            Some("old-secret")
+        );
+    }
+
+    #[tokio::test]
+    async fn version_identity_covers_crons_and_manifests_are_immutable() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = deploy_secrets_project(
+            dir.path(),
+            r#", "no_bundle": true, "triggers": {"crons": ["0 * * * *"]}"#,
+        );
+        let bucket = Bucket::for_test();
+        let built_a = build(&plain_deploy_options(&config)).unwrap();
+        write(&bucket, &built_a).await.unwrap();
+
+        let source = std::fs::read_to_string(&config).unwrap();
+        std::fs::write(&config, source.replace("0 * * * *", "30 2 * * *")).unwrap();
+        let mut options_b = secret_build_options(
+            &config,
+            BTreeMap::from([("TOKEN".to_string(), "value".to_string())]),
+        );
+        let baseline_b = prepare_deploy_overrides(&bucket, &mut options_b)
+            .await
+            .unwrap();
+        let built_b = build(&options_b).unwrap();
+        assert_ne!(built_b.version, built_a.version);
+        write_with_baseline(&bucket, &built_b, &baseline_b)
+            .await
+            .unwrap();
+        let deleted = delete_secret(&bucket, "secret-app", "TOKEN").await.unwrap();
+        assert_ne!(
+            deleted.version, built_a.version,
+            "deleting the secret must not reuse the schedule-A version"
+        );
+        let stored_a: Manifest = serde_json::from_slice(
+            &bucket
+                .get(&format!("{}/manifest.json", built_a.prefix))
+                .await
+                .unwrap()
+                .unwrap()
+                .0,
+        )
+        .unwrap();
+        assert_eq!(stored_a.crons, vec!["0 * * * *".to_string()]);
+
+        let mut forged_manifest = built_a.manifest.clone();
+        forged_manifest.crons = vec!["15 3 * * *".to_string()];
+        let forged = Built {
+            script_name: built_a.script_name.clone(),
+            version: built_a.version.clone(),
+            prefix: built_a.prefix.clone(),
+            manifest: forged_manifest,
+            modules: built_a.modules.clone(),
+            assets: None,
+            bundled_in: Duration::ZERO,
+            images: Vec::new(),
+            fence_image: built_a.fence_image.clone(),
+            upload_images: false,
+            sourcemap: None,
+        };
+        let error = write_staged(&bucket, &forged)
+            .await
+            .expect_err("a different manifest at an existing version must be refused");
+        assert!(
+            format!("{error:#}").contains("already exists with a different manifest"),
+            "unexpected immutable-manifest error: {error:#}"
+        );
+        let stored_after: Manifest = serde_json::from_slice(
+            &bucket
+                .get(&format!("{}/manifest.json", built_a.prefix))
+                .await
+                .unwrap()
+                .unwrap()
+                .0,
+        )
+        .unwrap();
+        assert_eq!(stored_after.crons, vec!["0 * * * *".to_string()]);
     }
 
     #[tokio::test]

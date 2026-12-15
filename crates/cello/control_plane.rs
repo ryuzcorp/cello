@@ -1762,6 +1762,14 @@ pub async fn apply_deployment(
     validate_managed_class_migrations(&deployment.manifest)?;
     crate::protocol::validate_required_features(&deployment.manifest.required_features)?;
     crate::protocol::validate_queue_manifest(&deployment.manifest)?;
+    let manifest_bytes = serde_json::to_vec_pretty(&deployment.manifest)?;
+    crate::deploy::verify_version_manifest(
+        bucket,
+        &deployment.pointer.prefix,
+        &deployment.manifest,
+        &manifest_bytes,
+    )
+    .await?;
     // Read the current owner before writing this deployment's immutable
     // objects. A competing Queue consumer must refuse the deployment without
     // leaving a prefix that looks publishable.
@@ -1914,12 +1922,13 @@ pub async fn apply_deployment(
             )
             .await?;
     }
-    bucket
-        .put(
-            &format!("{}/manifest.json", deployment.pointer.prefix),
-            serde_json::to_vec_pretty(&deployment.manifest)?,
-        )
-        .await?;
+    crate::deploy::publish_version_manifest(
+        bucket,
+        &deployment.pointer.prefix,
+        &deployment.manifest,
+        &manifest_bytes,
+    )
+    .await?;
     // A producer can run in a different script, so the manifest is not a
     // discoverable consumer index. Publish the same fleet-wide attachment as
     // `cello deploy`, after its exact deployment prefix is complete.
@@ -1930,11 +1939,12 @@ pub async fn apply_deployment(
         queue_attachments,
         "deploy",
     )
-    .await?;
+    .await
+    .map(|_| ())?;
     bucket
         .put(
             &format!("deploy/{}/current.json", deployment.script_name),
-            serde_json::to_vec_pretty(&deployment.pointer)?,
+            crate::deploy::encode_pointer(&deployment.pointer)?,
         )
         .await?;
     // This fleet-wide pointer is the sole application selector. The named
@@ -1943,7 +1953,7 @@ pub async fn apply_deployment(
     bucket
         .put(
             "deploy/current.json",
-            serde_json::to_vec_pretty(&deployment.pointer)?,
+            crate::deploy::encode_pointer(&deployment.pointer)?,
         )
         .await?;
     info!(

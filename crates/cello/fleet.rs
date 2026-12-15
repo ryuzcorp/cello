@@ -936,12 +936,17 @@ pub async fn run_deploy(arguments: Vec<String>) -> anyhow::Result<()> {
         Some(bucket) => {
             let store = bucket_client(&bucket, options.endpoint.as_deref(), &region)?;
             validate_bucket(&store).await?;
-            deploy_baseline = Some(deploy::prepare_deploy_overrides(&store, &mut options).await?);
             Some(store)
         }
         None => None,
     };
-    let built = deploy::build(&options)?;
+    let snapshot = deploy::snapshot_config(options.config.clone())?;
+    if let Some(store) = &store {
+        deploy_baseline = Some(
+            deploy::prepare_deploy_overrides_from_snapshot(store, &mut options, &snapshot).await?,
+        );
+    }
+    let built = deploy::build_from_snapshot(&options, &snapshot)?;
     built.report();
     // A local file, before anything reaches the bucket: a bad path fails the
     // deploy without publishing, and dry runs emit the map too.

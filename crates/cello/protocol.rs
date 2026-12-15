@@ -553,18 +553,11 @@ pub fn valid_deployment_version(version: &str) -> bool {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
-/// Deployment identity: sorted module contents plus the serialized metadata,
-/// never the raw upload framing (which is not deterministic). Every sender
-/// must agree on this or identical code deploys as two versions depending on
-/// the path used.
-///
-/// `metadata_json` is the exact byte serialization the sender stores as
-/// `Manifest::raw_metadata`; callers pass the same bytes to both.
-/// Cron trigger expressions are deliberately NOT an input. A version names
-/// the code and its bindings; a schedule is configuration layered on top,
-/// which is also how Cloudflare models it — schedules are their own resource,
-/// set by their own API call after the script upload. Hashing them would make
-/// the native and managed paths disagree about what a version is.
+/// Low-level deployment hash: sorted module contents, the supplied metadata
+/// bytes, and an optional asset index, never the raw upload framing (which is
+/// not deterministic). [`manifest_version`] wraps this over the complete
+/// manifest so every manifest field, including cron schedules, participates
+/// in the immutable version identity.
 pub fn deployment_version(
     modules: &[(String, Vec<u8>)],
     metadata_json: &[u8],
@@ -586,4 +579,21 @@ pub fn deployment_version(
         hasher.update(index);
     }
     format!("{:x}", hasher.finalize())[..16].to_string()
+}
+
+/// A deployment's immutable identity: every manifest field that a node
+/// reads except `version` itself, plus the sorted modules and asset index.
+/// Crons are manifest state, so changing a schedule produces a new version
+/// instead of rewriting an existing version directory in place.
+pub fn manifest_version(
+    manifest: &Manifest,
+    modules: &[(String, Vec<u8>)],
+    asset_index: Option<&[u8]>,
+) -> anyhow::Result<String> {
+    let mut value = serde_json::to_value(manifest)?;
+    if let Some(object) = value.as_object_mut() {
+        object.remove("version");
+    }
+    let identity = serde_json::to_vec(&value)?;
+    Ok(deployment_version(modules, &identity, asset_index))
 }

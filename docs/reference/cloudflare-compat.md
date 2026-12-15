@@ -1189,7 +1189,7 @@ Activating an older version serves that version's secret snapshot; an
 asset-only intermediate deployment has no secrets, so a worker → asset-only →
 worker deploy sequence drops earlier inherited secrets. Deployments carrying secrets require the `secret-text-v1` node feature. A
 `--dry-run` includes inherited secrets in its printed version only when a
-bucket is supplied.
+bucket is supplied (`--bucket` or `CELLO_BUCKET`).
 
 An asset-only project can omit `main`. `cello deploy` refuses an unsafe
 asset path, and `.assetsignore` requires Wrangler.
