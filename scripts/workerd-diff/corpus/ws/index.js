@@ -60,6 +60,25 @@ const describeDialError = (event, expected) => {
   };
 };
 
+const attempt = (fn) => {
+  try {
+    return { ok: true, value: fn() };
+  } catch (error) {
+    return { ok: false, ...errorInfo(error) };
+  }
+};
+
+const withTimeout = (promise, ms = 1000) =>
+  Promise.race([promise, new Promise((resolve) => setTimeout(() => resolve("timeout"), ms))]);
+
+const closeRecord = (name, socket, log) => new Promise((resolve) => {
+  socket.addEventListener("close", (event) => {
+    const row = [name, socket.readyState, event.code, event.reason, event.wasClean];
+    log.push(row);
+    resolve(row);
+  }, { once: true });
+});
+
 const describeMessage = (data) => typeof data === "string"
   ? { kind: "text", text: data }
   : {
@@ -315,6 +334,162 @@ export default {
         pairClient: attempt(pair[0]),
         pairServer: attempt(pair[1]),
       });
+    }
+    if (path === "/upgrade-close-state") {
+      const opened = await fetch(`${env.HELPER}/ws-echo`, {
+        headers: { Upgrade: "websocket" },
+      });
+      const ws = opened.webSocket;
+      const unaccepted = {
+        readyState: ws.readyState,
+        close: attempt(() => {
+          ws.close(1000, "early");
+          return ws.readyState;
+        }),
+        send: attempt(() => ws.send("early")),
+      };
+      ws.accept();
+      const log = [];
+      const closed = closeRecord("upgrade", ws, log);
+      const accepted = ws.readyState;
+      ws.close(1000, "bye");
+      const afterClose = ws.readyState;
+      const sendWhileClosing = attempt(() => ws.send("x"));
+      const secondClose = attempt(() => {
+        ws.close(1001, "second");
+        return ws.readyState;
+      });
+      await withTimeout(closed);
+      return Response.json({
+        unaccepted,
+        accepted,
+        afterClose,
+        sendWhileClosing,
+        secondClose,
+        log,
+        final: ws.readyState,
+      });
+    }
+    if (path === "/pair-close-state") {
+      const state = (ws) => ws.readyState;
+      const out = {};
+
+      // Both ends accepted: the server closes and the client auto-replies.
+      {
+        const pair = new WebSocketPair();
+        const [client, server] = Object.values(pair);
+        client.accept();
+        server.accept();
+        const log = [];
+        let insideClose = null;
+        client.addEventListener("close", () => {
+          insideClose = {
+            readyState: state(client),
+            secondClose: attempt(() => client.close(1000, "manual")),
+          };
+        });
+        const clientClosed = closeRecord("client", client, log);
+        const serverClosed = closeRecord("server", server, log);
+        const before = [state(client), state(server)];
+        server.close(1000, "bye");
+        const afterClose = [state(client), state(server)];
+        const sendWhileClosing = attempt(() => server.send("x"));
+        const secondClose = attempt(() => {
+          server.close(1001, "second");
+          return state(server);
+        });
+        const afterSecond = [state(client), state(server)];
+        await withTimeout(Promise.all([clientClosed, serverClosed]));
+        out.echo = {
+          before,
+          afterClose,
+          sendWhileClosing,
+          secondClose,
+          afterSecond,
+          insideClose,
+          log,
+          final: [state(client), state(server)],
+        };
+      }
+
+      // Peer end not accepted: it never reads the close, so the sender stays
+      // CLOSING until the peer is accepted and completes the handshake.
+      {
+        const pair = new WebSocketPair();
+        const [client, server] = Object.values(pair);
+        server.accept();
+        const log = [];
+        const clientClosed = closeRecord("client", client, log);
+        const serverClosed = closeRecord("server", server, log);
+        const before = [state(client), state(server)];
+        server.close(1000, "solo");
+        const afterClose = [state(client), state(server)];
+        const sendWhileClosing = attempt(() => server.send("x"));
+        const secondClose = attempt(() => {
+          server.close(1001, "second");
+          return state(server);
+        });
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        const whileUnaccepted = [state(client), state(server)];
+        client.accept();
+        await withTimeout(Promise.all([clientClosed, serverClosed]));
+        out.unacceptedPeer = {
+          before,
+          afterClose,
+          sendWhileClosing,
+          secondClose,
+          whileUnaccepted,
+          log,
+          final: [state(client), state(server)],
+        };
+      }
+
+      // Closing the client end is symmetric.
+      {
+        const pair = new WebSocketPair();
+        const [client, server] = Object.values(pair);
+        client.accept();
+        server.accept();
+        const log = [];
+        const clientClosed = closeRecord("client", client, log);
+        const serverClosed = closeRecord("server", server, log);
+        client.close(1002, "from-client");
+        const afterClose = [state(client), state(server)];
+        await withTimeout(Promise.all([clientClosed, serverClosed]));
+        out.clientClose = {
+          afterClose,
+          log,
+          final: [state(client), state(server)],
+        };
+      }
+
+      // allowHalfOpen: the peer receives the close but does not auto-reply, so
+      // its close event sees CLOSING until it calls close().
+      {
+        const pair = new WebSocketPair();
+        const [client, server] = Object.values(pair);
+        client.accept({ allowHalfOpen: true });
+        server.accept();
+        const log = [];
+        const clientClosed = closeRecord("client", client, log);
+        const serverClosed = closeRecord("server", server, log);
+        server.close(1000, "half");
+        await withTimeout(clientClosed);
+        const afterClientClosed = [state(client), state(server)];
+        const manual = attempt(() => {
+          client.close(1000, "reply");
+          return state(client);
+        });
+        await withTimeout(serverClosed);
+        out.halfOpen = {
+          afterClientClosed,
+          manual,
+          log,
+          final: [state(client), state(server)],
+        };
+      }
+
+      return Response.json(out);
     }
     if (path === "/pair-close-unaccepted") {
       // #400: close() on a pair socket neither accept() nor

@@ -1895,7 +1895,8 @@ const __fetchWebSocketUpgrade = __cello.__fetchWebSocketUpgrade =
   // on the socket, never on the transport that must still read peer EOF.
   socketState.beforeAccept = { messages: [], bytes: 0, close: null };
   socketState.url = req.url;
-  socketState.readyState = WebSocket.READY_STATE_CONNECTING;
+  socketState.connecting = true;
+  __wsSyncState(socketState);
   __sockets.set(id, socket);
   let raw;
   try {
@@ -1929,6 +1930,11 @@ const __fetchWebSocketUpgrade = __cello.__fetchWebSocketUpgrade =
     return response;
   }
   socketState.protocol = raw.protocol ?? "";
+  // The upgrade is established. workerd's adapter is now waiting for
+  // accept()/state.acceptWebSocket(), which still reports OPEN until it is
+  // claimed (send()/close() refuse like every unaccepted socket).
+  socketState.connecting = false;
+  __wsSyncState(socketState);
   // The host decides who drains the socket: it registered a pull queue only
   // for a socket no cell owns, and recovered the dial's cell for a
   // post-response continuation (#254). Adopt that answer instead of the
@@ -11123,6 +11129,7 @@ const __cell = __cello.__cell = {
     jsRpc: false,
     fetcherGetPutDelete: false,
     websocketStandardUrlAndExtensions: false,
+    websocketAutoReplyToClose: true,
     queueJsonMessages: false,
     nodejsProcessEnv: false,
     pipeToBackwardPropagation: false,
@@ -16307,6 +16314,21 @@ const __wsSetOpenProtocol = (state, protocol) => {
     state.extensions = null;
   }
 };
+// Workerd's LegacyWebSocketAdapter::getReadyState(): a close frame queued or
+// received puts the socket in CLOSING, and both directions together (or a
+// connection error) in CLOSED. A socket whose transport was released before
+// open still reports OPEN.
+const __wsSyncState = (state) => {
+  if (state.errorClosed || (state.closedIncoming && state.outgoingClose)) {
+    state.readyState = 3;
+  } else if (state.closedIncoming || state.outgoingClose) {
+    state.readyState = 2;
+  } else if (state.connecting) {
+    state.readyState = 0;
+  } else {
+    state.readyState = 1;
+  }
+};
 globalThis.WebSocket = class WebSocket extends EventTarget {
   #s;
   static #expose = (__wsHooks = {
@@ -16314,6 +16336,8 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
     dispatchMessage: (ws, data) => ws.#dispatchMessage(data),
     dispatchClose: (ws, code, reason, wasClean) =>
       ws.#dispatchClose(code, reason, wasClean),
+    receiveClose: (ws, code, reason, wasClean, from) =>
+      ws.#dispatchClose(code, reason, wasClean, false, from),
     flushPending: (ws) => ws.#flushPending(),
     flushToPeer: (ws) => ws.#flushToPeer(),
     startPump: (ws) => ws.#startPump(),
@@ -16356,6 +16380,17 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
       hibernationAccepted: false,
       hibernatable: false,
       pending: [],
+      // Workerd's close-handshake state (LegacyWebSocketAdapter::Native):
+      // `outgoingClose` is `outgoingClose.hasStarted()`, set when close()
+      // queues a frame or when a received close is answered automatically;
+      // `closedIncoming` is the peer's close (or a transport end);
+      // `errorClosed` is a connection error. `connecting` is AwaitingConnection.
+      outgoingClose: false,
+      closedIncoming: false,
+      errorClosed: false,
+      aborted: false,
+      connecting: outbound,
+      allowHalfOpen: __cell.compat?.websocketAutoReplyToClose === false,
       // The other end of an in-isolate upgrade (a WebSocketPair served over
       // a same-script service binding); frames route to it directly instead
       // of through the host connection.
@@ -16490,16 +16525,23 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
           this.#dispatchClose(1006, __WS_FAILED_CLOSE_REASON, false, true);
           return;
         }
-        if (state.readyState !== WebSocket.READY_STATE_CONNECTING) return;
+        if (!state.connecting) return;
         __wsSetOpenProtocol(state, protocol);
-        state.readyState = WebSocket.READY_STATE_OPEN;
+        state.connecting = false;
+        state.accepted = true;
+        __wsSyncState(state);
         this.dispatchEvent(new Event("open"));
       }), held((error) => {
         if (state.released) {
           this.#dispatchClose(1006, __WS_FAILED_CLOSE_REASON, false, true);
           return;
         }
-        state.readyState = WebSocket.READY_STATE_CLOSED;
+        state.connecting = false;
+        state.closedIncoming = true;
+        state.errorClosed = true;
+        state.aborted = true;
+        state.released = true;
+        __wsSyncState(state);
         __sockets.delete(state.id);
         this.dispatchEvent(new ErrorEvent("error", __wsDialError(error)));
         const event = new CloseEvent("close", {
@@ -16551,9 +16593,11 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
           body.buffer.slice(body.byteOffset, body.byteOffset + body.byteLength),
         );
       } else if (tag === 2) {
-        if (state.readyState === WebSocket.READY_STATE_CONNECTING) {
+        if (state.connecting) {
           __wsSetOpenProtocol(state, new TextDecoder().decode(body));
-          state.readyState = WebSocket.READY_STATE_OPEN;
+          state.connecting = false;
+          state.accepted = true;
+          __wsSyncState(state);
           this.dispatchEvent(new Event("open"));
         }
       } else {
@@ -16579,11 +16623,11 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
         queueMicrotask(() => __wsHooks.dispatchMessage(peer, bytes));
       } else {
         queueMicrotask(() =>
-          __wsHooks.dispatchClose(peer, frame[1], frame[2], true));
+          __wsHooks.receiveClose(peer, frame[1], frame[2], true, this));
       }
     }
   }
-  accept() {
+  accept(options) {
     const state = this.#s;
     if (state.dialed) {
       // workerd's WebSocket adapter: an established dial has already
@@ -16602,14 +16646,24 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
           "Can't accept() WebSocket that was already used in a response.");
       }
     }
+    // workerd's AcceptOptions: `allowHalfOpen` overrides the compat default
+    // for whether a received Close frame is answered automatically.
+    if (options !== undefined && options !== null) {
+      const opts = __bindingOptions(
+        options, "accept", "WebSocket", 1, "AcceptOptions");
+      if (opts.allowHalfOpen !== undefined)
+        state.allowHalfOpen = Boolean(opts.allowHalfOpen);
+    }
     state.accepted = true;
     state.pendingAttachment = undefined;
     // A pair used directly, without being returned through a 101 response,
     // still has to carry frames once both ends are accepted. cello only
     // linked a pair on the upgrade path, so such a pair queued forever.
-    if (state.peer && __wsState(state.peer).accepted && !state.loopback) {
+    const peerState = state.peer ? __wsState(state.peer) : null;
+    if (peerState && (peerState.accepted || peerState.hibernationAccepted) &&
+        !peerState.released && !state.loopback) {
       state.loopback = state.peer;
-      __wsState(state.peer).loopback = this;
+      peerState.loopback = this;
       this.#flushToPeer();
       __wsHooks.flushToPeer(state.peer);
     }
@@ -16653,9 +16707,10 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
         __wsDropUnaccepted(this);
       }
     }
-    if (state.outbound && state.readyState === WebSocket.READY_STATE_CONNECTING) {
+    if (state.outbound) {
       // Bind before the pump: the op registers this socket's queue on this
-      // thread, so the first `__ws_next` cannot run ahead of it.
+      // thread, so the first `__ws_next` cannot run ahead of it. An
+      // established fetch upgrade is already OPEN but still needs its pump.
       if (state.boundTarget !== null && !state.bound) {
         state.bound = true;
         __ws_bind_target(
@@ -16664,13 +16719,18 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
           __currentActorScope(),
         );
       }
-      state.readyState = WebSocket.READY_STATE_OPEN;
+      state.connecting = false;
+      __wsSyncState(state);
       if (state.polled) this.#startPump();
     }
   }
   send(data) {
     const state = this.#s;
-    if (state.released) {
+    // Workerd checks the queued Close before anything else in the body: a
+    // send after close() is a TypeError, not InvalidStateError.
+    if (state.outgoingClose)
+      throw new TypeError("Can't call WebSocket send() after close().");
+    if (state.released || state.aborted) {
       const bytes = __wsSendBytes(data);
       const size = bytes !== null
         ? bytes.byteLength
@@ -16678,24 +16738,10 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
       state.discardedBytes += size;
       return;
     }
-    if (state.readyState !== WebSocket.READY_STATE_OPEN) {
-      // workerd's default (without pedantic_wpt) reaches the accept check
-      // for a CONNECTING outbound socket and throws this TypeError.
-      if (state.outbound &&
-          state.readyState === WebSocket.READY_STATE_CONNECTING)
-        throw new TypeError(
-          "You must call one of accept() or state.acceptWebSocket() on this " +
-          "WebSocket before sending messages.");
-      throw new DOMException("WebSocket is not open", "InvalidStateError");
-    }
     // Workerd (web-socket.c++ send): a socket no accept() or
     // state.acceptWebSocket() has claimed has no transport on either end,
     // and sending is an error rather than a frame dropped without a trace.
-    // Base this on the socket's own acceptance: a handoff target, a
-    // hibernation acceptance, a linked pair end, or a socket rebuilt from
-    // storage (`__socketFromRow`) carries `hibernatable`.
-    if (!state.outbound && !state.accepted && !state.hibernationAccepted &&
-        !state.loopback && !state.target && !state.hibernatable)
+    if (!state.accepted && !state.hibernationAccepted && !state.hibernatable)
       throw new TypeError(
         "You must call one of accept() or state.acceptWebSocket() on this " +
         "WebSocket before sending messages.");
@@ -16713,12 +16759,23 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
       queueMicrotask(() => __wsHooks.dispatchMessage(peer, message));
       return;
     }
+    // A pair socket whose other end has not been claimed yet buffers in the
+    // in-heap pipe, even when a hibernation acceptance gave this end a host
+    // target. A socket whose peer was handed off in a 101 response sends
+    // through the host target instead.
+    const peerState = state.peer ? __wsState(state.peer) : null;
+    if (peerState !== null && !peerState.released) {
+      // Copy at send: the frame waits in the queue, and workerd snapshots the
+      // bytes the caller passed rather than aliasing its buffer (#130).
+      state.pending.push([
+        binary ? "send-binary" : "send", binary ? bytes.slice() : text,
+      ]);
+      return;
+    }
     // The pending queue belongs to an inbound pair socket that has been
     // accepted but not yet bound to a host transport. An outbound socket is
     // already bound -- queueing here would silently swallow its frames.
     if (!state.outbound && state.accepted && !state.target) {
-      // Copy at send: the frame waits in the queue, and workerd snapshots the
-      // bytes the caller passed rather than aliasing its buffer (#130).
       state.pending.push([
         binary ? "send-binary" : "send", binary ? bytes.slice() : text,
       ]);
@@ -16777,26 +16834,31 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
         "InvalidAccessError");
     }
     const state = this.#s;
-    // Workerd checks Released (an end already handed off in a 101 response)
-    // after the validations above: they still throw, but an otherwise valid
-    // close returns silently and leaves readyState reading OPEN.
-    if (state.released) return;
-    // Workerd then refuses a pair socket no accept() or state.acceptWebSocket()
-    // has claimed, using the same accept-refusal TypeError send() uses. Base
-    // it on this socket's own acceptance; `hibernatable` covers sockets
-    // rebuilt from storage (`__socketFromRow`). readyState stays OPEN and the
-    // backlog intact.
-    if (!state.outbound && !state.accepted && !state.hibernationAccepted &&
-        !state.loopback && !state.target && !state.hibernatable)
+    // Workerd's close() order: AwaitingConnection cancels the dial and leaves
+    // the adapter Released; then shouldIgnoreClose() makes a second close, a
+    // Released handoff, or an aborted socket a silent no-op. Argument
+    // validation above still ran for those.
+    if (state.outbound && state.dialed && state.connecting) {
+      // workerd cancels the handshake and keeps its adapter's Released
+      // state, whose readyState reads OPEN until the cancelled connection
+      // settles with error/close.
+      state.released = true;
+      state.connecting = false;
+      __wsSyncState(state);
+      return;
+    }
+    if (state.released || state.outgoingClose || state.aborted) return;
+    // Workerd refuses a socket no accept() or state.acceptWebSocket() has
+    // claimed, using the same accept-refusal TypeError send() uses.
+    if (!state.accepted && !state.hibernationAccepted && !state.hibernatable)
       throw new TypeError(
         "You must call one of accept() or state.acceptWebSocket() on this " +
         "WebSocket before sending messages.");
-    // A close while nobody has accepted drops the greeting: a later
-    // `accept()` must not replay frames ahead of this close. When the peer
-    // already closed too, that buffered close was the last host event this
-    // socket would ever route: no host event can end it now, so forget the id
-    // and complete the close here. Otherwise the host's own close is still
-    // coming and ends the socket then.
+    // A close while a fetch upgrade has not been accepted drops the greeting:
+    // a later accept() must not replay frames ahead of this close. When the
+    // peer already closed too, that buffered close was the last host event
+    // this socket would ever route: no host event can end it now, so forget
+    // the id and complete the close here.
     if (state.beforeAccept) {
       const peerClose = state.beforeAccept.close;
       __wsForgetUnaccepted(this);
@@ -16805,36 +16867,21 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
         return;
       }
     }
-    // Outbound sockets follow the WebSocket spec: closing a closed socket is a
-    // no-op. Inbound sockets must NOT take that shortcut -- a Durable Object
-    // answers a peer-initiated close from inside `webSocketClose`, by which
-    // point `#dispatchClose` has already marked this side closed, and its
-    // reply carries the reason the client is entitled to see.
-    if (state.outbound && state.readyState === WebSocket.READY_STATE_CLOSED) {
-      return;
-    }
-    if (state.outbound &&
-        state.readyState === WebSocket.READY_STATE_CONNECTING) {
-      if (state.dialed) {
-        // workerd cancels the handshake and keeps its adapter's Released
-        // state, whose readyState reads OPEN until the cancelled connection
-        // settles with error/close.
-        state.released = true;
-        state.readyState = WebSocket.READY_STATE_OPEN;
-        return;
-      }
-      state.readyState = WebSocket.READY_STATE_CLOSING;
-      return;
-    }
-    state.readyState = WebSocket.READY_STATE_CLOSING;
+    state.outgoingClose = true;
+    __wsSyncState(state);
     if (state.outbound) {
       __ws_close(state.id, wanted, reasonText);
       return;
     }
-    state.readyState = 3;
-    if (state.loopback) {
-      const peer = state.loopback;
-      queueMicrotask(() => __wsHooks.dispatchClose(peer, wanted, reasonText, true));
+    const peerState = state.peer ? __wsState(state.peer) : null;
+    if (peerState !== null && !peerState.released) {
+      if (state.loopback) {
+        const peer = state.loopback;
+        queueMicrotask(() =>
+          __wsHooks.receiveClose(peer, wanted, reasonText, true, this));
+      } else {
+        state.pending.push(["close", wanted, reasonText]);
+      }
       return;
     }
     if (state.accepted && !state.target) {
@@ -16885,7 +16932,8 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
       // the 1009.
       const limit = __cell.wsMaxMessageBytes;
       if (pending.bytes >= limit) {
-        state.readyState = WebSocket.READY_STATE_CLOSING;
+        state.outgoingClose = true;
+        __wsSyncState(state);
         __ws_close(state.id, 1009, "WebSocket queue full before accept");
         return;
       }
@@ -16894,7 +16942,8 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
       // closed, and the frames it was holding go with it.
       if ((__wsUnacceptedBytes.get(state.scope) ?? 0) >=
           __wsCellBacklogLimit()) {
-        state.readyState = WebSocket.READY_STATE_CLOSING;
+        state.outgoingClose = true;
+        __wsSyncState(state);
         __ws_close(state.id, 1009, "cell WebSocket backlog full before accept");
         __wsForgetUnaccepted(this);
         return;
@@ -16915,17 +16964,31 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
     __cello.$$trustEvent(event);
     this.dispatchEvent(event);
   }
-  #dispatchClose(code, reason, wasClean, failedConnection = false) {
-    if (this.#s.readyState === WebSocket.READY_STATE_CLOSED) return;
+  #dispatchClose(code, reason, wasClean, failedConnection = false, autoReplyTo = null) {
     const state = this.#s;
+    if (state.closedIncoming) return;
     const pending = state.beforeAccept;
     if (pending) {
       pending.close = [code, reason, wasClean];
       if (!pending.messages.length) __wsRetainClosed(this);
       return;
     }
-    state.readyState = WebSocket.READY_STATE_CLOSED;
-    __sockets.delete(state.id);
+    state.closedIncoming = true;
+    // Workerd's read loop queues the reciprocal Close before dispatching the
+    // close event when auto-reply is on (compat date >= 2026-04-07, and not
+    // half-open). Hibernatable sockets have no auto-reply: the application
+    // answers from webSocketClose(). A pair's reply frame is emitted below;
+    // a host-carried socket's echo is sent by the host pump.
+    let autoReply = false;
+    if (wasClean && !state.hibernationAccepted && !state.allowHalfOpen &&
+        !state.outgoingClose && !state.released && !state.errorClosed &&
+        !state.aborted) {
+      state.outgoingClose = true;
+      autoReply = autoReplyTo !== null;
+    }
+    if (!wasClean && failedConnection) state.errorClosed = true;
+    __wsSyncState(state);
+    if (__sockets.get(state.id) === this) __sockets.delete(state.id);
     // An abnormal closure fires `error` before `close`. Code written against
     // the standard onerror never ran otherwise, which matters most for an
     // outbound socket: its peer is a remote server that can simply vanish.
@@ -16939,6 +17002,10 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
     const event = new CloseEvent("close", { code, reason, wasClean });
     __cello.$$trustEvent(event);
     this.dispatchEvent(event);
+    if (autoReply) {
+      queueMicrotask(() =>
+        __wsHooks.receiveClose(autoReplyTo, code, reason, true, null));
+    }
   }
 };
 // Workerd also carries the state constants on the prototype, enumerable.

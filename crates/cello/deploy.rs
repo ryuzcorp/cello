@@ -5276,6 +5276,12 @@ fn read_project_source(
                  websocket_standard_url_and_extensions vs websocket_legacy_url_and_extensions"
             );
         }
+        if has("web_socket_auto_reply_to_close") && has("web_socket_manual_reply_to_close") {
+            bail!(
+                "Compatibility flags are mutually contradictory: \
+                 web_socket_auto_reply_to_close vs web_socket_manual_reply_to_close"
+            );
+        }
         if has("sql_boolean_text") && has("no_sql_boolean_text") {
             bail!(
                 "Compatibility flags are mutually contradictory: \

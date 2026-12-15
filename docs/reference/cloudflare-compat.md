@@ -688,6 +688,18 @@ The `tail` and `email` handlers are unavailable.
   (`TypeError: Can't accept() WebSocket that was already used in a
   response.`). Sockets obtained from a fetch response upgrade still accept
   through `accept()`.
+- `close()` follows workerd's closing handshake state machine: a local
+  `close()` leaves `readyState` CLOSING until the peer's Close frame arrives
+  (or the connection drops), then CLOSED; a second `close()` is a silent
+  no-op (arguments are still validated first). With
+  `web_socket_auto_reply_to_close` (default for compatibility dates on or
+  after 2026-04-07) a received Close frame is answered automatically before
+  the close event fires, so the event sees CLOSED; `accept({ allowHalfOpen:
+  true })` or `web_socket_manual_reply_to_close` leaves it CLOSING until the
+  application calls `close()`. `send()` after `close()` throws workerd's
+  `TypeError("Can't call WebSocket send() after close().")`, in CLOSING or
+  CLOSED. This applies to both ends of an accepted pair, sockets handed off in
+  a 101 response, raised fetch-upgrade sockets, and hibernatable sockets.
 - `send(Blob)` sends the Blob's bytes as a binary frame, in order with the
   string and buffer sends around it, instead of sending `"[object Blob]"`.
 - `onopen`, `onmessage`, `onclose` and `onerror` are enumerable accessor
@@ -1120,6 +1132,10 @@ Cello honors these compatibility flags:
 - `sqlite_vec`
 - `websocket_standard_binary_type`, implied for compatibility dates on or
   after 2026-03-17; `no_websocket_standard_binary_type` opts out
+- `web_socket_auto_reply_to_close`, implied for compatibility dates on or
+  after 2026-04-07; `web_socket_manual_reply_to_close` opts out. With it on, a
+  received Close frame is answered automatically and `readyState` is CLOSED
+  when the close event fires; `accept({ allowHalfOpen })` overrides it.
 - `websocket_standard_url_and_extensions` (opt-in, no implied date);
   `websocket_legacy_url_and_extensions` opts out. Setting both refuses
   startup.

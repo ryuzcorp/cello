@@ -1257,6 +1257,7 @@ pub(super) fn inject_storage_compatibility(scope: &mut v8::PinScope, compat: Com
          c.compat.fetcherGetPutDelete = {};\n\
          c.compat.websocketStandardBinaryType = {};\n\
          c.compat.websocketStandardUrlAndExtensions = {};\n\
+         c.compat.websocketAutoReplyToClose = {};\n\
          c.compat.queueJsonMessages = {};\n\
          c.compat.nodejsProcessEnv = {};\n\
          c.compat.pipeToBackwardPropagation = {};\n\
@@ -1271,6 +1272,7 @@ pub(super) fn inject_storage_compatibility(scope: &mut v8::PinScope, compat: Com
         compat.fetcher_get_put_delete,
         compat.websocket_standard_binary_type,
         compat.websocket_standard_url_and_extensions,
+        compat.websocket_auto_reply_to_close,
         compat.queue_json_messages,
         compat.nodejs_process_env,
         compat.pipe_to_backward_propagation,

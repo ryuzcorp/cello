@@ -419,6 +419,13 @@ pub fn worker_compat(metadata: &serde_json::Value) -> js::Compat {
         } else {
             has_flag("websocket_standard_url_and_extensions")
         },
+        websocket_auto_reply_to_close: if has_flag("web_socket_manual_reply_to_close") {
+            false
+        } else if has_flag("web_socket_auto_reply_to_close") {
+            true
+        } else {
+            date.is_none_or(|date| date >= "2026-04-07")
+        },
         queue_json_messages: switch("queue_json_messages", "queue_v8_messages", "2024-03-18"),
         // The release date of 0.3.0, the first version that can store the
         // text type. Workerd has no flag or date for this — it always binds
@@ -662,6 +669,23 @@ mod compat_tests {
             &["no_websocket_standard_binary_type"]
         ));
         assert!(!binary_type(None, &["no_websocket_standard_binary_type"]));
+    }
+
+    #[test]
+    fn websocket_auto_reply_follows_date_flags_and_absence() {
+        let auto = |date: Option<&str>, flags: &[&str]| {
+            worker_compat(&metadata(date, flags)).websocket_auto_reply_to_close
+        };
+        // The date gate is inclusive from workerd's 2026-04-07 enable date.
+        assert!(!auto(Some("2026-04-06"), &[]));
+        assert!(auto(Some("2026-04-07"), &[]));
+        assert!(auto(None, &[]));
+        // Explicit flags win in both directions.
+        assert!(auto(Some("2025-01-01"), &["web_socket_auto_reply_to_close"]));
+        assert!(!auto(
+            Some("2026-11-01"),
+            &["web_socket_manual_reply_to_close"]
+        ));
     }
 
     #[test]

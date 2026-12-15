@@ -279,6 +279,12 @@ pub struct Compat {
     /// case-insensitively, and leaves unselected `protocol`/`extensions` as
     /// `""` after open. `websocket_legacy_url_and_extensions` opts out.
     pub websocket_standard_url_and_extensions: bool,
+    /// `web_socket_auto_reply_to_close` (default on for dates >= 2026-04-07):
+    /// a received Close frame is answered automatically and the close event
+    /// sees `readyState` CLOSED. `web_socket_manual_reply_to_close` (or an
+    /// earlier date) leaves the socket CLOSING until the application answers
+    /// with `close()`. `accept({ allowHalfOpen })` overrides it per socket.
+    pub websocket_auto_reply_to_close: bool,
     /// `sql_boolean_text`: a `true`/`false` bind into Durable Object SQL is
     /// stored as the TEXT `'true'`/`'false'`, which is what workerd stores.
     /// Without it — a compatibility date before 2026-11-24, or none — the
@@ -511,6 +517,8 @@ impl Compat {
     /// - `websocket_standard_binary_type` and
     ///   `websocket_standard_url_and_extensions` are read only when
     ///   constructing a `WebSocket`; the shared cells construct none.
+    /// - `websocket_auto_reply_to_close` is read only by a `WebSocket`'s
+    ///   close handshake; the shared cells construct none.
     /// - `pipe_to_backward_propagation` is read only by `pipeTo()` in the
     ///   tenant isolate's stream prelude; the runtime-supplied classes the
     ///   shared cells host never call `pipeTo()`, so the union is unread.
@@ -546,6 +554,8 @@ impl Compat {
                 || other.websocket_standard_binary_type,
             websocket_standard_url_and_extensions: self.websocket_standard_url_and_extensions
                 || other.websocket_standard_url_and_extensions,
+            websocket_auto_reply_to_close: self.websocket_auto_reply_to_close
+                || other.websocket_auto_reply_to_close,
             sql_boolean_text: self.sql_boolean_text || other.sql_boolean_text,
             queue_json_messages: self.queue_json_messages || other.queue_json_messages,
             nodejs_process_env: self.nodejs_process_env || other.nodejs_process_env,

@@ -410,6 +410,8 @@ export const cases = [
   { name: "ws-send-blob", fixture: "ws", path: "/send-blob" },
   { name: "ws-send-blob-peer", fixture: "ws", path: "/send-blob-peer" },
   { name: "ws-send-connecting", fixture: "ws", path: "/send-connecting" },
+  { name: "ws-upgrade-close-state", fixture: "ws", path: "/upgrade-close-state" },
+  { name: "ws-pair-close-state", fixture: "ws", path: "/pair-close-state" },
   { name: "ws-pair-close-unaccepted", fixture: "ws", path: "/pair-close-unaccepted" },
   { name: "ws-pair-close-peer", fixture: "ws-hib", path: "/ws-pair-close-peer" },
   { name: "ws-handoff-close", fixture: "ws", websocket: "/ws-handoff-close" },
