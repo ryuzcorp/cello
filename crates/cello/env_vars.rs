@@ -8,8 +8,10 @@
 //! configuration of a running node.
 
 use anyhow::{anyhow, bail};
-use std::collections::BTreeMap;
+use regex::Regex;
+use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsString;
+use std::sync::LazyLock;
 
 pub const DEFAULT_SHUTDOWN_TOTAL_MS: u64 = 40_000;
 
@@ -451,24 +453,13 @@ fn deploy_credentials_from(
 
 /// Parse a dotenv file for `cello dev`. Malformed lines are skipped, because
 /// `.env` and `.env.local` also serve other tools; the caller validates names
-/// and collisions.
+/// and collisions. It deliberately keeps Cello's existing literal parser:
+/// it does not expand variables or strip inline comments.
 pub(crate) fn parse_dotenv(contents: &str) -> BTreeMap<String, String> {
-    parse_dotenv_entries(contents, false).expect("lenient dotenv parsing never fails")
-}
-
-/// Parse a dotenv secrets file for `cello deploy --secrets-file`. Every
-/// non-empty, non-comment line must be `NAME=value`; errors name the line
-/// number only, never the line, because the file carries secret values.
-pub(crate) fn parse_dotenv_strict(contents: &str) -> anyhow::Result<BTreeMap<String, String>> {
-    parse_dotenv_entries(contents, true)
-}
-
-fn parse_dotenv_entries(contents: &str, strict: bool) -> anyhow::Result<BTreeMap<String, String>> {
     let lines: Vec<&str> = contents.lines().collect();
     let mut vars = BTreeMap::new();
     let mut index = 0;
     while index < lines.len() {
-        let line_number = index + 1;
         let line = lines[index].trim();
         index += 1;
         if line.is_empty() || line.starts_with('#') {
@@ -479,16 +470,10 @@ fn parse_dotenv_entries(contents: &str, strict: bool) -> anyhow::Result<BTreeMap
         // validation, and a `.env` that loaded before stops the build.
         let line = line.strip_prefix("export ").map_or(line, str::trim_start);
         let Some((name, value)) = line.split_once('=') else {
-            if strict {
-                bail!("line {line_number}: expected NAME=value");
-            }
             continue;
         };
         let (name, value) = (name.trim(), value.trim());
         if name.is_empty() {
-            if strict {
-                bail!("line {line_number}: missing variable name");
-            }
             continue;
         }
         let value = match quoted_lines(value, &lines, &mut index) {
@@ -503,7 +488,205 @@ fn parse_dotenv_entries(contents: &str, strict: bool) -> anyhow::Result<BTreeMap
         };
         vars.insert(name.to_string(), value);
     }
-    Ok(vars)
+    vars
+}
+
+/// Wrangler's dotenv line grammar (`dotenv@16.3.1`): optional `export`
+/// whitespace, `KEY=value` or `KEY: value`, inline comments, single/double/
+/// backtick quotes, and double-quoted `\n`/`\r` escapes. A leading BOM is
+/// ignored; unmatched lines are skipped, as dotenv itself does.
+static DOTENV_LINE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"(?m)^\s*(?:export\s+)?([A-Za-z0-9_.-]+)(?:\s*=\s*?|:\s+?)(\s*'(?:\\'|[^'])*'|\s*"(?:\\"|[^"])*"|\s*`(?:\\`|[^`])*`|[^#\r\n]+)?\s*(?:#.*)?$"#,
+    )
+    .expect("static dotenv line regex")
+});
+
+/// The process environment as Wrangler's `parseAndExpandDotEnv` sees it.
+pub(crate) fn process_environment() -> BTreeMap<String, String> {
+    std::env::vars_os()
+        .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)))
+        .collect()
+}
+
+/// Parse a `cello deploy --secrets-file` dotenv file and expand it exactly
+/// as Wrangler's `parseAndExpandDotEnv`: `dotenv@16.3.1` parse followed by
+/// `dotenv-expand@13.0.0`. References resolve from the process environment
+/// and earlier file entries; unresolved references become empty strings;
+/// `\$` escapes a literal dollar sign; `$VAR`, `${VAR}`, and the `:-`/`-`/
+/// `:+`/`+` default forms apply. After expansion, a file key present in the
+/// process environment is replaced by the process environment value (even
+/// an empty one), matching Wrangler's override quirk. JSON files do not
+/// take this path and are never expanded or overridden.
+pub(crate) fn parse_secrets_dotenv(
+    contents: &str,
+    process_env: &BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
+    let parsed = parse_dotenv_ordered(contents);
+    let mut running = BTreeMap::new();
+    let mut expanded = Vec::with_capacity(parsed.len());
+    for (key, value) in parsed {
+        let expanded_value = match process_env.get(&key) {
+            Some(env_value) if !env_value.is_empty() && *env_value != value => env_value.clone(),
+            _ => expand_value(&value, process_env, &running),
+        };
+        let resolved = resolve_escape_sequences(&expanded_value);
+        running.insert(key.clone(), resolved.clone());
+        expanded.push((key, resolved));
+    }
+    expanded
+        .into_iter()
+        .map(|(key, value)| {
+            let value = process_env.get(&key).cloned().unwrap_or(value);
+            (key, value)
+        })
+        .collect()
+}
+
+/// Parsed `KEY=value` entries in first-seen order, with later duplicates
+/// replacing the value (the order of a JavaScript object's keys).
+fn parse_dotenv_ordered(contents: &str) -> Vec<(String, String)> {
+    let normalized = contents.replace("\r\n", "\n").replace('\r', "\n");
+    let normalized = normalized.strip_prefix('\u{feff}').unwrap_or(&normalized);
+    let mut order = Vec::new();
+    let mut values = BTreeMap::new();
+    for captures in DOTENV_LINE.captures_iter(normalized) {
+        let key = captures[1].to_string();
+        let mut value = captures
+            .get(2)
+            .map_or("", |capture| capture.as_str())
+            .to_string();
+        value = value.trim().to_string();
+        let maybe_quote = value.chars().next();
+        if value.len() >= 2 {
+            let first = value.as_bytes()[0];
+            let last = value.as_bytes()[value.len() - 1];
+            if first == last && matches!(first, b'\'' | b'"' | b'`') {
+                value = value[1..value.len() - 1].to_string();
+            }
+        }
+        if maybe_quote == Some('"') {
+            value = value.replace("\\n", "\n").replace("\\r", "\r");
+        }
+        if !values.contains_key(&key) {
+            order.push(key.clone());
+        }
+        values.insert(key, value);
+    }
+    order
+        .into_iter()
+        .map(|key| {
+            let value = values.remove(&key).expect("ordered key exists");
+            (key, value)
+        })
+        .collect()
+}
+
+fn resolve_escape_sequences(value: &str) -> String {
+    value.replace("\\$", "$")
+}
+
+/// The earliest `dotenv-expand` default-operator match: `:-`/`:+` (two
+/// bytes) or `+`/`-` (one byte), leftmost as the JS regex finds it.
+fn expansion_operator(expression: &str) -> Option<(usize, usize, bool)> {
+    let bytes = expression.as_bytes();
+    for (index, byte) in bytes.iter().enumerate() {
+        if *byte == b':' && index + 1 < bytes.len() && matches!(bytes[index + 1], b'+' | b'-') {
+            return Some((index, 2, bytes[index + 1] == b'+'));
+        }
+        if matches!(*byte, b'+' | b'-') {
+            return Some((index, 1, *byte == b'+'));
+        }
+    }
+    None
+}
+
+/// One unescaped `$VAR` or `${...}` expansion in `value`: byte span and the
+/// expression text.
+fn first_expansion(value: &str) -> Option<(usize, usize, &str)> {
+    let bytes = value.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] != b'$' {
+            index += 1;
+            continue;
+        }
+        if index > 0 && bytes[index - 1] == b'\\' {
+            index += 1;
+            continue;
+        }
+        if bytes.get(index + 1) == Some(&b'{') {
+            let mut end = index + 2;
+            let mut found = None;
+            while end < bytes.len() {
+                match bytes[end] {
+                    b'}' => {
+                        found = Some(end);
+                        break;
+                    }
+                    b'{' => break,
+                    _ => end += 1,
+                }
+            }
+            if let Some(close) = found {
+                if close > index + 2 {
+                    return Some((index, close + 1, &value[index + 2..close]));
+                }
+            }
+        } else if bytes
+            .get(index + 1)
+            .is_some_and(|byte| byte.is_ascii_alphabetic() || *byte == b'_')
+        {
+            let mut end = index + 2;
+            while end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_') {
+                end += 1;
+            }
+            return Some((index, end, &value[index + 1..end]));
+        }
+        index += 1;
+    }
+    None
+}
+
+fn expand_value(
+    value: &str,
+    process_env: &BTreeMap<String, String>,
+    running: &BTreeMap<String, String>,
+) -> String {
+    let mut result = value.to_string();
+    let mut seen = HashSet::new();
+    while let Some((start, end, expression)) = first_expansion(&result) {
+        let expression = expression.to_string();
+        let template = result[start..end].to_string();
+        seen.insert(result.clone());
+        let (key, default_value, plus) = match expansion_operator(&expression) {
+            Some((index, width, plus)) => {
+                (&expression[..index], &expression[index + width..], plus)
+            }
+            None => (expression.as_str(), "", false),
+        };
+        let env = process_env
+            .get(key)
+            .or_else(|| running.get(key))
+            .map(String::as_str);
+        let replacement = if plus {
+            if env.is_some_and(|value| !value.is_empty()) {
+                default_value.to_string()
+            } else {
+                String::new()
+            }
+        } else {
+            match env.filter(|value| !value.is_empty()) {
+                Some(value) if !seen.contains(value) => value.to_string(),
+                _ => default_value.to_string(),
+            }
+        };
+        result = result.replacen(&template, &replacement, 1);
+        if running.get(key).is_some_and(|value| value == &result) {
+            break;
+        }
+    }
+    result
 }
 
 /// A quoted value that continues on the following lines, as dotenv reads a

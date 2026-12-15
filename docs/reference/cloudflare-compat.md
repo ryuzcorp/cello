@@ -1170,12 +1170,13 @@ applies `CompiledWasm` to `**/*.wasm`, so only that type is valid for
 `rules` stops the deployment.
 
 Deploy-time secrets come from `cello deploy --secrets-file PATH` (a JSON
-object of string values or dotenv `NAME=value` lines). Each entry becomes a
-`secret_text` binding readable as `env.NAME`; an explicit entry replaces a
-config var of the same name, a collision with any other binding stops the
-deploy, and unmentioned secrets are inherited from the currently active
-deployment. Secret values are never printed. Deployments carrying secrets
-require the `secret-text-v1` node feature.
+object of string values or Wrangler-compatible dotenv lines, with dotenv
+variable expansion from earlier entries and the process environment). Each
+entry becomes a `secret_text` binding readable as `env.NAME`; an explicit
+entry replaces a config var of the same name, a collision with any other
+binding stops the deploy, and unmentioned secrets are inherited from the
+currently active deployment. Secret values are never printed. Deployments
+carrying secrets require the `secret-text-v1` node feature.
 
 An asset-only project can omit `main`. `cello deploy` refuses an unsafe
 asset path, and `.assetsignore` requires Wrangler.

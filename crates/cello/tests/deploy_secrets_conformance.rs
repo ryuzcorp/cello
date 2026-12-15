@@ -162,10 +162,10 @@ fn deploy_secrets_file_refuses_bad_files_names_and_collisions() {
             "malformed dotenv",
             {
                 let path = project.path().join("bad.env");
-                std::fs::write(&path, format!("TOKEN={marker}\nBROKEN-LINE\n")).unwrap();
+                std::fs::write(&path, format!("BROKEN LINE {marker}\n")).unwrap();
                 path.display().to_string()
             },
-            "line 2: expected NAME=value",
+            "is not valid",
         ),
         (
             "invalid binding name",

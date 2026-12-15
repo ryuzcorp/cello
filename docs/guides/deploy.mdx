@@ -20,13 +20,15 @@ cello deploy . \
 
 ### Deploy-time secrets
 
-Pass `--secrets-file PATH` to upload secrets without committing them to your Wrangler config. The file is either a JSON object of string values or a dotenv file of `NAME=value` lines (matching Wrangler's accepted formats):
+Pass `--secrets-file PATH` to upload secrets without committing them to your Wrangler config. The file is either a JSON object of string values or a dotenv file matching Wrangler's dotenv parser:
 
 ```sh
-cello deploy . --secrets-file .secrets.env --bucket "$CELLO_BUCKET"
+cello deploy . --secrets-file .secrets.json --bucket "$CELLO_BUCKET"
 ```
 
-Each entry becomes a `secret_text` binding readable as `env.NAME`, exactly like a variable. An entry overrides a config `vars` entry of the same name; a collision with any other binding stops the deploy. Missing or unreadable files, malformed JSON or dotenv, non-string JSON values, invalid binding names, and `CELLO_NODE` stop the deploy with an error that names only the path, key, or line number.
+Each entry becomes a `secret_text` binding readable as `env.NAME`, exactly like a variable. An entry overrides a config `vars` entry of the same name; a collision with any other binding stops the deploy. Missing or unreadable files, malformed JSON, files with no parseable dotenv entries, non-string JSON values, invalid binding names, and `CELLO_NODE` stop the deploy with an error that names only the path, key, or line number.
+
+Dotenv files accept `export`, `KEY=value` or `KEY: value`, quoted values, inline comments, and `$VAR`/`${VAR}` expansion (including `:-`/`-`/`:+`/`+` defaults) from earlier entries and the process environment. The process environment overrides same-named file entries, so only pass a trusted dotenv file and prefer JSON when values must stay literal.
 
 Secrets of the currently active deployment that the file does not mention are inherited, matching Wrangler's `keep_secrets` behavior: deploying without `--secrets-file` keeps existing secrets, and a binding your config now declares owns its name. Values are never printed: `--dry-run`, `--json`, progress reports, and error messages show secret binding names only. Asset-only projects ignore deploy-time secrets as they do `vars`.
 

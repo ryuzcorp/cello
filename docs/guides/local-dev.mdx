@@ -32,7 +32,7 @@ Set `NO_COLOR` to disable ANSI colors, or `FORCE_COLOR` to force color in non-TT
 1. If `.dev.vars` exists next to your Wrangler config, Cello reads it (matching `wrangler dev`).
 2. Otherwise, Cello reads `.env`, then overrides with `.env.local`.
 
-Lines may start with `export`, and quoted values may span multiple lines (useful for PEM keys). Inline comments after values and variable expansion (`$VAR`) are not supported.
+Lines may start with `export`, and quoted values may span multiple lines (useful for PEM keys). Inline comments after values and variable expansion (`$VAR`) are not supported in local dev files. `cello deploy --secrets-file` follows Wrangler's dotenv parser instead, including comments and expansion; see [Deploy-time secrets](/guides/deploy#deploy-time-secrets).
 
 :::warning[Do not commit local files]
 Add `.dev.vars`, `.env`, `.env.local`, and `.cello/` to `.gitignore`. `cello deploy` never reads `.dev.vars` or `.env*` files; to deploy secrets, name a file explicitly with `cello deploy --secrets-file PATH` (see [Deploy an application](/guides/deploy)).

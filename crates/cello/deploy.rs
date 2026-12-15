@@ -275,7 +275,7 @@ pub fn print_help() {
 USAGE:\n  cello deploy [PROJECT] --bucket [s3://|gs://|az://]NAME[/PREFIX] [OPTIONS]\n\n\
 PROJECT is a directory or a Wrangler config; it defaults to the working\n\
 directory, where cello looks for wrangler.jsonc or wrangler.json.\n\n\
-OPTIONS:\n  --sourcemap PATH       Write the Worker's source map to PATH: the bundled JS\n                         entry's external map, or the `no_bundle` entry's sibling\n                         `<entry>.map`; never wasm siblings. Asset-only and Python\n                         projects, and `no_bundle` entries without a sibling map,\n                         warn and write nothing. The deployed bytes are identical\n                         with or without it\n  --read-root DIR        A directory beyond the project that build inputs may\n                         come from: esbuild's inputs and `containers[].image`\n                         Dockerfiles with their build contexts. Repeatable\n  --secrets-file PATH    Read deploy secrets from PATH: a JSON object of string\n                         values or dotenv `NAME=value` lines. Each becomes a\n                         `secret_text` binding readable as `env.NAME`, and\n                         overrides a config var of the same name. Secrets of the\n                         currently active deployment that PATH does not mention\n                         are inherited; values are never printed\n  --config PATH          Same as passing PROJECT positionally\n  --bucket [s3://|gs://|az://]NAME[/PREFIX]\n                         Fleet bucket and prefix; defaults to CELLO_BUCKET.\n                         gs:// selects a Google Cloud Storage bucket, az://\n                         an Azure Blob Storage container with its account in\n                         AZURE_STORAGE_ACCOUNT_NAME; cello then rejects\n                         --endpoint and ignores --region\n  --endpoint URL         S3-compatible endpoint; defaults to S3_ENDPOINT\n  --region REGION        Storage region; defaults to AWS_REGION\n  --dry-run              Bundle and print the version without writing\n  --no-activate          Upload and validate without moving any pointer;\n                         the staged version serves only once `cello activate`\n                         names it\n  --json                 Print the deployment as one JSON object\n  -h, --help             Show this help\n\n\
+OPTIONS:\n  --sourcemap PATH       Write the Worker's source map to PATH: the bundled JS\n                         entry's external map, or the `no_bundle` entry's sibling\n                         `<entry>.map`; never wasm siblings. Asset-only and Python\n                         projects, and `no_bundle` entries without a sibling map,\n                         warn and write nothing. The deployed bytes are identical\n                         with or without it\n  --read-root DIR        A directory beyond the project that build inputs may\n                         come from: esbuild's inputs and `containers[].image`\n                         Dockerfiles with their build contexts. Repeatable\n  --secrets-file PATH    Read deploy secrets from PATH: a JSON object of string\n                         values or dotenv `NAME=value` lines. Dotenv expands\n                         $VAR/${VAR} from earlier entries and process env, and\n                         process env overrides same-named file entries; use JSON\n                         for literal values. Each entry becomes a `secret_text`\n                         binding readable as `env.NAME`, and overrides a config\n                         var of the same name. Secrets of the currently active\n                         deployment that PATH does not mention are inherited;\n                         values are never printed\n  --config PATH          Same as passing PROJECT positionally\n  --bucket [s3://|gs://|az://]NAME[/PREFIX]\n                         Fleet bucket and prefix; defaults to CELLO_BUCKET.\n                         gs:// selects a Google Cloud Storage bucket, az://\n                         an Azure Blob Storage container with its account in\n                         AZURE_STORAGE_ACCOUNT_NAME; cello then rejects\n                         --endpoint and ignores --region\n  --endpoint URL         S3-compatible endpoint; defaults to S3_ENDPOINT\n  --region REGION        Storage region; defaults to AWS_REGION\n  --dry-run              Bundle and print the version without writing\n  --no-activate          Upload and validate without moving any pointer;\n                         the staged version serves only once `cello activate`\n                         names it\n  --json                 Print the deployment as one JSON object\n  -h, --help             Show this help\n\n\
 Credentials come from the standard AWS credential chain, from Google\n\
 Application Default Credentials for a gs:// bucket, or from an Azure storage\n\
 account key, managed identity, or workload identity for an az:// bucket.\n\n\
@@ -362,8 +362,10 @@ pub fn options_from_arguments(
 }
 
 /// Read `cello deploy --secrets-file`: a JSON object of string values or a
-/// dotenv file of `NAME=value` lines, matching Wrangler's accepted formats.
-/// Every error names the path, key, or line number only — never a value.
+/// Wrangler-compatible dotenv file (comments, quotes, and variable expansion
+/// from earlier entries and the process environment). Every error names the
+/// path, key, or line number only — never a value. A dotenv file with no
+/// parseable entries is rejected, as Wrangler does.
 pub fn parse_secrets_file(path: &Path) -> anyhow::Result<BTreeMap<String, String>> {
     let contents = std::fs::read_to_string(path)
         .with_context(|| format!("read secrets file {}", path.display()))?;
@@ -379,8 +381,10 @@ fn parse_secrets_contents(path: &Path, contents: &str) -> anyhow::Result<BTreeMa
                 return Err(json_error)
                     .with_context(|| format!("parse secrets file {} as JSON", path.display()));
             }
-            let secrets = crate::env_vars::parse_dotenv_strict(contents)
-                .with_context(|| format!("parse secrets file {}", path.display()))?;
+            let secrets = crate::env_vars::parse_secrets_dotenv(
+                contents,
+                &crate::env_vars::process_environment(),
+            );
             if secrets.is_empty() {
                 bail!(
                     "secrets file {} is not valid: expected a JSON object or dotenv \
@@ -711,39 +715,196 @@ pub async fn list_versions(
     Ok(entries)
 }
 
+/// One script's currently active deployment, resolved the way serving
+/// resolves it.
+#[derive(Debug, Clone)]
+pub struct ActiveDeployment {
+    pub script_name: String,
+    pub version: String,
+    pub prefix: String,
+    pub manifest: Manifest,
+}
+
+async fn read_active_manifest(
+    bucket: &Bucket,
+    script_name: &str,
+    version: &str,
+    prefix: &str,
+    source: &str,
+) -> anyhow::Result<Manifest> {
+    let key = format!("{prefix}/manifest.json");
+    let (body, _) = bucket
+        .get(&key)
+        .await?
+        .with_context(|| format!("read active deployment manifest {key} ({source})"))?;
+    let manifest: Manifest = serde_json::from_slice(&body)
+        .with_context(|| format!("decode active deployment manifest {key}"))?;
+    anyhow::ensure!(
+        manifest.script_name == script_name,
+        "{source} resolved manifest {key} for script {:?}, not {script_name:?}",
+        manifest.script_name
+    );
+    anyhow::ensure!(
+        manifest.version == version,
+        "{source} names version {version:?} for script {script_name:?}, but manifest {key} is version {:?}",
+        manifest.version
+    );
+    Ok(manifest)
+}
+
+/// The deployment that currently serves `script_name`, resolved through the
+/// fleet-wide pointer exactly as `DeploymentGraph::load` does: an activated
+/// generation's components map first, then the pointer's primary script,
+/// then the named pointer for legacy pointers. A missing fleet pointer or a
+/// legacy named pointer that does not exist means the script has no active
+/// deployment yet (`Ok(None)`); once a pointer resolves, a missing or
+/// unreadable manifest is an error, never an empty secret set.
+pub async fn active_deployment(
+    bucket: &Bucket,
+    script_name: &str,
+) -> anyhow::Result<Option<ActiveDeployment>> {
+    let Some((pointer_body, _)) = bucket.get(crate::fleet::CURRENT_POINTER_KEY).await? else {
+        return Ok(None);
+    };
+    let pointer: DeployPointer = serde_json::from_slice(&pointer_body)
+        .with_context(|| format!("decode {}", crate::fleet::CURRENT_POINTER_KEY))?;
+    if let Some(components) = &pointer.components {
+        if pointer.script_name.as_deref() == Some(script_name) {
+            let component = components.get(script_name).with_context(|| {
+                format!("fleet pointer names primary script {script_name:?} but no version for it")
+            })?;
+            anyhow::ensure!(
+                component.version == pointer.version && component.prefix == pointer.prefix,
+                "fleet pointer primary {} disagrees with its activated generation entry {}",
+                pointer.version,
+                component.version
+            );
+            let manifest = read_active_manifest(
+                bucket,
+                script_name,
+                &pointer.version,
+                &pointer.prefix,
+                "fleet pointer",
+            )
+            .await?;
+            return Ok(Some(ActiveDeployment {
+                script_name: script_name.to_string(),
+                version: pointer.version,
+                prefix: pointer.prefix,
+                manifest,
+            }));
+        }
+        let Some(component) = components.get(script_name) else {
+            // A script outside the activated generation has no active
+            // deployment to inherit from; deploying it stages a version
+            // for the next activation.
+            return Ok(None);
+        };
+        let manifest = read_active_manifest(
+            bucket,
+            script_name,
+            &component.version,
+            &component.prefix,
+            "activated generation",
+        )
+        .await?;
+        return Ok(Some(ActiveDeployment {
+            script_name: script_name.to_string(),
+            version: component.version.clone(),
+            prefix: component.prefix.clone(),
+            manifest,
+        }));
+    }
+    if pointer.script_name.as_deref() == Some(script_name) {
+        // The fleet pointer is authoritative for its primary script; a
+        // stale or absent named pointer is the deploy crash window and
+        // must not hide the newly committed version.
+        let manifest = read_active_manifest(
+            bucket,
+            script_name,
+            &pointer.version,
+            &pointer.prefix,
+            "fleet pointer",
+        )
+        .await?;
+        return Ok(Some(ActiveDeployment {
+            script_name: script_name.to_string(),
+            version: pointer.version,
+            prefix: pointer.prefix,
+            manifest,
+        }));
+    }
+    let pointer_key = format!("deploy/{script_name}/current.json");
+    let Some((pointer_body, _)) = bucket.get(&pointer_key).await? else {
+        return Ok(None);
+    };
+    let pointer: DeployPointer =
+        serde_json::from_slice(&pointer_body).with_context(|| format!("decode {pointer_key}"))?;
+    if let Some(name) = pointer.script_name.as_deref() {
+        anyhow::ensure!(
+            name == script_name,
+            "named deployment pointer {pointer_key} does not identify script {script_name:?}"
+        );
+    }
+    let manifest = read_active_manifest(
+        bucket,
+        script_name,
+        &pointer.version,
+        &pointer.prefix,
+        &pointer_key,
+    )
+    .await?;
+    Ok(Some(ActiveDeployment {
+        script_name: script_name.to_string(),
+        version: pointer.version,
+        prefix: pointer.prefix,
+        manifest,
+    }))
+}
+
 /// The `secret_text` bindings of the script's currently active deployment.
 ///
 /// A deploy inherits every secret its own file or config does not mention,
 /// matching Wrangler's `keep_secrets` behavior: secrets are never deleted by
-/// a deployment. A missing named pointer or manifest means there is no
-/// previous deployment, so nothing is inherited.
+/// a deployment. No active deployment means nothing is inherited; once a
+/// fleet pointer resolves, a missing or unreadable manifest errors instead
+/// of silently dropping inheritance.
 pub async fn inherited_secrets(
     bucket: &Bucket,
     script_name: &str,
 ) -> anyhow::Result<BTreeMap<String, String>> {
-    let pointer_key = format!("deploy/{script_name}/current.json");
-    let Some((pointer_body, _)) = bucket.get(&pointer_key).await? else {
+    let Some(active) = active_deployment(bucket, script_name).await? else {
         return Ok(BTreeMap::new());
     };
-    let pointer: DeployPointer =
-        serde_json::from_slice(&pointer_body).with_context(|| format!("decode {pointer_key}"))?;
-    anyhow::ensure!(
-        pointer.script_name.as_deref() == Some(script_name),
-        "named deployment pointer {pointer_key} does not identify script {script_name:?}"
-    );
-    let manifest_key = format!("{}/manifest.json", pointer.prefix);
-    let (manifest_body, _) = bucket
-        .get(&manifest_key)
-        .await?
-        .with_context(|| format!("read {manifest_key}"))?;
-    let manifest: Manifest =
-        serde_json::from_slice(&manifest_body).with_context(|| format!("decode {manifest_key}"))?;
-    anyhow::ensure!(
-        manifest.script_name == script_name,
-        "named deployment pointer {pointer_key} resolved script {:?}",
-        manifest.script_name
-    );
-    Ok(secret_text_bindings(&manifest))
+    Ok(secret_text_bindings(&active.manifest))
+}
+
+/// Fold the script's inherited secrets and any `--secrets-file` entries
+/// into `options.vars`, for both a real deploy and a `--dry-run` that has a
+/// bucket. Shared by both so their metadata and version id are identical.
+pub async fn prepare_deploy_overrides(
+    bucket: &Bucket,
+    options: &mut Options,
+) -> anyhow::Result<()> {
+    let explicit = match std::mem::replace(&mut options.vars, VarOverrides::None) {
+        VarOverrides::Secrets {
+            explicit: entries, ..
+        } => entries,
+        VarOverrides::None => BTreeMap::new(),
+        other => {
+            options.vars = other;
+            return Ok(());
+        }
+    };
+    let script_name = project_script_name(options.config.clone())?;
+    let inherited = inherited_secrets(bucket, &script_name).await?;
+    if !explicit.is_empty() || !inherited.is_empty() {
+        options.vars = VarOverrides::Secrets {
+            explicit,
+            inherited,
+        };
+    }
+    Ok(())
 }
 
 /// Every `secret_text` binding in a manifest, by environment name.
@@ -5879,6 +6040,47 @@ mod tests {
     }
 
     #[test]
+    fn secrets_dotenv_matches_wrangler_dotenv_and_expand_probe() {
+        struct Case {
+            name: String,
+            input: String,
+            env: BTreeMap<String, String>,
+            expected: BTreeMap<String, String>,
+        }
+        let raw: Vec<Value> = serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/secrets-dotenv-probe.json"
+        )))
+        .expect("dotenv probe fixture");
+        let cases: Vec<Case> = raw
+            .into_iter()
+            .map(|mut case| {
+                let object = case.as_object_mut().expect("case object");
+                Case {
+                    name: object
+                        .remove("name")
+                        .and_then(|value| value.as_str().map(str::to_string))
+                        .expect("case name"),
+                    input: object
+                        .remove("input")
+                        .and_then(|value| value.as_str().map(str::to_string))
+                        .expect("case input"),
+                    env: serde_json::from_value(object.remove("env").expect("case env"))
+                        .expect("case env map"),
+                    expected: serde_json::from_value(
+                        object.remove("expected").expect("case expected"),
+                    )
+                    .expect("case expected map"),
+                }
+            })
+            .collect();
+        for case in cases {
+            let actual = crate::env_vars::parse_secrets_dotenv(&case.input, &case.env);
+            assert_eq!(actual, case.expected, "case {}", case.name);
+        }
+    }
+
+    #[test]
     fn secrets_file_reads_json_and_dotenv() {
         let dir = tempfile::tempdir().unwrap();
         let json = dir.path().join("secrets.json");
@@ -5968,17 +6170,13 @@ mod tests {
             "unexpected error: {error}"
         );
 
+        // dotenv itself skips lines that do not match its grammar, so a
+        // file with no parseable entry is the malformed case. A partially
+        // broken file is covered by the probe fixture (`ignored-garbage`).
         let malformed = dir.path().join("malformed.env");
-        std::fs::write(&malformed, "TOKEN=s3cr3t-value\nBROKEN-LINE\n").unwrap();
+        std::fs::write(&malformed, "BROKEN-LINE\n").unwrap();
         let error = format!("{:#}", parse_secrets_file(&malformed).unwrap_err());
-        assert!(
-            error.contains("line 2: expected NAME=value"),
-            "unexpected error: {error}"
-        );
-        assert!(
-            !error.contains("s3cr3t-value"),
-            "error echoed a value: {error}"
-        );
+        assert!(error.contains("is not valid"), "unexpected error: {error}");
 
         let comments = dir.path().join("comments.env");
         std::fs::write(&comments, "# only a comment\n").unwrap();
@@ -7042,6 +7240,220 @@ fi
             format!("{error:?}").contains("activated version of that script"),
             "the refusal must name the named pointer: {error:?}"
         );
+    }
+
+    fn secret_manifest(script: &str, version: &str, name: &str, value: &str) -> Manifest {
+        Manifest {
+            schema_version: 1,
+            version: version.to_string(),
+            script_name: script.to_string(),
+            main_module: Some("index.js".to_string()),
+            do_classes: Vec::new(),
+            sqlite_classes: Vec::new(),
+            modules: Vec::new(),
+            assets: None,
+            crons: Vec::new(),
+            queue_consumers: Vec::new(),
+            containers: Vec::new(),
+            fence_image: None,
+            required_features: vec![FEATURE_SECRET_TEXT_V1.to_string()],
+            raw_metadata: json!({
+                "bindings": [{"type": "secret_text", "name": name, "text": value}]
+            }),
+        }
+    }
+
+    async fn put_secret_manifest(
+        bucket: &crate::bucket::Bucket,
+        script: &str,
+        version: &str,
+        name: &str,
+        value: &str,
+    ) {
+        bucket
+            .put(
+                &format!("deploy/{script}/{version}/manifest.json"),
+                serde_json::to_vec(&secret_manifest(script, version, name, value)).unwrap(),
+            )
+            .await
+            .unwrap();
+    }
+
+    fn deployment_pointer(
+        script: &str,
+        version: &str,
+        components: Option<BTreeMap<String, ComponentRef>>,
+    ) -> DeployPointer {
+        DeployPointer {
+            script_name: Some(script.to_string()),
+            version: version.to_string(),
+            prefix: format!("deploy/{script}/{version}"),
+            rollout: Rollout { percent: 100 },
+            components,
+        }
+    }
+
+    async fn put_pointer(bucket: &crate::bucket::Bucket, key: &str, pointer: &DeployPointer) {
+        bucket
+            .put(key, serde_json::to_vec(pointer).unwrap())
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn inherited_secrets_follow_the_active_fleet_pointer() {
+        let bucket = crate::bucket::Bucket::for_test();
+        put_secret_manifest(&bucket, "app", "bbbbbbbbbbbbbbbb", "NEW", "new-secret").await;
+        put_secret_manifest(&bucket, "app", "aaaaaaaaaaaaaaaa", "OLD", "old-secret").await;
+        // The named pointer is stale (or absent) during the deploy crash
+        // window after the fleet pointer commits; the fleet pointer wins.
+        let stale = deployment_pointer("app", "aaaaaaaaaaaaaaaa", None);
+        put_pointer(&bucket, "deploy/app/current.json", &stale).await;
+        let fleet = deployment_pointer("app", "bbbbbbbbbbbbbbbb", None);
+        put_pointer(&bucket, crate::fleet::CURRENT_POINTER_KEY, &fleet).await;
+        assert_eq!(
+            inherited_secrets(&bucket, "app").await.unwrap(),
+            BTreeMap::from([("NEW".to_string(), "new-secret".to_string())]),
+            "the fleet pointer's primary version inherits, not a stale named pointer"
+        );
+        bucket.delete("deploy/app/current.json").await.unwrap();
+        assert_eq!(
+            inherited_secrets(&bucket, "app").await.unwrap(),
+            BTreeMap::from([("NEW".to_string(), "new-secret".to_string())]),
+            "an absent named pointer must not hide the committed fleet pointer"
+        );
+        bucket
+            .delete("deploy/app/bbbbbbbbbbbbbbbb/manifest.json")
+            .await
+            .unwrap();
+        let error = inherited_secrets(&bucket, "app")
+            .await
+            .expect_err("a missing manifest must not inherit nothing");
+        assert!(
+            format!("{error:#}").contains("read active deployment manifest"),
+            "unexpected error: {error:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn inherited_secrets_resolve_generations_and_legacy_named_pointers() {
+        let bucket = crate::bucket::Bucket::for_test();
+        put_secret_manifest(&bucket, "app", "aaaaaaaaaaaaaaaa", "APP_SECRET", "app").await;
+        put_secret_manifest(
+            &bucket,
+            "helper",
+            "cccccccccccccccc",
+            "HELPER_SECRET",
+            "helper",
+        )
+        .await;
+        // A stale named pointer under an activated generation is ignored.
+        let stale_helper = deployment_pointer("helper", "zzzzzzzzzzzzzzzz", None);
+        put_pointer(&bucket, "deploy/helper/current.json", &stale_helper).await;
+        let components = BTreeMap::from([
+            (
+                "app".to_string(),
+                ComponentRef {
+                    version: "aaaaaaaaaaaaaaaa".to_string(),
+                    prefix: "deploy/app/aaaaaaaaaaaaaaaa".to_string(),
+                },
+            ),
+            (
+                "helper".to_string(),
+                ComponentRef {
+                    version: "cccccccccccccccc".to_string(),
+                    prefix: "deploy/helper/cccccccccccccccc".to_string(),
+                },
+            ),
+        ]);
+        let generation = deployment_pointer("app", "aaaaaaaaaaaaaaaa", Some(components));
+        put_pointer(&bucket, crate::fleet::CURRENT_POINTER_KEY, &generation).await;
+        assert_eq!(
+            inherited_secrets(&bucket, "helper").await.unwrap(),
+            BTreeMap::from([("HELPER_SECRET".to_string(), "helper".to_string())]),
+            "a component resolves from the generation, not its stale named pointer"
+        );
+        assert!(
+            inherited_secrets(&bucket, "newcomer")
+                .await
+                .unwrap()
+                .is_empty(),
+            "a script outside the activated generation has nothing active to inherit"
+        );
+
+        // Under a legacy pointer the primary comes from the top-level
+        // fields and every other script resolves through its named pointer.
+        let helper_pointer = deployment_pointer("helper", "cccccccccccccccc", None);
+        put_pointer(&bucket, "deploy/helper/current.json", &helper_pointer).await;
+        let legacy = deployment_pointer("app", "aaaaaaaaaaaaaaaa", None);
+        put_pointer(&bucket, crate::fleet::CURRENT_POINTER_KEY, &legacy).await;
+        assert_eq!(
+            inherited_secrets(&bucket, "helper").await.unwrap(),
+            BTreeMap::from([("HELPER_SECRET".to_string(), "helper".to_string())])
+        );
+        assert!(
+            inherited_secrets(&bucket, "newcomer")
+                .await
+                .unwrap()
+                .is_empty(),
+            "a new script with no named pointer inherits nothing"
+        );
+        assert_eq!(
+            inherited_secrets(&bucket, "app").await.unwrap(),
+            BTreeMap::from([("APP_SECRET".to_string(), "app".to_string())])
+        );
+    }
+
+    #[tokio::test]
+    async fn prepare_deploy_overrides_merges_explicit_and_inherited_secrets() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = deploy_secrets_project(dir.path(), "");
+        let bucket = crate::bucket::Bucket::for_test();
+        put_secret_manifest(
+            &bucket,
+            "secret-app",
+            "bbbbbbbbbbbbbbbb",
+            "INHERITED",
+            "old",
+        )
+        .await;
+        let pointer = deployment_pointer("secret-app", "bbbbbbbbbbbbbbbb", None);
+        put_pointer(&bucket, crate::fleet::CURRENT_POINTER_KEY, &pointer).await;
+        let mut options = Options {
+            config: Some(config),
+            bucket: None,
+            endpoint: None,
+            region: None,
+            dry_run: true,
+            json: false,
+            vars: VarOverrides::Secrets {
+                explicit: BTreeMap::from([("EXPLICIT".to_string(), "new".to_string())]),
+                inherited: BTreeMap::new(),
+            },
+            local_images: true,
+            sourcemap: None,
+            no_activate: false,
+            read_roots: Vec::new(),
+        };
+        prepare_deploy_overrides(&bucket, &mut options)
+            .await
+            .unwrap();
+        match options.vars {
+            VarOverrides::Secrets {
+                explicit,
+                inherited,
+            } => {
+                assert_eq!(
+                    explicit,
+                    BTreeMap::from([("EXPLICIT".to_string(), "new".to_string())])
+                );
+                assert_eq!(
+                    inherited,
+                    BTreeMap::from([("INHERITED".to_string(), "old".to_string())])
+                );
+            }
+            _ => panic!("prepare_deploy_overrides must keep secret overrides"),
+        }
     }
 
     #[test]

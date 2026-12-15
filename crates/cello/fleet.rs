@@ -873,29 +873,17 @@ pub async fn run_deploy(arguments: Vec<String>) -> anyhow::Result<()> {
              (or CELLO_BUCKET)"
         );
     }
-    let store = if options.dry_run {
-        None
-    } else {
-        let bucket = options.bucket.clone().expect("validated deployment bucket");
-        let store = bucket_client(&bucket, options.endpoint.as_deref(), &region)?;
-        validate_bucket(&store).await?;
-        let mut explicit = std::collections::BTreeMap::new();
-        match std::mem::replace(&mut options.vars, deploy::VarOverrides::None) {
-            deploy::VarOverrides::Secrets {
-                explicit: entries, ..
-            } => explicit = entries,
-            deploy::VarOverrides::None => {}
-            other => options.vars = other,
+    // Both a real deploy and a bounded dry run resolve inherited secrets
+    // from the active deployment before building, so their manifests and
+    // version ids agree. A bucketless dry run has nothing to read.
+    let store = match options.bucket.clone() {
+        Some(bucket) => {
+            let store = bucket_client(&bucket, options.endpoint.as_deref(), &region)?;
+            validate_bucket(&store).await?;
+            deploy::prepare_deploy_overrides(&store, &mut options).await?;
+            Some(store)
         }
-        let script_name = deploy::project_script_name(options.config.clone())?;
-        let inherited = deploy::inherited_secrets(&store, &script_name).await?;
-        if !explicit.is_empty() || !inherited.is_empty() {
-            options.vars = deploy::VarOverrides::Secrets {
-                explicit,
-                inherited,
-            };
-        }
-        Some(store)
+        None => None,
     };
     let built = deploy::build(&options)?;
     built.report();
