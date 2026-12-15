@@ -61,6 +61,69 @@ fn rsa_jwk_encode(value: &rsa::BigUint) -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(value.to_bytes_be())
 }
 
+const RSA_MAX_MODULUS_BITS: usize = 16384;
+
+fn verify_rsa_algorithm_id(algorithm: &rsa::pkcs8::AlgorithmIdentifierRef<'_>) -> Result<()> {
+    algorithm.assert_algorithm_oid(RSA_ENCRYPTION_OID)?;
+    if algorithm.parameters_any()? != rsa::pkcs8::der::asn1::Null.into() {
+        return Err(anyhow!("invalid RSA algorithm parameters"));
+    }
+    Ok(())
+}
+
+fn rsa_public_key_from_pkcs1_value(key: rsa::pkcs1::RsaPublicKey<'_>) -> Result<rsa::RsaPublicKey> {
+    let n = rsa::BigUint::from_bytes_be(key.modulus.as_bytes());
+    let e = rsa::BigUint::from_bytes_be(key.public_exponent.as_bytes());
+    rsa::RsaPublicKey::new_with_max_size(n, e, RSA_MAX_MODULUS_BITS).map_err(Into::into)
+}
+
+fn rsa_public_key_from_pkcs1(der: &[u8]) -> Result<rsa::RsaPublicKey> {
+    let key = rsa::pkcs1::RsaPublicKey::try_from(der)?;
+    rsa_public_key_from_pkcs1_value(key)
+}
+
+fn rsa_public_key_from_spki(der: &[u8]) -> Result<rsa::RsaPublicKey> {
+    use rsa::pkcs8::der::Decode;
+    let spki = rsa::pkcs8::SubjectPublicKeyInfoRef::from_der(der)?;
+    verify_rsa_algorithm_id(&spki.algorithm)?;
+    let body = spki
+        .subject_public_key
+        .as_bytes()
+        .ok_or_else(|| anyhow!("invalid RSA public key"))?;
+    let key = rsa::pkcs1::RsaPublicKey::try_from(body)?;
+    rsa_public_key_from_pkcs1_value(key)
+}
+
+fn rsa_private_key_from_pkcs1_value(
+    key: rsa::pkcs1::RsaPrivateKey<'_>,
+) -> Result<rsa::RsaPrivateKey> {
+    if key.version() != rsa::pkcs1::Version::TwoPrime {
+        return Err(anyhow!("multi-prime RSA keys are not supported"));
+    }
+    let n = rsa::BigUint::from_bytes_be(key.modulus.as_bytes());
+    let e = rsa::BigUint::from_bytes_be(key.public_exponent.as_bytes());
+    let d = rsa::BigUint::from_bytes_be(key.private_exponent.as_bytes());
+    let p = rsa::BigUint::from_bytes_be(key.prime1.as_bytes());
+    let q = rsa::BigUint::from_bytes_be(key.prime2.as_bytes());
+    if n.bits() > RSA_MAX_MODULUS_BITS {
+        return Err(anyhow!("invalid RSA private key"));
+    }
+    rsa::RsaPrivateKey::from_components(n, e, d, vec![p, q]).map_err(Into::into)
+}
+
+fn rsa_private_key_from_pkcs1(der: &[u8]) -> Result<rsa::RsaPrivateKey> {
+    let key = rsa::pkcs1::RsaPrivateKey::try_from(der)?;
+    rsa_private_key_from_pkcs1_value(key)
+}
+
+fn rsa_private_key_from_pkcs8(der: &[u8]) -> Result<rsa::RsaPrivateKey> {
+    use rsa::pkcs8::der::Decode;
+    let info = rsa::pkcs8::PrivateKeyInfo::from_der(der)?;
+    verify_rsa_algorithm_id(&info.algorithm)?;
+    let key = rsa::pkcs1::RsaPrivateKey::try_from(info.private_key)?;
+    rsa_private_key_from_pkcs1_value(key)
+}
+
 fn rsa_oaep_padding(hash: &str, label: Vec<u8>) -> Result<rsa::Oaep> {
     let label = if label.is_empty() {
         None
@@ -329,14 +392,12 @@ fn describe_key(der: &[u8], private: bool) -> Result<ParsedKey> {
             // Node reports the modulus length and exponent, so the key has to
             // be parsed rather than merely recognized.
             let (modulus, exponent) = if private {
-                use rsa::pkcs8::DecodePrivateKey;
-                let key = rsa::RsaPrivateKey::from_pkcs8_der(der)
+                let key = rsa_private_key_from_pkcs8(der)
                     .map_err(|_| anyhow!("invalid RSA private key"))?;
                 (key.n().bits(), key.e().clone())
             } else {
-                use rsa::pkcs8::DecodePublicKey;
-                let key = rsa::RsaPublicKey::from_public_key_der(der)
-                    .map_err(|_| anyhow!("invalid RSA public key"))?;
+                let key =
+                    rsa_public_key_from_spki(der).map_err(|_| anyhow!("invalid RSA public key"))?;
                 (key.n().bits(), key.e().clone())
             };
             Ok(ParsedKey {
@@ -435,14 +496,12 @@ fn normalize_key(der: &[u8], structure: &str) -> Result<(Vec<u8>, bool)> {
         "pkcs8" => Ok((der.to_vec(), true)),
         "spki" => Ok((der.to_vec(), false)),
         "pkcs1" => {
-            use rsa::pkcs1::DecodeRsaPrivateKey;
-            let key = rsa::RsaPrivateKey::from_pkcs1_der(der)
+            let key = rsa_private_key_from_pkcs1(der)
                 .map_err(|_| anyhow!("invalid PKCS#1 RSA private key"))?;
             Ok((key.to_pkcs8_der()?.as_bytes().to_vec(), true))
         }
         "pkcs1-public" => {
-            use rsa::pkcs1::DecodeRsaPublicKey;
-            let key = rsa::RsaPublicKey::from_pkcs1_der(der)
+            let key = rsa_public_key_from_pkcs1(der)
                 .map_err(|_| anyhow!("invalid PKCS#1 RSA public key"))?;
             Ok((key.to_public_key_der()?.as_bytes().to_vec(), false))
         }
@@ -528,7 +587,7 @@ fn normalize_key_sniffing(der: &[u8], stated: Option<&str>, want_private: bool) 
 
 /// A JWK becomes the same normalized DER, so JWK input costs nothing extra
 /// downstream.
-fn key_from_jwk(jwk: &serde_json::Value, want_private: bool) -> Result<Vec<u8>> {
+fn key_from_jwk(jwk: &serde_json::Value, want_private: bool, webcrypto: bool) -> Result<Vec<u8>> {
     use rsa::pkcs8::EncodePrivateKey;
     use rsa::pkcs8::EncodePublicKey;
     let kty = jwk
@@ -545,7 +604,9 @@ fn key_from_jwk(jwk: &serde_json::Value, want_private: bool) -> Result<Vec<u8>> 
         ("RSA", _) => {
             let n = rsa_jwk_uint(jwk, "n")?;
             let e = rsa_jwk_uint(jwk, "e")?;
-            validate_rsa_jwk_params(&n, &e)?;
+            if webcrypto {
+                validate_rsa_jwk_params(&n, &e)?;
+            }
             if want_private {
                 use rsa::traits::PrivateKeyParts;
                 // The CRT parameters are all-or-none, as in workerd, and
@@ -889,7 +950,6 @@ fn crypto_operation(operation: &str, args: &serde_json::Value) -> Result<serde_j
             Ok(serde_json::json!({ "ok": ok }))
         }
         "rsa-pkcs1-sign" => {
-            use rsa::pkcs8::DecodePrivateKey;
             use rsa::signature::{RandomizedSigner, SignatureEncoding};
             let key = crypto_bytes(args, "key")?;
             let data = crypto_bytes(args, "data")?;
@@ -897,8 +957,8 @@ fn crypto_operation(operation: &str, args: &serde_json::Value) -> Result<serde_j
                 .get("hash")
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or("SHA-256");
-            let key = rsa::RsaPrivateKey::from_pkcs8_der(&key)
-                .map_err(|_| anyhow!("invalid RSA private key"))?;
+            let key =
+                rsa_private_key_from_pkcs8(&key).map_err(|_| anyhow!("invalid RSA private key"))?;
             macro_rules! sign {
                 ($hash:ty) => {
                     rsa::pkcs1v15::SigningKey::<$hash>::new(key)
@@ -992,7 +1052,6 @@ fn crypto_operation(operation: &str, args: &serde_json::Value) -> Result<serde_j
             Ok(serde_json::json!({ "ok": ok }))
         }
         "rsa-pkcs1-verify" => {
-            use rsa::pkcs8::DecodePublicKey;
             use rsa::signature::Verifier;
             let key = crypto_bytes(args, "key")?;
             let data = crypto_bytes(args, "data")?;
@@ -1002,8 +1061,8 @@ fn crypto_operation(operation: &str, args: &serde_json::Value) -> Result<serde_j
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or("SHA-256")
                 .to_string();
-            let key = rsa::RsaPublicKey::from_public_key_der(&key)
-                .map_err(|_| anyhow!("invalid RSA SPKI key"))?;
+            let key =
+                rsa_public_key_from_spki(&key).map_err(|_| anyhow!("invalid RSA SPKI key"))?;
             macro_rules! verify {
                 ($hash:ty) => {{
                     let key = rsa::pkcs1v15::VerifyingKey::<$hash>::new(key);
@@ -1024,7 +1083,6 @@ fn crypto_operation(operation: &str, args: &serde_json::Value) -> Result<serde_j
         // verification with a different salt than the signer used must fail,
         // as it does on workerd.
         "rsa-pss-sign" => {
-            use rsa::pkcs8::DecodePrivateKey;
             use rsa::signature::RandomizedSigner;
             use rsa::signature::SignatureEncoding;
             let key = crypto_bytes(args, "key")?;
@@ -1037,8 +1095,8 @@ fn crypto_operation(operation: &str, args: &serde_json::Value) -> Result<serde_j
                 .get("hash")
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or("SHA-256");
-            let key = rsa::RsaPrivateKey::from_pkcs8_der(&key)
-                .map_err(|_| anyhow!("invalid RSA private key"))?;
+            let key =
+                rsa_private_key_from_pkcs8(&key).map_err(|_| anyhow!("invalid RSA private key"))?;
             macro_rules! sign {
                 ($hash:ty) => {
                     rsa::pss::SigningKey::<$hash>::new_with_salt_len(key, salt_len)
@@ -1055,7 +1113,6 @@ fn crypto_operation(operation: &str, args: &serde_json::Value) -> Result<serde_j
             Ok(serde_json::json!({ "bytes": bytes }))
         }
         "rsa-pss-verify" => {
-            use rsa::pkcs8::DecodePublicKey;
             use rsa::signature::Verifier;
             let key = crypto_bytes(args, "key")?;
             let data = crypto_bytes(args, "data")?;
@@ -1069,8 +1126,8 @@ fn crypto_operation(operation: &str, args: &serde_json::Value) -> Result<serde_j
                 .get("saltLength")
                 .and_then(serde_json::Value::as_u64)
                 .unwrap_or(0) as usize;
-            let key = rsa::RsaPublicKey::from_public_key_der(&key)
-                .map_err(|_| anyhow!("invalid RSA SPKI key"))?;
+            let key =
+                rsa_public_key_from_spki(&key).map_err(|_| anyhow!("invalid RSA SPKI key"))?;
             macro_rules! verify {
                 ($hash:ty) => {{
                     let key = rsa::pss::VerifyingKey::<$hash>::new_with_salt_len(key, salt_len);
@@ -1088,7 +1145,6 @@ fn crypto_operation(operation: &str, args: &serde_json::Value) -> Result<serde_j
             Ok(serde_json::json!({ "ok": ok }))
         }
         "rsa-oaep-encrypt" => {
-            use rsa::pkcs8::DecodePublicKey;
             let key = crypto_bytes(args, "key")?;
             let data = crypto_bytes(args, "data")?;
             let label = crypto_bytes(args, "label")?;
@@ -1096,8 +1152,8 @@ fn crypto_operation(operation: &str, args: &serde_json::Value) -> Result<serde_j
                 .get("hash")
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or("SHA-256");
-            let key = rsa::RsaPublicKey::from_public_key_der(&key)
-                .map_err(|_| anyhow!("invalid RSA public key"))?;
+            let key =
+                rsa_public_key_from_spki(&key).map_err(|_| anyhow!("invalid RSA public key"))?;
             let bytes = key.encrypt(
                 &mut rand::rngs::OsRng,
                 rsa_oaep_padding(hash, label)?,
@@ -1106,7 +1162,6 @@ fn crypto_operation(operation: &str, args: &serde_json::Value) -> Result<serde_j
             Ok(serde_json::json!({ "bytes": bytes }))
         }
         "rsa-oaep-decrypt" => {
-            use rsa::pkcs8::DecodePrivateKey;
             let key = crypto_bytes(args, "key")?;
             let data = crypto_bytes(args, "data")?;
             let label = crypto_bytes(args, "label")?;
@@ -1114,8 +1169,8 @@ fn crypto_operation(operation: &str, args: &serde_json::Value) -> Result<serde_j
                 .get("hash")
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or("SHA-256");
-            let key = rsa::RsaPrivateKey::from_pkcs8_der(&key)
-                .map_err(|_| anyhow!("invalid RSA private key"))?;
+            let key =
+                rsa_private_key_from_pkcs8(&key).map_err(|_| anyhow!("invalid RSA private key"))?;
             // The plain decrypt API omits RSA blinding. Use the randomized
             // API so repeated attacker-controlled ciphertexts do not expose
             // the private key through operation timing.
@@ -1157,7 +1212,11 @@ fn crypto_operation(operation: &str, args: &serde_json::Value) -> Result<serde_j
 
             let (der, is_private) = if format == "jwk" {
                 let jwk = args.get("key").ok_or_else(|| anyhow!("missing JWK"))?;
-                (key_from_jwk(jwk, want_private)?, want_private)
+                let webcrypto = args
+                    .get("webcrypto")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
+                (key_from_jwk(jwk, want_private, webcrypto)?, want_private)
             } else if format == "raw" {
                 let key = crypto_bytes(args, "key")?;
                 let curve = args
@@ -1277,8 +1336,7 @@ fn crypto_operation(operation: &str, args: &serde_json::Value) -> Result<serde_j
             let parsed = describe_key(&der, true)?;
             let public = match parsed.kind {
                 "rsa" => {
-                    use rsa::pkcs8::DecodePrivateKey;
-                    let key = rsa::RsaPrivateKey::from_pkcs8_der(&der)
+                    let key = rsa_private_key_from_pkcs8(&der)
                         .map_err(|_| anyhow!("invalid RSA private key"))?;
                     rsa::RsaPublicKey::from(&key)
                         .to_public_key_der()?
@@ -1455,13 +1513,11 @@ fn crypto_operation(operation: &str, args: &serde_json::Value) -> Result<serde_j
                 ("pkcs8", _) => ("PRIVATE KEY", der.clone()),
                 ("spki", _) => ("PUBLIC KEY", der.clone()),
                 ("pkcs1", "rsa") if private => {
-                    use rsa::pkcs8::DecodePrivateKey;
-                    let key = rsa::RsaPrivateKey::from_pkcs8_der(&der)?;
+                    let key = rsa_private_key_from_pkcs8(&der)?;
                     ("RSA PRIVATE KEY", key.to_pkcs1_der()?.as_bytes().to_vec())
                 }
                 ("pkcs1", "rsa") => {
-                    use rsa::pkcs8::DecodePublicKey;
-                    let key = rsa::RsaPublicKey::from_public_key_der(&der)?;
+                    let key = rsa_public_key_from_spki(&der)?;
                     ("RSA PUBLIC KEY", key.to_pkcs1_der()?.as_bytes().to_vec())
                 }
                 ("sec1", "ec") if private => {
@@ -1532,9 +1588,8 @@ fn crypto_operation(operation: &str, args: &serde_json::Value) -> Result<serde_j
             let parsed = describe_key(&der, private)?;
             let jwk = match (parsed.kind, private) {
                 ("rsa", false) => {
-                    use rsa::pkcs8::DecodePublicKey;
                     use rsa::traits::PublicKeyParts;
-                    let key = rsa::RsaPublicKey::from_public_key_der(&der)?;
+                    let key = rsa_public_key_from_spki(&der)?;
                     serde_json::json!({
                         "kty": "RSA",
                         "n": rsa_jwk_encode(key.n()),
@@ -1542,9 +1597,8 @@ fn crypto_operation(operation: &str, args: &serde_json::Value) -> Result<serde_j
                     })
                 }
                 ("rsa", true) => {
-                    use rsa::pkcs8::DecodePrivateKey;
                     use rsa::traits::{PrivateKeyParts, PublicKeyParts};
-                    let key = rsa::RsaPrivateKey::from_pkcs8_der(&der)?;
+                    let key = rsa_private_key_from_pkcs8(&der)?;
                     // The CRT parameters are part of the JWK, not an
                     // optimization detail: Node emits all of dp, dq and qi.
                     let missing = || anyhow!("RSA key has no CRT parameters");

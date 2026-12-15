@@ -360,7 +360,7 @@
   // Web Crypto's HashAlgorithm is a required member of the algorithms that
   // take one. Missing is a TypeError, null fails Web IDL dictionary
   // conversion, and an unknown or empty name is NotSupportedError (#399).
-  function _hashField(hash, fieldName = "algorithm", missingMessage) {
+  function _hashFieldName(hash, fieldName = "algorithm", missingMessage) {
     if (hash === undefined) {
       throw new TypeError(missingMessage ??
         `Missing field "hash" in "${fieldName}".`);
@@ -370,8 +370,12 @@
         "Cannot initialize HashAlgorithm with required members from an " +
           "undefined or null value.");
     }
-    const name = _algorithmName(
+    return _algorithmName(
       typeof hash === "string" ? hash : `${hash?.name ?? ""}`);
+  }
+
+  function _hashField(hash, fieldName = "algorithm", missingMessage) {
+    const name = _hashFieldName(hash, fieldName, missingMessage);
     if (!_DIGEST_ALGS.has(name)) {
       throw _notSupported(
         "Unrecognized or unimplemented digest algorithm requested.");
@@ -1551,12 +1555,17 @@
         let hmacHash;
         if (name === "HMAC") {
           _checkedUsages(name, "secret", requested, "import");
-          hmacHash = _hashField(algorithm?.hash, "algorithm");
+          // Workerd checks that hash is present before reading the key, but
+          // resolves the digest after validating its length.
+          hmacHash = _hashFieldName(algorithm?.hash, "algorithm");
         }
         const raw = _toBuf(keyData).slice();
         const length = name === "HMAC"
           ? _hmacKeyLength(raw, algorithm)
           : raw.byteLength * 8;
+        if (name === "HMAC") {
+          hmacHash = _hashField(algorithm?.hash, "algorithm");
+        }
         const normalized = name === "HMAC"
           ? { name, hash: { name: hmacHash }, length }
           : { name, length };
@@ -1572,7 +1581,7 @@
         let hmacHash;
         if (name === "HMAC") {
           _checkedUsages(name, "secret", requested, "import");
-          hmacHash = _hashField(algorithm?.hash, "algorithm");
+          hmacHash = _hashFieldName(algorithm?.hash, "algorithm");
         }
         if (keyData?.kty !== undefined && keyData.kty !== "oct") {
           throw _notSupported("unsupported JWK kty: " + keyData.kty);
@@ -1624,6 +1633,9 @@
         const length = name === "HMAC"
           ? _hmacKeyLength(raw, algorithm)
           : raw.byteLength * 8;
+        if (name === "HMAC") {
+          hmacHash = _hashField(algorithm?.hash, "algorithm");
+        }
         const normalized = name === "HMAC"
           ? { name, hash: { name: hmacHash }, length }
           : { name, length };
@@ -1890,6 +1902,7 @@
             type: jwk ? null : format,
             visibility,
             passphrase: null,
+            webcrypto: true,
           });
         } catch (error) {
           let message = String(error?.message ?? error).replace(/^crypto: /, "");

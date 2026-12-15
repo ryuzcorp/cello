@@ -843,8 +843,9 @@ The `tail` and `email` handlers are unavailable.
 - Asymmetric and symmetric JWK exports carry `ext`, `key_ops`, and the JOSE
   `alg` in workerd's field order, and JWK imports validate `ext`, `use`,
   `key_ops`, curve, and `alg` in workerd's order.
-- RSA JWK imports are stricter than workerd in three ways: an even modulus,
-  repeated `p`/`q` prime factors, and a `d`-only private key are refused.
+- RSA JWK imports are stricter than workerd in four ways: an even modulus,
+  repeated `p`/`q` prime factors, a `d`-only private key, and CRT
+  `dp`/`dq`/`qi` values that do not match the key are refused.
 
 ### [Web standards](https://developers.cloudflare.com/workers/runtime-apis/web-standards/)
 
