@@ -316,6 +316,44 @@ export default {
         pairServer: attempt(pair[1]),
       });
     }
+    if (path === "/pair-close-unaccepted") {
+      // #400: close() on a pair socket neither accept() nor
+      // state.acceptWebSocket() claimed is refused with workerd's
+      // accept-refusal TypeError after argument conversion and validation,
+      // instead of closing locally. Validation precedes the accept check and
+      // a refused close leaves readyState OPEN.
+      const attemptClose = (socket, ...args) => {
+        try {
+          socket.close(...args);
+          return { ok: true, readyState: socket.readyState };
+        } catch (error) {
+          return {
+            ok: false,
+            ...errorInfo(error),
+            readyState: socket.readyState,
+          };
+        }
+      };
+      const pair = new WebSocketPair();
+      const socket = pair[0];
+      const results = {
+        noArgs: attemptClose(socket),
+        withReason: attemptClose(socket, 1000, "bye"),
+        fractionalValid: attemptClose(socket, 1000.5),
+        fractionalInvalid: attemptClose(socket, 999.9),
+        fractionalReason: attemptClose(socket, 1000.5, "bye"),
+        nan: attemptClose(socket, NaN),
+        infinity: attemptClose(socket, Infinity),
+        longReason: attemptClose(socket, 1000, "x".repeat(124)),
+        afterRefusals: socket.readyState,
+      };
+      // A refused close must not have consumed the socket: accept() and a
+      // later close still work normally.
+      socket.accept();
+      pair[1].accept();
+      results.acceptedState = socket.readyState;
+      return Response.json(results);
+    }
     if (path !== "/ws") return new Response("not found", { status: 404 });
     const pair = new WebSocketPair();
     const [client, server] = Object.values(pair);

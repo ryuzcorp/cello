@@ -16592,30 +16592,48 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
     else __ws_send(state.id, text);
   }
   close(code = 1000, reason = "") {
+    // workerd's JSG binding converts the arguments before the method body:
+    // the optional int close code truncates toward zero, maps NaN and the
+    // infinities to 0, and refuses values outside int32; the USVString
+    // reason converts next. Both conversions precede every validation below.
+    const numeric = +code;
+    const wanted = Number.isFinite(numeric) ? Math.trunc(numeric) : 0;
+    if (wanted < -2147483648 || wanted > 2147483647) {
+      throw new TypeError(
+        "Value out of range. Must be between -2147483648 and 2147483647 (inclusive).");
+    }
+    const reasonText = `${reason}`;
     // workerd parity, not the WHATWG-only 1000/3000-4999 rule: an endpoint
     // may send 1000, the 1001-1014 application range, and 3000-4999. The
     // reserved no-status codes (1004, 1005, 1006, 1015) must never appear on
     // the wire, so they stay refused. Refusing the 1008 policy-violation
     // close dropped a Worker's refusal on the floor: the listener threw,
     // and the client hung (upstream #279).
-    const wanted = Number(code);
     const reserved = wanted === 1004 || wanted === 1005 || wanted === 1006 ||
       wanted === 1015;
     if (!(wanted >= 1000 && wanted <= 4999) || reserved) {
-      const reported = Number.isFinite(wanted) ? Math.trunc(wanted) : 0;
       throw new DOMException(
-        `Invalid WebSocket close code: ${reported}.`,
+        `Invalid WebSocket close code: ${wanted}.`,
         "InvalidAccessError");
     }
     // RFC 6455 5.5: the close frame body is at most 125 bytes, two of which
     // are the code. Measured in UTF-8, so a multibyte reason can exceed the
     // cap at well under 123 characters.
-    if (new TextEncoder().encode(String(reason)).length > 123) {
+    if (new TextEncoder().encode(reasonText).length > 123) {
       throw new DOMException(
         "WebSocket close reason must not be longer than 123 bytes when UTF-8 encoded.",
         "SyntaxError");
     }
     const state = this.#s;
+    // Workerd (web-socket.c++ close): a pair socket no accept() or
+    // state.acceptWebSocket() has claimed has no transport on either end, so
+    // closing is refused with the same accept-refusal TypeError send() uses,
+    // leaving readyState OPEN and the backlog intact.
+    if (!state.outbound && !state.accepted && !state.target &&
+        !state.hibernatable && !state.loopback)
+      throw new TypeError(
+        "You must call one of accept() or state.acceptWebSocket() on this " +
+        "WebSocket before sending messages.");
     // Validation above still throws while Released; a valid second close is
     // a no-op that leaves readyState reading OPEN, as workerd's adapter does.
     if (state.released) return;
@@ -16656,20 +16674,20 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
     }
     state.readyState = WebSocket.READY_STATE_CLOSING;
     if (state.outbound) {
-      __ws_close(state.id, code, reason);
+      __ws_close(state.id, wanted, reasonText);
       return;
     }
     state.readyState = 3;
     if (state.loopback) {
       const peer = state.loopback;
-      queueMicrotask(() => __wsHooks.dispatchClose(peer, code, reason, true));
+      queueMicrotask(() => __wsHooks.dispatchClose(peer, wanted, reasonText, true));
       return;
     }
     if (state.accepted && !state.target) {
-      state.pending.push(["close", code, reason]);
+      state.pending.push(["close", wanted, reasonText]);
       return;
     }
-    __ws_close(state.id, code, reason);
+    __ws_close(state.id, wanted, reasonText);
   }
   #flushPending() {
     const state = this.#s;
