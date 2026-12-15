@@ -1,0 +1,15 @@
+{
+  "name": "fetch-redirect-follow-targets",
+  "main": "index.js",
+  "compatibility_date": "2026-11-01",
+  "compatibility_flags": ["fetch_redirect_error"],
+  "no_bundle": true,
+  "durable_objects": {
+    "bindings": [
+      { "name": "OBJECT", "class_name": "Target" }
+    ]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Target"] }],
+  "worker_loaders": [{ "binding": "LOADER" }],
+  "services": [{ "binding": "OUTBOUND", "service": "fetch-redirect-follow-targets" }]
+}

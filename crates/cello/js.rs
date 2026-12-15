@@ -1143,6 +1143,9 @@ fn fetch_request_error(error: &reqwest::Error, type_error: bool) -> String {
     let mut connection_lost = false;
     let mut io_error = None;
     loop {
+        if let Some(redirects) = source.downcast_ref::<crate::egress::TooManyRedirects>() {
+            return fetch_type_error(redirects.0.clone(), true);
+        }
         if let Some(limit) = source.downcast_ref::<RedirectSubrequestLimit>() {
             return limit.0.clone();
         }
@@ -15482,8 +15485,9 @@ impl IoContext {
                 let redirect_policy = policy.clone();
                 let builder = reqwest::Client::builder().redirect(
                     reqwest::redirect::Policy::custom(move |attempt| {
-                        if attempt.previous().len() >= 10 {
-                            return attempt.error("too many redirects");
+                        if attempt.previous().len() > 20 {
+                            let error = crate::egress::too_many_redirects(attempt.previous());
+                            return attempt.error(error);
                         }
                         // A refused literal never reaches the resolver,
                         // so the redirect policy refuses it here, where

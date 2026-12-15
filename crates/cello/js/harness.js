@@ -1780,6 +1780,7 @@ globalThis.fetch = async (input, init) => {
   // The caller's signal, never the incoming request's own.
   const signal = __requestState(req).signalForSubrequests;
   if (signal?.aborted) throw signal.reason;
+  const redirectState = __serviceRedirectState(req);
   // The bytes go to the host as a typed array, the same way every other
   // subrequest op takes a body. Encoding them as a JSON number array cost
   // roughly ten times the body in transient allocation, and it corrupted
@@ -1791,11 +1792,15 @@ globalThis.fetch = async (input, init) => {
   // for two appends and put cello's casing on the wire in place of the
   // author's. `op_fetch` builds the request with `RequestBuilder::header`,
   // which appends, so repeats survive.
+  // Every fetch path shares the same redirect loop: the host returns the
+  // first hop's response and the JS follower sends each follow-up through
+  // this same `fetch`, so method, header and hop-limit rules match workerd.
+  const hostRedirect = req.redirect === "follow" ? "manual" : req.redirect;
   let raw;
   try {
     const dispatch = __op_fetch(
       req.method, req.url, body,
-      JSON.stringify(__cello.$$headerList(req.headers)), req.redirect,
+      JSON.stringify(__cello.$$headerList(req.headers)), hostRedirect,
       streamId, signal != null, expectedLength,
     );
     if (signal) {
@@ -1854,7 +1859,8 @@ globalThis.fetch = async (input, init) => {
   __cello.$$responseState(response).url =
     r.url !== undefined ? r.url : __requestState(req).url;
   __cello.$$responseState(response).redirected = r.redirected === true;
-  return await __rejectRedirectError(response, req);
+  return await __followServiceRedirect(response, req, redirectState,
+    (url, nextInit) => globalThis.fetch(url, nextInit));
 };
 const __fetchWebSocketUpgrade = __cello.__fetchWebSocketUpgrade =
   async (req) => {
@@ -4303,29 +4309,34 @@ class DurableObjectFacets {
       return invoke(async ([loader, className, id, propsSc]) => {
         const { req, take } = __fetchRequest(input, init);
         take();
-        const headers = JSON.stringify(__cello.$$headerList(req.headers));
-        const { body, streamId, cancelUpload } = await __subrequestBody(req);
-        let response;
-        try {
-          response = JSON.parse(await __facet_fetch(
-            loader, className, manager._state._scope, record.owner, name, id,
-            propsSc, req.url, req.method, body, headers, streamId));
-        } catch (error) {
-          // A stub that throws before the call leaves the pump parked on a
-          // write nobody reads: release the producer and the stream entry.
-          if (cancelUpload !== undefined) await cancelUpload();
-          throw error;
-        }
-        const responseBody = __hostReplyBody(response.status, response, req.method);
-        // The facet's socket lives in the facet's isolate. The target lets
-        // the root return the upgrade, or accept the client end that the
-        // wrapper binds to the facet's socket.
-        const wrapped = __wrapServiceResponse(new Response(responseBody, {
-          status: response.status,
-          headers: response.headers,
-          __wsTarget: response.wsTarget,
-        }), req.url);
-        return await __rejectRedirectError(wrapped, req);
+        const redirectState = __serviceRedirectState(req);
+        const fetchOnce = async (request) => {
+          const headers = JSON.stringify(__cello.$$headerList(request.headers));
+          const { body, streamId, cancelUpload } = await __subrequestBody(request);
+          let response;
+          try {
+            response = JSON.parse(await __facet_fetch(
+              loader, className, manager._state._scope, record.owner, name, id,
+              propsSc, request.url, request.method, body, headers, streamId));
+          } catch (error) {
+            // A stub that throws before the call leaves the pump parked on a
+            // write nobody reads: release the producer and the stream entry.
+            if (cancelUpload !== undefined) await cancelUpload();
+            throw error;
+          }
+          const responseBody = __hostReplyBody(response.status, response, request.method);
+          // The facet's socket lives in the facet's isolate. The target lets
+          // the root return the upgrade, or accept the client end that the
+          // wrapper binds to the facet's socket.
+          return __wrapServiceResponse(new Response(responseBody, {
+            status: response.status,
+            headers: response.headers,
+            __wsTarget: response.wsTarget,
+          }), request.url);
+        };
+        const response = await fetchOnce(req);
+        return await __followServiceRedirect(response, req, redirectState,
+          (url, nextInit) => fetchOnce(new Request(url, nextInit)));
       });
     };
     record.stub = new Proxy(target, {
@@ -5784,16 +5795,9 @@ const __rejectRedirectError = async (response, req) => {
   throw new TypeError(
     'Received a redirect response with redirect mode set to "error".');
 };
-const __REQUEST_BODY_HEADERS = [
-  "content-encoding", "content-language", "content-length",
-  "content-location", "content-type", "transfer-encoding",
-];
-const __CROSS_ORIGIN_SENSITIVE_HEADERS = [
-  "authorization", "cookie", "proxy-authorization",
-];
-// A service target only produces the first response. Fetch redirect handling
-// belongs to the caller, because the Location leaves through the caller's
-// ambient outbound policy rather than gaining the target service's authority.
+// Workerd follows up to 20 redirects, and its over-limit TypeError names the
+// requests already sent (`"Too many redirects." + urls.join(", ")`).
+const __MAX_REDIRECTS = 20;
 // Capture the replayable request state before dispatch: a same-isolate target
 // receives the Request itself and can consume or mutate it before it redirects.
 const __serviceRedirectState = (req) => ({
@@ -5803,47 +5807,62 @@ const __serviceRedirectState = (req) => ({
     : __requestState(req).bytes === null ? null : __requestState(req).bytes.slice(),
   signal: __requestState(req).signalForSubrequests,
 });
-const __finishServiceFetch = async (res, req, replay) => {
-  const response = __wrapServiceResponse(res, req.url);
+// Shared redirect handling for every Fetcher fetch surface. The caller owns
+// the first hop's response; `dispatch` sends one follow-up hop through the
+// same capability (same service, stub, loaded entrypoint or globalOutbound),
+// with `redirect: "manual"` so only this loop decides where to stop.
+const __followServiceRedirect = async (response, req, replay, dispatch) => {
   if (!__SERVICE_REDIRECT_STATUSES.has(response.status)) return response;
   if (req.redirect === "error") return __rejectRedirectError(response, req);
   const location = response.headers.get("location");
-  if (location === null) return response;
-  if (req.redirect === "manual") return response;
+  if (req.redirect === "manual" || location === null) return response;
 
-  // Nobody can consume the redirect response after this branch. Cancelling it
-  // releases a cross-isolate body stream instead of waiting for its idle TTL.
-  if (response.body !== null) {
-    try { await response.body.cancel(); } catch { /* the redirect still wins */ }
-  }
-
-  const url = new URL(location, req.url).href;
+  let current = response;
+  let url = req.url;
   let method = replay.method;
   let body = replay.body;
   const headers = new Headers(replay.headers);
-  if ((response.status === 301 || response.status === 302) && method === "POST" ||
-      response.status === 303 && method !== "GET" && method !== "HEAD") {
-    method = "GET";
-    body = undefined;
-    for (const name of __REQUEST_BODY_HEADERS) headers.delete(name);
-  } else if (body === null) {
-    // A transferred or live JavaScript stream has no replay copy. Fetch treats
-    // the redirect as a network error instead of sending an empty replacement.
-    throw new TypeError("Cannot follow a redirect with a non-replayable request body.");
+  const visited = [url];
+  let followed = 0;
+  for (;;) {
+    if (!__SERVICE_REDIRECT_STATUSES.has(current.status)) return current;
+    const nextLocation = current.headers.get("location");
+    if (nextLocation === null) return current;
+    if (followed >= __MAX_REDIRECTS) {
+      throw new TypeError("Too many redirects." + visited.join(", "));
+    }
+    // Nobody can consume the redirect response after this branch. Cancelling
+    // it releases a cross-isolate body stream instead of waiting for its idle
+    // TTL.
+    if (current.body !== null) {
+      try { await current.body.cancel(); } catch { /* the redirect still wins */ }
+    }
+    const nextUrl = new URL(nextLocation, url).href;
+    if ((current.status === 301 || current.status === 302) && method === "POST" ||
+        current.status === 303 && method !== "GET" && method !== "HEAD") {
+      method = "GET";
+      body = undefined;
+    } else if (body === null) {
+      // A transferred or live JavaScript stream has no replay copy. Fetch
+      // treats the redirect as a network error instead of sending an empty
+      // replacement.
+      throw new TypeError("Cannot follow a redirect with a non-replayable request body.");
+    }
+    // Workerd strips only Authorization when a redirect changes origin; the
+    // other request headers travel to the Location unchanged.
+    if (new URL(url).origin !== new URL(nextUrl).origin) {
+      headers.delete("authorization");
+    }
+    const init = { method, headers, redirect: "manual" };
+    if (body !== undefined) init.body = body;
+    if (replay.signal !== null) init.signal = replay.signal;
+    followed += 1;
+    visited.push(nextUrl);
+    const next = await dispatch(nextUrl, init);
+    __cello.$$responseState(next).redirected = true;
+    current = next;
+    url = nextUrl;
   }
-  // The ambient fetch starts a new native request, so its HTTP client cannot
-  // know that these credentials came from another origin and remove them. Do
-  // that at the service-to-network boundary before they can leak to Location.
-  if (new URL(req.url).origin !== new URL(url).origin) {
-    for (const name of __CROSS_ORIGIN_SENSITIVE_HEADERS) headers.delete(name);
-  }
-  const init = { method, headers, redirect: "follow" };
-  if (body !== undefined) init.body = body;
-  if (replay.signal !== null) init.signal = replay.signal;
-  const followed = await globalThis.fetch(url, init);
-  __cello.$$responseState(followed).redirected = true;
-  if (followed.url === "") __cello.$$setResponseUrl(followed, url);
-  return followed;
 };
 // `[[services]]` binding: a Fetcher pointed at another Worker in this
 // process. No identity to resolve, so it goes straight to __svc_call.
@@ -5902,59 +5921,64 @@ __cello.__makeLoader = () => {
         const { id, tails } = await loadPromise;
         const { req, take } = __fetchRequest(input, init);
         take();
-        // The caller's signal, never the incoming request's own, as for a
-        // service binding.
-        const signal = __requestState(req).signalForSubrequests;
-        if (signal?.aborted) throw signal.reason;
-        // The verbatim header list; see the note on the outbound `fetch`.
-        // The loaded worker rebuilds a `Headers` from these pairs, so a
-        // repeat and its casing survive the isolate boundary.
-        const headers = JSON.stringify(__cello.$$headerList(req.headers));
-        const { body, streamId, cancelUpload } = await __subrequestBody(req);
-        const loaded = __loader_fetch(
-          id, req.url, req.method, body, headers, streamId, entrypoint,
-          propsSc === undefined ? new Uint8Array() : propsSc,
-          limitsJson, tails.length !== 0, signal != null);
-        const dispatch = tails.length === 0 ? loaded : loaded[0];
-        const response = signal
-          ? __awaitCancellableDoCall(dispatch, signal)
-          : dispatch;
-        if (tails.length !== 0) {
-          const delivery = loaded[1]
-            .then((report) => JSON.parse(report))
-            .then((events) => Promise.allSettled(
-              tails.map((tail) => tail.tail(events))))
-            .then((results) => {
-              for (const result of results) {
-                if (result.status === "rejected")
-                  console.error("Tail Worker failed:", result.reason);
-              }
-            })
-            .catch((error) => console.error("Tail delivery failed:", error));
-          // The loaded fetch answers before its report because the child can
-          // still have waitUntil work. Keep this chain on the loader event so
-          // its IoContext cannot retire and abort the report operation.
-          __registerWaitUntil(delivery);
-        }
-        let r;
-        try {
-          r = JSON.parse(await response);
-        } catch (error) {
-          // A binding that fails before the call leaves the pump parked on
-          // a write nobody reads: release the producer and the stream entry.
-          if (cancelUpload !== undefined) await cancelUpload();
-          throw error;
-        }
-        const responseBody = __hostReplyBody(r.status, r, req.method);
-        // A 101 from the loaded worker carries its socket as a join target;
-        // `__wrapServiceResponse` binds the caller end to it, as for a
-        // Durable Object upgrade.
-        const wrapped = __wrapServiceResponse(
-          new Response(responseBody, {
-            status: r.status, headers: r.headers, __wsTarget: r.wsTarget,
-          }),
-          req.url);
-        return await __rejectRedirectError(wrapped, req);
+        const redirectState = __serviceRedirectState(req);
+        const fetchOnce = async (request) => {
+          // The caller's signal, never the incoming request's own, as for a
+          // service binding.
+          const signal = __requestState(request).signalForSubrequests;
+          if (signal?.aborted) throw signal.reason;
+          // The verbatim header list; see the note on the outbound `fetch`.
+          // The loaded worker rebuilds a `Headers` from these pairs, so a
+          // repeat and its casing survive the isolate boundary.
+          const headers = JSON.stringify(__cello.$$headerList(request.headers));
+          const { body, streamId, cancelUpload } = await __subrequestBody(request);
+          const loaded = __loader_fetch(
+            id, request.url, request.method, body, headers, streamId, entrypoint,
+            propsSc === undefined ? new Uint8Array() : propsSc,
+            limitsJson, tails.length !== 0, signal != null);
+          const dispatch = tails.length === 0 ? loaded : loaded[0];
+          const response = signal
+            ? __awaitCancellableDoCall(dispatch, signal)
+            : dispatch;
+          if (tails.length !== 0) {
+            const delivery = loaded[1]
+              .then((report) => JSON.parse(report))
+              .then((events) => Promise.allSettled(
+                tails.map((tail) => tail.tail(events))))
+              .then((results) => {
+                for (const result of results) {
+                  if (result.status === "rejected")
+                    console.error("Tail Worker failed:", result.reason);
+                }
+              })
+              .catch((error) => console.error("Tail delivery failed:", error));
+            // The loaded fetch answers before its report because the child can
+            // still have waitUntil work. Keep this chain on the loader event so
+            // its IoContext cannot retire and abort the report operation.
+            __registerWaitUntil(delivery);
+          }
+          let r;
+          try {
+            r = JSON.parse(await response);
+          } catch (error) {
+            // A binding that fails before the call leaves the pump parked on
+            // a write nobody reads: release the producer and the stream entry.
+            if (cancelUpload !== undefined) await cancelUpload();
+            throw error;
+          }
+          const responseBody = __hostReplyBody(r.status, r, request.method);
+          // A 101 from the loaded worker carries its socket as a join target;
+          // `__wrapServiceResponse` binds the caller end to it, as for a
+          // Durable Object upgrade.
+          return __wrapServiceResponse(
+            new Response(responseBody, {
+              status: r.status, headers: r.headers, __wsTarget: r.wsTarget,
+            }),
+            request.url);
+        };
+        const response = await fetchOnce(req);
+        return await __followServiceRedirect(response, req, redirectState,
+          (url, nextInit) => fetchOnce(new Request(url, nextInit)));
       },
     };
     // Both the default and named entrypoints expose RPC: property access is a
@@ -6205,106 +6229,111 @@ const __makeServiceBinding = __cello.__makeServiceBinding =
   async fetch(input, init) {
     const { req, take } = __fetchRequest(input, init);
     take();
-    const signal = __requestState(req).signalForSubrequests;
-    if (signal?.aborted) throw signal.reason;
-    // A stream body advertises its length the way the HTTP layer
-    // would: known length -> Content-Length, unknown -> chunked.
-    if (__requestState(req).bytes === null &&
-        !req.headers.has("content-length") &&
-        !req.headers.has("transfer-encoding")) {
-      const length = __cello.$$readableState(req.body).expectedLength;
-      if (length === undefined)
-        req.headers.set("transfer-encoding", "chunked");
-      else req.headers.set("content-length", String(length));
-    }
     const redirectState = __serviceRedirectState(req);
-    // Fast path: the target is this same script, so its handler lives in
-    // this isolate. Skip the op + pool-thread hop and call it directly,
-    // inside its own event so the target's waitUntil does not attach to
-    // the caller's. Cross-script targets still need their own isolate.
-    if (script === __cell.script && entrypoint !== null &&
-        propsSc === undefined) {
-      // Mirror __dispatchTo: the target sees a fresh incoming signal,
-      // aborted with "The client has disconnected" when the caller
-      // abandons the call or cancels the response body; the caller's
-      // own signal races the dispatch so an abandoned call rejects
-      // immediately instead of pinning on a hung target.
-      const requestController = new AbortController();
-      const dispatch = __dispatchEntrypointFetch(
-        entrypoint,
-        new Request(req, {
-          signal: requestController.signal,
-          __celloIncomingSignal: true,
-          // The target's view of a service-binding call is an incoming
-          // request: its headers are immutable, as on HTTP ingress (#169),
-          // and it always redirects manually regardless of the caller's mode.
-          [__INCOMING]: true,
-          redirect: "manual",
-        }));
-      const response = signal
-        ? await __raceCallerAbort(dispatch, signal, () =>
-            requestController.abort(
-              new Error("The client has disconnected")))
-        : await dispatch;
-      __attachResponseRequestCancellation(
-        response, requestController, true);
-      return __finishServiceFetch(response, req, redirectState);
-    }
-    if (script === __cell.script && entrypoint === null &&
-        typeof __cell.selfFetch === "function") {
-      if (__cell.svcDepth >= 8)
-        throw new Error(
-          "Service binding recursion limit exceeded (8)");
-      __cell.svcDepth = (__cell.svcDepth || 0) + 1;
-      const ctx = __beginEvent();
-      // The sub-dispatch runs under the caller's context, so stubs and
-      // streams its handler revives register into the live invocation
-      // and stay usable (a fresh never-live scope would dispose them
-      // on arrival). They die with the caller, like its own; a caller
-      // past its end still takes the dead path through __ctxAdopt.
-      const callerCtx = __ctxNow();
-      try {
-        return __finishServiceFetch(
-          await __ctxRun(callerCtx,
-            () => __cell.selfFetch(
-              new Request(req, { redirect: "manual", [__INCOMING]: true }),
-              __cell.env, ctx)),
-          req, redirectState);
-      } finally {
-        __cell.svcDepth--;
-        __endEvent();
+    const fetchOnce = async (request) => {
+      const signal = __requestState(request).signalForSubrequests;
+      if (signal?.aborted) throw signal.reason;
+      // A stream body advertises its length the way the HTTP layer
+      // would: known length -> Content-Length, unknown -> chunked.
+      if (__requestState(request).bytes === null &&
+          !request.headers.has("content-length") &&
+          !request.headers.has("transfer-encoding")) {
+        const length = __cello.$$readableState(request.body).expectedLength;
+        if (length === undefined)
+          request.headers.set("transfer-encoding", "chunked");
+        else request.headers.set("content-length", String(length));
       }
-    }
-    // The verbatim header list; see the note on the outbound `fetch`. The
-    // target isolate rebuilds a `Headers` from these pairs, so a repeat and
-    // its casing survive the crossing.
-    const headers = JSON.stringify(__cello.$$headerList(req.headers));
-    // Cross-isolate calls carry exact bytes. A host-backed stream transfers
-    // its one source to the target, and another stream uses the byte fallback.
-    const { body, streamId, cancelUpload } = await __subrequestBody(req);
-    let r;
-    try {
-      r = JSON.parse(await (signal
-        ? __awaitCancellableDoCall(
-          __svc_call_cancellable(
-            script, req.url, req.method, body, headers, streamId, entrypoint,
-            propsSc),
-          signal)
-        : __svc_call(
-          script, req.url, req.method, body, headers, streamId, entrypoint,
-          propsSc)));
-    } catch (error) {
-      // A binding that fails before the call leaves the pump parked on a
-      // write nobody reads: release the producer and the stream entry.
-      if (cancelUpload !== undefined) await cancelUpload();
-      throw error;
-    }
-    const responseBody = __hostReplyBody(r.status, r, req.method);
-    return __finishServiceFetch(
-      new Response(responseBody, {
-        status: r.status, headers: r.headers, __wsTarget: r.wsTarget,
-      }),
-      req, redirectState);
+      // Fast path: the target is this same script, so its handler lives in
+      // this isolate. Skip the op + pool-thread hop and call it directly,
+      // inside its own event so the target's waitUntil does not attach to
+      // the caller's. Cross-script targets still need their own isolate.
+      if (script === __cell.script && entrypoint !== null &&
+          propsSc === undefined) {
+        // Mirror __dispatchTo: the target sees a fresh incoming signal,
+        // aborted with "The client has disconnected" when the caller
+        // abandons the call or cancels the response body; the caller's
+        // own signal races the dispatch so an abandoned call rejects
+        // immediately instead of pinning on a hung target.
+        const requestController = new AbortController();
+        const dispatch = __dispatchEntrypointFetch(
+          entrypoint,
+          new Request(request, {
+            signal: requestController.signal,
+            __celloIncomingSignal: true,
+            // The target's view of a service-binding call is an incoming
+            // request: its headers are immutable, as on HTTP ingress (#169),
+            // and it always redirects manually regardless of the caller's mode.
+            [__INCOMING]: true,
+            redirect: "manual",
+          }));
+        const response = signal
+          ? await __raceCallerAbort(dispatch, signal, () =>
+              requestController.abort(
+                new Error("The client has disconnected")))
+          : await dispatch;
+        __attachResponseRequestCancellation(
+          response, requestController, true);
+        return __wrapServiceResponse(response, request.url);
+      }
+      if (script === __cell.script && entrypoint === null &&
+          typeof __cell.selfFetch === "function") {
+        if (__cell.svcDepth >= 8)
+          throw new Error(
+            "Service binding recursion limit exceeded (8)");
+        __cell.svcDepth = (__cell.svcDepth || 0) + 1;
+        const ctx = __beginEvent();
+        // The sub-dispatch runs under the caller's context, so stubs and
+        // streams its handler revives register into the live invocation
+        // and stay usable (a fresh never-live scope would dispose them
+        // on arrival). They die with the caller, like its own; a caller
+        // past its end still takes the dead path through __ctxAdopt.
+        const callerCtx = __ctxNow();
+        try {
+          return __wrapServiceResponse(
+            await __ctxRun(callerCtx,
+              () => __cell.selfFetch(
+                new Request(request, { redirect: "manual", [__INCOMING]: true }),
+                __cell.env, ctx)),
+            request.url);
+        } finally {
+          __cell.svcDepth--;
+          __endEvent();
+        }
+      }
+      // The verbatim header list; see the note on the outbound `fetch`. The
+      // target isolate rebuilds a `Headers` from these pairs, so a repeat and
+      // its casing survive the crossing.
+      const headers = JSON.stringify(__cello.$$headerList(request.headers));
+      // Cross-isolate calls carry exact bytes. A host-backed stream transfers
+      // its one source to the target, and another stream uses the byte fallback.
+      const { body, streamId, cancelUpload } = await __subrequestBody(request);
+      let r;
+      try {
+        r = JSON.parse(await (signal
+          ? __awaitCancellableDoCall(
+            __svc_call_cancellable(
+              script, request.url, request.method, body, headers, streamId,
+              entrypoint, propsSc),
+            signal)
+          : __svc_call(
+            script, request.url, request.method, body, headers, streamId,
+            entrypoint, propsSc)));
+      } catch (error) {
+        // A binding that fails before the call leaves the pump parked on a
+        // write nobody reads: release the producer and the stream entry.
+        if (cancelUpload !== undefined) await cancelUpload();
+        throw error;
+      }
+      const responseBody = __hostReplyBody(r.status, r, request.method);
+      return __wrapServiceResponse(
+        new Response(responseBody, {
+          status: r.status, headers: r.headers, __wsTarget: r.wsTarget,
+        }),
+        request.url);
+    };
+    const response = await fetchOnce(req);
+    return await __followServiceRedirect(response, req, redirectState,
+      (url, nextInit) => fetchOnce(new Request(url, nextInit)));
   },
   };
   // Workerd's test-visible Fetcher.scheduled(): invoke the target's
@@ -9640,106 +9669,113 @@ class DurableObjectNamespace {
     const doFetch = async (input, init) => {
         const { req, take } = __fetchRequest(input, init);
         take();
-        const signal = __requestState(req).signalForSubrequests;
-        if (signal?.aborted) throw signal.reason;
-        // A body already backed by a host stream is adopted into this
-        // request's owned set -- the same seam `__subrequestBody` gives an
-        // outbound fetch -- so a proxied upload to a cell on this node costs
-        // a chunk rather than the whole body (#156), and a fetched
-        // Response's body forwards instead of failing the ownership check.
-        // A plain JavaScript stream uploads through `__streamingUpload`,
-        // with backpressure from the receiver, instead of buffering without
-        // a cap. A null body forwards as absent, not as an empty typed
-        // array: the cell's revived request must also report `body === null`
-        // (#142). A held body crosses as its bytes, as before.
-        const adopted = await __subrequestBody(req, req.body === null);
-        const body_ = adopted.body;
-        const bodyStreamId = adopted.streamId;
-        // Forward the request's headers to the cell as JSON. When they were
-        // never materialized -- a Worker that only routes to a cell reads
-        // none -- pass the raw header string straight through, so the whole
-        // dispatch never builds a Headers object on either side.
-        //
-        // Both branches now carry the same shape. The raw string is the
-        // wire list the host handed in, so the materialized branch must send
-        // the header list too, not the iterator; see the note on the
-        // outbound `fetch`. Reading `.headers` on a forwarded request used
-        let headersJson = __requestState(req).headersJson !== undefined
-          ? __requestState(req).headersJson
-          : JSON.stringify(__cello.$$headerList(req.headers));
-        // The host frames the cell-bound request itself, as workerd's does:
-        // a stream that advertises its length travels with that
-        // Content-Length, a held byte body with its byte length, and any
-        // other stream uploads chunked. Only a framing the worker never set
-        // is added, so an explicit worker header keeps whatever the forward
-        // already carried.
-        const frameCellBody = () => {
-          const list = JSON.parse(headersJson);
-          const has = (name) => list.some(([candidate]) => String(candidate).toLowerCase() === name);
-          if (adopted.streamId !== undefined) {
-            if (adopted.expectedLength !== undefined) {
-              if (!has("content-length"))
-                list.push(["content-length", String(adopted.expectedLength)]);
-            } else if (!has("content-length") && !has("transfer-encoding")) {
-              list.push(["transfer-encoding", "chunked"]);
+        const redirectState = __serviceRedirectState(req);
+        const fetchOnce = async (request) => {
+          const signal = __requestState(request).signalForSubrequests;
+          if (signal?.aborted) throw signal.reason;
+          // A body already backed by a host stream is adopted into this
+          // request's owned set -- the same seam `__subrequestBody` gives an
+          // outbound fetch -- so a proxied upload to a cell on this node costs
+          // a chunk rather than the whole body (#156), and a fetched
+          // Response's body forwards instead of failing the ownership check.
+          // A plain JavaScript stream uploads through `__streamingUpload`,
+          // with backpressure from the receiver, instead of buffering without
+          // a cap. A null body forwards as absent, not as an empty typed
+          // array: the cell's revived request must also report `body === null`
+          // (#142). A held body crosses as its bytes, as before.
+          const adopted = await __subrequestBody(request, request.body === null);
+          const body_ = adopted.body;
+          const bodyStreamId = adopted.streamId;
+          // Forward the request's headers to the cell as JSON. When they were
+          // never materialized -- a Worker that only routes to a cell reads
+          // none -- pass the raw header string straight through, so the whole
+          // dispatch never builds a Headers object on either side.
+          //
+          // Both branches now carry the same shape. The raw string is the
+          // wire list the host handed in, so the materialized branch must send
+          // the header list too, not the iterator; see the note on the
+          // outbound `fetch`. Reading `.headers` on a forwarded request used
+          let headersJson = __requestState(request).headersJson !== undefined
+            ? __requestState(request).headersJson
+            : JSON.stringify(__cello.$$headerList(request.headers));
+          // The host frames the cell-bound request itself, as workerd's does:
+          // a stream that advertises its length travels with that
+          // Content-Length, a held byte body with its byte length, and any
+          // other stream uploads chunked. Only a framing the worker never set
+          // is added, so an explicit worker header keeps whatever the forward
+          // already carried.
+          const frameCellBody = () => {
+            const list = JSON.parse(headersJson);
+            const has = (name) => list.some(([candidate]) => String(candidate).toLowerCase() === name);
+            if (adopted.streamId !== undefined) {
+              if (adopted.expectedLength !== undefined) {
+                if (!has("content-length"))
+                  list.push(["content-length", String(adopted.expectedLength)]);
+              } else if (!has("content-length") && !has("transfer-encoding")) {
+                list.push(["transfer-encoding", "chunked"]);
+              }
+            } else if (adopted.body !== undefined && !has("content-length")) {
+              list.push(["content-length", String(adopted.body.byteLength)]);
+            } else {
+              return;
             }
-          } else if (adopted.body !== undefined && !has("content-length")) {
-            list.push(["content-length", String(adopted.body.byteLength)]);
-          } else {
-            return;
-          }
-          headersJson = JSON.stringify(list);
-        };
-        frameCellBody();
-        let r;
-        try {
-          r = JSON.parse(await invoke(() => {
-            if (!signal) return __do_call(
-              scope, dispatchName ?? null, req.url, req.method, body_,
-              headersJson, bodyStreamId,
-            );
-            return __awaitCancellableDoCall(
-              __do_call_cancellable(
-                scope, dispatchName ?? null, req.url, req.method, body_,
+            headersJson = JSON.stringify(list);
+          };
+          frameCellBody();
+          let r;
+          try {
+            r = JSON.parse(await invoke(() => {
+              if (!signal) return __do_call(
+                scope, dispatchName ?? null, request.url, request.method, body_,
                 headersJson, bodyStreamId,
-              ),
-              signal,
-            );
-          }));
-        } catch (error) {
-          // A cell call that fails before taking the stream leaves the pump
-          // parked on a write nobody reads: release the producer and entry.
-          if (adopted.cancelUpload !== undefined) await adopted.cancelUpload();
-          throw error;
-        }
-        // The host answers a handler exception with a marked body instead of
-        // a failed transport, so the caller rejects with the handler's own
-        // error (name and message) rather than a host-formatted string.
-        if (r.__celloCellError !== undefined) {
-          const failure = __cellHandlerThrow(r.__celloCellError);
-          // An aborted object is not one that merely failed an event: workerd
-          // keeps this handle broken and answers every later call with the
-          // same class and message (but no `remote` marker), while a handler
-          // exception leaves the next call working.
-          if (r.__celloCellError.aborted === true)
-            brokenFailure = r.__celloCellError;
-          throw failure;
-        }
-        const body = __hostReplyBody(r.status, r, req.method);
-        // An upgrade the cell answered with. The pair straddles two isolates,
-        // so the client end cannot be the peer object itself -- it is a new
-        // socket the host joins to the cell's on `accept()`. A caller that
-        // returns this response instead of accepting keeps the direct route
-        // `__wsTarget` already describes, and binds nothing.
-        const response = new Response(body, {
-          status: r.status,
-          headers: r.headers,
-          __wsTarget: r.wsTarget,
-          webSocket: r.status === 101 && r.wsTarget
-            ? new WebSocket(undefined, [], r.wsTarget)
-            : undefined,
-        });
-        return await __rejectRedirectError(response, req);
+              );
+              return __awaitCancellableDoCall(
+                __do_call_cancellable(
+                  scope, dispatchName ?? null, request.url, request.method, body_,
+                  headersJson, bodyStreamId,
+                ),
+                signal,
+              );
+            }));
+          } catch (error) {
+            // A cell call that fails before taking the stream leaves the pump
+            // parked on a write nobody reads: release the producer and entry.
+            if (adopted.cancelUpload !== undefined) await adopted.cancelUpload();
+            throw error;
+          }
+          // The host answers a handler exception with a marked body instead of
+          // a failed transport, so the caller rejects with the handler's own
+          // error (name and message) rather than a host-formatted string.
+          if (r.__celloCellError !== undefined) {
+            const failure = __cellHandlerThrow(r.__celloCellError);
+            // An aborted object is not one that merely failed an event: workerd
+            // keeps this handle broken and answers every later call with the
+            // same class and message (but no `remote` marker), while a handler
+            // exception leaves the next call working.
+            if (r.__celloCellError.aborted === true)
+              brokenFailure = r.__celloCellError;
+            throw failure;
+          }
+          const body = __hostReplyBody(r.status, r, request.method);
+          // An upgrade the cell answered with. The pair straddles two isolates,
+          // so the client end cannot be the peer object itself -- it is a new
+          // socket the host joins to the cell's on `accept()`. A caller that
+          // returns this response instead of accepting keeps the direct route
+          // `__wsTarget` already describes, and binds nothing.
+          const response = new Response(body, {
+            status: r.status,
+            headers: r.headers,
+            __wsTarget: r.wsTarget,
+            webSocket: r.status === 101 && r.wsTarget
+              ? new WebSocket(undefined, [], r.wsTarget)
+              : undefined,
+          });
+          __cello.$$setResponseUrl(response, request.url);
+          return response;
+        };
+        const response = await fetchOnce(req);
+        return await __followServiceRedirect(response, req, redirectState,
+          (url, nextInit) => fetchOnce(new Request(url, nextInit)));
     };
     const stub = new Proxy(target, { get: (_target, prop) => {
       if (prop === "then") return undefined;

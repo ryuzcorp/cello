@@ -856,15 +856,41 @@ pub async fn check_fetch_url(policy: &EgressPolicy, url: &str) -> Result<(), Egr
     }
 }
 
-/// Follow redirects like reqwest's default (at most ten hops) while
-/// refusing hops to refused literals. Hostname hops pass through to the
-/// filtering resolver, which judges them after DNS. Shared clients use
-/// this: their policies hold no `host:port` entry, so the resolver needs
-/// no port to be exact.
+/// Workerd's over-limit redirect error: its TypeError text names every URL
+/// requested in the chain, in order, after `"Too many redirects."`.
+#[derive(Debug)]
+pub struct TooManyRedirects(pub String);
+
+impl std::fmt::Display for TooManyRedirects {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for TooManyRedirects {}
+
+/// Build the over-limit error from the URLs already requested.
+pub fn too_many_redirects(previous: &[reqwest::Url]) -> TooManyRedirects {
+    let mut message = String::from("Too many redirects.");
+    for (index, url) in previous.iter().enumerate() {
+        if index > 0 {
+            message.push_str(", ");
+        }
+        message.push_str(url.as_str());
+    }
+    TooManyRedirects(message)
+}
+
+/// Follow redirects like workerd (at most twenty hops) while refusing hops
+/// to refused literals. Hostname hops pass through to the filtering
+/// resolver, which judges them after DNS. Shared clients use this: their
+/// policies hold no `host:port` entry, so the resolver needs no port to be
+/// exact.
 pub fn follow_redirect_policy(policy: Arc<EgressPolicy>) -> reqwest::redirect::Policy {
     reqwest::redirect::Policy::custom(move |attempt: reqwest::redirect::Attempt| {
-        if attempt.previous().len() >= 10 {
-            return attempt.error("too many redirects");
+        if attempt.previous().len() > 20 {
+            let error = too_many_redirects(attempt.previous());
+            return attempt.error(error);
         }
         if let Err(refusal) = check_redirect_target(&policy, attempt.url()) {
             return attempt.error(FetchRefused(refusal));
@@ -942,8 +968,9 @@ pub fn follow_redirect_policy_pinned(
     pin: HopPort,
 ) -> reqwest::redirect::Policy {
     reqwest::redirect::Policy::custom(move |attempt: reqwest::redirect::Attempt| {
-        if attempt.previous().len() >= 10 {
-            return attempt.error("too many redirects");
+        if attempt.previous().len() > 20 {
+            let error = too_many_redirects(attempt.previous());
+            return attempt.error(error);
         }
         if let Err(refusal) = check_redirect_hop(&policy, &pin, attempt.url()) {
             return attempt.error(FetchRefused(refusal));
@@ -966,8 +993,9 @@ pub fn follow_redirect_policy_pinned_counted(
     charge: SubrequestCharge,
 ) -> reqwest::redirect::Policy {
     reqwest::redirect::Policy::custom(move |attempt: reqwest::redirect::Attempt| {
-        if attempt.previous().len() >= 10 {
-            return attempt.error("too many redirects");
+        if attempt.previous().len() > 20 {
+            let error = too_many_redirects(attempt.previous());
+            return attempt.error(error);
         }
         if let Err(refusal) = check_redirect_hop(&policy, &pin, attempt.url()) {
             return attempt.error(FetchRefused(refusal));
