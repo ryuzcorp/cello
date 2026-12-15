@@ -12693,8 +12693,12 @@ fn op_fetch(
         let timeout_error = format!("fetch: no response head within {fetch_timeout} s");
         let now_ms = unix_now_ms();
         let budget_ms = fetch_timeout.saturating_mul(1_000) as i64;
-        let fetch_deadline_ms =
-            chain_deadline_ms.unwrap_or_else(|| now_ms.saturating_add(budget_ms));
+        // An echoed chain deadline can only shorten the operator budget,
+        // never extend it past a fresh one.
+        let fresh_deadline_ms = now_ms.saturating_add(budget_ms);
+        let fetch_deadline_ms = chain_deadline_ms.map_or(fresh_deadline_ms, |deadline| {
+            deadline.min(fresh_deadline_ms)
+        });
         let remaining_ms = fetch_deadline_ms.saturating_sub(now_ms).max(0);
         if remaining_ms == 0 {
             finish(false, None, Some(timeout_error.clone()));
