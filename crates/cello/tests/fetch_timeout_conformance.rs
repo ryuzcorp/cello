@@ -231,6 +231,31 @@ fn serve_origin(listener: TcpListener, hold: Duration) {
                 write_chunk(&mut stream, CHUNK_BODY);
                 let _ = stream.flush();
                 std::thread::sleep(hold);
+            } else if head.starts_with(b"GET /chain") {
+                // Every hop answers well inside the two-second fetch budget,
+                // but the whole chain lasts longer than it.
+                let request_text = String::from_utf8_lossy(&head);
+                let request_line = request_text.lines().next().unwrap_or_default();
+                let n = request_line
+                    .split("n=")
+                    .nth(1)
+                    .and_then(|rest| rest.split_whitespace().next())
+                    .and_then(|value| value.parse::<u32>().ok())
+                    .unwrap_or(0);
+                std::thread::sleep(Duration::from_millis(700));
+                if n > 0 {
+                    let _ = stream.write_all(
+                        format!(
+                            "HTTP/1.1 302 Found\r\nLocation: /chain?n={}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            n - 1
+                        )
+                        .as_bytes(),
+                    );
+                } else {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    );
+                }
             } else {
                 // `/head`: accept, read the request, answer nothing.
                 std::thread::sleep(hold);
@@ -281,6 +306,28 @@ fn fetch_budget_bounds_the_head_and_not_a_live_body() {
     assert!(
         (FETCH_BUDGET_S * 500..=FETCH_BUDGET_S * 3000).contains(&ms),
         "the head bound fired at {ms} ms, not around {FETCH_BUDGET_S} s: {body}"
+    );
+
+    // One deadline bounds the whole redirect chain, not each hop separately:
+    // every hop answers in 700 ms, below the 2 s budget, but the chain would
+    // take 3.5 s if the budget restarted per hop.
+    let (status, body) = get(&node.public, "/chain").expect("GET /chain");
+    assert_eq!(status, 200, "GET /chain: {body}");
+    let out = json_of(&body);
+    assert_eq!(
+        field(&out, "ok").as_bool(),
+        Some(false),
+        "a redirect chain must share one fetch budget: {body}"
+    );
+    let chain_ms = millis(&out, "ms");
+    assert!(
+        (FETCH_BUDGET_S * 500..=FETCH_BUDGET_S * 1500).contains(&chain_ms),
+        "the chain deadline fired at {chain_ms} ms, not around {FETCH_BUDGET_S} s: {body}"
+    );
+    let chain_error = field(&out, "error").as_str().unwrap_or("");
+    assert!(
+        chain_error.contains("no response head within 2 s"),
+        "the chain timed out with {chain_error:?}"
     );
 
     // A live body outlives the fetch budget: every chunk arrives, and the

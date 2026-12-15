@@ -24,19 +24,15 @@
 //! Enforcement happens on the resolved address at connect time, never on
 //! the hostname string, so DNS rebinding cannot bypass it:
 //!
-//! - `fetch()` resolves the initial URL before sending (precise port
-//!   match), resolves every redirect hop through a filtering
-//!   [`reqwest::dns::Resolve`] that drops refused addresses, and checks
-//!   redirect targets that are IP literals — hyper never consults the
-//!   resolver for literals — in the redirect policy, which knows the
-//!   hop's port and checks it precisely. `host:port` entries match the
-//!   port exactly on every hop: reqwest's resolver never learns the
-//!   destination port, so each request under a port-scoped policy builds
-//!   its own client whose redirect policy and resolver share a pin
-//!   holding the current hop's port, re-pinned from every hop's full
-//!   URL. Policies without port-scoped entries share one client per
-//!   thread, which is exactly equivalent because only port-agnostic
-//!   entries remain to match.
+//! - `fetch()` resolves every request URL before sending (precise port
+//!   match) including literals, then resolves the hostname through a
+//!   filtering [`reqwest::dns::Resolve`] that drops refused addresses.
+//!   `host:port` entries match the port exactly on every hop: reqwest's
+//!   resolver never learns the destination port, so each request under a
+//!   port-scoped policy builds its own client whose resolver is pinned to
+//!   that hop's port. Policies without port-scoped entries share one
+//!   client per thread, which is exactly equivalent because only
+//!   port-agnostic entries remain to match.
 //! - `connect()` and outbound WebSockets resolve, filter, and dial the
 //!   surviving addresses directly as `SocketAddr`s, so no second
 //!   resolution can substitute an unchecked address between check and
@@ -367,8 +363,8 @@ impl std::fmt::Display for EgressRefusal {
 impl std::error::Error for EgressRefusal {}
 
 /// The refusal as reqwest sees it: [`fetch_request_error`] walks the
-/// error chain for this type the way it walks for the redirect limit,
-/// so the marker survives reqwest's top-level message.
+/// error chain for this type, so the marker survives reqwest's top-level
+/// message.
 pub struct FetchRefused(pub EgressRefusal);
 
 impl std::fmt::Debug for FetchRefused {
@@ -713,11 +709,10 @@ impl EgressPolicy {
         })
     }
 
-    /// The verdict where no DNS is possible (the redirect policy runs in
-    /// a synchronous callback): IP, CIDR, and IP:port allowlist entries
-    /// plus the container exemption. Hostname allowlist entries cannot be
-    /// resolved here and never match, so a redirect to a bare IP literal
-    /// needs an IP or CIDR entry.
+    /// The verdict where no DNS is possible: IP, CIDR, and IP:port
+    /// allowlist entries plus the container exemption. Hostname allowlist
+    /// entries cannot be resolved here and never match, so a failure to
+    /// resolve a literal form needs an IP or CIDR entry.
     pub fn check_endpoint_sync(
         &self,
         host: &str,
@@ -804,29 +799,6 @@ pub enum HostCheckError {
     Resolve(String),
 }
 
-/// Check one redirect hop's target. Hostnames pass through: the resolver
-/// checks them after DNS at connect time. IP literals never reach the
-/// resolver, so they are checked here, where the hop's port is known.
-pub fn check_redirect_target(
-    policy: &EgressPolicy,
-    url: &reqwest::Url,
-) -> Result<(), EgressRefusal> {
-    if policy.is_open() {
-        return Ok(());
-    }
-    let Some(host) = url.host_str() else {
-        return Ok(());
-    };
-    let trimmed = host.trim_start_matches('[').trim_end_matches(']');
-    let Ok(ip) = trimmed.parse::<IpAddr>() else {
-        return Ok(());
-    };
-    let Some(port) = url.port_or_known_default() else {
-        return Ok(());
-    };
-    policy.check_endpoint_sync(host, ip, port)
-}
-
 /// Judge a fetch URL before anything is sent: literals precisely,
 /// hostnames after resolution (which also warms the cache the reqwest
 /// resolver shares, closing the rebinding window between check and
@@ -856,57 +828,13 @@ pub async fn check_fetch_url(policy: &EgressPolicy, url: &str) -> Result<(), Egr
     }
 }
 
-/// Workerd's over-limit redirect error: its TypeError text names every URL
-/// requested in the chain, in order, after `"Too many redirects."`.
-#[derive(Debug)]
-pub struct TooManyRedirects(pub String);
-
-impl std::fmt::Display for TooManyRedirects {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for TooManyRedirects {}
-
-/// Build the over-limit error from the URLs already requested.
-pub fn too_many_redirects(previous: &[reqwest::Url]) -> TooManyRedirects {
-    let mut message = String::from("Too many redirects.");
-    for (index, url) in previous.iter().enumerate() {
-        if index > 0 {
-            message.push_str(", ");
-        }
-        message.push_str(url.as_str());
-    }
-    TooManyRedirects(message)
-}
-
-/// Follow redirects like workerd (at most twenty hops) while refusing hops
-/// to refused literals. Hostname hops pass through to the filtering
-/// resolver, which judges them after DNS. Shared clients use this: their
-/// policies hold no `host:port` entry, so the resolver needs no port to be
-/// exact.
-pub fn follow_redirect_policy(policy: Arc<EgressPolicy>) -> reqwest::redirect::Policy {
-    reqwest::redirect::Policy::custom(move |attempt: reqwest::redirect::Attempt| {
-        if attempt.previous().len() > 20 {
-            let error = too_many_redirects(attempt.previous());
-            return attempt.error(error);
-        }
-        if let Err(refusal) = check_redirect_target(&policy, attempt.url()) {
-            return attempt.error(FetchRefused(refusal));
-        }
-        attempt.follow()
-    })
-}
-
-/// The destination port of the current fetch hop, shared between one
-/// request's redirect policy and its filtering resolver. The redirect
-/// policy sees every hop's full URL and re-pins the port before
-/// following; the resolver matches `host:port` allowlist entries against
-/// it. The pin starts at the initial request's port, so the initial hop
-/// and every redirect hop match the port exactly. A pin is single-use:
-/// each request builds its own client holding its own pin, so concurrent
-/// requests to one host on different ports can never share it.
+/// The destination port of the current fetch hop, shared by one request's
+/// filtering resolver and pre-send check. The resolver matches `host:port`
+/// allowlist entries against it, and the harness sends each redirect hop
+/// as a fresh request with its own pin for that hop's port, so every hop
+/// matches the port exactly. A pin is single-use: each request builds its
+/// own client holding its own pin, so concurrent requests to one host on
+/// different ports can never share it.
 #[derive(Clone, Debug)]
 pub struct HopPort(Arc<AtomicU16>);
 
@@ -927,10 +855,6 @@ impl HopPort {
     fn get(&self) -> u16 {
         self.0.load(Ordering::SeqCst)
     }
-
-    fn set(&self, port: u16) {
-        self.0.store(port, Ordering::SeqCst);
-    }
 }
 
 /// The initial hop's port for a tenant fetch client pin: the URL's
@@ -943,69 +867,6 @@ pub fn initial_hop_port(url: &str) -> u16 {
         .ok()
         .and_then(|parsed| parsed.port_or_known_default())
         .unwrap_or(0)
-}
-
-/// Judge one redirect hop for a pinned client: re-pin the hop port from
-/// the hop's full URL, then refuse refused literals. Hostname hops pass
-/// through to the pinned resolver, which judges them after DNS against
-/// the re-pinned port.
-pub fn check_redirect_hop(
-    policy: &EgressPolicy,
-    pin: &HopPort,
-    url: &reqwest::Url,
-) -> Result<(), EgressRefusal> {
-    if let Some(hop_port) = url.port_or_known_default() {
-        pin.set(hop_port);
-    }
-    check_redirect_target(policy, url)
-}
-
-/// Follow redirects like [`follow_redirect_policy`], re-pinning the hop
-/// port from every hop's full URL so `host:port` entries match exactly.
-/// Per-request clients use this with their own pin.
-pub fn follow_redirect_policy_pinned(
-    policy: Arc<EgressPolicy>,
-    pin: HopPort,
-) -> reqwest::redirect::Policy {
-    reqwest::redirect::Policy::custom(move |attempt: reqwest::redirect::Attempt| {
-        if attempt.previous().len() > 20 {
-            let error = too_many_redirects(attempt.previous());
-            return attempt.error(error);
-        }
-        if let Err(refusal) = check_redirect_hop(&policy, &pin, attempt.url()) {
-            return attempt.error(FetchRefused(refusal));
-        }
-        attempt.follow()
-    })
-}
-
-/// The per-hop subrequest charge for a pinned counting client: the fetch
-/// op supplies the invocation's charge, which the policy calls after the
-/// egress check on every followed hop.
-pub type SubrequestCharge = Arc<dyn Fn() -> Result<(), String> + Send + Sync>;
-
-/// Follow redirects like [`follow_redirect_policy_pinned`], additionally
-/// charging one subrequest per followed hop. Per-request counting
-/// clients use this with their own pin.
-pub fn follow_redirect_policy_pinned_counted(
-    policy: Arc<EgressPolicy>,
-    pin: HopPort,
-    charge: SubrequestCharge,
-) -> reqwest::redirect::Policy {
-    reqwest::redirect::Policy::custom(move |attempt: reqwest::redirect::Attempt| {
-        if attempt.previous().len() > 20 {
-            let error = too_many_redirects(attempt.previous());
-            return attempt.error(error);
-        }
-        if let Err(refusal) = check_redirect_hop(&policy, &pin, attempt.url()) {
-            return attempt.error(FetchRefused(refusal));
-        }
-        // A refused literal never reaches the charge: the hop dies above.
-        if let Err(error) = charge() {
-            return attempt.error(crate::js::RedirectSubrequestLimit(error));
-        }
-        attempt.follow()
-    })
 }
 
 /// The shared hostname resolution: test overrides, then a short-lived
@@ -1090,8 +951,8 @@ fn test_dns_lookup(host: &str) -> Option<Vec<IpAddr>> {
 /// A reqwest resolver that enforces the tenant policy after DNS: public
 /// addresses pass, denied addresses pass only when allowlisted for the
 /// pinned hop port or naming one of this node's containers. Refusing
-/// everything fails the request, which is what makes redirect hops
-/// re-check per hop.
+/// everything fails one request/hop, and the harness sends every redirect
+/// hop as a fresh request through this resolver.
 #[derive(Debug)]
 pub struct EgressResolver {
     policy: Arc<EgressPolicy>,
@@ -1167,9 +1028,8 @@ impl reqwest::dns::Resolve for EgressResolver {
 /// it always has, proxy handling included. Public mode installs the
 /// filtering resolver, pinned to the hop port, and disables proxies
 /// outright: through a proxy the target would resolve with the proxy's
-/// DNS instead of the checked one, and redirect hops would expose only
-/// the proxy's address to the resolver, so a proxied tenant fetch cannot
-/// be policed.
+/// DNS instead of the checked one, so a proxied tenant fetch cannot be
+/// policed.
 pub fn apply_tenant_policy(
     builder: reqwest::ClientBuilder,
     policy: &Arc<EgressPolicy>,
@@ -1718,9 +1578,9 @@ mod tests {
         let name = reqwest::dns::Name::from_str("egress-target-3.test").unwrap();
         let addrs: Vec<SocketAddr> = resolver.resolve(name).await.unwrap().collect();
         assert_eq!(addrs, vec![SocketAddr::new(ip("10.46.0.9"), 0)]);
-        // Pinned anywhere else, the same address is refused: the
-        // redirect policy re-pins per hop, so a hop to another port
-        // never inherits this entry.
+        // Pinned anywhere else, the same address is refused: each hop's
+        // request re-pins its own client, so a hop to another port never
+        // inherits this entry.
         let resolver = EgressResolver::new(policy.clone(), HopPort::new(80));
         let name = reqwest::dns::Name::from_str("egress-target-3.test").unwrap();
         let Err(error) = resolver.resolve(name).await else {
@@ -1736,53 +1596,12 @@ mod tests {
     }
 
     #[test]
-    fn redirect_hops_repin_the_port_from_the_full_url() {
-        let policy = public("egress-store-hop.test:9000");
-        let pin = HopPort::new(9000);
-        let hop = |url: &str| check_redirect_hop(&policy, &pin, &url::Url::parse(url).unwrap());
-        // Hostname hops pass through with the pin moved to the hop's
-        // port, explicit or scheme-default.
-        assert!(hop("http://egress-store-hop.test:80/next").is_ok());
-        assert_eq!(pin.get(), 80);
-        assert!(hop("https://egress-store-hop.test/next").is_ok());
-        assert_eq!(pin.get(), 443);
-        // Literal hops re-pin too, then judge the literal precisely.
-        assert!(hop("http://10.9.8.7:9000/next").is_err());
-        assert_eq!(pin.get(), 9000);
-        // Open mode still passes everything through.
-        assert!(check_redirect_hop(
-            &open(),
-            &pin,
-            &url::Url::parse("http://127.0.0.1/x").unwrap()
-        )
-        .is_ok());
-    }
-
-    #[test]
     fn initial_hop_port_resolves_explicit_and_default_ports() {
         assert_eq!(initial_hop_port("http://store:9000/x"), 9000);
         assert_eq!(initial_hop_port("http://store/x"), 80);
         assert_eq!(initial_hop_port("https://store/x"), 443);
         assert_eq!(initial_hop_port("http://store:80/x"), 80);
         assert_eq!(initial_hop_port("not a url"), 0);
-    }
-
-    #[test]
-    fn redirect_targets_check_literals_and_pass_hostnames_through() {
-        let policy = public("10.9.8.7:9000,192.168.0.0/16");
-        let check = |url: &str| check_redirect_target(&policy, &url::Url::parse(url).unwrap());
-        // A private literal on a non-allowlisted port is refused.
-        assert!(check("http://10.9.8.7:9001/next").is_err());
-        assert!(check("http://127.0.0.1:8080/next").is_err());
-        assert!(check("http://[::1]:8080/next").is_err());
-        assert!(check("http://[::ffff:10.0.0.1]:80/next").is_err());
-        // The allowlisted literal passes, on its port only.
-        assert!(check("http://10.9.8.7:9000/next").is_ok());
-        assert!(check("http://192.168.4.5:1234/next").is_ok());
-        // Hostnames pass through to the resolver, which judges them
-        // after DNS; public literals pass outright.
-        assert!(check("http://example.com/next").is_ok());
-        assert!(check("http://93.184.216.34/next").is_ok());
     }
 
     #[tokio::test]
@@ -2015,130 +1834,6 @@ mod tests {
             "the proxy listener must see no connection"
         );
         proxy_task.abort();
-    }
-
-    /// Serve up to `max_conns` sequential connections, answering each
-    /// from its request path; return the paths seen.
-    async fn serve_paths(
-        listener: tokio::net::TcpListener,
-        max_conns: usize,
-        respond: impl Fn(&str) -> Vec<u8>,
-    ) -> Vec<String> {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let mut seen = Vec::new();
-        for _ in 0..max_conns {
-            let Ok((mut stream, _)) = listener.accept().await else {
-                break;
-            };
-            let mut request = Vec::new();
-            let mut buf = [0u8; 1024];
-            while let Ok(n) = stream.read(&mut buf).await {
-                if n == 0 {
-                    break;
-                }
-                request.extend_from_slice(&buf[..n]);
-                if request.windows(4).any(|w| w == b"\r\n\r\n") {
-                    break;
-                }
-            }
-            let text = String::from_utf8_lossy(&request);
-            let path = text
-                .lines()
-                .next()
-                .and_then(|line| line.split_whitespace().nth(1))
-                .unwrap_or("/")
-                .to_string();
-            if stream.write_all(&respond(&path)).await.is_err() {
-                break;
-            }
-            stream.shutdown().await.ok();
-            seen.push(path);
-        }
-        seen
-    }
-
-    /// Walk a reqwest error chain for the fetch refusal, as the op's
-    /// error mapping does.
-    fn find_fetch_refused(error: &reqwest::Error) -> Option<String> {
-        let mut source: &(dyn std::error::Error + 'static) = error;
-        loop {
-            if let Some(refused) = source.downcast_ref::<FetchRefused>() {
-                return Some(refused.to_string());
-            }
-            source = source.source()?;
-        }
-    }
-
-    #[tokio::test]
-    async fn allowlisted_host_port_is_exact_on_every_hop() {
-        set_test_dns("egress-store-m2.test", vec![ip("127.0.0.1")]);
-        let store = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let allowed = store.local_addr().unwrap().port();
-        let other = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let wrong = other.local_addr().unwrap().port();
-        let redirect_to = format!("http://egress-store-m2.test:{wrong}/fin");
-        let store_task = tokio::spawn(async move {
-            serve_paths(store, 2, |path| match path {
-                "/start" => format!(
-                    "HTTP/1.1 302 Found\r\nLocation: {redirect_to}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                )
-                .into_bytes(),
-                _ => b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\nstore-ok"
-                    .to_vec(),
-            })
-            .await
-        });
-        let other_task = tokio::spawn(async move {
-            serve_paths(other, 1, |_| {
-                b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\nwrong-port"
-                    .to_vec()
-            })
-            .await
-        });
-        let policy = Arc::new(public(&format!("egress-store-m2.test:{allowed}")));
-        // One pinned client per request, as the fetch op builds them:
-        // the pin starts at the request's own initial port.
-        let client_for = |url: &str| {
-            let pin = HopPort::new(initial_hop_port(url));
-            apply_tenant_policy(
-                reqwest::Client::builder()
-                    .redirect(follow_redirect_policy_pinned(policy.clone(), pin.clone())),
-                &policy,
-                pin,
-            )
-            .build()
-            .unwrap()
-        };
-        // The redirect carries the full next URL: a hop to the allowed
-        // host on any other port is refused, before any dial.
-        let start = format!("http://egress-store-m2.test:{allowed}/start");
-        assert!(check_fetch_url(&policy, &start).await.is_ok());
-        let Err(error) = client_for(&start).get(&start).send().await else {
-            panic!("a redirect to the allowed host on another port must be refused");
-        };
-        let refused = find_fetch_refused(&error).expect("the refusal marker");
-        assert!(refused.starts_with(FETCH_REFUSAL_MARKER), "{refused}");
-        assert!(refused.contains("egress-store-m2.test"), "{refused}");
-        assert!(
-            !other_task.is_finished(),
-            "the refused hop must never be dialed"
-        );
-        // The initial hop is judged on its own port too.
-        let direct = format!("http://egress-store-m2.test:{wrong}/fin");
-        assert!(check_fetch_url(&policy, &direct).await.is_err());
-        // And the allowlisted endpoint itself keeps working.
-        let ok = format!("http://egress-store-m2.test:{allowed}/ok");
-        assert!(check_fetch_url(&policy, &ok).await.is_ok());
-        let response = client_for(&ok)
-            .get(&ok)
-            .send()
-            .await
-            .expect("allowed fetch");
-        assert_eq!(response.text().await.unwrap(), "store-ok");
-        let seen = store_task.await.unwrap();
-        assert_eq!(seen, vec!["/start".to_string(), "/ok".to_string()]);
-        other_task.abort();
-        clear_test_dns("egress-store-m2.test");
     }
 
     #[tokio::test]

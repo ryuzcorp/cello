@@ -481,6 +481,11 @@ export const cases = [
   // #398: redirect: "follow" on DO-stub and brokered globalOutbound fetches.
   { name: "fetch-redirect-follow-targets/stub", fixture: "fetch-redirect-follow-targets", path: "/stub" },
   { name: "fetch-redirect-follow-targets/loader-global", fixture: "fetch-redirect-follow-targets", path: "/loader-global" },
+  { name: "fetch-redirect-follow-targets/wrapper", fixture: "fetch-redirect-follow-targets", path: "/wrapper" },
+  { name: "fetch-redirect-follow-targets/loader-global-wrapper", fixture: "fetch-redirect-follow-targets", path: "/loader-global-wrapper" },
+  { name: "fetch-redirect-follow-targets/direct-invalid", fixture: "fetch-redirect-follow-targets", path: "/direct-invalid" },
+  { name: "fetch-redirect-follow-targets/service-stream", fixture: "fetch-redirect-follow-targets", path: "/service-stream" },
+  { name: "fetch-redirect-follow-targets/service-cf", fixture: "fetch-redirect-follow-targets", path: "/service-cf" },
   { name: "fetch-cf-option", fixture: "fetchapi", path: "/fetch/cf-option" },
   { name: "fetch-gzip", fixture: "fetchapi", path: "/fetch/gzip" },
   { name: "fetch-not-found", fixture: "fetchapi", path: "/fetch/not-found" },

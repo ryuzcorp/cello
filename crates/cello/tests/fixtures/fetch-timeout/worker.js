@@ -38,6 +38,18 @@ const wholeStream = async () => {
   }
 };
 
+/// A redirect chain whose every hop answers inside the fetch budget: the
+/// whole chain must still share one deadline, not restart it per hop.
+const redirectChain = async () => {
+  const started = Date.now();
+  try {
+    const res = await fetch(ORIGIN + "/chain?n=4");
+    return { ok: true, status: res.status, ms: Date.now() - started };
+  } catch (error) {
+    return { ok: false, ms: Date.now() - started, error: message(error) };
+  }
+};
+
 /// A body that starts and then stalls: the first chunk arrives, then the
 /// read has to end at the stream idle deadline instead of pinning the
 /// isolate.
@@ -75,6 +87,9 @@ export default {
     }
     if (p === "/stall") {
       return Response.json(await stalls());
+    }
+    if (p === "/chain") {
+      return Response.json(await redirectChain());
     }
     return Response.json({ ok: false, error: `unknown path ${p}` });
   },

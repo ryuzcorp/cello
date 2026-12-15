@@ -971,31 +971,9 @@ mod tenant_tls_tests {
     }
 }
 
-/// The tenant `fetch()` client for `redirect: "follow"`: the default
-/// client in open mode, and the policy-enforcing client (filtering
-/// resolver plus a redirect policy that refuses refused literals) in
-/// public mode. Shared across requests, so only for policies without
-/// port-scoped entries; anything port-scoped takes a pinned client.
-fn tenant_follow_client() -> reqwest::Client {
-    let policy = crate::egress::EgressPolicy::global();
-    if policy.is_open() {
-        return tenant_tls(reqwest::Client::builder())
-            .build()
-            .expect("build the open tenant fetch client");
-    }
-    debug_assert!(
-        !policy.has_port_scoped_entries(),
-        "port-scoped policies take pinned per-request clients"
-    );
-    tenant_tls(crate::egress::apply_tenant_policy(
-        reqwest::Client::builder().redirect(crate::egress::follow_redirect_policy(policy.clone())),
-        &policy,
-        crate::egress::HopPort::unpinned(),
-    ))
-    .build()
-    .expect("build the tenant fetch client")
-}
-
+/// The tenant `fetch()` client for one host hop: no native redirect policy,
+/// because the harness follows redirects one hop at a time. Shared across
+/// requests, so only for policies without port-scoped entries.
 fn tenant_manual_client() -> reqwest::Client {
     let policy = crate::egress::EgressPolicy::global();
     debug_assert!(
@@ -1011,32 +989,17 @@ fn tenant_manual_client() -> reqwest::Client {
     .expect("build the tenant manual-redirect fetch client")
 }
 
-/// The tenant `fetch()` client for one request under a port-scoped
-/// policy: the filtering resolver and the redirect policy share a pin
-/// starting at the initial request's port, so `host:port` entries match
-/// exactly on the initial hop and every redirect hop. Built per request
-/// because only the request knows its port; single-use, never shared.
+/// The tenant `fetch()` client for one request under a port-scoped policy:
+/// the filtering resolver is pinned to the hop's port so `host:port` entries
+/// match exactly. Built per request because only the request knows its port;
+/// single-use, never shared.
 fn tenant_pinned_client(
     policy: &Arc<crate::egress::EgressPolicy>,
-    redirect: &str,
     initial_port: u16,
-    charge_subrequest: Option<crate::egress::SubrequestCharge>,
 ) -> reqwest::Client {
     let pin = crate::egress::HopPort::new(initial_port);
-    let redirect_policy = match redirect {
-        "follow" => match charge_subrequest {
-            Some(charge) => crate::egress::follow_redirect_policy_pinned_counted(
-                Arc::clone(policy),
-                pin.clone(),
-                charge,
-            ),
-            None => crate::egress::follow_redirect_policy_pinned(Arc::clone(policy), pin.clone()),
-        },
-        "manual" | "error" => reqwest::redirect::Policy::none(),
-        _ => unreachable!("the redirect mode was validated above"),
-    };
     tenant_tls(crate::egress::apply_tenant_policy(
-        reqwest::Client::builder().redirect(redirect_policy),
+        reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()),
         policy,
         pin,
     ))
@@ -1047,20 +1010,8 @@ fn tenant_pinned_client(
 thread_local! {
     // One outbound HTTP client per JS thread — building it per fetch rebuilds
     // the TLS stack every call (async-op-hazards.md).
-    static HTTP: reqwest::Client = tenant_follow_client();
     static HTTP_MANUAL: reqwest::Client = tenant_manual_client();
 }
-
-#[derive(Debug)]
-pub(crate) struct RedirectSubrequestLimit(pub(crate) String);
-
-impl std::fmt::Display for RedirectSubrequestLimit {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for RedirectSubrequestLimit {}
 
 fn fetch_type_error(message: String, type_error: bool) -> String {
     if type_error {
@@ -1143,12 +1094,6 @@ fn fetch_request_error(error: &reqwest::Error, type_error: bool) -> String {
     let mut connection_lost = false;
     let mut io_error = None;
     loop {
-        if let Some(redirects) = source.downcast_ref::<crate::egress::TooManyRedirects>() {
-            return fetch_type_error(redirects.0.clone(), true);
-        }
-        if let Some(limit) = source.downcast_ref::<RedirectSubrequestLimit>() {
-            return limit.0.clone();
-        }
         // A policy refusal carries the marker the harness translates to
         // `TypeError`; it must survive reqwest's top-level message.
         if let Some(refused) = source.downcast_ref::<crate::egress::FetchRefused>() {
@@ -12510,6 +12455,12 @@ fn op_fetch(
             && length.fract() == 0.0)
             .then_some(length as u64)
     });
+    // The harness carries the redirect chain's start timestamp across every
+    // follow-up hop, so one CELLO_FETCH_TIMEOUT_S budget bounds the whole
+    // chain instead of restarting for each hop.
+    let chain_start_ms = args.get(8).number_value(scope).and_then(|start| {
+        (start.is_finite() && start > 0.0 && start <= i64::MAX as f64).then_some(start as i64)
+    });
     let mut body_guard = match body.as_ref().and_then(RequestBody::stream_id) {
         Some(stream_id) => match transfer_own_body_stream(scope, stream_id) {
             Some(guard) => guard,
@@ -12518,10 +12469,10 @@ fn op_fetch(
         None => RequestBodyGuard(None),
     };
     // Request validates this value in the harness, but the native op is a
-    // separate trust boundary. Keep this match exhaustive so a future direct
-    // caller cannot turn an unknown mode into redirect-following behavior.
+    // separate trust boundary. The harness resolves follow into one manual
+    // host hop per redirect, so the host only ever sees manual or error.
     match redirect.as_str() {
-        "follow" | "manual" | "error" => {}
+        "manual" | "error" => {}
         other => return loader_throw(scope, &format!("fetch: unknown redirect mode {other}")),
     }
     if let EgressPolicy::Broker(broker) = egress {
@@ -12619,30 +12570,9 @@ fn op_fetch(
         // Port-scoped entries match exactly only against the request's
         // own hop port, which no shared client knows, so the request
         // builds its own pinned client.
-        let charge =
-            (redirect.as_str() == "follow" && context.subrequest_limit.is_some()).then(|| {
-                let context = Arc::downgrade(&context);
-                let charge: crate::egress::SubrequestCharge = Arc::new(move || {
-                    context
-                        .upgrade()
-                        .map(|context| context.charge_subrequest())
-                        .unwrap_or(Ok(()))
-                });
-                charge
-            });
-        tenant_pinned_client(
-            &egress_policy,
-            redirect.as_str(),
-            crate::egress::initial_hop_port(&url),
-            charge,
-        )
+        tenant_pinned_client(&egress_policy, crate::egress::initial_hop_port(&url))
     } else {
-        match redirect.as_str() {
-            "follow" if context.subrequest_limit.is_some() => context.redirect_counting_client(),
-            "follow" => HTTP.with(|client| client.clone()),
-            "manual" | "error" => HTTP_MANUAL.with(|client| client.clone()),
-            _ => unreachable!("the redirect mode was validated above"),
-        }
+        HTTP_MANUAL.with(|client| client.clone())
     };
     // The creating context, read here while JS is still running: the op
     // future resolves on whatever worker polls it, far from any CPED.
@@ -12758,11 +12688,21 @@ fn op_fetch(
             // `validate` refuses anything past the day ceiling; the clamp keeps
             // a caller that skipped it from storing a bound that never fires.
             .min(crate::env_vars::MAX_TIMEOUT_SECONDS);
-        // The hop chain is reqwest's, so `Response::url()` is the only
-        // record of where a followed redirect landed; comparing it with the
-        // URL this op was asked for is how `Response.redirected` is derived
-        // (a chain that returns to the exact same URL is indistinguishable
-        // here, which reqwest does not expose).
+        let timeout_error = format!("fetch: no response head within {fetch_timeout} s");
+        let head_timeout = match chain_start_ms {
+            Some(start) => {
+                let elapsed_ms = unix_now_ms().saturating_sub(start).max(0) as u64;
+                let budget_ms = fetch_timeout.saturating_mul(1_000);
+                if elapsed_ms >= budget_ms {
+                    finish(false, None, Some(timeout_error.clone()));
+                    return Err(timeout_error);
+                }
+                std::time::Duration::from_millis(budget_ms - elapsed_ms)
+            }
+            None => std::time::Duration::from_secs(fetch_timeout),
+        };
+        // This host op sends one hop; the harness owns the redirect chain and
+        // derives `Response.redirected`/`url` from the final hop's URL.
         let requested_url = reqwest::Url::parse(&url).ok();
         let mut rb = client.request(m, &url);
         // The host frames every subrequest body itself, as workerd does: a
@@ -12825,15 +12765,13 @@ fn op_fetch(
         // this point the response body is a registered stream, and
         // `__http_stream_cancel` is what ends it.
         let send = async move {
-            match crate::asyncrt::timeout(std::time::Duration::from_secs(fetch_timeout), rb.send())
-                .await
-            {
+            match crate::asyncrt::timeout(head_timeout, rb.send()).await {
                 Ok(Ok(response)) => Ok(response),
                 Ok(Err(error)) => Err(fetch_request_error(
                     &error,
                     compat.fetch_invalid_response_type_error,
                 )),
-                Err(_) => Err(format!("fetch: no response head within {fetch_timeout} s")),
+                Err(_) => Err(timeout_error),
             }
         };
         let (sent, torn_down) = crate::asyncrt::select_biased! {
@@ -15387,10 +15325,6 @@ pub struct IoContext {
     /// spend one another's allowance.
     subrequest_limit: Option<u32>,
     subrequests: AtomicUsize,
-    /// A request-scoped client counts redirects against this request. A weak
-    /// capture avoids a client/context cycle, and one client retains the
-    /// connection pool across all fetches in the invocation.
-    redirect_client: OnceLock<reqwest::Client>,
     cpu_limit_nanos: Option<u64>,
     cpu_used_nanos: AtomicU64,
     cpu_turn: Mutex<Option<CpuTurnStart>>,
@@ -15468,52 +15402,6 @@ impl IoContext {
     fn cpu_limit_ms(&self) -> Option<u32> {
         self.cpu_limit_nanos
             .and_then(|limit| u32::try_from(limit / 1_000_000).ok())
-    }
-
-    /// The counting client for a context whose policy has no
-    /// port-scoped entries; anything port-scoped takes a pinned
-    /// per-request counting client from the fetch op instead.
-    fn redirect_counting_client(self: &Arc<Self>) -> reqwest::Client {
-        self.redirect_client
-            .get_or_init(|| {
-                let context = Arc::downgrade(self);
-                let policy = crate::egress::EgressPolicy::global();
-                debug_assert!(
-                    policy.is_open() || !policy.has_port_scoped_entries(),
-                    "port-scoped policies take pinned per-request clients"
-                );
-                let redirect_policy = policy.clone();
-                let builder = reqwest::Client::builder().redirect(
-                    reqwest::redirect::Policy::custom(move |attempt| {
-                        if attempt.previous().len() > 20 {
-                            let error = crate::egress::too_many_redirects(attempt.previous());
-                            return attempt.error(error);
-                        }
-                        // A refused literal never reaches the resolver,
-                        // so the redirect policy refuses it here, where
-                        // the hop's port is known.
-                        if let Err(refusal) =
-                            crate::egress::check_redirect_target(&redirect_policy, attempt.url())
-                        {
-                            return attempt.error(crate::egress::FetchRefused(refusal));
-                        }
-                        if let Some(context) = context.upgrade() {
-                            if let Err(error) = context.charge_subrequest() {
-                                return attempt.error(RedirectSubrequestLimit(error));
-                            }
-                        }
-                        attempt.follow()
-                    }),
-                );
-                crate::egress::apply_tenant_policy(
-                    builder,
-                    &policy,
-                    crate::egress::HopPort::unpinned(),
-                )
-                .build()
-                .expect("build the redirect-counting HTTP client")
-            })
-            .clone()
     }
 
     /// Spend one subrequest from this invocation before the operation leaves
@@ -15727,7 +15615,6 @@ impl IoContext {
             pending_events: Mutex::new(HashSet::new()),
             subrequest_limit: limits.and_then(|limits| limits.sub_requests),
             subrequests: AtomicUsize::new(0),
-            redirect_client: OnceLock::new(),
             cpu_limit_nanos: limits
                 .and_then(|limits| limits.cpu_ms)
                 .map(|milliseconds| u64::from(milliseconds).saturating_mul(1_000_000)),
@@ -15767,7 +15654,6 @@ impl IoContext {
                 .resource_limits
                 .and_then(|limits| limits.sub_requests),
             subrequests: AtomicUsize::new(0),
-            redirect_client: OnceLock::new(),
             cpu_limit_nanos: runtime_state
                 .resource_limits
                 .and_then(|limits| limits.cpu_ms)
@@ -15824,7 +15710,6 @@ impl IoContext {
             pending_events: Mutex::new(HashSet::new()),
             subrequest_limit: limits.and_then(|limits| limits.sub_requests),
             subrequests: AtomicUsize::new(0),
-            redirect_client: OnceLock::new(),
             cpu_limit_nanos: limits
                 .and_then(|limits| limits.cpu_ms)
                 .map(|milliseconds| u64::from(milliseconds).saturating_mul(1_000_000)),
