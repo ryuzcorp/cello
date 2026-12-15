@@ -8010,6 +8010,11 @@ impl Worker {
             config: config.clone(),
         }));
         isolate.add_near_heap_limit_callback(near_heap_limit, heap_limit_state_ptr);
+        let startup_cpu_ms = config
+            .resource_limits
+            .and_then(|limits| limits.cpu_ms)
+            .unwrap_or(DEFAULT_CPU_LIMIT_MS);
+        let isolate_handle = isolate.thread_safe_handle();
         let (context, fetch) = {
             v8::scope!(let hs, &mut isolate);
             let context = v8::Context::new(hs, Default::default());
@@ -8023,6 +8028,16 @@ impl Worker {
             let cs = &mut v8::ContextScope::new(hs, context);
             let tc = std::pin::pin!(v8::TryCatch::new(cs));
             let scope = &mut tc.init();
+            // Module compilation and top-level evaluation run before any
+            // request turn exists, so arm the same CPU watchdog here. A
+            // top-level spin must terminate by its CPU budget instead of
+            // wedging the worker pool's maintenance lock forever.
+            let _startup_watchdog = CpuWatchdog::start(
+                Some(Duration::from_millis(u64::from(startup_cpu_ms))),
+                Some(startup_cpu_ms),
+                isolate_handle,
+                runtime_state.clone(),
+            );
 
             let arguments = install_ops(scope);
             // A global, so it must exist before the harness and module
@@ -18639,6 +18654,71 @@ export function meta() {
                 name_of(&answer["resolvePercent"]),
                 "file:///bundle/%66oo.js"
             );
+        });
+    }
+
+    #[test]
+    fn top_level_spin_is_stopped_by_the_startup_cpu_watchdog() {
+        on_engine_thread(|| {
+            for attempt in 0..2 {
+                let config = WorkerConfig::new(WorkerConfigOptions {
+                    src:
+                        "while (true) {} export default { fetch() { return new Response('ok'); } };"
+                            .to_string(),
+                    script_name: "startup-spin".to_string(),
+                    do_classes: Vec::new(),
+                    bindings: Vec::new(),
+                    r2_bindings: Vec::new(),
+                    d1_bindings: Vec::new(),
+                    kv_bindings: Vec::new(),
+                    queue_bindings: Vec::new(),
+                    queue_consumers: Vec::new(),
+                    workflow_bindings: Vec::new(),
+                    vars: Vec::new(),
+                    node: String::new(),
+                    modules: Vec::new(),
+                    compat: Compat::default(),
+                })
+                .with_cpu_limit(100);
+                let error = match Worker::load_config(Arc::new(config)) {
+                    Ok(_) => panic!("top-level spin must fail activation"),
+                    Err(error) => format!("{error:#}"),
+                };
+                assert!(
+                    error.contains("CPU limit"),
+                    "attempt {attempt}: startup spin must end via the CPU watchdog: {error}"
+                );
+            }
+        });
+    }
+
+    /// A start that makes progress under the CPU limit (even with wall-clock
+    /// scheduling delays) still loads; the watchdog measures CPU time, not
+    /// wall time.
+    #[test]
+    fn progressing_start_completes_under_the_startup_cpu_watchdog() {
+        on_engine_thread(|| {
+            let config = WorkerConfig::new(WorkerConfigOptions {
+                src:
+                    "const x = Array.from({ length: 4000 }, (_, i) => i).reduce((a, b) => a + b, 0);
+                      export default { fetch() { return new Response(String(x)); } };"
+                        .to_string(),
+                script_name: "startup-progress".to_string(),
+                do_classes: Vec::new(),
+                bindings: Vec::new(),
+                r2_bindings: Vec::new(),
+                d1_bindings: Vec::new(),
+                kv_bindings: Vec::new(),
+                queue_bindings: Vec::new(),
+                queue_consumers: Vec::new(),
+                workflow_bindings: Vec::new(),
+                vars: Vec::new(),
+                node: String::new(),
+                modules: Vec::new(),
+                compat: Compat::default(),
+            })
+            .with_cpu_limit(1000);
+            Worker::load_config(Arc::new(config)).expect("progressing start loads under the limit");
         });
     }
 

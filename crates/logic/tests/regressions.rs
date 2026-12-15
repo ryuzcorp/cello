@@ -14,6 +14,7 @@ use cello_logic::{
     on_event, pressure, CasGuard, CasOutcome, Channel, Config, Effect, Event, Failure,
     LeaseCasOutcome, LocalCell, NodeLeaseRecord, NodeLeaseSpec, OwnerRecord, OwnershipOnEvict,
     Probe, ProofSource, RequestError, RestoreOutcome, State, Timer, WakeHintScope, WebSocketKind,
+    RUNTIME_START_DEADLINE_MS,
 };
 use std::collections::{BTreeMap, VecDeque};
 
@@ -3625,6 +3626,170 @@ fn an_alarm_due_after_the_lease_lapsed_waits_for_its_successor() {
             .iter()
             .any(|effect| matches!(effect, Effect::Halt { .. })),
         "the lapse ends in a halt, not a node that keeps running without authority: {effects:?}"
+    );
+    shell.state.validate().expect("state invariant");
+}
+
+/// The operation deadline bounds waits on store work, not the CPU-bound
+/// isolate start. Under host CPU contention a healthy start can outlive the
+/// wall deadline while making progress; expiring it failed cold activation
+/// and left cron schedules unarmed. Fail-before: the start's op was given an
+/// OperationDeadline timer.
+#[test]
+fn a_runtime_start_is_not_failed_by_the_operation_deadline() {
+    let mut shell = Shell::new(2, |effect| {
+        matches!(effect, Effect::Restore { .. } | Effect::StartRuntime { .. })
+    });
+    shell.start();
+    shell.owners.insert(
+        "c".into(),
+        OwnerRecord {
+            node: Some("n0".into()),
+            epoch: 1,
+            etag: "owned".into(),
+        },
+    );
+    shell.send(Event::RequestAt {
+        request: 1,
+        cell: "c".into(),
+        now_mono_ms: MONO_MS,
+    });
+    let Some(Effect::Restore { op, .. }) = shell.held.pop() else {
+        panic!("expected a restore: {:?}", shell.held);
+    };
+    shell.send(Event::RestoreCompleted {
+        op,
+        result: Ok(RestoreOutcome {
+            restored: true,
+            alarm: None,
+        }),
+    });
+    let Some(Effect::StartRuntime { op, .. }) = shell.held.pop() else {
+        panic!("expected a runtime start: {:?}", shell.held);
+    };
+    let start_deadline = shell
+        .timers
+        .iter()
+        .zip(shell.timer_at_mono.iter())
+        .find_map(|(timer, at)| {
+            matches!(timer, Timer::OperationDeadline { op: current } if *current == op)
+                .then_some(*at)
+        })
+        .expect("a runtime start keeps a finite liveness deadline");
+    assert_eq!(
+        start_deadline,
+        MONO_MS + RUNTIME_START_DEADLINE_MS,
+        "the start liveness deadline is minutes-scale, not the 15 s operation deadline"
+    );
+    shell.hold = |_| false;
+    // A slow but progressing start is allowed to finish well past the old
+    // 15 s operation deadline, before the minutes-scale liveness bound.
+    let effects = shell.send(Event::RuntimeStarted {
+        op,
+        isolate: None,
+        generation: 0,
+        result: Ok(()),
+    });
+    assert!(
+        effects.iter().any(|effect| matches!(
+            effect,
+            Effect::Complete {
+                request: 1,
+                result: Ok(_)
+            }
+        )),
+        "the start publishes and routes the waiting request: {effects:?}"
+    );
+    shell.state.validate().expect("state invariant");
+}
+
+/// A stuck runtime start still has a finite liveness bound: waiters get
+/// RuntimeFailed, and later requests fail fast rather than start a duplicate
+/// runtime while the first executor task can still complete.
+#[test]
+fn a_stuck_runtime_start_times_out_without_duplicating() {
+    let mut cfg = config(2);
+    cfg.require_node_lease = false;
+    let mut shell = Shell::with_config(
+        |effect| matches!(effect, Effect::Restore { .. } | Effect::StartRuntime { .. }),
+        cfg,
+    );
+    shell.start();
+    shell.owners.insert(
+        "c".into(),
+        OwnerRecord {
+            node: Some("n0".into()),
+            epoch: 1,
+            etag: "owned".into(),
+        },
+    );
+    shell.send(Event::RequestAt {
+        request: 1,
+        cell: "c".into(),
+        now_mono_ms: MONO_MS,
+    });
+    let Some(Effect::Restore { op, .. }) = shell.held.pop() else {
+        panic!("expected a restore: {:?}", shell.held);
+    };
+    shell.send(Event::RestoreCompleted {
+        op,
+        result: Ok(RestoreOutcome {
+            restored: true,
+            alarm: None,
+        }),
+    });
+    let Some(Effect::StartRuntime { op, .. }) = shell.held.pop() else {
+        panic!("expected a runtime start: {:?}", shell.held);
+    };
+    let deadline = shell
+        .timers
+        .iter()
+        .rev()
+        .find(|timer| matches!(timer, Timer::OperationDeadline { op: current } if *current == op))
+        .cloned()
+        .expect("the start arms its liveness deadline");
+    shell.hold = |_| false;
+    let effects = shell.send(Event::TimerFired {
+        timer: deadline,
+        now_ms: NOW_MS + RUNTIME_START_DEADLINE_MS,
+        now_mono_ms: MONO_MS + RUNTIME_START_DEADLINE_MS,
+    });
+    assert!(
+        effects.iter().any(|effect| matches!(
+            effect,
+            Effect::Complete {
+                request: 1,
+                result: Err(RequestError::RuntimeFailed)
+            }
+        )),
+        "the timed-out start fails its waiter: {effects:?}"
+    );
+    assert!(
+        effects
+            .iter()
+            .all(|effect| !matches!(effect, Effect::StopRuntime { .. })),
+        "the timed-out start is not retired while its executor can still finish: {effects:?}"
+    );
+    let effects = shell.send(Event::RequestAt {
+        request: 2,
+        cell: "c".into(),
+        now_mono_ms: MONO_MS + RUNTIME_START_DEADLINE_MS + 1,
+    });
+    assert!(
+        effects.iter().any(|effect| matches!(
+            effect,
+            Effect::Complete {
+                request: 2,
+                result: Err(RequestError::RuntimeFailed)
+            }
+        )),
+        "a request behind a stuck start fails fast: {effects:?}"
+    );
+    assert!(
+        effects
+            .iter()
+            .all(|effect| !matches!(effect, Effect::StartRuntime { .. })),
+        "no duplicate runtime starts while the first task is outstanding: {effects:?}"
     );
     shell.state.validate().expect("state invariant");
 }

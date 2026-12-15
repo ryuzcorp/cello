@@ -134,6 +134,72 @@ pub fn forward_announce(stderr: std::process::ChildStderr, lines: Arc<Mutex<Vec<
     });
 }
 
+/// Make a child pipe non-blocking so the test's own thread can drain logs on
+/// demand. A dedicated reader thread is a second scheduling target: under CPU
+/// contention it can lag behind the product, making count snapshots and
+/// quiet-window assertions race the delivery of lines the child already wrote.
+#[allow(dead_code)] // Each test binary uses only the helpers it needs.
+pub fn set_nonblocking<R: std::os::unix::io::AsRawFd>(pipe: &R) {
+    let fd = pipe.as_raw_fd();
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    assert!(flags >= 0, "fcntl F_GETFL on child pipe failed");
+    let result = unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) };
+    assert!(result == 0, "fcntl F_SETFL O_NONBLOCK failed");
+}
+
+/// Split newly readable bytes of a non-blocking child pipe into complete
+/// lines, retaining an incomplete trailing line for the next pump.
+#[allow(dead_code)] // Each test binary uses only the helpers it needs.
+#[derive(Default)]
+pub struct LogPump {
+    pending: Vec<u8>,
+}
+
+impl LogPump {
+    #[allow(dead_code)] // Each test binary uses only the helpers it needs.
+    pub fn drain<R: std::io::Read>(&mut self, pipe: &mut R, lines: &Mutex<Vec<String>>) {
+        // Bound one pump call so a chatty child cannot starve the test loop;
+        // the next pump picks up the rest.
+        const MAX_DRAIN_BYTES: usize = 64 * 1024;
+        let mut chunk = [0u8; 4096];
+        let mut drained = 0usize;
+        while drained < MAX_DRAIN_BYTES {
+            let want = (MAX_DRAIN_BYTES - drained).min(chunk.len());
+            match pipe.read(&mut chunk[..want]) {
+                Ok(0) => {
+                    if !self.pending.is_empty() {
+                        let raw = std::mem::take(&mut self.pending);
+                        lines
+                            .lock()
+                            .expect("announce lock")
+                            .push(String::from_utf8_lossy(&raw).into_owned());
+                    }
+                    break;
+                }
+                Ok(read) => {
+                    drained += read;
+                    self.pending.extend_from_slice(&chunk[..read]);
+                    let mut lines = lines.lock().expect("announce lock");
+                    let mut start = 0;
+                    while let Some(end) =
+                        self.pending[start..].iter().position(|byte| *byte == b'\n')
+                    {
+                        let end = start + end;
+                        lines
+                            .push(String::from_utf8_lossy(&self.pending[start..=end]).into_owned());
+                        start = end + 1;
+                    }
+                    if start > 0 {
+                        self.pending.drain(..start);
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(_) => break,
+            }
+        }
+    }
+}
+
 /// A real `cello dev` node on an ephemeral port, killed on drop even if a
 /// test panics. For tests that only need GETs and a WebSocket client.
 #[allow(dead_code)] // Each test binary uses only the helpers it needs.

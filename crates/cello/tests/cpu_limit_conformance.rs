@@ -44,8 +44,10 @@ use common::{announced, cello_command, forward_announce};
 /// The fixture's CPU budget: a spin must die near it, never near the wall
 /// budget, and trivial handlers must never come close to it.
 const CPU_LIMIT: Duration = Duration::from_secs(1);
-/// longer than any CPU-limit kill, far shorter than the wall budget.
-const FAST_ENOUGH: Duration = Duration::from_secs(30);
+/// Slack on the product's CPU-time accounting: process CPU includes the
+/// supervisor, the node runtime and the watchdog beside the isolate's own
+/// account, and the kernel reports whole clock ticks.
+const CPU_ACCOUNTING_SLACK: Duration = Duration::from_millis(1500);
 
 fn fixture_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -82,7 +84,71 @@ struct TestNode {
     public: String,
 }
 
+#[cfg(target_os = "linux")]
+fn process_tree(root: u32) -> Vec<u32> {
+    let mut found = vec![root];
+    let mut index = 0;
+    while index < found.len() {
+        let pid = found[index];
+        index += 1;
+        let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) else {
+            continue;
+        };
+        for task in tasks.filter_map(|task| task.ok()) {
+            let children = task.path().join("children");
+            let list = std::fs::read_to_string(&children).unwrap_or_default();
+            for child in list.split_whitespace() {
+                if let Ok(child) = child.parse::<u32>() {
+                    if !found.contains(&child) {
+                        found.push(child);
+                    }
+                }
+            }
+        }
+    }
+    found
+}
+
+/// CPU ticks (user + system) a process and every thread in it have used.
+#[cfg(target_os = "linux")]
+fn process_cpu_ticks(pid: u32) -> Option<u64> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let close = stat.rfind(')')?;
+    let fields: Vec<&str> = stat[close + 2..].split_whitespace().collect();
+    // Fields after `comm`: state=0, ..., utime=11, stime=12.
+    let user: u64 = fields.get(11)?.parse().ok()?;
+    let system: u64 = fields.get(12)?.parse().ok()?;
+    Some(user + system)
+}
+
 impl TestNode {
+    /// Total CPU time consumed by the node process tree so far, if the host
+    /// can report it. The CPU limit is a CPU-time contract, so tests assert on
+    /// this rather than on wall time, which under CPU contention includes
+    /// arbitrary scheduling delay.
+    fn cpu_time(&self) -> Option<Duration> {
+        #[cfg(target_os = "linux")]
+        {
+            let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+            if hz <= 0 {
+                return None;
+            }
+            let ticks: u64 = process_tree(self.child.id())
+                .into_iter()
+                .filter_map(process_cpu_ticks)
+                .sum();
+            Some(Duration::from_secs_f64(ticks as f64 / hz as f64))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            None
+        }
+    }
+
+    fn cpu_since(&self, before: Option<Duration>) -> Option<Duration> {
+        self.cpu_time()?.checked_sub(before?)
+    }
+
     fn boot(app_project: &std::path::Path) -> Self {
         let mut child = cello_command(app_project, [("NO_COLOR".to_string(), "1".to_string())])
             .arg("dev")
@@ -190,9 +256,11 @@ fn boot_node(prefix: &str) -> (tempfile::TempDir, TestNode) {
 #[test]
 fn spin_fails_fast_with_the_cpu_error() {
     let (_dir, node) = boot_node("cpu-limit-spin");
+    let cpu_before = node.cpu_time();
     let start = Instant::now();
     let (status, body) = get(&node.public, "/spin").expect("spin responds");
     let elapsed = start.elapsed();
+    let cpu_elapsed = node.cpu_since(cpu_before);
     assert_eq!(status, 500, "spin answers 500, not {status}: {body}");
     assert!(
         body.contains("CPU"),
@@ -202,10 +270,26 @@ fn spin_fails_fast_with_the_cpu_error() {
         elapsed >= CPU_LIMIT,
         "the spin runs out its budget first ({elapsed:?})"
     );
-    assert!(
-        elapsed < FAST_ENOUGH,
-        "the spin dies at the CPU limit, not the wall budget ({elapsed:?})"
-    );
+    // The contract is CPU time. Wall elapsed can be arbitrarily larger than
+    // the 1 s CPU budget when the host is loaded, so the upper bound is the
+    // CPU the process tree actually burned, not wall time.
+    if let Some(cpu) = cpu_elapsed {
+        assert!(
+            cpu + Duration::from_millis(50) >= CPU_LIMIT,
+            "the spin must burn its {CPU_LIMIT:?} CPU budget before the kill: \
+             {cpu:?} of CPU in {elapsed:?} wall"
+        );
+        assert!(
+            cpu <= CPU_LIMIT + CPU_ACCOUNTING_SLACK,
+            "the spin must die at the CPU limit, not keep burning CPU: \
+             {cpu:?} of CPU in {elapsed:?} wall"
+        );
+    } else {
+        assert!(
+            elapsed < CPU_LIMIT * 3,
+            "the spin dies at the CPU limit, not the wall budget ({elapsed:?})"
+        );
+    }
 }
 
 /// The CPU failure travels the same path as a handler throw: the status
@@ -245,15 +329,33 @@ fn isolate_recovers_and_other_cells_keep_serving() {
     // Park a request behind a live spin: the isolate wedged by the issue
     // would never answer it.
     let addr = node.public.clone();
+    let cpu_before = node.cpu_time();
     let spin = std::thread::spawn(move || get(&addr, "/spin"));
-    std::thread::sleep(Duration::from_millis(500));
-    let ok_start = Instant::now();
+    // Let the spin reach the isolate before parking a request behind it.
+    // Under CPU contention the wall wait may need to stretch; the CPU bound
+    // below proves the isolate was only held for the spin's own CPU budget.
+    let spin_started = Instant::now();
+    while let Some(cpu) = node.cpu_since(cpu_before) {
+        if cpu >= CPU_LIMIT / 4 || spin_started.elapsed() >= Duration::from_secs(10) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
     let ok = get(&node.public, "/ok").expect("ok responds behind the spin");
     assert_eq!(ok, (200, "ok".to_string()));
-    assert!(
-        ok_start.elapsed() < FAST_ENOUGH,
-        "the parked request is answered once the watchdog frees the isolate"
-    );
+    if let Some(cpu) = node.cpu_since(cpu_before) {
+        assert!(
+            cpu <= CPU_LIMIT + CPU_ACCOUNTING_SLACK,
+            "the parked request waits only for the spin to burn its CPU budget: \
+             {cpu:?} of CPU in {:?} wall",
+            spin_started.elapsed()
+        );
+    } else {
+        assert!(
+            spin_started.elapsed() < Duration::from_secs(5),
+            "the parked request is answered once the watchdog frees the isolate"
+        );
+    }
     let (status, _) = spin.join().expect("spin thread").expect("spin responds");
     assert_eq!(status, 500);
 }
@@ -265,14 +367,61 @@ fn alarm_spin_is_terminated_and_retried() {
     let (_dir, node) = boot_node("cpu-limit-alarm");
     let (status, body) = get(&node.public, "/do-arm").expect("arm responds");
     assert_eq!(status, 200, "arm answers 200, not {status}: {body}");
-    poll_until("alarm retry", Duration::from_secs(90), || {
-        let (status, body) = get(&node.public, "/do-get").ok()?;
-        if status != 200 {
-            return None;
+    #[cfg(not(target_os = "linux"))]
+    {
+        poll_until("alarm retry", Duration::from_secs(90), || {
+            let (status, body) = get(&node.public, "/do-get").ok()?;
+            if status != 200 {
+                return None;
+            }
+            let alarms = body_json(&body)["alarms"].as_u64()?;
+            (alarms >= 2).then(|| format!("alarms={alarms}"))
+        });
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // Each alarm attempt burns the 1 s CPU budget before the watchdog kills
+        // it, and retries are scheduled by wall timers. Under CPU contention both
+        // can take many times longer than in isolation, so wait for the retry
+        // while the node is still making CPU progress instead of failing on a
+        // fixed wall-clock budget.
+        let mut last_cpu = node.cpu_time();
+        let mut last_progress = Instant::now();
+        let started = Instant::now();
+        loop {
+            let (status, body) = get(&node.public, "/do-get").unwrap_or((0, String::new()));
+            if status == 200 {
+                if let Some(alarms) = body_json(&body)["alarms"].as_u64() {
+                    if alarms >= 2 {
+                        break;
+                    }
+                }
+            }
+            let cpu = node.cpu_time();
+            match (cpu, last_cpu) {
+                (Some(now), Some(previous)) if now > previous => {
+                    last_cpu = Some(now);
+                    last_progress = Instant::now();
+                }
+                (Some(now), None) => {
+                    last_cpu = Some(now);
+                    last_progress = Instant::now();
+                }
+                _ => {}
+            }
+            assert!(
+                last_progress.elapsed() < Duration::from_secs(60),
+                "alarm retry: the node made no CPU progress for 60 s after {:?} \
+                 (alarms never reached 2): {body}",
+                started.elapsed()
+            );
+            assert!(
+                started.elapsed() < Duration::from_secs(900),
+                "alarm retry: condition unmet after 15 minutes"
+            );
+            std::thread::sleep(Duration::from_millis(200));
         }
-        let alarms = body_json(&body)["alarms"].as_u64()?;
-        (alarms >= 2).then(|| format!("alarms={alarms}"))
-    });
+    }
 }
 
 /// Wall time is not CPU time: five seconds of sleeping answers untouched

@@ -21,11 +21,11 @@
 
 mod common;
 
-use common::{announced, cello_command, forward_announce};
-use std::io::{BufRead, BufReader, Read, Write};
+use common::{announced, cello_command, set_nonblocking, LogPump};
+use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Stdio};
+use std::process::{Child, ChildStderr, ChildStdout, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -66,6 +66,10 @@ struct TestNode {
     public: String,
     internal: String,
     lines: Arc<Mutex<Vec<String>>>,
+    stdout: ChildStdout,
+    stderr: ChildStderr,
+    out_pump: LogPump,
+    err_pump: LogPump,
 }
 
 impl TestNode {
@@ -97,25 +101,24 @@ impl TestNode {
         .expect("spawn cello dev");
         let stdout = child.stdout.take().expect("piped stdout");
         let stderr = child.stderr.take().expect("piped stderr");
+        set_nonblocking(&stdout);
+        set_nonblocking(&stderr);
         let lines: Arc<Mutex<Vec<String>>> = Arc::default();
-        {
-            let lines = Arc::clone(&lines);
-            std::thread::spawn(move || {
-                for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-                    lines.lock().expect("log lock").push(line + "\n");
-                }
-            });
-        }
-        forward_announce(stderr, Arc::clone(&lines));
         let mut node = Self {
             child,
             public: String::new(),
             internal: String::new(),
             lines,
+            stdout,
+            stderr,
+            out_pump: LogPump::default(),
+            err_pump: LogPump::default(),
         };
         let addrs = poll_until("boot", Duration::from_secs(180), || {
+            node.pump();
             if let Some(status) = node.child.try_wait().expect("poll child") {
-                panic!("cello dev exited during boot: {status}: {}", node.dump());
+                let dump = node.dump();
+                panic!("cello dev exited during boot: {status}: {dump}");
             }
             let public = announced(&node.lines, "cello listening on ")?;
             if !probe(&public, "/.well-known/cello/health") {
@@ -130,7 +133,13 @@ impl TestNode {
         node
     }
 
-    fn count(&self, needle: &str) -> usize {
+    fn pump(&mut self) {
+        self.out_pump.drain(&mut self.stdout, &self.lines);
+        self.err_pump.drain(&mut self.stderr, &self.lines);
+    }
+
+    fn count(&mut self, needle: &str) -> usize {
+        self.pump();
         self.lines
             .lock()
             .expect("log lock")
@@ -139,7 +148,8 @@ impl TestNode {
             .count()
     }
 
-    fn dump(&self) -> String {
+    fn dump(&mut self) -> String {
+        self.pump();
         self.lines.lock().expect("log lock").join("")
     }
 }
@@ -257,7 +267,7 @@ fn dropping_triggers_crons_disarms_the_schedule() {
     let dir = fixture_tempdir("cello-cron-disarm-");
     let project = dir.path().join("app");
     copy_dir(&fixture_dir(), &project);
-    let node = TestNode::boot(&project);
+    let mut node = TestNode::boot(&project);
     let ran = format!("{SCRIPT}: scheduled ran for * * * * *");
     // The schedule is armed on boot; a `* * * * *` occurrence is at most one
     // minute away, so one run proves the alarm is live.
@@ -314,29 +324,38 @@ fn dropping_triggers_crons_disarms_the_schedule() {
         Duration::from_secs(75),
         || (node.count(class_text) > 0).then(String::new),
     );
-    assert_eq!(
-        node.count(class_text),
-        node.count(&failed),
-        "a shell diagnostic must be one line, not two fragments\n{}",
-        node.dump()
-    );
-    let start_failures = node.count(&failed);
+    let class_count = node.count(class_text);
+    let failed_count = node.count(&failed);
+    if class_count != failed_count {
+        let dump = node.dump();
+        assert_eq!(
+            class_count, failed_count,
+            "a shell diagnostic must be one line, not two fragments\n{dump}"
+        );
+    }
+    let start_failures = failed_count;
     let runs = node.count(&ran);
     // Several two-second scans: an entry that survived is hinted on each.
+    // Logs are drained synchronously, so every line written before a snapshot
+    // is in it; changes here are genuinely new output.
     let start = Instant::now();
     while start.elapsed() < Duration::from_secs(10) {
-        assert_eq!(
-            node.count(&ran),
-            runs,
-            "scheduled() must stop once `triggers.crons` is removed\n{}",
-            node.dump()
-        );
-        assert_eq!(
-            node.count(&failed),
-            start_failures,
-            "a retired `.cron` cell must not be re-activated by its wake entry\n{}",
-            node.dump()
-        );
+        let ran_now = node.count(&ran);
+        if ran_now != runs {
+            let dump = node.dump();
+            assert_eq!(
+                ran_now, runs,
+                "scheduled() must stop once `triggers.crons` is removed\n{dump}"
+            );
+        }
+        let failed_now = node.count(&failed);
+        if failed_now != start_failures {
+            let dump = node.dump();
+            assert_eq!(
+                failed_now, start_failures,
+                "a retired `.cron` cell must not be re-activated by its wake entry\n{dump}"
+            );
+        }
         std::thread::sleep(Duration::from_millis(500));
     }
 }

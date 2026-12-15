@@ -22,11 +22,11 @@
 
 mod common;
 
-use common::{announced, cello_command, forward_announce};
-use std::io::{BufRead, BufReader, Read, Write};
+use common::{announced, cello_command, set_nonblocking, LogPump};
+use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Stdio};
+use std::process::{Child, ChildStderr, ChildStdout, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -66,6 +66,10 @@ struct TestNode {
     public: String,
     internal: String,
     lines: Arc<Mutex<Vec<String>>>,
+    stdout: ChildStdout,
+    stderr: ChildStderr,
+    out_pump: LogPump,
+    err_pump: LogPump,
 }
 
 impl TestNode {
@@ -95,30 +99,27 @@ impl TestNode {
         .expect("spawn cello dev");
         let stdout = child.stdout.take().expect("piped stdout");
         let stderr = child.stderr.take().expect("piped stderr");
+        set_nonblocking(&stdout);
+        set_nonblocking(&stderr);
         let lines: Arc<Mutex<Vec<String>>> = Arc::default();
         // Worker console output and the node's own log lines can land on
-        // either stream; both are collected line by line.
-        {
-            let lines = Arc::clone(&lines);
-            std::thread::spawn(move || {
-                for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-                    lines.lock().expect("log lock").push(line + "\n");
-                }
-            });
-        }
-        forward_announce(stderr, Arc::clone(&lines));
+        // either stream; pump both on demand so a line the child wrote is
+        // visible to the next snapshot without a second scheduling target.
         let mut node = Self {
             child,
             public: String::new(),
             internal: String::new(),
             lines,
+            stdout,
+            stderr,
+            out_pump: LogPump::default(),
+            err_pump: LogPump::default(),
         };
         let addrs = poll_until("boot", Duration::from_secs(180), || {
+            node.pump();
             if let Some(status) = node.child.try_wait().expect("poll child") {
-                panic!(
-                    "cello dev exited during boot: {status}: {}",
-                    node.lines.lock().expect("log lock").join("\n")
-                );
+                let dump = node.dump();
+                panic!("cello dev exited during boot: {status}: {dump}");
             }
             let public = announced(&node.lines, "cello listening on ")?;
             if !probe(&public, "/.well-known/cello/health") {
@@ -133,7 +134,13 @@ impl TestNode {
         node
     }
 
-    fn count(&self, needle: &str) -> usize {
+    fn pump(&mut self) {
+        self.out_pump.drain(&mut self.stdout, &self.lines);
+        self.err_pump.drain(&mut self.stderr, &self.lines);
+    }
+
+    fn count(&mut self, needle: &str) -> usize {
+        self.pump();
         self.lines
             .lock()
             .expect("log lock")
@@ -142,7 +149,8 @@ impl TestNode {
             .count()
     }
 
-    fn dump(&self) -> String {
+    fn dump(&mut self) -> String {
+        self.pump();
         self.lines.lock().expect("log lock").join("")
     }
 }
@@ -271,7 +279,7 @@ fn a_failed_cron_arm_is_retried_once_the_cell_can_activate() {
     let dir = fixture_tempdir("cello-cron-rearm-");
     let project = dir.path().join("app");
     copy_dir(&fixture_dir(), &project);
-    let node = TestNode::boot(&project);
+    let mut node = TestNode::boot(&project);
 
     // Occupy the only resident slot. The request never answers; dropping
     // its connection below is what frees the slot.
@@ -296,25 +304,33 @@ fn a_failed_cron_arm_is_retried_once_the_cell_can_activate() {
         (node.count("cron schedule not reconciled") > 0).then(String::new)
     });
     // Nothing is redeployed from here on: a retry can only come from the
-    // pointer watcher asking again on a round that found no change.
-    let adoptions = node.count("deployment_adopted");
+    // pointer watcher asking again on a round that found no change. Snapshot
+    // the adoption count before freeing the slot; LogPump drains every line
+    // synchronously, so an unchanged count proves the re-arm was not a
+    // redeployment.
+    let adopted_before = node.count("deployment_generation_adopted");
     drop(hold);
 
     // The slot is free and the pointer is unchanged. A `* * * * *` schedule
     // owes a run within the next minute boundary once it is armed.
     let start = Instant::now();
-    while node.count("cron-rearm: scheduled ran for * * * * *") == 0 {
-        assert_eq!(
-            node.count("deployment_adopted"),
-            adoptions,
-            "the schedule must be re-armed without another deployment\n{}",
-            node.dump()
-        );
-        assert!(
-            start.elapsed() < Duration::from_secs(180),
-            "scheduled() never ran after the failed arm: the schedule stayed silent\n{}",
-            node.dump()
-        );
+    loop {
+        let adopted = node.count("deployment_generation_adopted");
+        if adopted != adopted_before {
+            let dump = node.dump();
+            panic!(
+                "re-arm required a new deployment (adopted {adopted_before} -> {adopted})\n{dump}"
+            );
+        }
+        if node.count("cron-rearm: scheduled ran for * * * * *") > 0 {
+            break;
+        }
+        if start.elapsed() >= Duration::from_secs(180) {
+            let dump = node.dump();
+            panic!(
+                "scheduled() never ran after the failed arm: the schedule stayed silent\n{dump}"
+            );
+        }
         std::thread::sleep(Duration::from_millis(200));
     }
 }

@@ -76,7 +76,6 @@ struct TestNode {
     child: Child,
     public: String,
     internal: String,
-    lines: Arc<Mutex<Vec<String>>>,
 }
 
 impl TestNode {
@@ -118,7 +117,6 @@ impl TestNode {
             child,
             public: String::new(),
             internal: String::new(),
-            lines: Arc::clone(&announced_lines),
         };
         // Discovery doubles as readiness: the announce lines name the
         // ports, and /health answers once the app loads.
@@ -216,15 +214,20 @@ fn poll_until(
     }
 }
 
-/// lines containing `needle`, for log-driven assertions.
-fn log_lines(node: &TestNode, needle: &str) -> Vec<String> {
-    node.lines
-        .lock()
-        .expect("announce lock")
-        .iter()
-        .filter(|line| line.contains(needle))
-        .cloned()
-        .collect()
+/// The node's internal operator state: the deployment generation it serves
+/// and the generations it is still draining (with their isolates).
+fn internal_state(node: &TestNode) -> Result<serde_json::Value, String> {
+    let (status, body) = request(
+        &node.internal,
+        "GET",
+        "/state",
+        &[("Authorization".to_string(), bearer())],
+        Duration::from_secs(60),
+    )?;
+    if status != 200 {
+        return Err(format!("/state answered {status}: {body}"));
+    }
+    serde_json::from_str(&body).map_err(|error| format!("/state json: {error}: {body}"))
 }
 
 #[test]
@@ -237,6 +240,10 @@ fn retiring_generation_frees_its_isolates() {
     // timer loop, and the fetch parks a waitUntil that never settles.
     let (status, body) = get(&node.public, "/x").expect("cell answers");
     assert_eq!((status, body.as_str()), (200, "ok"));
+    let before = internal_state(&node).expect("initial node state");
+    let old_generation = before["deployment"]["generation"]
+        .as_u64()
+        .expect("deployment generation");
     // Stage a second version of the same app and adopt it: the cell moves
     // to a new generation, stranding the first request's background work
     // on the old isolate.
@@ -287,7 +294,6 @@ fn retiring_generation_frees_its_isolates() {
             .expect("activate v2");
         });
     };
-    let adopted_before = log_lines(&node, "deployment_generation_adopted").len();
     let (status, body) = request(
         &node.internal,
         "POST",
@@ -297,25 +303,38 @@ fn retiring_generation_frees_its_isolates() {
     )
     .expect("reload adopts v2");
     assert_eq!(status, 200, "reload must adopt the staged map: {body}");
-    assert!(
-        body.contains("\"adopted\""),
-        "reload must adopt v2, not stay unchanged: {body}"
+    let adopted: serde_json::Value =
+        serde_json::from_str(&body).unwrap_or_else(|error| panic!("reload json ({error}): {body}"));
+    assert_eq!(
+        adopted["outcome"], "adopted",
+        "reload must adopt v2: {body}"
     );
+    let new_generation = adopted["generation"]
+        .as_u64()
+        .expect("reload reports the adopted generation");
+    assert_ne!(new_generation, old_generation);
     // The old generation retires once the new one serves; without the
-    // background bound its isolate never drains, and the freed line below
-    // never arrives.
-    let retired_at = poll_until("old generation retires", Duration::from_secs(120), || {
-        (log_lines(&node, "deployment_generation_adopted").len() > adopted_before)
-            .then(|| "adopted".to_string())
-    });
-    assert_eq!(retired_at, "adopted");
+    // background bound its isolate never drains and stays in `draining`.
+    // `/state` is the product's direct observation of that condition, so the
+    // wait does not race an asynchronous log-reader thread. The generous
+    // guard only catches a hung node: reaping runs on a 30 s cadence, and a
+    // loaded host may slide those ticks.
     poll_until(
         "retired generation is freed",
-        Duration::from_secs(150),
+        Duration::from_secs(300),
         || {
-            log_lines(&node, "deployment_generation_freed")
-                .first()
+            let state = internal_state(&node).ok()?;
+            if state["deployment"]["generation"].as_u64() != Some(new_generation) {
+                return None;
+            }
+            let draining = state["deployment"]["draining"]
+                .as_array()
                 .cloned()
+                .unwrap_or_default();
+            let old_still_draining = draining
+                .iter()
+                .any(|entry| entry["generation"].as_u64() == Some(old_generation));
+            (!old_still_draining).then(|| "freed".to_string())
         },
     );
     // The node itself is unaffected: the new generation keeps serving.

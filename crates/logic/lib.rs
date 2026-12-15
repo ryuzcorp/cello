@@ -11,6 +11,11 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+/// A runtime start's liveness bound: CPU-bound compile/start work must not be
+/// cut at the short store-operation deadline, but a stuck non-JS start (for
+/// example a container engine attach) still has to release its waiters.
+pub const RUNTIME_START_DEADLINE_MS: u64 = 300_000;
+
 pub mod alarm;
 pub mod cache;
 pub mod cell;
@@ -894,7 +899,7 @@ pub struct State {
     /// (`Parked -> Starting`), so even a definite start failure must still
     /// emit `StopRuntime(Fence)` to close storage.
     retired_runtime_ops: BTreeMap<OpId, (CellId, Epoch, bool)>,
-    /// Runtime starts which exceeded their request deadline but still own a
+    /// Runtime starts which exceeded their liveness bound but still own a
     /// live executor task. A start cannot be cancelled safely, so the core
     /// keeps its phase and operation until the real completion arrives. New
     /// callers fail fast instead of starting a duplicate runtime for the same
@@ -3185,6 +3190,24 @@ impl State {
     /// operation the executor is about to start, so it is the natural place to
     /// decide which of them are worth watching.
     fn arm_operation_deadlines(&mut self, effects: &mut Vec<Effect>) {
+        // Runtime starts are CPU-bound local work, not a wait on a store
+        // operation, so they do not share the short operation deadline. They
+        // still get a finite (minutes-scale) liveness bound for non-JS waits
+        // inside start_cell, such as a hung container engine attach.
+        let start_deadline_ms = self.now_mono_ms.saturating_add(RUNTIME_START_DEADLINE_MS);
+        let starts: Vec<OpId> = effects
+            .iter()
+            .filter_map(|effect| match effect {
+                Effect::StartRuntime { op, .. } => Some(*op),
+                _ => None,
+            })
+            .collect();
+        for op in starts {
+            effects.push(Effect::ScheduleTimer {
+                timer: Timer::OperationDeadline { op },
+                at_mono_ms: start_deadline_ms,
+            });
+        }
         let Some(deadline_ms) = self.config.operation_deadline_ms else {
             return;
         };
@@ -3195,6 +3218,11 @@ impl State {
                 // stages hold a caller; a durability proof holds an eviction;
                 // a firing alarm holds the cell out of dormancy. All three
                 // keep the ownership record claimed while they wait.
+                //
+                // `StartRuntime` is CPU-bound local work, not a wait on an
+                // operation that could be lost: a wall deadline here measures
+                // scheduler delay under host load and kills a healthy cold
+                // activation, so it is left to complete.
                 //
                 // `StopRuntime` is the deliberate exception. A returned host
                 // error can take the failed-stop path, but a pending release
@@ -3210,7 +3238,6 @@ impl State {
                 | Effect::RecoverNodeLog { op, .. }
                 | Effect::ReadCapacityPeers { op, .. }
                 | Effect::CasOwner { op, .. }
-                | Effect::StartRuntime { op, .. }
                 | Effect::Publish { op, .. }
                 | Effect::EnsureDurable { op, .. }
                 // A stuck owner write must retry while the drain is open.
@@ -5573,12 +5600,13 @@ impl State {
 
     /// Fail the callers waiting on a runtime start without retiring the start.
     ///
-    /// The shell cannot cancel a V8 startup turn. Treating this deadline as a
-    /// definite failure lets the next request start a second runtime while the
-    /// first task can still insert its handle. The late first completion then
-    /// becomes an untracked runtime which every later request reports as an
-    /// existing duplicate. Keep the operation indexed instead. Its real
-    /// completion publishes the runtime or returns the cell to `Dormant`.
+    /// The shell cannot cancel a V8 startup turn. Treating the liveness
+    /// deadline as a definite failure lets the next request start a second
+    /// runtime while the first task can still insert its handle. The late
+    /// first completion would become an untracked runtime which every later
+    /// request reports as an existing duplicate. Keep the operation indexed
+    /// instead. Its real completion publishes the runtime or returns the cell
+    /// to `Dormant`.
     fn runtime_start_timed_out(&mut self, op: OpId, effects: &mut Vec<Effect>) {
         let Some(id) = self.cell_ops.get(&op).cloned() else {
             return;

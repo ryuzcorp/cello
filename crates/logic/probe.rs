@@ -137,7 +137,7 @@ probes! {
     /// A runtime start failed outside a park wake: a cleanup stop proves and
     /// closes the database its restore opened, or its swap stop left open.
     StartFailed,
-    /// A runtime start outlived its deadline.
+    /// A runtime start outlived its liveness bound.
     StartTimedOut,
     /// A publish failed.
     PublishFailed,
