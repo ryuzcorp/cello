@@ -423,6 +423,7 @@ impl Default for Compat {
             sqlite_vec: false,
             websocket_standard_binary_type: false,
             websocket_standard_url_and_extensions: false,
+            websocket_auto_reply_to_close: false,
             sql_boolean_text: false,
             queue_json_messages: false,
             nodejs_process_env: false,
