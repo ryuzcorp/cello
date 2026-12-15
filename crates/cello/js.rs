@@ -2827,6 +2827,11 @@ type ResourceLimits = crate::WorkerInvocationLimits;
 /// isolate; the watchdog and the exact per-turn accounting already cover any
 /// isolate whose config carries a limit.
 pub const DEFAULT_CPU_LIMIT_MS: u32 = 30_000;
+
+/// The least CPU a Worker's module load (compile plus top-level evaluation)
+/// gets, whatever its per-request `cpu_ms`: Cloudflare limits global scope
+/// separately, at one second.
+const STARTUP_CPU_FLOOR_MS: u32 = 1_000;
 /// workerd's ceiling for wrangler `limits.cpu_ms` (5 minutes). A deployment
 /// asking for more is refused at build time; the loader reads only what the
 /// build accepted.
@@ -3865,6 +3870,9 @@ struct CpuWatchdog {
 struct CpuWatch {
     limit: Duration,
     declared_ms: u32,
+    /// Set for the module-load watch: its overrun is a startup failure,
+    /// reported apart from a request's CPU limit as workerd does.
+    startup: bool,
     target_clock: Option<TargetThreadCpuClock>,
     target_started: Option<u64>,
     next_check: Instant,
@@ -3903,13 +3911,42 @@ impl CpuWatchdog {
         isolate: v8::IsolateHandle,
         runtime_state: Arc<ActorRuntimeState>,
     ) -> Option<Self> {
-        let limit = limit?;
-        let declared_ms = declared_ms?;
+        Self::watch(limit?, declared_ms?, false, isolate, runtime_state)
+    }
+
+    /// Watches module compilation and top-level evaluation. Cloudflare bounds
+    /// startup apart from the per-invocation `cpu_ms` (a global scope gets at
+    /// least [`STARTUP_CPU_FLOOR_MS`]), so a deployment with a small request
+    /// budget can still load a bundle whose startup costs more than one
+    /// request may.
+    fn start_startup(
+        cpu_ms: u32,
+        isolate: v8::IsolateHandle,
+        runtime_state: Arc<ActorRuntimeState>,
+    ) -> Option<Self> {
+        let budget_ms = cpu_ms.max(STARTUP_CPU_FLOOR_MS);
+        Self::watch(
+            Duration::from_millis(u64::from(budget_ms)),
+            budget_ms,
+            true,
+            isolate,
+            runtime_state,
+        )
+    }
+
+    fn watch(
+        limit: Duration,
+        declared_ms: u32,
+        startup: bool,
+        isolate: v8::IsolateHandle,
+        runtime_state: Arc<ActorRuntimeState>,
+    ) -> Option<Self> {
         let service = cpu_watchdog_service();
         let target_clock = TargetThreadCpuClock::current();
         let watch = CpuWatch {
             limit,
             declared_ms,
+            startup,
             target_clock,
             target_started: target_clock.and_then(TargetThreadCpuClock::nanos),
             next_check: Instant::now() + limit,
@@ -4001,7 +4038,14 @@ fn run_cpu_watchdog_service(shared: &Arc<(Mutex<CpuWatchdogState>, std::sync::Co
                 .expect("termination lock poisoned");
             if termination.is_none() {
                 *termination = Some(ExecutionTermination {
-                    error: format!("Worker exceeded CPU limit of {} ms", watch.declared_ms),
+                    error: if watch.startup {
+                        format!(
+                            "Worker startup exceeded CPU time limit of {} ms",
+                            watch.declared_ms
+                        )
+                    } else {
+                        format!("Worker exceeded CPU limit of {} ms", watch.declared_ms)
+                    },
                     actor_scope: None,
                     context_id: None,
                     handler: None,
@@ -8032,12 +8076,8 @@ impl Worker {
             // request turn exists, so arm the same CPU watchdog here. A
             // top-level spin must terminate by its CPU budget instead of
             // wedging the worker pool's maintenance lock forever.
-            let _startup_watchdog = CpuWatchdog::start(
-                Some(Duration::from_millis(u64::from(startup_cpu_ms))),
-                Some(startup_cpu_ms),
-                isolate_handle,
-                runtime_state.clone(),
-            );
+            let _startup_watchdog =
+                CpuWatchdog::start_startup(startup_cpu_ms, isolate_handle, runtime_state.clone());
 
             let arguments = install_ops(scope);
             // A global, so it must exist before the harness and module
@@ -18685,8 +18725,9 @@ export function meta() {
                     Err(error) => format!("{error:#}"),
                 };
                 assert!(
-                    error.contains("CPU limit"),
-                    "attempt {attempt}: startup spin must end via the CPU watchdog: {error}"
+                    error.contains("startup exceeded CPU time limit of 1000 ms"),
+                    "attempt {attempt}: startup spin must end via the startup CPU watchdog, \
+                     floored at one second: {error}"
                 );
             }
         });
@@ -18719,6 +18760,36 @@ export function meta() {
             })
             .with_cpu_limit(1000);
             Worker::load_config(Arc::new(config)).expect("progressing start loads under the limit");
+        });
+    }
+
+    /// A tiny per-request `cpu_ms` does not shrink the startup budget below
+    /// Cloudflare's separate one-second global-scope allowance.
+    #[test]
+    fn startup_budget_is_floored_above_a_small_request_cpu_limit() {
+        on_engine_thread(|| {
+            let config = WorkerConfig::new(WorkerConfigOptions {
+                src: "let n = 0;
+                      for (let i = 0; i < 3e7; i++) n += i;
+                      export default { fetch() { return new Response(String(n)); } };"
+                    .to_string(),
+                script_name: "startup-floor".to_string(),
+                do_classes: Vec::new(),
+                bindings: Vec::new(),
+                r2_bindings: Vec::new(),
+                d1_bindings: Vec::new(),
+                kv_bindings: Vec::new(),
+                queue_bindings: Vec::new(),
+                queue_consumers: Vec::new(),
+                workflow_bindings: Vec::new(),
+                vars: Vec::new(),
+                node: String::new(),
+                modules: Vec::new(),
+                compat: Compat::default(),
+            })
+            .with_cpu_limit(10);
+            Worker::load_config(Arc::new(config))
+                .expect("startup work beyond a 10 ms request budget still loads");
         });
     }
 
