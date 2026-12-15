@@ -2644,9 +2644,23 @@ where
         let mut buf = [0u8; 1024];
         loop {
             match tokio::io::AsyncReadExt::read(&mut read, &mut buf).await {
-                Ok(0) => std::future::pending::<()>().await,
+                Ok(0) => break,
                 Ok(_) => {}
                 Err(_) => return,
+            }
+        }
+        // A FIN is a half-close, not a failure: keep the write side open for
+        // a delayed reply. The peer may still reset after its FIN, so probe
+        // the write side with a zero-byte write (no data is emitted) until a
+        // definitive transport error arrives.
+        let mut write = writer.teardown.write.clone();
+        loop {
+            cello::asyncrt::sleep(std::time::Duration::from_millis(20)).await;
+            if tokio::io::AsyncWriteExt::write(&mut write, &[])
+                .await
+                .is_err()
+            {
+                return;
             }
         }
     };

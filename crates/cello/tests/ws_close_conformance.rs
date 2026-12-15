@@ -1499,6 +1499,63 @@ fn peer_reset_after_close_cancels_holds_and_delayed_handlers() {
         );
         thread::sleep(Duration::from_millis(50));
     }
+
+    // FIN then RST: a clean read EOF must not end the hold or stop watching
+    // for a definitive transport failure on the same connection.
+    const FIN_RESETS: usize = 10;
+    let mut fin_streams = Vec::with_capacity(FIN_RESETS);
+    for index in 0..FIN_RESETS {
+        let name = format!("finreset-{index}");
+        let mut stream = ws_connect(&node.public, &format!("/worker-reset-close?name={name}"));
+        send_client_frame(&mut stream, 0x8, &[0x03, 0xe8, b'o', b'k']);
+        let start = Instant::now();
+        loop {
+            if !events(&node.public, &name).is_empty() {
+                break;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "{name}: close event never arrived"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+        stream
+            .shutdown(Shutdown::Write)
+            .expect("half-close FIN write side");
+        fin_streams.push(stream);
+    }
+    // Let the host observe the read EOF before each peer resets.
+    thread::sleep(Duration::from_millis(150));
+    for stream in fin_streams {
+        tcp_reset(stream);
+    }
+    thread::sleep(Duration::from_millis(950));
+    for index in 0..FIN_RESETS {
+        let name = format!("finreset-{index}");
+        let log = events(&node.public, &name);
+        assert_eq!(
+            log.len(),
+            1,
+            "{name}: delayed close handler ran after FIN then RST: {log:?}"
+        );
+    }
+    let start = Instant::now();
+    loop {
+        let (status, body) = get(&node.public, "/ws-diagnostics").expect("diagnostics");
+        assert_eq!(status, 200, "diagnostics: {body}");
+        let counts: serde_json::Value = serde_json::from_str(&body).expect("diagnostics json");
+        if counts
+            .as_object()
+            .is_some_and(|object| object.values().all(|value| value.as_u64() == Some(0)))
+        {
+            break;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "FIN then RST left registry state: {body}"
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
 }
 
 #[test]
