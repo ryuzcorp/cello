@@ -10431,6 +10431,9 @@ if (__test_wait_enabled())
 // Test-only: how many sockets still hold an unaccepted backlog. Bounds that
 // only the harness knows (the retained-close count) are observed this way.
 if (__test_wait_enabled())
+  globalThis.__celloWsRegistryForTestOnly = () =>
+    JSON.parse(__test_ws_registry_counts());
+if (__test_wait_enabled())
   globalThis.__celloUnacceptedCountForTestOnly = () => {
     let count = 0;
     for (const ws of __sockets.values()) {
@@ -16787,7 +16790,9 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
         return;
       } else {
         const info = JSON.parse(new TextDecoder().decode(body));
-        this.#dispatchClose(info.code, info.reason, info.wasClean);
+        this.#dispatchClose(
+          info.code, info.reason, info.wasClean,
+          false, null, info.hostAutoReplied === true);
         return;
       }
     }
@@ -17309,15 +17314,23 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
     state.errorClosed = true;
     __wsSyncState(state);
     if (__sockets.get(state.id) === this) __sockets.delete(state.id);
-    if (state.polled && !state.closeHold) {
+    if (state.polled && !state.outbound && !state.closeHold) {
       state.closeHold = true;
       try {
         __ws_hold(state.id).catch(() => {});
       } catch {}
     }
-    this.dispatchEvent(new ErrorEvent("error", { message }));
+    try {
+      this.dispatchEvent(new ErrorEvent("error", { message }));
+    } finally {
+      if (state.polled && state.outbound) {
+        try {
+          __ws_terminal_handled(state.id);
+        } catch {}
+      }
+    }
   }
-  #dispatchClose(code, reason, wasClean, failedConnection = false, autoReplyTo = null) {
+  #dispatchClose(code, reason, wasClean, failedConnection = false, autoReplyTo = null, hostAutoReplied = false) {
     const state = this.#s;
     if (state.closedIncoming) return;
     const pending = state.beforeAccept;
@@ -17360,7 +17373,16 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
         !state.allowHalfOpen && !state.outgoingClose && !state.released &&
         !state.errorClosed && !state.aborted) {
       state.outgoingClose = true;
-      autoReply = autoReplyTo !== null;
+      if (autoReplyTo !== null) autoReply = true;
+      else if (state.polled && !hostAutoReplied) {
+        // The peer Close arrived before accept() so the host pump did not
+        // know the effective policy yet and sent no reciprocal frame. The
+        // application accepted without half-open, so queue the exact peer
+        // Close now; the host task writes it without a duplicate reply.
+        try {
+          __ws_close(state.id, code, reason);
+        } catch {}
+      }
     }
     if (!wasClean && failedConnection) state.errorClosed = true;
     if (!disconnected) __wsSyncState(state);
@@ -17374,12 +17396,13 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
     if (!wasClean && failedConnection) {
       this.dispatchEvent(new ErrorEvent("error", __wsDialError()));
     }
-    // Keep the request event context alive while an isolate-polled close
-    // handler runs. Workerd's request context stays resident until the native
-    // socket task ends, so a handler that awaits before close() still has a
-    // live event to issue the reply; the host releases this once the final
-    // frame is written and the socket task finishes.
-    if (state.polled && !state.closeHold) {
+    // A transferred inbound Worker socket keeps its request event context
+    // alive while the close handler runs: workerd leaves it resident until
+    // the native socket task ends, so an awaiting handler still has a live
+    // event to issue the delayed reply. Request-owned outbound sockets die
+    // with their request instead; they only report when the synchronous
+    // handler has run so retirement can flush a queued reply or disconnect.
+    if (state.polled && !state.outbound && !state.closeHold) {
       state.closeHold = true;
       try {
         __ws_hold(state.id).catch(() => {});
@@ -17387,7 +17410,15 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
     }
     const event = new CloseEvent("close", { code, reason, wasClean });
     __cello.$$trustEvent(event);
-    this.dispatchEvent(event);
+    try {
+      this.dispatchEvent(event);
+    } finally {
+      if (state.polled && state.outbound) {
+        try {
+          __ws_terminal_handled(state.id);
+        } catch {}
+      }
+    }
     if (disconnected) {
       state.closedIncoming = true;
       if (__sockets.get(state.id) === this) __sockets.delete(state.id);

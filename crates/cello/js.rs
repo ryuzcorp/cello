@@ -9021,6 +9021,7 @@ ops! { OP_NAMES, install_op_functions,
         "__ws_bind_target" => websocket::op_ws_bind_target,
         "__ws_next" => websocket::op_ws_next,
         "__ws_hold" => websocket::op_ws_hold,
+        "__ws_terminal_handled" => websocket::op_ws_terminal_handled,
         "__ws_upgrade" => websocket::op_ws_upgrade,
         "__hr_create" => html_rewriter::op_hr_create,
         "__hr_write" => html_rewriter::op_hr_write,
@@ -9155,6 +9156,7 @@ ops! { OP_NAMES, install_op_functions,
         "__stub_handoff" => op_stub_handoff,
         "__test_stub_stats_enabled" => op_test_stub_stats_enabled,
         "__test_wait_enabled" => op_test_wait_enabled,
+        "__test_ws_registry_counts" => websocket::op_test_ws_registry_counts,
         "__test_block_limit_ms" => op_test_block_limit_ms,
         "__testwait_await" => op_testwait_await,
         "__testwait_fire" => op_testwait_fire,
@@ -16325,7 +16327,10 @@ impl IoContext {
     /// the request retires, and `drop` covers every earlier failure path.
     fn close_sockets(&self) {
         let opened = self.sockets.lock().unwrap().drain(..).collect();
-        ws_close_request_sockets(self, opened);
+        let deferred = ws_close_request_sockets(self, opened);
+        if !deferred.is_empty() {
+            self.sockets.lock().unwrap().extend(deferred);
+        }
         let rewriters: Vec<u64> = self.rewriters.lock().unwrap().drain(..).collect();
         for id in rewriters {
             html_rewriter::free(id);

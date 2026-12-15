@@ -43,6 +43,20 @@ export class Sock extends DurableObject {
       await new Promise(() => {});
     }
   }
+  async webSocketClose(ws, code, reason, wasClean) {
+    let name = "hib";
+    try {
+      const tags = this.ctx.getTags(ws);
+      if (tags && tags.length) name = tags[0];
+    } catch {}
+    this.log(name, {
+      event: "close",
+      code,
+      reason,
+      wasClean,
+      state: ws.readyState,
+    });
+  }
   log(name, row) {
     let list = this.logs.get(name);
     if (!list) {
@@ -56,6 +70,17 @@ export class Sock extends DurableObject {
     const path = url.pathname;
     if (path === "/sock/log") {
       return Response.json(this.logs.get(url.searchParams.get("name") || "") || []);
+    }
+    if (path === "/sock/scope") {
+      return Response.json({ scope: "Sock:" + this.ctx.id.toString() });
+    }
+    if (path === "/sock/hib") {
+      const name = url.searchParams.get("name") || "hib";
+      if (!this.logs.has(name)) this.logs.set(name, []);
+      const [client, server] = Object.values(new WebSocketPair());
+      this.sockets.set(name, server);
+      this.ctx.acceptWebSocket(server, [name]);
+      return new Response(null, { status: 101, webSocket: client });
     }
     if (path === "/sock/close-delay") {
       const name = url.searchParams.get("name") || "delay";
@@ -203,6 +228,78 @@ export default {
     if (url.pathname === "/peer-drop") {
       const name = url.searchParams.get("name") || "drop";
       return open(name);
+    }
+    if (url.pathname === "/ws-diagnostics") {
+      if (typeof globalThis.__celloWsRegistryForTestOnly !== "function") {
+        return new Response("diagnostics unavailable", { status: 503 });
+      }
+      return Response.json(globalThis.__celloWsRegistryForTestOnly());
+    }
+    if (url.pathname === "/failed-dials") {
+      const n = Number(url.searchParams.get("n") || "32");
+      for (let i = 0; i < n; i++) {
+        const ws = new WebSocket("ws://127.0.0.1:1/");
+        ws.addEventListener("error", () => {});
+        ws.addEventListener("close", () => {});
+      }
+      return Response.json({ created: n });
+    }
+    if (url.pathname === "/worker-dial-close-timer") {
+      const name = url.searchParams.get("name") || "dial-timer";
+      const target = url.searchParams.get("target");
+      const delay = Number(url.searchParams.get("delay") || "700");
+      events.set(name, []);
+      try {
+        const response = await fetch(target, { headers: { Upgrade: "websocket" } });
+        const ws = response.webSocket;
+        ws.accept({ allowHalfOpen: true });
+        ws.addEventListener("close", (event) => {
+          record(name, {
+            event: "close",
+            code: event.code,
+            reason: event.reason,
+            wasClean: event.wasClean,
+            state: ws.readyState,
+          });
+          setTimeout(() => {
+            record(name, { event: "timer-fired" });
+            try {
+              ws.close(1003, "late");
+              record(name, { event: "close-called" });
+            } catch (error) {
+              record(name, { event: "close-error", message: String(error?.message ?? error) });
+            }
+          }, delay);
+        });
+        return Response.json({ accepted: true });
+      } catch (error) {
+        return Response.json({ error: String(error?.message ?? error) });
+      }
+    }
+    if (url.pathname === "/worker-preaccept-auto") {
+      const name = url.searchParams.get("name") || "preaccept";
+      const target = url.searchParams.get("target");
+      const half = url.searchParams.get("half") || "default";
+      events.set(name, []);
+      try {
+        const response = await fetch(target, { headers: { Upgrade: "websocket" } });
+        const ws = response.webSocket;
+        await sleep(150);
+        if (half === "false") ws.accept({ allowHalfOpen: false });
+        else ws.accept();
+        ws.addEventListener("close", (event) => {
+          record(name, {
+            event: "close",
+            code: event.code,
+            reason: event.reason,
+            wasClean: event.wasClean,
+            state: ws.readyState,
+          });
+        });
+        return Response.json({ accepted: true });
+      } catch (error) {
+        return Response.json({ error: String(error?.message ?? error) });
+      }
     }
     if (url.pathname === "/worker-manual-close") {
       const name = url.searchParams.get("name") || "worker-delay";

@@ -59,11 +59,18 @@ fn copy_dir(src: &Path, dst: &Path) {
 struct TestNode {
     child: Child,
     public: String,
+    internal: String,
 }
 
 impl TestNode {
     fn boot(app_project: &Path) -> Self {
-        let mut child = cello_command(app_project, [("NO_COLOR", "1")])
+        Self::boot_with_env(app_project, &[])
+    }
+
+    fn boot_with_env(app_project: &Path, extra: &[(&str, &str)]) -> Self {
+        let mut envs: Vec<(&str, &str)> = vec![("NO_COLOR", "1")];
+        envs.extend_from_slice(extra);
+        let mut child = cello_command(app_project, envs)
             .arg("dev")
             .arg(app_project)
             .arg("--port")
@@ -85,6 +92,7 @@ impl TestNode {
         let mut node = Self {
             child,
             public: String::new(),
+            internal: String::new(),
         };
         node.public = poll_until("boot", Duration::from_secs(120), || {
             if let Some(status) = node.child.try_wait().expect("poll child") {
@@ -92,6 +100,9 @@ impl TestNode {
             }
             let addr = announced(&announced_lines, "cello listening on ")?;
             probe(&addr, "/health").then_some(addr)
+        });
+        node.internal = poll_until("internal boot", Duration::from_secs(120), || {
+            announced(&announced_lines, "cello internal listening on ")
         });
         node
     }
@@ -571,6 +582,7 @@ struct RawDialServer {
     ws_url: String,
     http_url: String,
     received: Arc<Mutex<Vec<u8>>>,
+    saw_eof: Arc<Mutex<bool>>,
     handle: Option<thread::JoinHandle<()>>,
 }
 
@@ -580,10 +592,22 @@ impl RawDialServer {
     }
 
     fn start_with(wait_ready: bool) -> Self {
+        Self::start_with_close(wait_ready, 1003, "remote", Duration::from_millis(800))
+    }
+
+    fn start_with_close(
+        wait_ready: bool,
+        close_code: u16,
+        close_reason: &str,
+        linger: Duration,
+    ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind raw dial server");
         let port = listener.local_addr().expect("dial server addr").port();
         let received = Arc::new(Mutex::new(Vec::new()));
         let sink = received.clone();
+        let saw_eof = Arc::new(Mutex::new(false));
+        let eof_sink = saw_eof.clone();
+        let close_reason = close_reason.to_string();
         let handle = thread::spawn(move || {
             let (mut stream, _) = listener.accept().expect("accept dial");
             stream
@@ -652,18 +676,19 @@ impl RawDialServer {
                     }
                 }
             }
-            let mut payload = vec![0x03, 0xeb]; // 1003
-            payload.extend_from_slice(b"remote");
+            let mut payload = close_code.to_be_bytes().to_vec();
+            payload.extend_from_slice(close_reason.as_bytes());
             let mut frame = vec![0x88, payload.len() as u8];
             frame.extend_from_slice(&payload);
             stream.write_all(&frame).expect("server close write");
-            stream
-                .set_read_timeout(Some(Duration::from_millis(800)))
-                .expect("echo timeout");
+            stream.set_read_timeout(Some(linger)).expect("echo timeout");
             let mut got = Vec::new();
             loop {
                 match stream.read(&mut buf) {
-                    Ok(0) => break,
+                    Ok(0) => {
+                        *eof_sink.lock().unwrap() = true;
+                        break;
+                    }
                     Ok(n) => got.extend_from_slice(&buf[..n]),
                     Err(error)
                         if matches!(
@@ -682,8 +707,13 @@ impl RawDialServer {
             ws_url: format!("ws://127.0.0.1:{port}/"),
             http_url: format!("http://127.0.0.1:{port}/"),
             received,
+            saw_eof,
             handle: Some(handle),
         }
+    }
+
+    fn saw_eof(&self) -> bool {
+        *self.saw_eof.lock().unwrap()
     }
 
     fn finish(&mut self) -> Vec<u8> {
@@ -930,6 +960,234 @@ fn worker_fetch_upgrade_dial_custom_close_survives_retirement() {
         echoed,
         vec![(1003, "custom".to_string())],
         "custom close reply must survive request retirement (log={log:?})"
+    );
+}
+
+#[test]
+fn outbound_unanswered_socket_does_not_outlive_its_request() {
+    let fixture = fixture_dir();
+    let project = fixture_tempdir("cello-ws-worker-timer-");
+    copy_dir(&fixture, project.path());
+    let node = TestNode::boot_with_env(project.path(), &[("CELLO_BACKGROUND_BUDGET_S", "2")]);
+
+    let mut server =
+        RawDialServer::start_with_close(false, 1003, "remote", Duration::from_millis(2500));
+    let target = server.http_url.replace(':', "%3A").replace('/', "%2F");
+    let path = format!("/worker-dial-close-timer?name=worker-timer&delay=700&target={target}");
+    let (status, body) =
+        get(&node.public, &path).unwrap_or_else(|error| panic!("GET {path}: {error}"));
+    assert_eq!(status, 200, "{body}");
+    assert!(!body.contains("error"), "dial failed: {body}");
+
+    let log = await_events(&node.public, "worker-timer");
+    assert_eq!(log[0]["event"], "close", "{log:?}");
+    // Workerd drops a request-owned outbound socket with the request; the
+    // close listener's 700 ms timer must not outlive the answered request.
+    std::thread::sleep(Duration::from_millis(950));
+    let log = events(&node.public, "worker-timer");
+    assert!(
+        !log.iter().any(|row| row["event"] == "timer-fired"),
+        "outbound close-handler timer outlived the request: {log:?}"
+    );
+    let _ = server.finish();
+    assert!(
+        server.saw_eof(),
+        "unanswered outbound socket stayed connected after its request returned"
+    );
+}
+
+#[test]
+fn failed_constructor_dials_leave_no_terminal_state() {
+    let fixture = fixture_dir();
+    let project = fixture_tempdir("cello-ws-failed-dials-");
+    copy_dir(&fixture, project.path());
+    let node = TestNode::boot_with_env(project.path(), &[("CELLO_TEST_WAIT", "1")]);
+
+    for (batch, n) in [(1, 32), (2, 32), (3, 32)] {
+        let (status, body) = get(&node.public, &format!("/failed-dials?n={n}")).unwrap();
+        assert_eq!(status, 200, "batch {batch}: {body}");
+        let start = Instant::now();
+        loop {
+            let (status, body) = get(&node.public, "/ws-diagnostics").expect("diagnostics");
+            assert_eq!(status, 200, "diagnostics: {body}");
+            let counts: serde_json::Value = serde_json::from_str(&body).expect("diagnostics json");
+            let dirty: Vec<(String, u64)> = counts
+                .as_object()
+                .expect("counts object")
+                .iter()
+                .filter_map(|(key, value)| {
+                    let count = value.as_u64().unwrap_or(0);
+                    (count != 0).then(|| (key.clone(), count))
+                })
+                .collect();
+            if dirty.is_empty() {
+                break;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(3),
+                "batch {batch}: failed dials left registry state: {dirty:?}"
+            );
+            std::thread::sleep(Duration::from_millis(40));
+        }
+    }
+}
+
+#[test]
+fn hibernatable_peer_close_releases_transport_on_cell_retirement() {
+    let fixture = fixture_dir();
+    let project = fixture_tempdir("cello-ws-hib-evict-");
+    copy_dir(&fixture, project.path());
+    let node = TestNode::boot_with_env(project.path(), &[("CELLO_TEST_WAIT", "1")]);
+
+    let (status, body) = get(&node.public, "/sock/scope?name=hib50").expect("scope");
+    assert_eq!(status, 200, "{body}");
+    let scope: String = serde_json::from_str::<serde_json::Value>(&body).expect("scope json")
+        ["scope"]
+        .as_str()
+        .expect("scope string")
+        .to_string();
+
+    let mut streams = Vec::with_capacity(50);
+    for _ in 0..50 {
+        let mut stream = ws_connect(&node.public, "/sock/hib?name=hib50");
+        send_client_frame(&mut stream, 0x8, &[0x03, 0xe8]);
+        streams.push(stream);
+    }
+    let start = Instant::now();
+    loop {
+        let rows = sock_log(&node.public, "hib50");
+        if rows.len() >= 50 {
+            break;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "only {} of 50 hibernatable close events ran",
+            rows.len()
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    let (status, response) = get(&node.internal, &format!("/evict/{scope}"))
+        .unwrap_or_else(|error| panic!("evict {scope}: {error}"));
+    assert_eq!(status, 200, "evict {scope}: {response}");
+
+    for stream in streams.iter_mut() {
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("read timeout");
+        let mut byte = [0u8; 1];
+        let read = stream.read(&mut byte);
+        assert!(
+            matches!(read, Ok(0)),
+            "hibernatable socket stayed connected after DO eviction: {read:?}"
+        );
+    }
+    let start = Instant::now();
+    loop {
+        let (status, body) = get(&node.public, "/ws-diagnostics").expect("diagnostics");
+        assert_eq!(status, 200, "diagnostics: {body}");
+        let counts: serde_json::Value = serde_json::from_str(&body).expect("diagnostics json");
+        if counts
+            .as_object()
+            .is_some_and(|object| object.values().all(|value| value.as_u64() == Some(0)))
+        {
+            break;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "evicted hibernatable sockets left registry state: {body}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn pre_accept_peer_close_echoes_under_effective_policy() {
+    // Default acceptance under the default auto-reply compatibility date.
+    let fixture = fixture_dir();
+    let default_project = fixture_tempdir("cello-ws-preaccept-default-");
+    copy_dir(&fixture, default_project.path());
+    let wrangler = std::fs::read_to_string(default_project.path().join("wrangler.json"))
+        .expect("read fixture wrangler");
+    let wrangler = wrangler.replace(
+        "  \"compatibility_flags\": [\"web_socket_manual_reply_to_close\"],\n",
+        "",
+    );
+    std::fs::write(default_project.path().join("wrangler.json"), wrangler).expect("write wrangler");
+    let default_node = TestNode::boot(default_project.path());
+    let mut server =
+        RawDialServer::start_with_close(false, 4001, "pre-default", Duration::from_millis(800));
+    let target = server.http_url.replace(':', "%3A").replace('/', "%2F");
+    let path = format!("/worker-preaccept-auto?name=pre-default&target={target}");
+    let (status, body) =
+        get(&default_node.public, &path).unwrap_or_else(|error| panic!("GET {path}: {error}"));
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        server.close_frames(),
+        vec![(4001, "pre-default".to_string())],
+        "default accept did not echo the exact pre-accept Close"
+    );
+    drop(default_node);
+
+    // Explicit allowHalfOpen:false under the manual-reply compatibility flag.
+    let manual_project = fixture_tempdir("cello-ws-preaccept-explicit-");
+    copy_dir(&fixture, manual_project.path());
+    let node = TestNode::boot(manual_project.path());
+    let mut server =
+        RawDialServer::start_with_close(false, 4002, "pre-explicit", Duration::from_millis(800));
+    let target = server.http_url.replace(':', "%3A").replace('/', "%2F");
+    let path = format!("/worker-preaccept-auto?name=pre-explicit&half=false&target={target}");
+    let (status, body) =
+        get(&node.public, &path).unwrap_or_else(|error| panic!("GET {path}: {error}"));
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        server.close_frames(),
+        vec![(4002, "pre-explicit".to_string())],
+        "explicit allowHalfOpen:false did not echo the exact pre-accept Close"
+    );
+}
+
+#[test]
+fn tcp_half_close_still_receives_delayed_close_reply() {
+    let fixture = fixture_dir();
+    let project = fixture_tempdir("cello-ws-half-close-");
+    copy_dir(&fixture, project.path());
+    let node = TestNode::boot(project.path());
+
+    let mut do_stream = ws_connect(&node.public, "/sock/close-delay?name=half-do");
+    send_client_frame(&mut do_stream, 0x8, &[0x03, 0xe9, b'r', b'e', b'm']);
+    do_stream
+        .shutdown(Shutdown::Write)
+        .expect("half-close DO client write");
+    do_stream
+        .set_read_timeout(Some(Duration::from_millis(2300)))
+        .expect("DO reply deadline");
+    let frame = read_server_frame(&mut do_stream, "half-do");
+    assert_eq!(close_code(&frame), (1003, "after".to_string()));
+    let log = await_sock_log(&node.public, "half-do");
+    assert!(
+        log.iter().any(|row| row["event"] == "close-called"),
+        "delayed DO reply ran after client half-close: {log:?}"
+    );
+
+    let mut worker_stream = ws_connect(&node.public, "/worker-manual-close?name=half-worker");
+    send_client_frame(
+        &mut worker_stream,
+        0x8,
+        &[0x03, 0xe8, b'p', b'e', b'e', b'r'],
+    );
+    worker_stream
+        .shutdown(Shutdown::Write)
+        .expect("half-close Worker client write");
+    worker_stream
+        .set_read_timeout(Some(Duration::from_millis(2300)))
+        .expect("Worker reply deadline");
+    let frame = read_server_frame(&mut worker_stream, "half-worker");
+    assert_eq!(close_code(&frame), (1003, "delayed-reply".to_string()));
+    let log = await_events(&node.public, "half-worker");
+    assert!(
+        log.iter().any(|row| row["event"] == "close-called"),
+        "delayed Worker reply ran after client half-close: {log:?}"
     );
 }
 

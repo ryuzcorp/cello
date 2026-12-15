@@ -139,11 +139,46 @@ pub(super) fn transfer_worker_websocket_handoff(
 /// `WsPull` sender that this socket's `__ws_next` is waiting on. Unregistering
 /// first would strand the task instead — it detects a dead isolate by the
 /// send failing, and nothing else tells it to go.
-pub(super) fn ws_close_request_sockets(context: &IoContext, opened: Vec<u64>) {
+pub(super) fn ws_close_request_sockets(context: &IoContext, opened: Vec<u64>) -> Vec<u64> {
+    let mut deferred = Vec::new();
     for id in opened {
         let registry = ws_registry();
         let handoff = registry.lock().unwrap().worker_handoffs.remove(&id);
         drop(handoff);
+        let open = ws_registry().lock().unwrap().outputs.contains_key(&id);
+        if crate::ws_registry::ws_is_request_outbound(id) {
+            // A request-owned outbound socket dies with its request. A close
+            // event that already ran may have queued a synchronous reply:
+            // leave the host task to flush it and unregister instead of
+            // overwriting it with 1001. Without a reply, drop the transport
+            // immediately (no reciprocal frame); the peer sees EOF.
+            if crate::ws_registry::ws_outgoing_close(id) && open {
+                continue;
+            }
+            if crate::ws_registry::ws_terminal_handled(id) {
+                ws_pull_unregister(id);
+                ws_unregister(id);
+                continue;
+            }
+            // A peer terminal that the isolate pump has not dispatched yet
+            // must reach the synchronous close listener first (the handler
+            // may queue the custom reply before this request answers). Keep
+            // the socket in the request list until that dispatch records
+            // terminal_handled; an asynchronous timer does not hold it.
+            let pending = crate::ws_registry::ws_terminal_unhandled(id)
+                || (crate::ws_registry::ws_pull_terminal_pending(id)
+                    && crate::ws_registry::ws_reply_policy_known(id));
+            if pending && open {
+                deferred.push(id);
+                continue;
+            }
+            if open {
+                ws_send_gated(context, id, WsOut::Close(1001, "request ended".into()));
+            }
+            ws_pull_unregister(id);
+            ws_unregister(id);
+            continue;
+        }
         // A socket that is still answering a close handler owns its own
         // teardown. Retirement must not overwrite an application Close that
         // is already queued, must not race a peer Close/Error already queued
@@ -157,12 +192,12 @@ pub(super) fn ws_close_request_sockets(context: &IoContext, opened: Vec<u64>) {
             || (crate::ws_registry::ws_pull_terminal_pending(id)
                 && crate::ws_registry::ws_reply_policy_known(id));
         if defer {
+            deferred.push(id);
             continue;
         }
         // A socket whose remote already hung up has no output sender left,
         // and that is the ordinary case rather than an error. `ws_emit` logs
         // a dropped frame for an unknown id, so ask before sending.
-        let open = ws_registry().lock().unwrap().outputs.contains_key(&id);
         if open {
             // The retiring event's own end: gate the close against it, never
             // the ambient turn owner — and bypass capture, whose turn-end
@@ -172,6 +207,7 @@ pub(super) fn ws_close_request_sockets(context: &IoContext, opened: Vec<u64>) {
         ws_pull_unregister(id);
         ws_unregister(id);
     }
+    deferred
 }
 
 pub(super) fn ws_capture_begin() {
@@ -583,6 +619,7 @@ pub(super) fn op_ws_upgrade(
         // when its terminal frame is consumed, but the close event still has
         // to authorize the handler's reply.
         ws_register_outbound(id, "", None, recording.clone());
+        ws_mark_request_outbound(id);
         let (pull_tx, pull_rx) = ws_pull_channel();
         ws_pull_register(id, pull_rx, recording);
         owner.sockets.lock().unwrap().push(id);
@@ -675,7 +712,9 @@ pub(super) fn op_ws_next(
         .flatten();
     let async_id = asyncrt::enqueue_io_context(async move {
         let Some(queue) = queue else {
-            return Ok(WsPull::Close(1006, "socket is not registered".into(), false).encode());
+            return Ok(
+                WsPull::Close(1006, "socket is not registered".into(), false, false).encode(),
+            );
         };
         let mut queue = queue.lock().await;
         let frame = queue.recv().await;
@@ -688,20 +727,26 @@ pub(super) fn op_ws_next(
             None | Some(WsPull::Close(..)) | Some(WsPull::Error(..))
         ) {
             ws_pull_unregister(id);
-            crate::ws_registry::ws_mark_terminal_unhandled(id);
+            // Only an actual queued terminal needs to defer request
+            // retirement until JS dispatches its close/error event. A sender
+            // dropped by a failed constructor dial or an already-retired
+            // request is a synthetic 1006 with no event state to preserve.
+            if matches!(&frame, Some(WsPull::Close(..)) | Some(WsPull::Error(..))) {
+                crate::ws_registry::ws_mark_terminal_unhandled(id);
+            }
         }
         Ok(frame
-            .unwrap_or_else(|| WsPull::Close(1006, String::new(), false))
+            .unwrap_or_else(|| WsPull::Close(1006, String::new(), false, false))
             .encode())
     });
     rv.set(promise_for(scope, async_id));
 }
 
-/// Hold an isolate-polled socket's request event context while its close
-/// handler runs. The host socket task releases this after it has written and
-/// lingered the final close frame (or the transport ended), so a delayed
-/// `close()` call still runs with a live event context instead of being
-/// retired before its timer fires.
+/// Hold a transferred inbound Worker socket's request event context while
+/// its close handler runs. The host socket task releases this after it has
+/// written and lingered the final close frame (or the transport ended), so a
+/// delayed `close()` call still runs with a live event context instead of
+/// being retired before its timer fires.
 pub(super) fn op_ws_hold(
     scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
@@ -727,6 +772,41 @@ pub(super) fn op_ws_hold(
         Ok(String::new())
     });
     rv.set(promise_for(scope, async_id));
+}
+
+/// Record that an outbound Worker socket's JS close/error event has run.
+/// Request retirement can now flush any synchronously queued reply or drop
+/// an unanswered socket instead of waiting for a timer.
+pub(super) fn op_ws_terminal_handled(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    let id = args
+        .get(0)
+        .to_integer(scope)
+        .map(|n| n.value() as u64)
+        .unwrap_or(0);
+    let Some(event) = event_context(scope) else {
+        return;
+    };
+    if !ws_may_use(&event, id) {
+        return;
+    }
+    ws_mark_terminal_handled(id);
+}
+
+/// Diagnostic seam (CELLO_TEST_WAIT=1 only): registry occupancy counters.
+pub(super) fn op_test_ws_registry_counts(
+    scope: &mut v8::PinScope,
+    _args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    if !super::test_wait_enabled() {
+        return loader_throw(scope, "test registry diagnostics are disabled on this node");
+    }
+    let text = crate::ws_registry::ws_registry_counts().to_string();
+    rv.set(v8::String::new(scope, &text).unwrap().into());
 }
 
 pub(super) fn op_ws_connect(
@@ -786,6 +866,7 @@ pub(super) fn op_ws_connect(
     let pull = cell.is_empty().then(|| {
         let recording = ws_recording_owner("", &owner);
         ws_register_outbound(id, "", None, recording.clone());
+        ws_mark_request_outbound(id);
         let (pull_tx, pull_rx) = ws_pull_channel();
         ws_pull_register(id, pull_rx, recording);
         owner.sockets.lock().unwrap().push(id);
@@ -933,7 +1014,10 @@ pub(super) fn op_ws_bind_target(
     // the pipe task buffers as a pending frame instead of being dropped for
     // a socket the registry has never heard of. `accept()` opens the socket
     // synchronously, so that window is reachable by an ordinary `send()`.
-    ws_register_outbound(id, &cell, facet, recording);
+    ws_register_outbound(id, &cell, facet, recording.clone());
+    if cell.is_empty() {
+        ws_mark_request_outbound(id);
+    }
     let (tx, rx) = tokio::sync::oneshot::channel();
     let sent = outbound_ws_tx().is_some_and(|sender| {
         sender

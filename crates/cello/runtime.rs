@@ -1767,6 +1767,7 @@ impl RuntimeManager {
     /// Notify the host to dispatch the abnormal close of every local-only
     /// hibernatable endpoint whose peer isolate just went away.
     fn retire_local_hibernatable_sockets(cell: &str) {
+        crate::ws_registry::ws_release_cell_hibernation(cell);
         let ids = crate::ws_registry::ws_retire_local_only_hibernatable(cell);
         if ids.is_empty() {
             return;

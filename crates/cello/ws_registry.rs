@@ -217,7 +217,7 @@ pub enum WsPull {
     Open(String),
     Text(String),
     Binary(Vec<u8>),
-    Close(u16, String, bool),
+    Close(u16, String, bool, bool),
     /// A protocol error: terminate the socket with an error event, not a
     /// close event (workerd readLoop's non-DISCONNECTED failure).
     Error(String),
@@ -241,12 +241,13 @@ impl WsPull {
             WsPull::Text(text) => (WS_PULL_TAG_TEXT, text.into_bytes()),
             WsPull::Binary(bytes) => (WS_PULL_TAG_BINARY, bytes),
             WsPull::Open(protocol) => (WS_PULL_TAG_OPEN, protocol.into_bytes()),
-            WsPull::Close(code, reason, was_clean) => (
+            WsPull::Close(code, reason, was_clean, host_auto_replied) => (
                 WS_PULL_TAG_CLOSE,
                 serde_json::json!({
                     "code": code,
                     "reason": reason,
                     "wasClean": was_clean,
+                    "hostAutoReplied": host_auto_replied,
                 })
                 .to_string()
                 .into_bytes(),
@@ -337,7 +338,7 @@ impl WsPull {
         let payload = match self {
             Self::Open(protocol) | Self::Text(protocol) => protocol.len(),
             Self::Binary(bytes) => bytes.len(),
-            Self::Close(_, reason, _) => reason.len(),
+            Self::Close(_, reason, _, _) => reason.len(),
             Self::Error(message) => message.len(),
         };
         std::mem::size_of::<Self>().saturating_add(payload)
@@ -352,8 +353,8 @@ impl WsPullSender {
 
     pub async fn send(&self, frame: WsPull) -> Result<(), WsPull> {
         let frame = match frame {
-            WsPull::Close(code, reason, was_clean) => {
-                return self.send_close(code, reason, was_clean);
+            WsPull::Close(code, reason, was_clean, host_auto_replied) => {
+                return self.send_close_with_auto_reply(code, reason, was_clean, host_auto_replied);
             }
             WsPull::Error(message) => return self.send_error(message),
             frame => frame,
@@ -425,7 +426,19 @@ impl WsPullSender {
     /// owns capacity. Closing the semaphore wakes every sender that still waits
     /// for capacity, so a stopped isolate cannot keep a host socket task alive.
     pub fn send_close(&self, code: u16, reason: String, was_clean: bool) -> Result<(), WsPull> {
-        self.send_terminal(WsPull::Close(code, reason, was_clean))
+        self.send_close_with_auto_reply(code, reason, was_clean, false)
+    }
+
+    /// Queue the terminal close while recording whether the host pump already
+    /// wrote the reciprocal Close under the socket's effective policy.
+    pub fn send_close_with_auto_reply(
+        &self,
+        code: u16,
+        reason: String,
+        was_clean: bool,
+        host_auto_replied: bool,
+    ) -> Result<(), WsPull> {
+        self.send_terminal(WsPull::Close(code, reason, was_clean, host_auto_replied))
     }
 
     /// Queue the one terminal error event without waiting for data capacity.
@@ -556,6 +569,7 @@ pub(crate) fn ws_pull_terminal_pending(id: u64) -> bool {
 
 pub fn ws_pull_unregister(id: u64) {
     ws_pull().lock().unwrap().remove(&id);
+    ws_registry().lock().unwrap().terminal_unhandled.remove(&id);
 }
 
 /// Record the cell scope that reclaims a pull endpoint at shutdown, set at
@@ -607,8 +621,14 @@ pub fn ws_pull_unregister_cell(scope: &str) -> usize {
         })
         .collect();
     let count = owned.len();
+    for id in &owned {
+        pull.remove(id);
+    }
+    drop(pull);
+    let registry = ws_registry();
+    let mut registry = registry.lock().unwrap();
     for id in owned {
-        pull.remove(&id);
+        registry.terminal_unhandled.remove(&id);
     }
     count
 }
@@ -901,6 +921,9 @@ pub struct WsRegistry {
     /// Per-socket `allowHalfOpen` reply policy: true means a received Close
     /// is not auto-answered (workerd's manual-reply mode).
     pub(crate) allow_half_open: HashMap<u64, bool>,
+    /// Sockets whose host pump actually wrote an automatic reciprocal Close.
+    /// The pull Close event carries this so JS never sends a duplicate reply.
+    host_auto_replied: std::collections::HashSet<u64>,
     /// Isolate-polled sockets whose close event keeps their request event
     /// context alive until the host socket task finishes.
     holds: HashMap<u64, WsHoldState>,
@@ -909,9 +932,19 @@ pub struct WsRegistry {
     hold_tombstones: VecDeque<u64>,
     /// Isolate-polled sockets whose terminal pull frame was consumed by
     /// `__ws_next` but whose JS close/error event has not yet installed its
-    /// hold. Request retirement must not race in with a 1001 close during that
-    /// window.
+    /// hold or reported handling. Request retirement must not race in with a
+    /// 1001 close during that window.
     terminal_unhandled: std::collections::HashSet<u64>,
+    /// Request-owned outbound sockets whose JS close/error event was
+    /// dispatched. Retirement can now flush any queued reply or disconnect
+    /// the unanswered socket without keeping the request alive.
+    terminal_handled: std::collections::HashSet<u64>,
+    /// Sockets opened by a Worker request's outbound dial/upgrade. They die
+    /// with that request; transferred inbound sockets do not belong here.
+    request_outbound: std::collections::HashSet<u64>,
+    /// Hibernatable sockets waiting for their owning cell to retire before
+    /// releasing a manual peer Close with no application reply.
+    hibernation_release_waiters: HashMap<u64, (String, tokio::sync::oneshot::Sender<()>)>,
 }
 impl WsRegistry {
     #[doc(hidden)]
@@ -1012,7 +1045,11 @@ impl WsRegistry {
         self.outgoing_close.remove(&id);
         self.orphaned.remove(&id);
         self.allow_half_open.remove(&id);
+        self.host_auto_replied.remove(&id);
         self.terminal_unhandled.remove(&id);
+        self.terminal_handled.remove(&id);
+        self.request_outbound.remove(&id);
+        self.hibernation_release_waiters.remove(&id);
         self.metadata.remove(&id)
     }
 
@@ -1636,6 +1673,20 @@ pub fn ws_clear_allow_half_open(id: u64) {
     ws_registry().lock().unwrap().allow_half_open.remove(&id);
 }
 
+/// Record that the host pump wrote the reciprocal Close for `id`.
+pub fn ws_mark_host_auto_replied(id: u64) {
+    ws_registry().lock().unwrap().host_auto_replied.insert(id);
+}
+
+/// Whether the host pump actually wrote the reciprocal Close for `id`.
+pub fn ws_host_auto_replied(id: u64) -> bool {
+    ws_registry()
+        .lock()
+        .unwrap()
+        .host_auto_replied
+        .contains(&id)
+}
+
 const WS_HOLD_TOMBSTONE_CAP: usize = 4096;
 
 /// Keep an isolate-polled close handler's request context alive until the
@@ -1712,9 +1763,122 @@ pub(crate) fn ws_hold_active(id: u64) -> bool {
 }
 
 /// Mark a consumed terminal pull frame that has not yet reached its JS
-/// dispatch (and thus not yet called `__ws_hold`).
+/// dispatch. Only a live registration owns terminal state; a failed dial whose
+/// request already retired must not leave a marker behind.
 pub(crate) fn ws_mark_terminal_unhandled(id: u64) {
-    ws_registry().lock().unwrap().terminal_unhandled.insert(id);
+    let registry = ws_registry();
+    let mut registry = registry.lock().unwrap();
+    if registry.metadata.contains_key(&id) || registry.outputs.contains_key(&id) {
+        registry.terminal_unhandled.insert(id);
+    }
+}
+
+/// Record that JS dispatched the terminal close/error event for a
+/// request-owned outbound socket and may now flush or disconnect it.
+pub(crate) fn ws_mark_terminal_handled(id: u64) {
+    let registry = ws_registry();
+    let mut registry = registry.lock().unwrap();
+    if registry.metadata.contains_key(&id) || registry.outputs.contains_key(&id) {
+        registry.terminal_unhandled.remove(&id);
+        registry.terminal_handled.insert(id);
+    }
+}
+
+pub(crate) fn ws_terminal_handled(id: u64) -> bool {
+    ws_registry().lock().unwrap().terminal_handled.contains(&id)
+}
+
+/// Mark an outbound socket opened by a Worker request (as opposed to a
+/// transferred inbound Worker socket).
+pub fn ws_mark_request_outbound(id: u64) {
+    ws_registry().lock().unwrap().request_outbound.insert(id);
+}
+
+pub(crate) fn ws_is_request_outbound(id: u64) -> bool {
+    ws_registry().lock().unwrap().request_outbound.contains(&id)
+}
+
+/// Watch `cell`'s retirement for one live hibernatable socket. The guard
+/// removes the waiter on every exit path; releasing the cell wakes all
+/// waiters once its close event has finished.
+pub struct WsCellRetireWatch {
+    id: u64,
+}
+
+impl Drop for WsCellRetireWatch {
+    fn drop(&mut self) {
+        ws_registry()
+            .lock()
+            .unwrap()
+            .hibernation_release_waiters
+            .remove(&self.id);
+    }
+}
+
+pub fn ws_watch_cell_retirement(
+    id: u64,
+    cell: &str,
+) -> (tokio::sync::oneshot::Receiver<()>, WsCellRetireWatch) {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    ws_registry()
+        .lock()
+        .unwrap()
+        .hibernation_release_waiters
+        .insert(id, (cell.to_string(), tx));
+    (rx, WsCellRetireWatch { id })
+}
+
+/// Release every hibernatable transport whose owning cell just retired and
+/// whose manual peer Close is still waiting for an application reply.
+pub fn ws_release_cell_hibernation(cell: &str) {
+    let waiters: Vec<tokio::sync::oneshot::Sender<()>> = {
+        let registry = ws_registry();
+        let mut registry = registry.lock().unwrap();
+        let ids: Vec<u64> = registry
+            .hibernation_release_waiters
+            .iter()
+            .filter_map(|(id, (scope, _))| (scope == cell).then_some(*id))
+            .collect();
+        ids.into_iter()
+            .filter_map(|id| {
+                registry
+                    .hibernation_release_waiters
+                    .remove(&id)
+                    .map(|(_, tx)| tx)
+            })
+            .collect()
+    };
+    for tx in waiters {
+        let _ = tx.send(());
+    }
+}
+
+/// Snapshot of registry occupancy for the conformance test seam.
+pub fn ws_registry_counts() -> serde_json::Value {
+    let registry = ws_registry();
+    let registry = registry.lock().unwrap();
+    let pull = ws_pull();
+    let pull = pull.lock().unwrap();
+    serde_json::json!({
+        "metadata": registry.metadata.len(),
+        "outputs": registry.outputs.len(),
+        "worker_handoffs": registry.worker_handoffs.len(),
+        "budgets": registry.budgets.len(),
+        "quota_keys": registry.quota_keys.len(),
+        "transports": registry.transports.len(),
+        "outgoing_close": registry.outgoing_close.len(),
+        "orphaned": registry.orphaned.len(),
+        "allow_half_open": registry.allow_half_open.len(),
+        "host_auto_replied": registry.host_auto_replied.len(),
+        "holds": registry.holds.len(),
+        "hold_tombstones": registry.hold_tombstones.len(),
+        "terminal_unhandled": registry.terminal_unhandled.len(),
+        "terminal_handled": registry.terminal_handled.len(),
+        "request_outbound": registry.request_outbound.len(),
+        "hibernation_release_waiters": registry.hibernation_release_waiters.len(),
+        "pull": pull.len(),
+        "regular_scopes": regular_ws_counts().lock().unwrap().len(),
+    })
 }
 
 /// Whether a terminal pull frame was consumed but its JS event has not

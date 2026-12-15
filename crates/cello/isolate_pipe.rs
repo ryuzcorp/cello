@@ -519,7 +519,7 @@ mod tests {
             let second = rx.recv().await.expect("flushed frame behind the close");
             assert_eq!(binary_tag(&second), 2, "queued data is not dropped");
             let terminal = rx.recv().await.expect("terminal");
-            if !matches!(terminal, WsPull::Close(1000, _, _)) {
+            if !matches!(terminal, WsPull::Close(1000, _, _, _)) {
                 panic!("the close follows the data");
             }
         });
