@@ -407,6 +407,8 @@ export const cases = [
   { name: "ws-send-blob-peer", fixture: "ws", path: "/send-blob-peer" },
   { name: "ws-send-connecting", fixture: "ws", path: "/send-connecting" },
   { name: "ws-pair-close-unaccepted", fixture: "ws", path: "/pair-close-unaccepted" },
+  { name: "ws-pair-close-peer", fixture: "ws-hib", path: "/ws-pair-close-peer" },
+  { name: "ws-handoff-close", fixture: "ws", websocket: "/ws-handoff-close" },
   { name: "ws-do-released-close", fixture: "ws-do", path: "/released-close" },
   { name: "ws-handlers", fixture: "ws-handlers", path: "/handlers" },
   { name: "ws-standard-urls", fixture: "ws-url-standard", path: "/urls" },

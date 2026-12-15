@@ -5421,12 +5421,11 @@ class DurableObjectState {
       wsState.pendingAttachment = undefined;
     }
     wsState.target = { id: wsState.id, scope: this._scope };
-    if (wsState.peer) __wsState(wsState.peer).target = wsState.target;
     wsState.hibernatable = true;
     // Accepting for hibernation is a second, distinct acceptance: workerd
-    // refuses `acceptWebSocket()` once either form ran.
+    // refuses `acceptWebSocket()` once either form ran. Only this socket is
+    // accepted; the pair's other end stays unaccepted.
     wsState.hibernationAccepted = true;
-    if (wsState.peer) __wsState(wsState.peer).hibernatable = true;
     wsState.tags = acceptedTags;
     __sockets.set(wsState.id, ws);
   }
@@ -9906,6 +9905,9 @@ const __dispatchTo = __cello.__dispatchTo = async (
     // that would cancel the body reaches it through the routed channel's own
     // controller rather than this one.
     __attachResponseRequestCancellation(response, requestController, false);
+    if (response instanceof Response && response.status === 101 &&
+        response.webSocket)
+      __wsState(response.webSocket).released = true;
     if (response instanceof Response && response.status === 101 &&
         response.webSocket && !__wsState(response.webSocket).target) {
       const responseSocketState = __wsState(response.webSocket);
@@ -16556,10 +16558,11 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
     // Workerd (web-socket.c++ send): a socket no accept() or
     // state.acceptWebSocket() has claimed has no transport on either end,
     // and sending is an error rather than a frame dropped without a trace.
-    // A socket that a 101 response released, one the host joined, or one the
-    // state handed out from `getWebSockets()` is already accepted.
-    if (!state.outbound && !state.accepted && !state.target &&
-        !state.hibernatable && !state.loopback)
+    // Base this on the socket's own acceptance: a handoff target, a
+    // hibernation acceptance, a linked pair end, or a socket rebuilt from
+    // storage (`__socketFromRow`) carries `hibernatable`.
+    if (!state.outbound && !state.accepted && !state.hibernationAccepted &&
+        !state.loopback && !state.target && !state.hibernatable)
       throw new TypeError(
         "You must call one of accept() or state.acceptWebSocket() on this " +
         "WebSocket before sending messages.");
@@ -16591,52 +16594,70 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
     if (binary) __ws_send_binary(state.id, bytes);
     else __ws_send(state.id, text);
   }
-  close(code = 1000, reason = "") {
-    // workerd's JSG binding converts the arguments before the method body:
-    // the optional int close code truncates toward zero, maps NaN and the
-    // infinities to 0, and refuses values outside int32; the USVString
-    // reason converts next. Both conversions precede every validation below.
-    const numeric = +code;
-    const wanted = Number.isFinite(numeric) ? Math.trunc(numeric) : 0;
-    if (wanted < -2147483648 || wanted > 2147483647) {
-      throw new TypeError(
-        "Value out of range. Must be between -2147483648 and 2147483647 (inclusive).");
+  close(...args) {
+    const code = args.length > 0 ? args[0] : undefined;
+    const reason = args.length > 1 ? args[1] : undefined;
+    const hasCode = code !== undefined;
+    const hasReason = reason !== undefined;
+    // workerd's JSG binding converts supplied arguments before the method
+    // body: the optional int close code truncates toward zero, maps NaN and
+    // the infinities to 0, and refuses values outside int32; the USVString
+    // reason converts next.
+    let wanted = 1000;
+    if (hasCode) {
+      const numeric = +code;
+      wanted = Number.isFinite(numeric) ? Math.trunc(numeric) : 0;
+      if (wanted < -2147483648 || wanted > 2147483647) {
+        throw new TypeError(
+          "Value out of range. Must be between -2147483648 and 2147483647 (inclusive).");
+      }
     }
-    const reasonText = `${reason}`;
+    const reasonText = hasReason ? `${reason}` : "";
     // workerd parity, not the WHATWG-only 1000/3000-4999 rule: an endpoint
     // may send 1000, the 1001-1014 application range, and 3000-4999. The
     // reserved no-status codes (1004, 1005, 1006, 1015) must never appear on
     // the wire, so they stay refused. Refusing the 1008 policy-violation
     // close dropped a Worker's refusal on the floor: the listener threw,
-    // and the client hung (upstream #279).
-    const reserved = wanted === 1004 || wanted === 1005 || wanted === 1006 ||
-      wanted === 1015;
-    if (!(wanted >= 1000 && wanted <= 4999) || reserved) {
-      throw new DOMException(
-        `Invalid WebSocket close code: ${wanted}.`,
-        "InvalidAccessError");
+    // and the client hung (upstream #279). A supplied code is validated
+    // before the reason checks, matching workerd's close() order.
+    if (hasCode) {
+      const reserved = wanted === 1004 || wanted === 1005 || wanted === 1006 ||
+        wanted === 1015;
+      if (!(wanted >= 1000 && wanted <= 4999) || reserved) {
+        throw new DOMException(
+          `Invalid WebSocket close code: ${wanted}.`,
+          "InvalidAccessError");
+      }
     }
     // RFC 6455 5.5: the close frame body is at most 125 bytes, two of which
     // are the code. Measured in UTF-8, so a multibyte reason can exceed the
     // cap at well under 123 characters.
-    if (new TextEncoder().encode(reasonText).length > 123) {
+    if (hasReason &&
+        new TextEncoder().encode(reasonText).length > 123) {
       throw new DOMException(
         "WebSocket close reason must not be longer than 123 bytes when UTF-8 encoded.",
         "SyntaxError");
     }
+    if (!hasCode && hasReason) {
+      throw new DOMException(
+        "If you specify a WebSocket close reason, you must also specify a code.",
+        "InvalidAccessError");
+    }
     const state = this.#s;
-    // Workerd (web-socket.c++ close): a pair socket no accept() or
-    // state.acceptWebSocket() has claimed has no transport on either end, so
-    // closing is refused with the same accept-refusal TypeError send() uses,
-    // leaving readyState OPEN and the backlog intact.
-    if (!state.outbound && !state.accepted && !state.target &&
-        !state.hibernatable && !state.loopback)
+    // Workerd checks Released (an end already handed off in a 101 response)
+    // after the validations above: they still throw, but an otherwise valid
+    // close returns silently and leaves readyState reading OPEN.
+    if (state.released) return;
+    // Workerd then refuses a pair socket no accept() or state.acceptWebSocket()
+    // has claimed, using the same accept-refusal TypeError send() uses. Base
+    // it on this socket's own acceptance; `hibernatable` covers sockets
+    // rebuilt from storage (`__socketFromRow`). readyState stays OPEN and the
+    // backlog intact.
+    if (!state.outbound && !state.accepted && !state.hibernationAccepted &&
+        !state.loopback && !state.target && !state.hibernatable)
       throw new TypeError(
         "You must call one of accept() or state.acceptWebSocket() on this " +
         "WebSocket before sending messages.");
-    // Validation above still throws while Released; a valid second close is
-    // a no-op that leaves readyState reading OPEN, as workerd's adapter does.
-    if (state.released) return;
     // A close while nobody has accepted drops the greeting: a later
     // `accept()` must not replay frames ahead of this close. When the peer
     // already closed too, that buffered close was the last host event this
@@ -18706,6 +18727,8 @@ __cello.__readResponse = (r) => {
     endFetchCtx();
     return { error: __ERROR_RESPONSE_MESSAGE };
   }
+  if (r.status === 101 && r.webSocket)
+    __wsState(r.webSocket).released = true;
   let workerSocketId = 0;
   let wsTarget = __responseState(r).wsTarget ||
     (r.webSocket && __wsState(r.webSocket).target) || null;

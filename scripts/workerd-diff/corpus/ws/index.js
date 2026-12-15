@@ -320,8 +320,9 @@ export default {
       // #400: close() on a pair socket neither accept() nor
       // state.acceptWebSocket() claimed is refused with workerd's
       // accept-refusal TypeError after argument conversion and validation,
-      // instead of closing locally. Validation precedes the accept check and
-      // a refused close leaves readyState OPEN.
+      // instead of closing locally. Code and reason validation (including a
+      // reason without a code) precedes the accept check, and a refused close
+      // leaves readyState OPEN.
       const attemptClose = (socket, ...args) => {
         try {
           socket.close(...args);
@@ -345,6 +346,11 @@ export default {
         nan: attemptClose(socket, NaN),
         infinity: attemptClose(socket, Infinity),
         longReason: attemptClose(socket, 1000, "x".repeat(124)),
+        missingCodeReason: attemptClose(socket, undefined, "bye"),
+        missingCodeEmptyReason: attemptClose(socket, undefined, ""),
+        missingCodeNoReason: attemptClose(socket, undefined),
+        missingCodeLongReason: attemptClose(socket, undefined, "x".repeat(124)),
+        invalidCodeLongReason: attemptClose(socket, 999, "x".repeat(124)),
         afterRefusals: socket.readyState,
       };
       // A refused close must not have consumed the socket: accept() and a
@@ -353,6 +359,58 @@ export default {
       pair[1].accept();
       results.acceptedState = socket.readyState;
       return Response.json(results);
+    }
+    if (path === "/ws-handoff-close") {
+      // #400 review: the pair client end handed off in a 101 response is
+      // Released in workerd. After the handoff its close() returns silently
+      // with readyState OPEN, after the normal argument validation.
+      const pair = new WebSocketPair();
+      const [client, server] = Object.values(pair);
+      server.accept();
+      const attemptClose = (socket, ...args) => {
+        try {
+          socket.close(...args);
+          return { ok: true, readyState: socket.readyState };
+        } catch (error) {
+          return {
+            ok: false,
+            ...errorInfo(error),
+            readyState: socket.readyState,
+          };
+        }
+      };
+      const attemptSend = (socket, data) => {
+        try {
+          socket.send(data);
+          return { ok: true, readyState: socket.readyState };
+        } catch (error) {
+          return {
+            ok: false,
+            ...errorInfo(error),
+            readyState: socket.readyState,
+          };
+        }
+      };
+      let messages = 0;
+      server.addEventListener("message", () => {
+        messages += 1;
+        if (messages === 1) {
+          const result = {
+            before: client.readyState,
+            close: attemptClose(client, 1000.5, "bye"),
+            afterClose: client.readyState,
+            closeNoArgs: attemptClose(client),
+            closeInvalid: attemptClose(client, 999.9),
+            closeMissingCodeReason: attemptClose(client, undefined, "bye"),
+            afterRefusals: client.readyState,
+            send: attemptSend(client, "x"),
+          };
+          server.send(JSON.stringify(result));
+        } else {
+          server.send("ok");
+        }
+      });
+      return new Response(null, { status: 101, webSocket: client });
     }
     if (path !== "/ws") return new Response("not found", { status: 404 });
     const pair = new WebSocketPair();
