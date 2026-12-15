@@ -576,15 +576,25 @@
       if (options.format === "jwk" && this.type === "secret") {
         return {
           kty: "oct",
-          k: Buffer.from(bytes).toString("base64url"),
           ext: true,
+          k: Buffer.from(bytes).toString("base64url"),
         };
       }
       if (options.format === "jwk") {
-        return keyOp("asym-key-export", {
+        const jwk = keyOp("asym-key-export", {
           der: Array.from(bytes),
           visibility: this.type,
         }).jwk;
+        // Workerd serializes JsonWebKey members in struct order: kty, alg,
+        // then the algorithm's key fields (#399).
+        const ordered = { kty: jwk.kty };
+        if (jwk.alg !== undefined) ordered.alg = jwk.alg;
+        for (const field of [
+          "crv", "x", "y", "d", "n", "e", "p", "q", "dp", "dq", "qi",
+        ]) {
+          if (jwk[field] !== undefined) ordered[field] = jwk[field];
+        }
+        return ordered;
       }
       // Asymmetric: the host re-encodes into the requested structure. Node's
       // shapes -- a pem export is a string, a der export a Buffer.

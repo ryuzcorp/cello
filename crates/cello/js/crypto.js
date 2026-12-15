@@ -1311,6 +1311,21 @@
             "buffer source.",
         );
       }
+      // Web IDL coerces the JsonWebKey fields before the call runs. `key_ops`
+      // is an array of strings; a non-array is a TypeError and entries are
+      // stringified, both before any `ext` or algorithm check (#399).
+      let jwkKeyOps;
+      if (format === "jwk" && typeof keyData === "object" &&
+          keyData.key_ops !== undefined) {
+        if (!Array.isArray(keyData.key_ops)) {
+          throw new TypeError(
+            "Incorrect type for the 'key_ops' field on 'JsonWebKey': the " +
+              "provided value is not of type 'Array'.");
+        }
+        // Template interpolation performs Web IDL's ToString, which rejects a
+        // Symbol rather than rendering it like String() does.
+        jwkKeyOps = keyData.key_ops.map((op) => `${op}`);
+      }
       _requireAlgorithm(algorithm, "ImportKeyAlgorithm");
       const name = _algorithmName(algorithm);
       const requested = _requireUsages("importKey", 5, usages);
@@ -1325,7 +1340,7 @@
         throw _notSupported(`Unrecognized key import format "${format}".`);
       }
       if (format === "jwk" && keyData?.ext === false && extractable) {
-        const reported = _reportedAlgorithmName(name);
+        const reported = _requestedAlgorithmName(algorithm);
         throw new DOMException(
           `JWK ext field for "${reported}" is set to false but ` +
             "extractable is true",
@@ -1620,12 +1635,11 @@
           },
         );
       }
-      // A JWK's `alg` names the algorithm it was made for. Anything that is
-      // not a string is not an algorithm name, and importing it would leave
-      // a key claiming to be something it cannot be. Web Crypto ignores a
-      // mismatched `alg` on EC keys, so only the type is checked here.
+      // Classic asymmetric JWKs coerce their string members as Web IDL does
+      // and validate `alg` against the requested key below, in workerd's
+      // order. Other families keep the strict type check.
       if (format === "jwk" && keyData?.alg !== undefined &&
-          typeof keyData.alg !== "string") {
+          typeof keyData.alg !== "string" && !_ASYM_ALGS.has(name)) {
         throw new DOMException(
           `Unrecognized or unimplemented algorithm "${String(keyData.alg)}"`,
           "NotSupportedError",
@@ -1645,35 +1659,93 @@
           format === "pkcs8" || (jwk && keyData?.d !== undefined)
             ? "private"
             : "public";
+        // A private JWK may arrive with no usages: workerd validates the key
+        // material first and only then refuses an empty private key usage
+        // set, so the local checked list is enforced below after import.
         const checkedUsages = _checkedUsages(
-          name, visibility, requested, "import");
-        if (jwk && keyData?.key_ops !== undefined) {
-          const ops = Array.isArray(keyData.key_ops)
-            ? keyData.key_ops.map((op) => String(op))
-            : [];
-          const sortedOps = [...ops].sort();
-          if (sortedOps.some((op, index) =>
-            index > 0 && op === sortedOps[index - 1])) {
+          name, visibility, requested, "import", jwk);
+        if (jwk) {
+          const expectedUse = name === "RSA-OAEP" ||
+              name === "ECDH" || name === "X25519"
+            ? "enc"
+            : "sig";
+          const jwkUse = keyData?.use === undefined
+            ? undefined
+            : String(keyData.use);
+          const jwkAlg = keyData?.alg === undefined
+            ? undefined
+            : String(keyData.alg);
+          // Workerd's importAsymmetricForWebCrypto check order (#399):
+          // private multi-prime rejection, `use` against requested usages,
+          // then `key_ops` (duplicates, `use`/value consistency, coverage),
+          // then the family's kty/crv/alg rules, then the key material.
+          if (visibility === "private" && keyData?.oth !== undefined) {
             throw new DOMException(
-              'A JSON Web Key\'s Key Operations parameter ("key_ops") ' +
-                "must not contain duplicates.",
+              "Multi-prime private keys not supported.", "NotSupportedError");
+          }
+          if (checkedUsages.length > 0 && jwkUse !== undefined &&
+              jwkUse !== expectedUse) {
+            throw new DOMException(
+              'Asymmetric "jwk" key import with usages requires a JSON Web ' +
+                'Key with Public Key Use parameter "use" ' +
+                `("${jwkUse}") equal to "sig".`,
               "DataError");
           }
-          const expectedUse = name === "RSA-OAEP" ? "enc"
-            : (name === "ECDH" || name === "X25519") ? "enc" : "sig";
-          if (keyData.use !== undefined && keyData.use !== expectedUse) {
-            throw new DOMException(
-              'Asymmetric "jwk" key import requires a JSON Web Key with ' +
-                `Public Key Use "use" ("${keyData.use}") equal to ` +
-                `"${expectedUse}".`,
-              "DataError");
-          }
-          for (const usage of checkedUsages) {
-            if (!sortedOps.includes(usage)) {
+          if (jwkKeyOps !== undefined) {
+            const ops = jwkKeyOps;
+            const sortedOps = [...ops].sort();
+            if (sortedOps.some((op, index) =>
+              index > 0 && op === sortedOps[index - 1])) {
               throw new DOMException(
-                "All specified key usages must be present in the JSON Web " +
-                  "Key's Key Operations parameter (\"key_ops\").",
+                'A JSON Web Key\'s Key Operations parameter ("key_ops") ' +
+                  "must not contain duplicates.",
                 "DataError");
+            }
+            if (jwkUse !== undefined) {
+              if (jwkUse !== expectedUse) {
+                throw new DOMException(
+                  'Asymmetric "jwk" import requires a JSON Web Key with ' +
+                    `Public Key Use "use" ("${jwkUse}") equal to ` +
+                    `"${expectedUse}".`,
+                  "DataError");
+              }
+              const reported = _reportedAlgorithmName(name);
+              const allowOps = name === "RSA-OAEP"
+                ? ["encrypt", "wrapKey"]
+                : (name === "ECDH" || name === "X25519")
+                  ? ["unused", "unused"]
+                  : ["sign", "verify"];
+              for (const op of ops) {
+                if (name === "ECDH" || name === "X25519") {
+                  throw new DOMException(
+                    "A JSON Web Key should have either a Public Key Use " +
+                      'parameter ("use") or a Key Operations parameter ' +
+                      '("key_ops"); otherwise, the parameters must be ' +
+                      "consistent with each other. For public " + reported +
+                      " keys, there are no valid usages,so keys with a " +
+                      'non-empty "key_ops" parameter are not allowed.',
+                    "DataError");
+                }
+                if (op !== allowOps[0] && op !== allowOps[1]) {
+                  throw new DOMException(
+                    "A JSON Web Key should have either a Public Key Use " +
+                      'parameter ("use") or a Key Operations parameter ' +
+                      '("key_ops"); otherwise, the parameters must be ' +
+                      `consistent with each other. A Public Key Use for ` +
+                      `${reported} would allow a Key Operations array with ` +
+                      `only "${allowOps[0]}" and/or "${allowOps[1]}" values ` +
+                      `(not "${op}").`,
+                    "DataError");
+                }
+              }
+            }
+            for (const usage of checkedUsages) {
+              if (!ops.includes(usage)) {
+                throw new DOMException(
+                  "All specified key usages must be present in the JSON Web " +
+                    "Key's Key Operations parameter (\"key_ops\").",
+                  "DataError");
+              }
             }
           }
         }
@@ -1684,6 +1756,24 @@
               'Elliptic curve "jwk" key import requires a JSON Web Key with ' +
                 `Key Type parameter "kty" ("${keyData?.kty}") equal to "EC".`,
               "DataError");
+          }
+          if (name === "ECDSA" && keyData?.alg !== undefined) {
+            const jwkAlg = String(keyData.alg);
+            const algCurve = {
+              ES256: "P-256", ES384: "P-384", ES512: "P-521",
+            }[jwkAlg];
+            if (algCurve === undefined) {
+              throw new DOMException(
+                `Unrecognized or unimplemented algorithm "${jwkAlg}" ` +
+                  "listed in JSON Web Key Algorithm parameter.",
+                "NotSupportedError");
+            }
+            if (algCurve !== ecCurve) {
+              throw new DOMException(
+                `JSON Web Key Algorithm parameter "alg" ("${jwkAlg}") ` +
+                  "does not match requested curve.",
+                "DataError");
+            }
           }
           jwkData = { ...keyData, crv: ecCurve };
         }
@@ -1700,11 +1790,55 @@
             throw new DOMException(
               `Missing field "crv" for ${curveName} key.`, "DataError");
           }
-          if (keyData.crv !== curveName) {
+          if (String(keyData.crv) !== curveName) {
             throw new DOMException(
               `Only ${curveName} is supported but "${keyData.crv}" was ` +
                 "requested.",
               "DataError");
+          }
+          if (name !== "X25519" && keyData?.alg !== undefined) {
+            const jwkAlg = String(keyData.alg);
+            if (jwkAlg !== "Ed25519" && jwkAlg !== "EdDSA") {
+              throw new DOMException(
+                `JSON Web Key Algorithm parameter "alg" ("${jwkAlg}") ` +
+                  "does not match requested Ed25519 curve.",
+                "DataError");
+            }
+          }
+        }
+        if (jwk && (name === "RSASSA-PKCS1-V1_5" ||
+            name === "RSA-PSS" || name === "RSA-OAEP")) {
+          if (keyData?.kty !== "RSA") {
+            throw new DOMException(
+              'RSASSA-PKCS1-v1_5 "jwk" key import requires a JSON Web Key ' +
+                `with Key Type parameter "kty" ("${keyData?.kty}") equal ` +
+                'to "RSA".',
+              "DataError");
+          }
+          if (keyData?.alg !== undefined) {
+            const jwkAlg = String(keyData.alg);
+            const algHash = {
+              RS1: "SHA-1", RS256: "SHA-256",
+              RS384: "SHA-384", RS512: "SHA-512",
+              PS1: "SHA-1", PS256: "SHA-256",
+              PS384: "SHA-384", PS512: "SHA-512",
+              "RSA-OAEP": "SHA-1",
+              "RSA-OAEP-256": "SHA-256",
+              "RSA-OAEP-384": "SHA-384",
+              "RSA-OAEP-512": "SHA-512",
+            }[jwkAlg];
+            if (algHash === undefined) {
+              throw new DOMException(
+                `Unrecognized or unimplemented algorithm "${jwkAlg}" ` +
+                  "listed in JSON Web Key Algorithm parameter.",
+                "NotSupportedError");
+            }
+            if (algHash !== _hashName(algorithm?.hash)) {
+              throw new DOMException(
+                `JSON Web Key Algorithm parameter "alg" ("${jwkAlg}") ` +
+                  `does not match requested hash algorithm "${jwkAlg}".`,
+                "DataError");
+            }
           }
         }
         let imported;
@@ -1772,10 +1906,25 @@
                   `Only X25519 is supported but "${keyData?.crv}" was requested.`;
               } else if (message.includes("invalid Ed25519 JWK public key")) {
                 message = "Invalid Ed25519 public key";
+              } else if (message.includes("JWK missing x") ||
+                         message.includes("JWK invalid x")) {
+                message = `Invalid ${name === "X25519" ? "X25519" : "Ed25519"} ` +
+                  'key in JSON Web Key; missing or invalid public key ' +
+                  'component ("x").';
+              } else if (message.includes("JWK missing d") ||
+                         message.includes("JWK invalid d")) {
+                message = `Invalid ${name === "X25519" ? "X25519" : "Ed25519"} ` +
+                  "key in JSON Web Key; missing or invalid private key " +
+                  'component ("d").';
               }
             }
           }
           throw new DOMException(message, errorName);
+        }
+        if (jwk && visibility === "private" && checkedUsages.length === 0) {
+          throw new DOMException(
+            "Secret/private CryptoKeys must have at least one usage.",
+            "SyntaxError");
         }
         return _makeKey(
           visibility,
@@ -1926,16 +2075,18 @@
         }
         const bytes = slots.material.bytes;
         const name = slots.algorithm?.name;
+        // Workerd's JsonWebKey struct serializes kty, key_ops, alg, ext, k
+        // in that order (#399).
         const jwk = {
           kty: "oct",
-          k: _b64urlEncode(bytes),
           key_ops: Array.from(slots.usages),
-          ext: true,
         };
         const alg = _secretJwkAlg(
           String(name ?? "").toUpperCase(), bytes,
           _hashName(slots.algorithm?.hash));
         if (alg !== undefined) jwk.alg = alg;
+        jwk.ext = true;
+        jwk.k = _b64urlEncode(bytes);
         return jwk;
       }
       if (format === "jwk" && slots.material?.jwk) {
@@ -1953,10 +2104,42 @@
         }
         const visibility = slots.type;
         if (format === "jwk") {
-          return _extra("asym-key-export", {
+          const materialJwk = _extra("asym-key-export", {
             der: Array.from(material.bytes),
             visibility,
           }).jwk;
+          // Workerd's JsonWebKey struct serializes every member it holds in
+          // declaration order: kty, key_ops, alg, ext, then the key fields
+          // (#399). Asymmetric export is always extractable, and key_ops is
+          // the key's usage list in algorithm order.
+          const jwk = {
+            kty: materialJwk.kty,
+            key_ops: Array.from(slots.usages),
+          };
+          const upper = _algorithmName(slots.algorithm?.name);
+          let alg;
+          if (upper === "ED25519") {
+            alg = "EdDSA";
+          } else if (upper === "RSASSA-PKCS1-V1_5" ||
+              upper === "RSA-PSS" || upper === "RSA-OAEP") {
+            const hash = _hashName(slots.algorithm?.hash);
+            if (!hash.startsWith("SHA")) {
+              throw _notSupported(
+                `JWK export not supported for hash algorithm "${hash}".`);
+            }
+            const suffix = hash.slice(4);
+            if (upper === "RSASSA-PKCS1-V1_5") alg = "RS" + suffix;
+            else if (upper === "RSA-PSS") alg = "PS" + suffix;
+            else alg = hash === "SHA-1" ? "RSA-OAEP" : "RSA-OAEP-" + suffix;
+          }
+          if (alg !== undefined) jwk.alg = alg;
+          jwk.ext = true;
+          for (const field of [
+            "crv", "x", "y", "d", "n", "e", "p", "q", "dp", "dq", "qi",
+          ]) {
+            if (materialJwk[field] !== undefined) jwk[field] = materialJwk[field];
+          }
+          return jwk;
         }
         if ((format === "spki" && visibility === "public") ||
             (format === "pkcs8" && visibility === "private")) {

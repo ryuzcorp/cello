@@ -1,0 +1,7 @@
+{
+  "name": "crypto-jwk",
+  "main": "index.js",
+  "compatibility_date": "2026-11-01",
+  "no_bundle": true,
+  "compatibility_flags": ["nodejs_compat", "webcrypto_modern_algorithms"]
+}

@@ -244,6 +244,10 @@ export const cases = [
   // #391: flag-gated modern WebCrypto algorithms (pinned-compatible set).
   { name: "crypto-modern", fixture: "crypto-modern", path: "/" },
   { name: "crypto-modern-off", fixture: "crypto-modern-off", path: "/" },
+  // #399: asymmetric/symmetric JWK export fields and order, plus asymmetric
+  // JWK import validation order.
+  { name: "crypto-jwk-export", fixture: "crypto-jwk", path: "/export" },
+  { name: "crypto-jwk-import", fixture: "crypto-jwk", path: "/import" },
   // Durable Objects and WebSockets: the bindings-sweep probes that agree, plus
   // the behaviour each fixed divergence pins.
   ...["/ids", "/alarm-handler", "/thrower", "/stub-errors", "/storage-basics",

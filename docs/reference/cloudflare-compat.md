@@ -840,6 +840,9 @@ The `tail` and `email` handlers are unavailable.
 - An invalid EC or OKP JWK point is a `DataError` `DOMException`, and
   `deriveBits()` converts a fractional bit length with WebIDL unsigned-long
   truncation (`2.5` -> 2 bits).
+- Asymmetric and symmetric JWK exports carry `ext`, `key_ops`, and the JOSE
+  `alg` in workerd's field order, and JWK imports validate `ext`, `use`,
+  `key_ops`, curve, and `alg` in workerd's order.
 
 ### [Web standards](https://developers.cloudflare.com/workers/runtime-apis/web-standards/)
 

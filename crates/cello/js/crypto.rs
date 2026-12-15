@@ -580,7 +580,11 @@ fn key_from_jwk(jwk: &serde_json::Value, want_private: bool) -> Result<Vec<u8>> 
             // by hand. Both structures are fixed-shape for this algorithm:
             // PKCS#8 carries the scalar in an OCTET STRING inside an OCTET
             // STRING, SPKI the public point as a BIT STRING.
-            let _ = jwk_bytes(jwk, "OKP", "x")?;
+            let x = jwk_bytes(jwk, "OKP", "x")?;
+            let point: [u8; 32] = x
+                .as_slice()
+                .try_into()
+                .map_err(|_| anyhow!("X25519 JWK public key must be 32 bytes"))?;
             if want_private {
                 let d = jwk_bytes(jwk, "OKP", "d")?;
                 let seed: [u8; 32] = d
@@ -589,16 +593,15 @@ fn key_from_jwk(jwk: &serde_json::Value, want_private: bool) -> Result<Vec<u8>> 
                     .map_err(|_| anyhow!("X25519 JWK private key must be 32 bytes"))?;
                 Ok(x25519_pkcs8(&seed))
             } else {
-                let x = jwk_bytes(jwk, "OKP", "x")?;
-                let point: [u8; 32] = x
-                    .as_slice()
-                    .try_into()
-                    .map_err(|_| anyhow!("X25519 JWK public key must be 32 bytes"))?;
                 Ok(x25519_spki(&point))
             }
         }
         ("OKP", Some("Ed25519")) => {
-            let _ = jwk_bytes(jwk, "OKP", "x")?;
+            let x = jwk_bytes(jwk, "OKP", "x")?;
+            let point: [u8; 32] = x
+                .as_slice()
+                .try_into()
+                .map_err(|_| anyhow!("Ed25519 JWK public key must be 32 bytes"))?;
             if want_private {
                 let d = jwk_bytes(jwk, "OKP", "d")?;
                 let seed: [u8; 32] = d
@@ -609,11 +612,6 @@ fn key_from_jwk(jwk: &serde_json::Value, want_private: bool) -> Result<Vec<u8>> 
                 use ed25519_dalek::pkcs8::EncodePrivateKey;
                 Ok(key.to_pkcs8_der()?.as_bytes().to_vec())
             } else {
-                let x = jwk_bytes(jwk, "OKP", "x")?;
-                let point: [u8; 32] = x
-                    .as_slice()
-                    .try_into()
-                    .map_err(|_| anyhow!("Ed25519 JWK public key must be 32 bytes"))?;
                 let key = ed25519_dalek::VerifyingKey::from_bytes(&point)
                     .map_err(|_| anyhow!("invalid Ed25519 JWK public key"))?;
                 use ed25519_dalek::pkcs8::EncodePublicKey;
