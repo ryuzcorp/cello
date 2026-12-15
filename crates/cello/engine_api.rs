@@ -253,8 +253,9 @@ impl std::error::Error for CellOverloaded {}
 
 /// Per-worker compatibility switches, derived from the manifest's
 /// compatibility date and flags (Workerd compatibility-date.capnp). `Default`
-/// is every switch off; production derives real values in `main`.
-#[derive(Clone, Copy, Default)]
+/// leaves the newer gates off, except `nodejs_compat` which matches workerd's
+/// unversioned Worker baseline; production derives real values in `main`.
+#[derive(Clone, Copy)]
 pub struct Compat {
     pub delete_all_deletes_alarm: bool,
     /// `js_rpc`: RPC on a Durable Object class that does not extend
@@ -325,6 +326,27 @@ pub struct Compat {
     /// `process.version` and `process.versions.node` report workerd's Node.js
     /// 24 identity (`v24.22.2` / `24.22.2`) instead of Node.js 22.
     pub nodejs_process_version_24: bool,
+    /// Workerd's effective Node.js compatibility surface (`nodeJsCompat ||
+    /// nodeJsCompatV2`): node builtins resolve and bare node specifiers map
+    /// to `node:` URLs only when this is on. No compatibility_date behaves as
+    /// workerd's newest date.
+    pub nodejs_compat: bool,
+    /// `export_commonjs_default_namespace` (`export_commonjs_default` on,
+    /// `export_commonjs_namespace` off; default on from 2022-10-31): legacy
+    /// `require()` of an ES module returns its `default` export instead of
+    /// the module namespace. The new registry ignores this flag.
+    pub export_commonjs_default_namespace: bool,
+    /// `require_returns_default_export` (`require_returns_default_export`
+    /// on, `require_returns_namespace` off; default on from 2026-01-22):
+    /// when `export_commonjs_default_namespace` is off, legacy `require()`
+    /// returns the default export if present, else a mutable namespace copy.
+    pub require_returns_default_export: bool,
+    /// `no_top_level_await_in_require`
+    /// (`disable_top_level_await_in_require` on,
+    /// `enable_top_level_await_in_require` off; default on from 2024-12-02):
+    /// legacy `require()` rejects modules whose graph uses top-level await.
+    /// The new registry always rejects them regardless of this flag.
+    pub no_top_level_await_in_require: bool,
     /// `wasm_source_url_support` (default on for dates >= 2026-12-01): compile
     /// bundled Wasm modules with their module name as the source URL, so stack
     /// frames read `<module>:wasm-function[...]` instead of
@@ -368,6 +390,43 @@ pub struct Compat {
     /// signatures reject with `OperationError` and small-order points are
     /// accepted, matching workerd's legacy path.
     pub webcrypto_ed25519_spec_verify: bool,
+}
+
+impl Default for Compat {
+    fn default() -> Self {
+        Self {
+            delete_all_deletes_alarm: false,
+            js_rpc: false,
+            fetcher_get_put_delete: false,
+            sqlite_vec: false,
+            websocket_standard_binary_type: false,
+            websocket_standard_url_and_extensions: false,
+            sql_boolean_text: false,
+            queue_json_messages: false,
+            nodejs_process_env: false,
+            request_signal: false,
+            pipe_to_backward_propagation: false,
+            fetch_redirect_error: false,
+            fetch_invalid_response_type_error: false,
+            temporal: false,
+            nodejs_process_version_24: false,
+            // Workerd's baseline for an unversioned Worker has node compat on;
+            // keeping it on here preserves unit tests that build a legacy
+            // WorkerConfig from Default while production gates on the manifest.
+            nodejs_compat: true,
+            export_commonjs_default_namespace: true,
+            require_returns_default_export: true,
+            no_top_level_await_in_require: true,
+            wasm_source_url_support: false,
+            new_module_registry: false,
+            python_workers: false,
+            webcrypto_modern_algorithms: false,
+            rpc_dispose_cancels_call: false,
+            service_binding_extra_handlers: false,
+            offpeak_location_hint: false,
+            webcrypto_ed25519_spec_verify: false,
+        }
+    }
 }
 
 impl Compat {
@@ -421,10 +480,12 @@ impl Compat {
     ///   tables bind typed values in Rust — so the union never changes
     ///   the type a script's own rows were written with.
     /// - `temporal`, `nodejs_process_version_24`, `wasm_source_url_support`,
-    ///   `new_module_registry` and `python_workers` shape the isolate's JS
-    ///   surface (globals, `process` identity, module registry and Wasm script
-    ///   names); no tenant code runs in the runtime isolate, and shared-cell
-    ///   host ops never read them.
+    ///   `new_module_registry`, `python_workers`, `nodejs_compat`,
+    ///   `export_commonjs_default_namespace`,
+    ///   `require_returns_default_export` and `no_top_level_await_in_require`
+    ///   shape the isolate's JS surface (globals, `process` identity, module
+    ///   resolution and Wasm script names); no tenant code runs in the runtime
+    ///   isolate, and shared-cell host ops never read them.
     ///
     /// No tenant code runs in the runtime isolate, so the reflected
     /// `Cloudflare.compatibilityFlags` there is unread too. A future
@@ -454,6 +515,13 @@ impl Compat {
             temporal: self.temporal || other.temporal,
             nodejs_process_version_24: self.nodejs_process_version_24
                 || other.nodejs_process_version_24,
+            nodejs_compat: self.nodejs_compat || other.nodejs_compat,
+            export_commonjs_default_namespace: self.export_commonjs_default_namespace
+                || other.export_commonjs_default_namespace,
+            require_returns_default_export: self.require_returns_default_export
+                || other.require_returns_default_export,
+            no_top_level_await_in_require: self.no_top_level_await_in_require
+                || other.no_top_level_await_in_require,
             wasm_source_url_support: self.wasm_source_url_support || other.wasm_source_url_support,
             new_module_registry: self.new_module_registry || other.new_module_registry,
             python_workers: self.python_workers || other.python_workers,

@@ -7938,13 +7938,17 @@ impl Worker {
     }
 
     pub fn load_config(config: Arc<WorkerConfig>) -> Result<Worker> {
-        // workerd's processModuleName rejects reserved protocols before any
-        // module is registered.
-        for name in std::iter::once(config.main_module_name.as_str())
-            .chain(config.modules.iter().map(|(name, _)| name.as_str()))
-        {
-            if let Err(error) = modules::validate_bundle_module_name(name) {
-                return Err(anyhow!("{error}"));
+        // workerd's new module registry runs processModuleName, which rejects
+        // reserved protocols before any module is registered. The legacy
+        // registry accepts names such as data:helper.js with an explicit kind;
+        // the Worker Loader extension check still applies there.
+        if config.compat.new_module_registry_enabled() {
+            for name in std::iter::once(config.main_module_name.as_str())
+                .chain(config.modules.iter().map(|(name, _)| name.as_str()))
+            {
+                if let Err(error) = modules::validate_bundle_module_name(name) {
+                    return Err(anyhow!("{error}"));
+                }
             }
         }
         let src: &str = &config.src;
@@ -9846,18 +9850,47 @@ fn op_loader_load(
             &format!("worker loader: module {main:?} missing or not a string"),
         );
     };
-    let explicit_modules: HashMap<String, String> = code
-        .get("__celloExplicitModules")
-        .and_then(|value| value.as_object())
-        .map(|entries| {
-            entries
-                .iter()
-                .filter_map(|(name, value)| {
-                    value.as_str().map(|kind| (name.clone(), kind.to_string()))
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    let explicit_arg = args.get(7);
+    let explicit_modules: HashMap<String, String> = if explicit_arg.is_undefined() {
+        HashMap::new()
+    } else {
+        let raw = explicit_arg.to_rust_string_lossy(scope);
+        let parsed: serde_json::Value = match serde_json::from_str(&raw) {
+            Ok(parsed) => parsed,
+            Err(error) => {
+                return loader_throw(
+                    scope,
+                    &format!("worker loader: invalid explicit module marker: {error}"),
+                );
+            }
+        };
+        let Some(entries) = parsed.as_object() else {
+            return loader_throw(
+                scope,
+                "worker loader: explicit module marker must be an object",
+            );
+        };
+        let mut explicit = HashMap::new();
+        for (name, value) in entries {
+            let Some(kind) = value.as_str() else {
+                return loader_throw(
+                    scope,
+                    "worker loader: explicit module marker values must be strings",
+                );
+            };
+            if !matches!(
+                kind,
+                "js" | "cjs" | "text" | "data" | "json" | "wasm" | "py"
+            ) {
+                return loader_throw(
+                    scope,
+                    &format!("worker loader: invalid explicit module kind {kind:?} for {name:?}"),
+                );
+            }
+            explicit.insert(name.clone(), kind.to_string());
+        }
+        explicit
+    };
     if !loader_module_name_valid(main, main, &explicit_modules) {
         return loader_type_error(scope, &loader_module_name_error(main));
     }
@@ -9954,6 +9987,26 @@ fn op_loader_load(
                     ModuleSource::Wasm(bytes.into())
                 },
             ));
+        }
+    }
+    {
+        let seen: std::collections::HashSet<&str> = modules
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .chain(
+                code.get("modules")
+                    .and_then(|m| m.as_object())
+                    .into_iter()
+                    .flat_map(|m| m.keys().map(String::as_str)),
+            )
+            .collect();
+        for name in explicit_modules.keys() {
+            if !seen.contains(name.as_str()) {
+                return loader_throw(
+                    scope,
+                    &format!("worker loader: explicit module marker names unknown module {name:?}"),
+                );
+            }
         }
     }
     for (name, source) in &modules {
@@ -18138,6 +18191,45 @@ const frame = (module) => {
 };
 export default { fetch() { return Response.json({ a: frame(a), b: frame(b) }); } };
 "#;
+
+    #[test]
+    fn more_than_32_bundled_wasm_modules_stay_usable() {
+        on_engine_thread(|| {
+            let count = 40usize;
+            let mut source = String::new();
+            for index in 0..count {
+                source.push_str(&format!("import w{index} from \"./m{index}.wasm\";\n"));
+            }
+            source.push_str("export default { fetch() { const out = [");
+            for index in 0..count {
+                source.push_str(&format!("w{index} instanceof WebAssembly.Module,"));
+            }
+            source.push_str(
+                "]; try { new WebAssembly.Instance(w0, {}).exports.boom(); out.push(\"no-trap\"); } \
+                 catch (e) { out.push(e instanceof WebAssembly.RuntimeError ? \"trap\" : e?.name); } \
+                 return Response.json(out); } };",
+            );
+            let modules = (0..count)
+                .map(|index| {
+                    (
+                        format!("m{index}.wasm"),
+                        ModuleSource::Wasm(TRAP_WASM.to_vec().into()),
+                    )
+                })
+                .collect();
+            let compat = Compat {
+                wasm_source_url_support: true,
+                new_module_registry: true,
+                ..Compat::default()
+            };
+            let mut worker = load_with(&source, modules, compat);
+            let answer = fetch(&mut worker, "/");
+            let mut expected: Vec<serde_json::Value> =
+                (0..count).map(|_| serde_json::json!(true)).collect();
+            expected.push(serde_json::json!("trap"));
+            assert_eq!(answer, serde_json::Value::Array(expected));
+        });
+    }
 
     #[test]
     fn bundled_wasm_frames_use_each_module_name_for_same_bytes() {

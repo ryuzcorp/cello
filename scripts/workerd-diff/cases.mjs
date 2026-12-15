@@ -599,6 +599,17 @@ export const cases = [
   { name: "module-registry-explicit-new", fixture: "module-registry-explicit-kinds", path: "/new" },
   { name: "module-registry-explicit-legacy", fixture: "module-registry-explicit-kinds", path: "/legacy" },
   { name: "module-registry-explicit-py", fixture: "module-registry-explicit-kinds", path: "/py" },
+  { name: "module-registry-data-legacy", fixture: "module-registry-review2", path: "/data-legacy" },
+  { name: "module-registry-legacy-dot-module", fixture: "module-registry-review2", path: "/legacy-dot-module" },
+  { name: "module-registry-forged-marker", fixture: "module-registry-review2", path: "/forged" },
+  { name: "module-registry-node-compat", fixture: "module-registry-review2", path: "/node-compat" },
+  { name: "module-registry-shadow", fixture: "module-registry-review2", path: "/shadow" },
+  { name: "module-registry-tla-require", fixture: "module-registry-review2", path: "/tla" },
+  { name: "module-registry-require-flags", fixture: "module-registry-review2", path: "/flags" },
+  { name: "module-registry-cjs-cycle", fixture: "module-registry-review2", path: "/cycle" },
+  { name: "module-registry-query-cjs", fixture: "module-registry-review2", path: "/query-cjs" },
+  { name: "module-registry-synthetic-query", fixture: "module-registry-review2", path: "/synthetic-query" },
+  { name: "module-registry-wasm-many", fixture: "module-registry-review2", path: "/wasm-many" },
   // #233: storage refuses a URL/URLSearchParams instead of storing `{}`.
   { name: "do-storage-refusals", fixture: "do", path: "/storage-refusals" },
   // #396: node:util.MIMEType.parse, Blob.slice [Clamp] rounding, DO

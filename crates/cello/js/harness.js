@@ -6268,14 +6268,13 @@ __cello.__makeLoader = () => {
       globalOutbound: _globalOutbound,
       env: _env,
       tails: _tails,
+      __celloExplicitModules: _ignoredExplicitModules,
       ...rest
     } = c;
     const config = { ...rest, modules };
-    if (Object.keys(explicitModules).length !== 0)
-      config.__celloExplicitModules = explicitModules;
     return {
       config, wasm, outbound, outboundProps,
-      env, envRoutes, tails,
+      env, envRoutes, tails, explicit: JSON.stringify(explicitModules),
     };
   };
   // getCode is deferred into a microtask so a throw (or async getCode)
@@ -6285,10 +6284,11 @@ __cello.__makeLoader = () => {
       .then((c) => {
         const {
           config, wasm, outbound, outboundProps, env, envRoutes, tails,
+          explicit,
         } = encodeModules(c);
         const id = __loader_load(
           JSON.stringify(config), wasm, outbound, outboundProps, env,
-          envRoutes, tails.length !== 0);
+          envRoutes, tails.length !== 0, explicit);
         return { id, tails };
       });
   return {

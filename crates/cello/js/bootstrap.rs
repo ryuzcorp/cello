@@ -703,6 +703,7 @@ pub(super) fn inject_compatibility_flags(scope: &mut v8::PinScope, compat: Compa
         compat.wasm_source_url_support,
     );
     set_flag(scope, "new_module_registry", compat.new_module_registry);
+    set_flag(scope, "nodejs_compat", compat.nodejs_compat);
     set_flag(
         scope,
         "webcrypto_modern_algorithms",

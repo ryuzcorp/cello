@@ -341,6 +341,21 @@ pub fn worker_compat(metadata: &serde_json::Value) -> js::Compat {
         }
         date.is_none_or(|date| date >= since)
     };
+    // Workerd's nodeJsCompat / nodeJsCompatV2 pair: node builtins and bare
+    // node specifier mapping are enabled by either one. An absent date uses
+    // the newest date (nodeJsCompatV2's own 2026-08-04 default), while an
+    // explicit no_nodejs_compat only clears nodeJsCompat unless
+    // no_nodejs_compat_v2 also opts out.
+    let node_js_compat = switch_newest("nodejs_compat", "no_nodejs_compat", "2026-08-04");
+    let node_js_compat_v2 = if has_flag("no_nodejs_compat_v2") {
+        false
+    } else if has_flag("nodejs_compat_v2")
+        || (node_js_compat && date.is_none_or(|date| date >= "2024-09-23"))
+    {
+        true
+    } else {
+        date.is_none_or(|date| date >= "2026-08-04")
+    };
     js::Compat {
         offpeak_location_hint: has_flag("offpeak_location_hint") || has_flag("experimental"),
         // No compatibility_date behaves as workerd's default (the newest
@@ -442,6 +457,29 @@ pub fn worker_compat(metadata: &serde_json::Value) -> js::Compat {
             "nodejs_process_version_24",
             "no_nodejs_process_version_24",
             "2026-11-24",
+        ),
+        nodejs_compat: node_js_compat || node_js_compat_v2,
+        // Workerd's legacy registry require() switches. `export_commonjs_default`
+        // is the enable spelling, `export_commonjs_namespace` the opt-out;
+        // `require_returns_default_export` / `require_returns_namespace`
+        // control the no-default mutable namespace copy.
+        export_commonjs_default_namespace: switch_newest(
+            "export_commonjs_default",
+            "export_commonjs_namespace",
+            "2022-10-31",
+        ),
+        require_returns_default_export: switch_newest(
+            "require_returns_default_export",
+            "require_returns_namespace",
+            "2026-01-22",
+        ),
+        // Workerd's legacy `noTopLevelAwaitInRequire` (enabled flag
+        // `disable_top_level_await_in_require`, disable flag
+        // `enable_top_level_await_in_require`), default on from 2024-12-02.
+        no_top_level_await_in_require: switch_newest(
+            "disable_top_level_await_in_require",
+            "enable_top_level_await_in_require",
+            "2024-12-02",
         ),
         // Upstream `wasm_source_url_support` / `no_wasm_source_url_support`,
         // default on for dates >= 2026-12-01.
@@ -787,6 +825,41 @@ mod compat_tests {
         let enabled = worker_compat(&metadata(Some("2026-12-14"), &[]));
         assert!(enabled.new_module_registry);
         assert!(enabled.new_module_registry_enabled());
+    }
+
+    #[test]
+    fn node_compat_and_legacy_require_switches_follow_workerd() {
+        let compat = |date: Option<&str>, flags: &[&str]| worker_compat(&metadata(date, flags));
+        assert!(compat(Some("2026-12-14"), &[]).nodejs_compat);
+        assert!(compat(None, &[]).nodejs_compat);
+        assert!(!compat(Some("2026-08-03"), &[]).nodejs_compat);
+        assert!(compat(Some("2026-08-03"), &["nodejs_compat"]).nodejs_compat);
+        assert!(compat(Some("2026-12-14"), &["no_nodejs_compat"]).nodejs_compat);
+        assert!(
+            !compat(
+                Some("2026-12-14"),
+                &["no_nodejs_compat", "no_nodejs_compat_v2"]
+            )
+            .nodejs_compat
+        );
+
+        let require_flags = compat(
+            Some("2026-12-14"),
+            &["export_commonjs_namespace", "require_returns_namespace"],
+        );
+        assert!(!require_flags.export_commonjs_default_namespace);
+        assert!(!require_flags.require_returns_default_export);
+        assert!(compat(Some("2026-01-01"), &[]).export_commonjs_default_namespace);
+        assert!(compat(Some("2026-01-21"), &[]).export_commonjs_default_namespace);
+        assert!(!compat(Some("2026-01-21"), &[]).require_returns_default_export);
+        assert!(compat(Some("2026-01-22"), &[]).require_returns_default_export);
+
+        assert!(!compat(Some("2024-12-01"), &[]).no_top_level_await_in_require);
+        assert!(compat(Some("2024-12-02"), &[]).no_top_level_await_in_require);
+        assert!(
+            !compat(Some("2026-12-14"), &["enable_top_level_await_in_require"])
+                .no_top_level_await_in_require
+        );
     }
 
     #[test]

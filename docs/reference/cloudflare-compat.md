@@ -932,8 +932,11 @@ builtin name makes it a regular bundle specifier, as in workerd. Python
 Workers force the legacy registry even when
 `new_module_registry` is configured, while the reported compatibility flag
 keeps its configured value. In a Worker Loader bundle, plain-string module
-names must end in `.js` or `.py` (explicit module objects are exempt), and
-`cloudflare:`, `workerd:` and `data:` module names are refused. Explicit
+names must end in `.js` or `.py` (explicit module objects are exempt). Under
+the new registry `cloudflare:`, `workerd:` and `data:` module names are
+refused before registration; under the legacy registry only the plain-string
+extension rule applies (so an explicit `text` module named `data:helper.js`
+loads, as in workerd). Explicit
 module objects also support `cjs` (CommonJS modules with `exports`, `require`,
 `module`, `__filename` and `__dirname`, whose `module.exports` is the default
 export), `text` (a string default export), `data` (a fresh `ArrayBuffer`
@@ -942,12 +945,29 @@ under both registries with the same module URLs and resolution rules. A `py`
 module in a JavaScript bundle is refused with workerd's TypeError; Python
 entry points cannot be loaded through the Worker Loader in Cello.
 
-`legacy_module_registry` opts out on a dated Worker, and compatibility dates
+ `legacy_module_registry` opts out on a dated Worker, and compatibility dates
 before 2026-11-17 keep the legacy behavior: stack frames use bare module names
 (`worker.js:L:C`) and `import.meta` is an empty object. Durable Objects and
 service-binding Workers use their own compatibility settings, and a Worker
 Loader loaded Worker uses its own date and flags with the same
 `file:///bundle/` base and its `mainModule` name.
+
+Node builtins resolve only when `nodejs_compat` (or `nodejs_compat_v2`) is in
+effect — implied for compatibility dates on or after 2026-08-04 — matching
+workerd's node compat gate; an old date or
+`no_nodejs_compat`/`no_nodejs_compat_v2` makes `node:*` and bare builtin
+specifiers ordinary bundle URLs instead. A Worker Loader module may shadow a
+builtin by name (for example `node:util`); bundle modules resolve before the
+builtin bundle. In the legacy registry, `require()` follows
+`export_commonjs_namespace` (opt out of `export_commonjs_default`) and
+`require_returns_namespace` (opt out of `require_returns_default_export`,
+default on for dates >= 2026-01-22), and
+`disable_top_level_await_in_require` / `enable_top_level_await_in_require`
+(default on for dates >= 2024-12-02) gate top-level await in synchronous
+`require()`. The new registry always rejects top-level await in `require()`
+with workerd's `Top-level await is not supported in this context for module:
+<url>` error, while legacy `require()` uses `Top-level await in module is not
+permitted at this time.` or `Top-level await in module is unsettled.`.
 
 ### [Performance and timers](https://developers.cloudflare.com/workers/runtime-apis/performance/)
 
@@ -1127,6 +1147,13 @@ Cello honors these compatibility flags:
   bundled Wasm source URLs use percent-encoded `file:///bundle/...` URLs under
   the new registry, and bare module names (with an empty `import.meta`) under
   the legacy registry.
+- `nodejs_compat` / `nodejs_compat_v2` (either enables Node builtins; implied
+  for compatibility dates on or after 2026-08-04); `no_nodejs_compat` /
+  `no_nodejs_compat_v2` disable them. `export_commonjs_default` /
+  `export_commonjs_namespace`, `require_returns_default_export` /
+  `require_returns_namespace`, and `disable_top_level_await_in_require` /
+  `enable_top_level_await_in_require` follow workerd's legacy-registry
+  `require()` semantics and defaults.
 - `rpc_dispose_cancels_call`, implied for compatibility dates on or after
   2027-01-12; `no_rpc_dispose_cancels_call` opts out. Disposing an in-flight
   RPC call promise (and `Fetcher.scheduled()` when installed) cancels it and

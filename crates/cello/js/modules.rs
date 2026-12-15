@@ -169,6 +169,10 @@ struct ModuleDefinition {
 
 pub(super) struct ModuleRegistry {
     new_module_registry: bool,
+    nodejs_compat: bool,
+    export_commonjs_default_namespace: bool,
+    require_returns_default_export: bool,
+    no_top_level_await_in_require: bool,
     modules: Mutex<HashMap<String, v8::Global<v8::Module>>>,
     /// Canonical names for source modules. V8 passes only the referrer module
     /// to the static resolve callback, so the registry must retain the name
@@ -189,22 +193,29 @@ pub(super) struct ModuleRegistry {
     definitions: Mutex<HashMap<String, ModuleDefinition>>,
     /// Canonical id of the bundle's main module, for `import.meta.main`.
     main_id: Mutex<Option<String>>,
-    /// Compiled Wasm module keys by module name, so every evaluation of a
+    /// Compiled Wasm module objects by module name, so every evaluation of a
     /// stub (including query/fragment variants) rehydrates a fresh
-    /// `WebAssembly.Module` sharing the cached compiled code.
-    wasm_entries: Mutex<HashMap<String, CompiledWasmKey>>,
+    /// `WebAssembly.Module` from the isolate's handle. Retaining the module
+    /// here keeps it alive even after the process-wide compile cache evicts
+    /// its bytes.
+    wasm_modules: Mutex<HashMap<String, v8::Global<v8::WasmModuleObject>>>,
     /// Raw bytes for Worker Loader `data` modules keyed by canonical module id.
     data_entries: Mutex<HashMap<String, bytes::Bytes>>,
     /// Synthetic CommonJS modules and their bodies, keyed by V8 module handle.
     cjs_instances: Mutex<Vec<(v8::Global<v8::Module>, CjsInstance)>>,
     /// Bundle module kinds by canonical id (new registry) or name (legacy).
     module_kinds: Mutex<HashMap<String, BundleModuleKind>>,
+    /// Cached mutable namespace copies for legacy `require()` when
+    /// `require_returns_default_export` is on and a module has no default.
+    mutable_exports: Mutex<Vec<(v8::Global<v8::Module>, v8::Global<v8::Object>)>>,
 }
 
 #[derive(Clone)]
 struct CjsInstance {
     body: Arc<str>,
     url: String,
+    exports: v8::Global<v8::Object>,
+    module: v8::Global<v8::Object>,
 }
 
 impl Default for ModuleRegistry {
@@ -217,17 +228,61 @@ impl ModuleRegistry {
     pub(super) fn new(compat: Compat) -> Self {
         Self {
             new_module_registry: compat.new_module_registry_enabled(),
+            nodejs_compat: compat.nodejs_compat,
+            export_commonjs_default_namespace: compat.export_commonjs_default_namespace,
+            require_returns_default_export: compat.require_returns_default_export,
+            no_top_level_await_in_require: compat.no_top_level_await_in_require,
             modules: Mutex::new(HashMap::new()),
             source_names: Mutex::new(Vec::new()),
             trusted: Mutex::new(Vec::new()),
             internals: Mutex::new(None),
             definitions: Mutex::new(HashMap::new()),
             main_id: Mutex::new(None),
-            wasm_entries: Mutex::new(HashMap::new()),
+            wasm_modules: Mutex::new(HashMap::new()),
             data_entries: Mutex::new(HashMap::new()),
             cjs_instances: Mutex::new(Vec::new()),
             module_kinds: Mutex::new(HashMap::new()),
+            mutable_exports: Mutex::new(Vec::new()),
         }
+    }
+
+    /// External builtin resolution gated by Node compatibility. Cloudflare
+    /// modules and the Python host stay available without nodejs_compat, while
+    /// node:* and bare Node builtins become ordinary bundle URLs.
+    fn external_specifier(&self, spec: &str) -> Option<String> {
+        if self.nodejs_compat {
+            return external_specifier(spec);
+        }
+        if spec.starts_with("cloudflare:") || spec == PYTHON_HOST_SPECIFIER {
+            return external_specifier(spec);
+        }
+        None
+    }
+
+    /// Workerd's `checkNodeSpecifier` canonicalizes a bare Node builtin to its
+    /// `node:` URL before bundle lookup, so a bundle module literally named
+    /// `node:util` shadows the builtin for both `import "util"` and
+    /// `import "node:util"`.
+    fn canonical_builtin_url(external: &str) -> String {
+        if external.starts_with("node:")
+            || external.starts_with("cloudflare:")
+            || external == PYTHON_HOST_SPECIFIER
+        {
+            external.to_string()
+        } else {
+            format!("node:{external}")
+        }
+    }
+
+    /// Look up a legacy bundle module's kind under a single lock; the first
+    /// miss must not re-lock `module_kinds` inside `or_else`, which would
+    /// deadlock when the target was registered with a leading `./`.
+    fn legacy_module_kind(&self, target: &str) -> Option<BundleModuleKind> {
+        let kinds = self.module_kinds.lock().unwrap();
+        kinds
+            .get(target)
+            .or_else(|| kinds.get(&format!("./{target}")))
+            .copied()
     }
 
     /// The canonical id workerd's registry assigns a bundle module name.
@@ -375,6 +430,11 @@ fn modreg(scope: &mut v8::PinScope) -> Arc<ModuleRegistry> {
 /// Is `spec` an external builtin (`node:*`, `cloudflare:*`, `cello:python`,
 /// or a bare node builtin)? esbuild bundles every npm dep inline and leaves
 /// only builtins external, so a remaining bare specifier is a node builtin.
+fn is_node_external_spec(spec: &str) -> bool {
+    spec.starts_with("node:")
+        || (!spec.starts_with("cloudflare:") && spec != PYTHON_HOST_SPECIFIER && is_external(spec))
+}
+
 fn is_external(spec: &str) -> bool {
     if spec.starts_with("node:") || spec.starts_with("cloudflare:") || spec == PYTHON_HOST_SPECIFIER
     {
@@ -795,11 +855,15 @@ pub(super) fn register_stubs(scope: &mut v8::PinScope, config: &WorkerConfig) {
     registry.trusted.lock().unwrap().clear();
     registry.definitions.lock().unwrap().clear();
     registry.source_names.lock().unwrap().clear();
-    registry.wasm_entries.lock().unwrap().clear();
+    registry.wasm_modules.lock().unwrap().clear();
     registry.data_entries.lock().unwrap().clear();
     registry.cjs_instances.lock().unwrap().clear();
     registry.module_kinds.lock().unwrap().clear();
+    registry.mutable_exports.lock().unwrap().clear();
     for (spec, names) in &config.main_imports {
+        if !config.compat.nodejs_compat && is_node_external_spec(spec) {
+            continue;
+        }
         install_lazy_module(scope, spec);
         // `import * as x` binds the whole namespace, so the stub's exports
         // must be the module's full surface — probed from the backing
@@ -1242,47 +1306,145 @@ fn resolve_legacy_require_target(referrer: &str, spec: &str) -> Option<String> {
     (!target.is_empty()).then_some(target)
 }
 
+fn cjs_exports_for_module<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    module: v8::Local<'s, v8::Module>,
+) -> Option<v8::Local<'s, v8::Value>> {
+    let module_global = {
+        let registry = modreg(scope);
+        let instances = registry.cjs_instances.lock().unwrap();
+        instances.iter().find_map(|(registered, instance)| {
+            (v8::Local::new(scope, registered) == module).then(|| instance.module.clone())
+        })
+    }?;
+    let module_object = v8::Local::new(scope, &module_global);
+    let key = v8::String::new(scope, "exports")?;
+    module_object.get(scope, key.into())
+}
+
 fn evaluate_required_module<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     module: v8::Local<'s, v8::Module>,
     id: &str,
+    kind: Option<BundleModuleKind>,
+    external: bool,
+    new_registry: bool,
 ) -> Result<v8::Local<'s, v8::Value>, CjsRequireError> {
-    if module.get_status() == v8::ModuleStatus::Uninstantiated {
+    let status = module.get_status();
+    if status == v8::ModuleStatus::Errored {
+        let exception = module.get_exception();
+        scope.throw_exception(exception);
+        return Err(CjsRequireError::Pending);
+    }
+    if matches!(
+        status,
+        v8::ModuleStatus::Evaluating | v8::ModuleStatus::Instantiating
+    ) {
+        // CJS circular dependencies observe the partially built
+        // `module.exports`; workerd returns the current exports object while
+        // the synthetic module is evaluating.
+        if let Some(exports) = cjs_exports_for_module(scope, module) {
+            return Ok(exports);
+        }
+        return Err(CjsRequireError::Error(format!(
+            "Circular dependency when resolving module: {id}"
+        )));
+    }
+    if new_registry {
+        // The new registry always rejects top-level await in require(),
+        // independent of the legacy noTopLevelAwaitInRequire flag.
+        if status == v8::ModuleStatus::Evaluated {
+            if module.is_graph_async() {
+                return Err(CjsRequireError::Error(format!(
+                    "Top-level await is not supported in this context for module: {id}"
+                )));
+            }
+            let namespace = module.get_module_namespace();
+            return require_unwrap(scope, module, namespace, kind, external, true);
+        }
+        if status == v8::ModuleStatus::Uninstantiated {
+            match module.instantiate_module(scope, resolve_external) {
+                Some(true) => {}
+                _ => return Err(CjsRequireError::Pending),
+            }
+        }
+        if module.is_graph_async() {
+            return Err(CjsRequireError::Error(format!(
+                "Top-level await is not supported in this context for module: {id}"
+            )));
+        }
+        let Some(value) = module.evaluate(scope) else {
+            return Err(CjsRequireError::Pending);
+        };
+        let Ok(promise) = value.try_cast::<v8::Promise>() else {
+            let namespace = module.get_module_namespace();
+            return require_unwrap(scope, module, namespace, kind, external, true);
+        };
+        return match promise.state() {
+            v8::PromiseState::Fulfilled => {
+                let namespace = module.get_module_namespace();
+                require_unwrap(scope, module, namespace, kind, external, true)
+            }
+            v8::PromiseState::Rejected => {
+                let exception = promise.result(scope);
+                scope.throw_exception(exception);
+                Err(CjsRequireError::Pending)
+            }
+            v8::PromiseState::Pending => Err(CjsRequireError::Error(format!(
+                "Top-level await is not supported in this context for module: {id}"
+            ))),
+        };
+    }
+    // Legacy registry.
+    let no_tla = modreg(scope).no_top_level_await_in_require;
+    if status == v8::ModuleStatus::Evaluated {
+        if no_tla && module.is_graph_async() {
+            return Err(CjsRequireError::Error(
+                "Top-level await in module is not permitted at this time.".to_string(),
+            ));
+        }
+        let namespace = module.get_module_namespace();
+        return require_unwrap(scope, module, namespace, kind, external, false);
+    }
+    if status == v8::ModuleStatus::Uninstantiated {
         match module.instantiate_module(scope, resolve_external) {
             Some(true) => {}
             _ => return Err(CjsRequireError::Pending),
         }
     }
-    match module.get_status() {
-        v8::ModuleStatus::Evaluated => return Ok(module.get_module_namespace()),
-        v8::ModuleStatus::Errored => {
-            let exception = module.get_exception();
-            scope.throw_exception(exception);
-            return Err(CjsRequireError::Pending);
-        }
-        v8::ModuleStatus::Evaluating | v8::ModuleStatus::Instantiating => {
-            return Err(CjsRequireError::Error(format!(
-                "Circular dependency when resolving module: {id}"
-            )));
-        }
-        _ => {}
-    }
     let Some(value) = module.evaluate(scope) else {
         return Err(CjsRequireError::Pending);
     };
     let Ok(promise) = value.try_cast::<v8::Promise>() else {
-        return Ok(module.get_module_namespace());
+        let namespace = module.get_module_namespace();
+        return require_unwrap(scope, module, namespace, kind, external, false);
     };
     match promise.state() {
-        v8::PromiseState::Fulfilled => Ok(module.get_module_namespace()),
+        v8::PromiseState::Fulfilled => {
+            if no_tla && module.is_graph_async() {
+                return Err(CjsRequireError::Error(
+                    "Top-level await in module is not permitted at this time.".to_string(),
+                ));
+            }
+            let namespace = module.get_module_namespace();
+            require_unwrap(scope, module, namespace, kind, external, false)
+        }
         v8::PromiseState::Rejected => {
             let exception = promise.result(scope);
             scope.throw_exception(exception);
             Err(CjsRequireError::Pending)
         }
-        v8::PromiseState::Pending => Err(CjsRequireError::Error(format!(
-            "Use of top-level await in a synchronously required module is restricted to promises that are resolved synchronously. This includes any top-level awaits in the entrypoint module for a worker. Specifier: \"{id}\"."
-        ))),
+        v8::PromiseState::Pending => {
+            if no_tla && module.is_graph_async() {
+                Err(CjsRequireError::Error(
+                    "Top-level await in module is not permitted at this time.".to_string(),
+                ))
+            } else {
+                Err(CjsRequireError::Error(
+                    "Top-level await in module is unsettled.".to_string(),
+                ))
+            }
+        }
     }
 }
 
@@ -1300,24 +1462,57 @@ fn namespace_get<'s>(
     object.get(scope, key.into())
 }
 
+fn mutable_namespace_copy<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    module: v8::Local<'s, v8::Module>,
+    namespace: v8::Local<'s, v8::Object>,
+) -> Result<v8::Local<'s, v8::Value>, CjsRequireError> {
+    {
+        let registry = modreg(scope);
+        let cached = registry
+            .mutable_exports
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(registered, _)| v8::Local::new(scope, registered) == module)
+            .map(|(_, value)| v8::Local::new(scope, value));
+        if let Some(cached) = cached {
+            return Ok(cached.into());
+        }
+    }
+    let copy = v8::Object::new(scope);
+    let _ = copy.set_prototype(scope, v8::null(scope).into());
+    if let Some(names) = namespace.get_own_property_names(scope, Default::default()) {
+        for index in 0..names.length() {
+            let Some(key) = names.get_index(scope, index) else {
+                continue;
+            };
+            if let Some(value) = namespace.get(scope, key) {
+                let _ = copy.set(scope, key, value);
+            }
+        }
+    }
+    let registry = modreg(scope);
+    registry
+        .mutable_exports
+        .lock()
+        .unwrap()
+        .push((v8::Global::new(scope, module), v8::Global::new(scope, copy)));
+    Ok(copy.into())
+}
+
 fn require_unwrap<'s>(
     scope: &mut v8::PinScope<'s, '_>,
+    module: v8::Local<'s, v8::Module>,
     namespace: v8::Local<'s, v8::Value>,
     kind: Option<BundleModuleKind>,
     external: bool,
     new_registry: bool,
 ) -> Result<v8::Local<'s, v8::Value>, CjsRequireError> {
     let object = namespace.to_object(scope).ok_or(CjsRequireError::Pending)?;
-    if kind.is_some_and(BundleModuleKind::is_synthetic) {
-        return namespace_get(scope, object, "default").ok_or(CjsRequireError::Pending);
-    }
     if new_registry {
-        if external {
-            return if namespace_has(scope, object, "default") {
-                namespace_get(scope, object, "default").ok_or(CjsRequireError::Pending)
-            } else {
-                Ok(namespace)
-            };
+        if kind.is_some_and(BundleModuleKind::is_synthetic) {
+            return namespace_get(scope, object, "default").ok_or(CjsRequireError::Pending);
         }
         if let Some(value) = namespace_get(scope, object, "__cjsUnwrapDefault") {
             if value.boolean_value(scope) {
@@ -1327,19 +1522,45 @@ fn require_unwrap<'s>(
         if namespace_has(scope, object, "module.exports") {
             return namespace_get(scope, object, "module.exports").ok_or(CjsRequireError::Pending);
         }
+        if external {
+            if namespace_has(scope, object, "default") {
+                return namespace_get(scope, object, "default").ok_or(CjsRequireError::Pending);
+            }
+            return Ok(namespace);
+        }
+        // User ESM in the new registry yields its namespace unless it opts in
+        // through `__cjsUnwrapDefault` or `module.exports`.
         return Ok(namespace);
     }
-    // Legacy registry: `export_commonjs_default` (default on since 2022-10-31)
-    // returns the default export for both ESM and synthetic modules.
-    if let Some(value) = namespace_get(scope, object, "__cjsUnwrapDefault") {
-        if value.boolean_value(scope) {
-            return namespace_get(scope, object, "default").ok_or(CjsRequireError::Pending);
+    // Legacy registry: only ESM modules consult the unwrap markers; synthetic
+    // modules' value lives in `default` and follows the namespace switches.
+    if !kind.is_some_and(BundleModuleKind::is_synthetic) {
+        if let Some(value) = namespace_get(scope, object, "__cjsUnwrapDefault") {
+            if value.boolean_value(scope) {
+                return namespace_get(scope, object, "default").ok_or(CjsRequireError::Pending);
+            }
+        }
+        if namespace_has(scope, object, "module.exports") {
+            return namespace_get(scope, object, "module.exports").ok_or(CjsRequireError::Pending);
         }
     }
-    if namespace_has(scope, object, "module.exports") {
-        return namespace_get(scope, object, "module.exports").ok_or(CjsRequireError::Pending);
+    let (export_default, require_default) = {
+        let registry = modreg(scope);
+        (
+            registry.export_commonjs_default_namespace,
+            registry.require_returns_default_export,
+        )
+    };
+    if export_default {
+        return namespace_get(scope, object, "default").ok_or(CjsRequireError::Pending);
     }
-    namespace_get(scope, object, "default").ok_or(CjsRequireError::Pending)
+    if !require_default {
+        return Ok(namespace);
+    }
+    if namespace_has(scope, object, "default") {
+        return namespace_get(scope, object, "default").ok_or(CjsRequireError::Pending);
+    }
+    mutable_namespace_copy(scope, module, object)
 }
 
 fn cjs_require_value<'s>(
@@ -1347,30 +1568,35 @@ fn cjs_require_value<'s>(
     referrer: &str,
     spec: &str,
 ) -> Result<v8::Local<'s, v8::Value>, CjsRequireError> {
-    let new_registry = modreg(scope).new_module_registry;
-    if let Some(external) = external_specifier(spec) {
+    let registry = modreg(scope);
+    let new_registry = registry.new_module_registry;
+    let external = registry.external_specifier(spec);
+    if new_registry {
+        let resolution_spec = external
+            .as_deref()
+            .map(ModuleRegistry::canonical_builtin_url)
+            .unwrap_or_else(|| spec.to_string());
+        let resolved = resolve_url_specifier(referrer, &resolution_spec)
+            .map_err(|_| CjsRequireError::TypeError(format!("Invalid module specifier: {spec}")))?;
+        if let Some(module) = lookup_bundle_module(scope, &registry, &resolved) {
+            let kind = registry.module_kind_for_url(&resolved);
+            return evaluate_required_module(scope, module, &resolved, kind, false, true);
+        }
+        if let Some(external) = external {
+            let module = dynamic_module(scope, &external)
+                .map_err(|_| CjsRequireError::Error(format!("Module not found: {spec}")))?;
+            return evaluate_required_module(scope, module, &external, None, true, true);
+        }
+        return Err(CjsRequireError::Error(format!("Module not found: {spec}")));
+    }
+    if let Some(external) = external {
         let module = dynamic_module(scope, &external)
             .map_err(|_| CjsRequireError::Error(format!("Module not found: {spec}")))?;
-        let namespace = evaluate_required_module(scope, module, &external)?;
-        return require_unwrap(scope, namespace, None, true, new_registry);
-    }
-    if new_registry {
-        let resolved = resolve_url_specifier(referrer, spec)
-            .map_err(|_| CjsRequireError::TypeError(format!("Invalid module specifier: {spec}")))?;
-        let registry = modreg(scope);
-        let module = lookup_registered(scope, &resolved)
-            .or_else(|| instantiate_module_variant(scope, &registry, &resolved));
-        let Some(module) = module else {
-            return Err(CjsRequireError::Error(format!("Module not found: {spec}")));
-        };
-        let namespace = evaluate_required_module(scope, module, &resolved)?;
-        let kind = registry.module_kind_for_url(&resolved);
-        return require_unwrap(scope, namespace, kind, false, true);
+        return evaluate_required_module(scope, module, &external, None, true, false);
     }
     let target = resolve_legacy_require_target(referrer, spec).ok_or_else(|| {
         CjsRequireError::TypeError(format!("Invalid module specifier \"{spec}\"."))
     })?;
-    let registry = modreg(scope);
     let module = {
         let modules = registry.modules.lock().unwrap();
         modules
@@ -1383,22 +1609,8 @@ fn cjs_require_value<'s>(
             "No such module \"{target}\"."
         )));
     };
-    let namespace = evaluate_required_module(scope, module, &target)?;
-    let kind = registry
-        .module_kinds
-        .lock()
-        .unwrap()
-        .get(&target)
-        .copied()
-        .or_else(|| {
-            registry
-                .module_kinds
-                .lock()
-                .unwrap()
-                .get(&format!("./{target}"))
-                .copied()
-        });
-    require_unwrap(scope, namespace, kind, false, false)
+    let kind = registry.legacy_module_kind(&target);
+    evaluate_required_module(scope, module, &target, kind, false, false)
 }
 
 fn op_cjs_require(
@@ -1433,11 +1645,25 @@ fn create_cjs_module<'s>(
     let name = v8::String::new(scope, url)?;
     let default = v8::String::new(scope, "default")?;
     let module = v8::Module::create_synthetic_module(scope, name, &[default], evaluate_cjs_module);
+    let new_registry = modreg(scope).new_module_registry;
+    let (_, _, module_path, _) = cjs_module_metadata(url, url, new_registry);
+    let exports = v8::Object::new(scope);
+    let module_object = v8::Object::new(scope);
+    let exports_key = v8::String::new(scope, "exports")?;
+    let path_key = v8::String::new(scope, "path")?;
+    module_object.set(scope, exports_key.into(), exports.into());
+    module_object.set(
+        scope,
+        path_key.into(),
+        v8::String::new(scope, &module_path)?.into(),
+    );
     modreg(scope).cjs_instances.lock().unwrap().push((
         v8::Global::new(scope, module),
         CjsInstance {
             body,
             url: url.to_string(),
+            exports: v8::Global::new(scope, exports),
+            module: v8::Global::new(scope, module_object),
         },
     ));
     Some(module)
@@ -1457,9 +1683,11 @@ fn evaluate_cjs_module<'s>(
             .map(|(_, instance)| instance.clone())
     };
     let instance = instance?;
-    let exports = evaluate_cjs_body(scope, &instance.body, &instance.url)?;
+    let exports = v8::Local::new(scope, &instance.exports);
+    let module_object = v8::Local::new(scope, &instance.module);
+    let value = evaluate_cjs_body(scope, &instance.body, &instance.url, exports, module_object)?;
     let default = v8::String::new(scope, "default").unwrap();
-    module.set_synthetic_module_export(scope, default, exports)?;
+    module.set_synthetic_module_export(scope, default, value)?;
     Some(v8::undefined(scope).into())
 }
 
@@ -1467,19 +1695,12 @@ fn evaluate_cjs_body<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     body: &str,
     url: &str,
+    exports: v8::Local<'s, v8::Object>,
+    module: v8::Local<'s, v8::Object>,
 ) -> Option<v8::Local<'s, v8::Value>> {
     let new_registry = modreg(scope).new_module_registry;
-    let (filename, dirname, module_path, origin_name) = cjs_module_metadata(url, url, new_registry);
-    let exports = v8::Object::new(scope);
-    let module = v8::Object::new(scope);
+    let (filename, dirname, _, origin_name) = cjs_module_metadata(url, url, new_registry);
     let exports_key = v8::String::new(scope, "exports").unwrap();
-    let path_key = v8::String::new(scope, "path").unwrap();
-    let _ = module.set(scope, exports_key.into(), exports.into());
-    let _ = module.set(
-        scope,
-        path_key.into(),
-        v8::String::new(scope, &module_path).unwrap().into(),
-    );
     let extension = v8::Object::new(scope);
     let _ = extension.set(
         scope,
@@ -1545,20 +1766,19 @@ fn op_wasm_module_for(
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
     let name = args.get(0).to_rust_string_lossy(scope);
-    let key = modreg(scope)
-        .wasm_entries
+    let global = modreg(scope)
+        .wasm_modules
         .lock()
         .unwrap()
         .get(&name)
         .cloned();
-    let Some(key) = key else {
+    let Some(global) = global else {
         return;
     };
-    let mut cache = COMPILED_WASM.lock().unwrap();
-    if let Some(compiled) = cache.get(&key) {
-        if let Some(module) = v8::WasmModuleObject::from_compiled_module(scope, compiled) {
-            rv.set(module.into());
-        }
+    let module = v8::Local::new(scope, &global);
+    let compiled = module.get_compiled_module();
+    if let Some(fresh) = v8::WasmModuleObject::from_compiled_module(scope, &compiled) {
+        rv.set(fresh.into());
     }
 }
 
@@ -1599,22 +1819,23 @@ pub(super) fn register_wasm_modules(
         let key = (hash, source_url);
         let cached = {
             let mut cache = cache.lock().unwrap();
-            cache.get(&key).is_some()
+            cache
+                .get(&key)
+                .and_then(|compiled| v8::WasmModuleObject::from_compiled_module(scope, compiled))
         };
-        let compiled = if cached {
-            Ok(())
-        } else {
-            compile_wasm(scope, bytes, key.clone(), cache).map(|_| ())
+        let compiled = match cached {
+            Some(module) => Ok(module),
+            None => compile_wasm(scope, bytes, key.clone(), cache),
         };
         let quoted = serde_json::to_string(name).unwrap();
         let source: Arc<str> = match compiled {
-            Ok(()) => {
+            Ok(module) => {
                 let registry = modreg(scope);
                 registry
-                    .wasm_entries
+                    .wasm_modules
                     .lock()
                     .unwrap()
-                    .insert(name.clone(), key);
+                    .insert(name.clone(), v8::Global::new(scope, module));
                 let internals = internals(scope);
                 let factory_key = v8::String::new(scope, "__wasmModuleFor").unwrap();
                 if internals
@@ -1671,6 +1892,9 @@ pub(super) fn register_loader_modules(
         }
     }
     for (spec, names) in &union {
+        if !config.compat.nodejs_compat && is_node_external_spec(spec) {
+            continue;
+        }
         let already = config
             .main_imports
             .get(spec)
@@ -1723,10 +1947,29 @@ pub(super) fn resolve_external<'s>(
         scope.throw_exception(exception);
         return None;
     }
-    let external = external_specifier(&spec);
+    let external = registry.external_specifier(&spec);
     if registry.new_module_registry {
-        // External specifiers (node:*, cloudflare:*, bare node builtins and
-        // cello's own host module) keep their canonical specifier as the key.
+        // Bundle modules resolve first, even under a name such as `node:util`,
+        // so a Worker Loader module can shadow a builtin; then node/cloudflare
+        // builtins resolve if the node compatibility gate allows them.
+        let resolution_spec = external
+            .as_deref()
+            .map(ModuleRegistry::canonical_builtin_url)
+            .unwrap_or_else(|| spec.clone());
+        let referrer = registry.source_name(scope, referrer).unwrap_or_default();
+        let resolved = match resolve_url_specifier(&referrer, &resolution_spec) {
+            Ok(url) => url,
+            Err(()) => {
+                let message =
+                    v8::String::new(scope, &format!("Invalid module specifier: {spec}")).unwrap();
+                let exception = v8::Exception::type_error(scope, message);
+                scope.throw_exception(exception);
+                return None;
+            }
+        };
+        if let Some(module) = lookup_bundle_module(scope, &registry, &resolved) {
+            return Some(module);
+        }
         if let Some(external) = &external {
             let m = registry
                 .modules
@@ -1738,23 +1981,6 @@ pub(super) fn resolve_external<'s>(
                 tracing::warn!(spec, "resolve: no stub for specifier");
             }
             return m;
-        }
-        let referrer = registry.source_name(scope, referrer).unwrap_or_default();
-        let resolved = match resolve_url_specifier(&referrer, &spec) {
-            Ok(url) => url,
-            Err(()) => {
-                let message =
-                    v8::String::new(scope, &format!("Invalid module specifier: {spec}")).unwrap();
-                let exception = v8::Exception::type_error(scope, message);
-                scope.throw_exception(exception);
-                return None;
-            }
-        };
-        if let Some(module) = lookup_registered(scope, &resolved) {
-            return Some(module);
-        }
-        if let Some(module) = instantiate_module_variant(scope, &registry, &resolved) {
-            return Some(module);
         }
         let message = v8::String::new(scope, &format!("Module not found: {resolved}")).unwrap();
         let exception = v8::Exception::error(scope, message);
@@ -1820,6 +2046,27 @@ fn lookup_registered<'s>(
         .map(|module| v8::Local::new(scope, module))
 }
 
+/// Resolve a module from the bundle definitions (`definitions`), not from the
+/// builtin stub table. Mirrors workerd's resolve order: bundle modules win
+/// over builtins with the same URL, and query/fragment variants instantiate a
+/// fresh module from the canonical definition.
+fn lookup_bundle_module<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    registry: &Arc<ModuleRegistry>,
+    url: &str,
+) -> Option<v8::Local<'s, v8::Module>> {
+    let definition_id = strip_url_query_and_fragment(url);
+    if !registry
+        .definitions
+        .lock()
+        .unwrap()
+        .contains_key(&definition_id)
+    {
+        return None;
+    }
+    lookup_registered(scope, url).or_else(|| instantiate_module_variant(scope, registry, url))
+}
+
 /// Instantiate a bundle module under a specifier URL that was not registered
 /// at load time, e.g. `./module.js?query` or `./module.js#fragment`. Workerd
 /// resolves the query-free definition and instantiates it under the full URL,
@@ -1838,8 +2085,11 @@ fn instantiate_module_variant<'s>(
         .get(&definition_id)
         .cloned()?;
     let module = match definition.kind {
+        // A query/fragment variant of a CommonJS module is a fresh synthetic
+        // module, but its path/filename/stack origin stays the canonical
+        // query-free definition URL (workerd's query-cjs probe).
         BundleModuleKind::CommonJs => {
-            create_cjs_module(scope, Arc::clone(&definition.source), full_url)?
+            create_cjs_module(scope, Arc::clone(&definition.source), &definition_id)?
         }
         _ => compile_module(scope, &definition_id, &definition.source)?,
     };
@@ -2001,32 +2251,6 @@ fn dynamic_module<'s>(
     })
 }
 
-/// Resolve a dynamic import from the new registry: `url` is already resolved
-/// against the importer's canonical URL. A bundle module returns its registered
-/// instance (or a query/fragment variant instantiated from its definition);
-/// anything else is reported the way workerd reports a missing module.
-fn dynamic_bundle_module<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    url: &str,
-) -> Result<v8::Local<'s, v8::Module>> {
-    let registry = modreg(scope);
-    let key = format!("dyn:{url}");
-    let cached = {
-        let modules = registry.modules.lock().unwrap();
-        modules
-            .get(&key)
-            .or_else(|| modules.get(url))
-            .map(|module| v8::Local::new(scope, module))
-    };
-    if let Some(module) = cached {
-        return Ok(module);
-    }
-    if let Some(module) = instantiate_module_variant(scope, &registry, url) {
-        return Ok(module);
-    }
-    Err(anyhow!("Module not found: {url}"))
-}
-
 fn return_callback_data(
     _scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
@@ -2048,12 +2272,21 @@ fn evaluate_dynamic_module_value<'s>(
             .filter(|linked| *linked)
             .ok_or_else(|| anyhow!("dynamic module for {label} did not link"))?;
     }
-    let evaluated = module
+    let value = module
         .evaluate(scope)
-        .ok_or_else(|| anyhow!("dynamic module for {label} threw"))?
-        .try_cast::<v8::Promise>()
-        .map_err(|_| anyhow!("dynamic module for {label} returned no promise"))?;
+        .ok_or_else(|| anyhow!("dynamic module for {label} threw"))?;
     let namespace = module.get_module_namespace();
+    let Ok(evaluated) = value.try_cast::<v8::Promise>() else {
+        // Synthetic modules (CommonJS, text, data, JSON, Wasm) evaluate
+        // synchronously and V8 may hand back the completion value instead of
+        // an evaluation promise; resolve to the namespace immediately.
+        let resolver = v8::PromiseResolver::new(scope)
+            .ok_or_else(|| anyhow!("dynamic module for {label} created no resolver"))?;
+        resolver
+            .resolve(scope, namespace)
+            .ok_or_else(|| anyhow!("dynamic module for {label} did not resolve"))?;
+        return Ok(resolver.get_promise(scope));
+    };
     let return_namespace = v8::Function::builder(return_callback_data)
         .data(namespace)
         .build(scope)
@@ -2097,10 +2330,15 @@ pub(super) fn host_import_module_dynamically<'s>(
         return Some(promise);
     }
     let referrer = resource_name.to_rust_string_lossy(scope);
-    let external = external_specifier(&spec);
-    let new_registry = modreg(scope).new_module_registry;
-    if new_registry && external.is_none() {
-        let resolved = match resolve_url_specifier(&referrer, &spec) {
+    let registry = modreg(scope);
+    let external = registry.external_specifier(&spec);
+    let new_registry = registry.new_module_registry;
+    if new_registry {
+        let resolution_spec = external
+            .as_deref()
+            .map(ModuleRegistry::canonical_builtin_url)
+            .unwrap_or_else(|| spec.clone());
+        let resolved = match resolve_url_specifier(&referrer, &resolution_spec) {
             Ok(url) => url,
             Err(()) => {
                 let message =
@@ -2112,9 +2350,22 @@ pub(super) fn host_import_module_dynamically<'s>(
         };
         let tc = std::pin::pin!(v8::TryCatch::new(scope));
         let tc = &mut tc.init();
-        match dynamic_bundle_module(tc, &resolved)
-            .and_then(|module| evaluate_dynamic_module_value(tc, &resolved, module))
-        {
+        let module = lookup_bundle_module(tc, &registry, &resolved).or_else(|| {
+            external
+                .as_deref()
+                .and_then(|external| dynamic_module(tc, external).ok())
+        });
+        let outcome = match module {
+            Some(module) => evaluate_dynamic_module_value(tc, &resolved, module),
+            None => {
+                let caught = tc.exception();
+                if caught.is_some() {
+                    tc.reset();
+                }
+                Err(anyhow!("Module not found: {resolved}"))
+            }
+        };
+        match outcome {
             Ok(import) => return Some(import),
             Err(error) => {
                 let caught = tc.exception();
@@ -2189,11 +2440,12 @@ fn import_meta_resolve(
         return;
     }
     let original = args.get(0).to_rust_string_lossy(scope);
-    let spec = if original == "sys" || original == "node:sys" {
+    let node_compat = modreg(scope).nodejs_compat;
+    let spec = if node_compat && (original == "sys" || original == "node:sys") {
         "node:util".to_string()
-    } else if original.starts_with("node:") {
+    } else if node_compat && original.starts_with("node:") {
         original.clone()
-    } else if !original.contains(':') && is_external(&original) {
+    } else if node_compat && !original.contains(':') && is_external(&original) {
         format!("node:{original}")
     } else {
         original.clone()
@@ -2270,7 +2522,33 @@ pub(super) extern "C" fn initialize_import_meta(
 
 #[cfg(test)]
 mod bundle_url_tests {
-    use super::{bundle_module_url, validate_bundle_module_name};
+    use super::{
+        bundle_module_url, validate_bundle_module_name, BundleModuleKind, Compat, ModuleRegistry,
+    };
+
+    #[test]
+    fn legacy_module_kind_lookup_does_not_deadlock() {
+        use std::sync::{mpsc, Arc};
+        use std::time::Duration;
+        let registry = Arc::new(ModuleRegistry::new(Compat {
+            new_module_registry: false,
+            ..Compat::default()
+        }));
+        registry
+            .module_kinds
+            .lock()
+            .unwrap()
+            .insert("./dep.txt".to_string(), BundleModuleKind::Text);
+        let (tx, rx) = mpsc::channel();
+        let lookup = Arc::clone(&registry);
+        std::thread::spawn(move || {
+            let _ = tx.send(lookup.legacy_module_kind("dep.txt"));
+        });
+        let kind = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("legacy module kind lookup deadlocked");
+        assert!(matches!(kind, Some(BundleModuleKind::Text)));
+    }
 
     #[test]
     fn bundle_module_url_matches_workerd_new_registry() {
