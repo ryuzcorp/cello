@@ -7,6 +7,7 @@ import data from "./bin.dat";
 import json from "./data.json";
 import jsonStr from "./str.json";
 import * as cjsNs from "./lib.cjs";
+import protoText from "./__proto__";
 const importMeta = () => ({ url: import.meta.url === undefined ? "<undefined>" : import.meta.url, main: import.meta.main === undefined ? "<undefined>" : import.meta.main });
 export default {
   async fetch() {
@@ -42,6 +43,7 @@ export default {
       json,
       jsonStr,
       jsonStrKind: typeof jsonStr,
+      protoText,
       dyn,
     });
   },
@@ -59,7 +61,7 @@ try { require("./missing.cjs"); } catch (e) { requireMissing = { name: e?.name, 
 let requireBuiltin = null;
 try { const util = require("node:util"); requireBuiltin = { kind: typeof util, format: typeof util.format }; } catch (e) { requireBuiltin = { name: e?.name, message: e?.message }; }
 const beforeSame = exports === module.exports;
-const exportsIsModuleExportsAfter = exports === module.exports;
+const originalExports = exports;
 module.exports = {
   beforeSame,
   greeting: helper.greet("Alice"),
@@ -68,12 +70,13 @@ module.exports = {
   filename: __filename,
   dirname: __dirname,
   modulePath: module.path,
-  exportsIsModuleExportsAfter,
+  exportsIsModuleExportsAfter: null,
   thisKind: this === globalThis ? "global" : (this && typeof this === "object" ? "object" : typeof this),
   stack: (() => { try { throw new Error("cjs boom"); } catch (e) { return String(e.stack).split("\\n").map((l) => l.trim()).filter((l) => l.includes("lib.cjs")); } })(),
   requireMissing,
   requireBuiltin,
 };
+module.exports.exportsIsModuleExportsAfter = originalExports === module.exports;
 `,
   },
   "helper.cjs": { cjs: `exports.greet = function(name) { return "hi " + name; }; module.exports.extra = 42;` },
@@ -82,6 +85,12 @@ module.exports = {
   "data.json": { json: { a: 1, list: [true, null, "x"] } },
   "str.json": { json: "plain string" },
 };
+// A module literally named "__proto__" must be recorded as a module, not
+// swallowed by an ordinary object's prototype setter.
+Object.defineProperty(CHILD_MODULES, "__proto__", {
+  value: { text: "proto-text" },
+  enumerable: true,
+});
 const MODES = {
   new: { date: "2026-12-14", flags: [] },
   legacy: { date: "2026-12-14", flags: ["legacy_module_registry"] },

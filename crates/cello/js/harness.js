@@ -6183,9 +6183,9 @@ __cello.__makeLoader = () => {
     // workerd requires the date, and names the missing value as it does.
     if (typeof c.compatibilityDate !== "string")
       throw new Error(`Invalid compatibility date: ${c.compatibilityDate}`);
-    const modules = {};
+    const modules = Object.create(null);
     const wasm = [];
-    const explicitModules = {};
+    const explicitModules = Object.create(null);
     for (const [name, value] of Object.entries(c.modules)) {
       const wrapped = value !== null && typeof value === "object" ? value : {};
       const explicitKinds = moduleKinds.filter((kind) =>
