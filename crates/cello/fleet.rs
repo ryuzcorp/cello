@@ -927,12 +927,16 @@ pub async fn run_deploy(arguments: Vec<String>) -> anyhow::Result<()> {
     }
     // Both a real deploy and a bounded dry run resolve inherited secrets
     // from the active deployment before building, so their manifests and
-    // version ids agree. A bucketless dry run has nothing to read.
+    // version ids agree. A bucketless dry run has nothing to read. Keep the
+    // pointer snapshot so the real deploy's commit CASes on it: a deploy,
+    // put, or delete that lands while this build is running must win instead
+    // of having its secret change silently replaced by this stale snapshot.
+    let mut deploy_baseline = None;
     let store = match options.bucket.clone() {
         Some(bucket) => {
             let store = bucket_client(&bucket, options.endpoint.as_deref(), &region)?;
             validate_bucket(&store).await?;
-            deploy::prepare_deploy_overrides(&store, &mut options).await?;
+            deploy_baseline = Some(deploy::prepare_deploy_overrides(&store, &mut options).await?);
             Some(store)
         }
         None => None,
@@ -964,7 +968,10 @@ pub async fn run_deploy(arguments: Vec<String>) -> anyhow::Result<()> {
     if options.no_activate {
         deploy::write_staged(&store, &built).await?;
     } else {
-        deploy::write(&store, &built).await?;
+        let baseline = deploy_baseline
+            .as_ref()
+            .expect("deployment inheritance snapshot read before build");
+        deploy::write_with_baseline(&store, &built, baseline).await?;
     }
     let location = format!(
         "{}://{}/{}{}",

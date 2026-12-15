@@ -1187,8 +1187,9 @@ every serving node's credential). Purging a value requires first
 `cello discard SCRIPT=VERSION --bucket BUCKET` for each version containing it.
 Activating an older version serves that version's secret snapshot; an
 asset-only intermediate deployment has no secrets, so a worker → asset-only →
-worker deploy sequence drops earlier inherited secrets. Deployments carrying
-secrets require the `secret-text-v1` node feature.
+worker deploy sequence drops earlier inherited secrets. Deployments carrying secrets require the `secret-text-v1` node feature. A
+`--dry-run` includes inherited secrets in its printed version only when a
+bucket is supplied.
 
 An asset-only project can omit `main`. `cello deploy` refuses an unsafe
 asset path, and `.assetsignore` requires Wrangler.

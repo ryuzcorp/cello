@@ -275,7 +275,7 @@ pub fn print_help() {
 USAGE:\n  cello deploy [PROJECT] --bucket [s3://|gs://|az://]NAME[/PREFIX] [OPTIONS]\n\n\
 PROJECT is a directory or a Wrangler config; it defaults to the working\n\
 directory, where cello looks for wrangler.jsonc or wrangler.json.\n\n\
-OPTIONS:\n  --sourcemap PATH       Write the Worker's source map to PATH: the bundled JS\n                         entry's external map, or the `no_bundle` entry's sibling\n                         `<entry>.map`; never wasm siblings. Asset-only and Python\n                         projects, and `no_bundle` entries without a sibling map,\n                         warn and write nothing. The deployed bytes are identical\n                         with or without it\n  --read-root DIR        A directory beyond the project that build inputs may\n                         come from: esbuild's inputs and `containers[].image`\n                         Dockerfiles with their build contexts. Repeatable\n  --secrets-file PATH    Read deploy secrets from PATH: a JSON object of string\n                         values or dotenv `NAME=value` lines. Dotenv expands\n                         $VAR/${VAR} from earlier entries and process env, and\n                         process env overrides same-named file entries; use JSON\n                         for literal values. Each entry becomes a `secret_text`\n                         binding readable as `env.NAME`, and overrides a config\n                         var of the same name. Secrets of the currently active\n                         deployment that PATH does not mention are inherited;\n                         values are never printed\n  --config PATH          Same as passing PROJECT positionally\n  --bucket [s3://|gs://|az://]NAME[/PREFIX]\n                         Fleet bucket and prefix; defaults to CELLO_BUCKET.\n                         gs:// selects a Google Cloud Storage bucket, az://\n                         an Azure Blob Storage container with its account in\n                         AZURE_STORAGE_ACCOUNT_NAME; cello then rejects\n                         --endpoint and ignores --region\n  --endpoint URL         S3-compatible endpoint; defaults to S3_ENDPOINT\n  --region REGION        Storage region; defaults to AWS_REGION\n  --dry-run              Bundle and print the version without writing\n  --no-activate          Upload and validate without moving any pointer;\n                         the staged version serves only once `cello activate`\n                         names it\n  --json                 Print the deployment as one JSON object\n  -h, --help             Show this help\n\n\
+OPTIONS:\n  --sourcemap PATH       Write the Worker's source map to PATH: the bundled JS\n                         entry's external map, or the `no_bundle` entry's sibling\n                         `<entry>.map`; never wasm siblings. Asset-only and Python\n                         projects, and `no_bundle` entries without a sibling map,\n                         warn and write nothing. The deployed bytes are identical\n                         with or without it\n  --read-root DIR        A directory beyond the project that build inputs may\n                         come from: esbuild's inputs and `containers[].image`\n                         Dockerfiles with their build contexts. Repeatable\n  --secrets-file PATH    Read deploy secrets from PATH: a JSON object of string\n                         values or dotenv `NAME=value` lines. Dotenv expands\n                         $VAR/${VAR} from earlier entries and process env, and\n                         process env overrides same-named file entries; use JSON\n                         for literal values. Each entry becomes a `secret_text`\n                         binding readable as `env.NAME`, and overrides a config\n                         var of the same name. Secrets of the currently active\n                         deployment that PATH does not mention are inherited;\n                         values are never printed\n  --config PATH          Same as passing PROJECT positionally\n  --bucket [s3://|gs://|az://]NAME[/PREFIX]\n                         Fleet bucket and prefix; defaults to CELLO_BUCKET.\n                         gs:// selects a Google Cloud Storage bucket, az://\n                         an Azure Blob Storage container with its account in\n                         AZURE_STORAGE_ACCOUNT_NAME; cello then rejects\n                         --endpoint and ignores --region\n  --endpoint URL         S3-compatible endpoint; defaults to S3_ENDPOINT\n  --region REGION        Storage region; defaults to AWS_REGION\n  --dry-run              Bundle and print the version without writing; pass\n                         --bucket to include inherited secrets in the version\n  --no-activate          Upload and validate without moving any pointer;\n                         the staged version serves only once `cello activate`\n                         names it\n  --json                 Print the deployment as one JSON object\n  -h, --help             Show this help\n\n\
 Credentials come from the standard AWS credential chain, from Google\n\
 Application Default Credentials for a gs:// bucket, or from an Azure storage\n\
 account key, managed identity, or workload identity for an az:// bucket.\n\n\
@@ -352,10 +352,10 @@ pub fn options_from_arguments(
                 };
             }
             other if other.starts_with('-') => {
-                bail!("unknown argument for `cello deploy`: {other}")
+                bail!("unknown argument for `cello deploy`")
             }
             other if options.config.is_none() => options.config = Some(PathBuf::from(other)),
-            other => bail!("`cello deploy` takes one project path, and already has one: {other}"),
+            _ => bail!("`cello deploy` takes one project path, and already has one"),
         }
     }
     Ok(Some(options))
@@ -439,7 +439,7 @@ pub fn secret_options_from_arguments(
         "put" => SecretCommand::Put,
         "delete" => SecretCommand::Delete,
         "-h" | "--help" | "help" => return Ok(None),
-        other => bail!("unknown `cello secret` command: {other}; expected list, put, or delete"),
+        _ => bail!("unknown `cello secret` command; expected list, put, or delete"),
     };
     let mut options = SecretOptions {
         command,
@@ -460,7 +460,7 @@ pub fn secret_options_from_arguments(
                 match value.as_str() {
                     "json" => options.json = true,
                     "pretty" => options.json = false,
-                    other => bail!("`--format` must be json or pretty, not {other:?}"),
+                    _ => bail!("`--format` must be json or pretty"),
                 }
             }
             "--bucket" => {
@@ -487,25 +487,22 @@ pub fn secret_options_from_arguments(
                 }
                 anyhow::ensure!(
                     valid_script_name(&value),
-                    "invalid script name {value:?}: lowercase ASCII letters, digits, and \
+                    "invalid script name for --script/--name: lowercase ASCII letters, digits, and \
                      internal hyphens, at most {MAX_SCRIPT_NAME_BYTES} bytes"
                 );
                 options.script = Some(value);
             }
             other if other.starts_with('-') => {
-                bail!(
-                    "unknown argument for `cello secret {}`: {other}",
-                    command.name()
-                )
+                bail!("unknown argument for `cello secret {}`", command.name())
             }
             other => match command {
                 SecretCommand::List => {
                     if options.script.is_some() {
-                        bail!("`cello secret list` takes one script, and already has one: {other}");
+                        bail!("`cello secret list` takes one script, and already has one");
                     }
                     anyhow::ensure!(
                         valid_script_name(other),
-                        "invalid script name {other:?}: lowercase ASCII letters, digits, and \
+                        "invalid script name for SCRIPT: lowercase ASCII letters, digits, and \
                              internal hyphens, at most {MAX_SCRIPT_NAME_BYTES} bytes"
                     );
                     options.script = Some(other.to_string());
@@ -513,11 +510,11 @@ pub fn secret_options_from_arguments(
                 SecretCommand::Put | SecretCommand::Delete => {
                     if options.key.is_some() {
                         bail!(
-                            "`cello secret {}` takes one KEY, and already has one: {other}",
+                            "`cello secret {}` takes one KEY, and already has one",
                             command.name()
                         );
                     }
-                    validate_secret_name(other)?;
+                    validate_secret_argument_name(other)?;
                     options.key = Some(other.to_string());
                 }
             },
@@ -898,6 +895,40 @@ pub async fn list_versions(
     Ok(entries)
 }
 
+/// The fleet pointer a read was based on: its body version and the store
+/// token/etag that a CAS write must still match. A writer that commits a
+/// different pointer changes the token (and normally the version too), so a
+/// mutation or deploy based on this snapshot refuses to overwrite it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PointerBaseline {
+    Absent,
+    Present { version: String, token: String },
+}
+
+impl PointerBaseline {
+    pub fn token(&self) -> Option<&str> {
+        match self {
+            PointerBaseline::Absent => None,
+            PointerBaseline::Present { token, .. } => Some(token.as_str()),
+        }
+    }
+}
+
+async fn read_fleet_pointer_snapshot(
+    bucket: &Bucket,
+) -> anyhow::Result<(Option<DeployPointer>, PointerBaseline)> {
+    let Some((body, token)) = bucket.get(crate::fleet::CURRENT_POINTER_KEY).await? else {
+        return Ok((None, PointerBaseline::Absent));
+    };
+    let pointer: DeployPointer = serde_json::from_slice(&body)
+        .with_context(|| format!("decode {}", crate::fleet::CURRENT_POINTER_KEY))?;
+    let baseline = PointerBaseline::Present {
+        version: pointer.version.clone(),
+        token,
+    };
+    Ok((Some(pointer), baseline))
+}
+
 /// One script's currently active deployment, resolved the way serving
 /// resolves it.
 #[derive(Debug, Clone)]
@@ -906,6 +937,9 @@ pub struct ActiveDeployment {
     pub version: String,
     pub prefix: String,
     pub manifest: Manifest,
+    /// The fleet pointer snapshot the active deployment and its manifest
+    /// were read from.
+    pub baseline: PointerBaseline,
 }
 
 async fn read_active_manifest(
@@ -942,15 +976,18 @@ async fn read_active_manifest(
 /// legacy named pointer that does not exist means the script has no active
 /// deployment yet (`Ok(None)`); once a pointer resolves, a missing or
 /// unreadable manifest is an error, never an empty secret set.
-pub async fn active_deployment(
+async fn active_deployment_snapshot(
     bucket: &Bucket,
     script_name: &str,
-) -> anyhow::Result<Option<ActiveDeployment>> {
-    let Some((pointer_body, _)) = bucket.get(crate::fleet::CURRENT_POINTER_KEY).await? else {
-        return Ok(None);
+) -> anyhow::Result<(Option<ActiveDeployment>, PointerBaseline)> {
+    let (pointer, baseline) = read_fleet_pointer_snapshot(bucket).await?;
+    let Some(pointer) = pointer else {
+        return Ok((None, baseline));
     };
-    let pointer: DeployPointer = serde_json::from_slice(&pointer_body)
-        .with_context(|| format!("decode {}", crate::fleet::CURRENT_POINTER_KEY))?;
+    let with_baseline = |mut active: ActiveDeployment| {
+        active.baseline = baseline.clone();
+        active
+    };
     if let Some(components) = &pointer.components {
         if pointer.script_name.as_deref() == Some(script_name) {
             let component = components.get(script_name).with_context(|| {
@@ -970,18 +1007,22 @@ pub async fn active_deployment(
                 "fleet pointer",
             )
             .await?;
-            return Ok(Some(ActiveDeployment {
-                script_name: script_name.to_string(),
-                version: pointer.version,
-                prefix: pointer.prefix,
-                manifest,
-            }));
+            return Ok((
+                Some(with_baseline(ActiveDeployment {
+                    script_name: script_name.to_string(),
+                    version: pointer.version,
+                    prefix: pointer.prefix,
+                    manifest,
+                    baseline: baseline.clone(),
+                })),
+                baseline,
+            ));
         }
         let Some(component) = components.get(script_name) else {
             // A script outside the activated generation has no active
             // deployment to inherit from; deploying it stages a version
             // for the next activation.
-            return Ok(None);
+            return Ok((None, baseline));
         };
         let manifest = read_active_manifest(
             bucket,
@@ -991,12 +1032,16 @@ pub async fn active_deployment(
             "activated generation",
         )
         .await?;
-        return Ok(Some(ActiveDeployment {
-            script_name: script_name.to_string(),
-            version: component.version.clone(),
-            prefix: component.prefix.clone(),
-            manifest,
-        }));
+        return Ok((
+            Some(with_baseline(ActiveDeployment {
+                script_name: script_name.to_string(),
+                version: component.version.clone(),
+                prefix: component.prefix.clone(),
+                manifest,
+                baseline: baseline.clone(),
+            })),
+            baseline,
+        ));
     }
     if pointer.script_name.as_deref() == Some(script_name) {
         // The fleet pointer is authoritative for its primary script; a
@@ -1010,16 +1055,20 @@ pub async fn active_deployment(
             "fleet pointer",
         )
         .await?;
-        return Ok(Some(ActiveDeployment {
-            script_name: script_name.to_string(),
-            version: pointer.version,
-            prefix: pointer.prefix,
-            manifest,
-        }));
+        return Ok((
+            Some(with_baseline(ActiveDeployment {
+                script_name: script_name.to_string(),
+                version: pointer.version,
+                prefix: pointer.prefix,
+                manifest,
+                baseline: baseline.clone(),
+            })),
+            baseline,
+        ));
     }
     let pointer_key = format!("deploy/{script_name}/current.json");
     let Some((pointer_body, _)) = bucket.get(&pointer_key).await? else {
-        return Ok(None);
+        return Ok((None, baseline));
     };
     let pointer: DeployPointer =
         serde_json::from_slice(&pointer_body).with_context(|| format!("decode {pointer_key}"))?;
@@ -1037,12 +1086,23 @@ pub async fn active_deployment(
         &pointer_key,
     )
     .await?;
-    Ok(Some(ActiveDeployment {
-        script_name: script_name.to_string(),
-        version: pointer.version,
-        prefix: pointer.prefix,
-        manifest,
-    }))
+    Ok((
+        Some(with_baseline(ActiveDeployment {
+            script_name: script_name.to_string(),
+            version: pointer.version,
+            prefix: pointer.prefix,
+            manifest,
+            baseline: baseline.clone(),
+        })),
+        baseline,
+    ))
+}
+
+pub async fn active_deployment(
+    bucket: &Bucket,
+    script_name: &str,
+) -> anyhow::Result<Option<ActiveDeployment>> {
+    Ok(active_deployment_snapshot(bucket, script_name).await?.0)
 }
 
 /// The `secret_text` bindings of the script's currently active deployment.
@@ -1065,29 +1125,39 @@ pub async fn inherited_secrets(
 /// Fold the script's inherited secrets and any `--secrets-file` entries
 /// into `options.vars`, for both a real deploy and a `--dry-run` that has a
 /// bucket. Shared by both so their metadata and version id are identical.
+/// Returns the fleet pointer snapshot the inheritance read came from; the
+/// real deploy must CAS its commit against it so a concurrent deploy or
+/// secret edit cannot have its change silently replaced by this stale
+/// snapshot.
 pub async fn prepare_deploy_overrides(
     bucket: &Bucket,
     options: &mut Options,
-) -> anyhow::Result<()> {
-    let explicit = match std::mem::replace(&mut options.vars, VarOverrides::None) {
+) -> anyhow::Result<PointerBaseline> {
+    let (explicit, fold) = match std::mem::replace(&mut options.vars, VarOverrides::None) {
         VarOverrides::Secrets {
             explicit: entries, ..
-        } => entries,
-        VarOverrides::None => BTreeMap::new(),
+        } => (entries, true),
+        VarOverrides::None => (BTreeMap::new(), true),
         other => {
             options.vars = other;
-            return Ok(());
+            (BTreeMap::new(), false)
         }
     };
     let script_name = project_script_name(options.config.clone())?;
-    let inherited = inherited_secrets(bucket, &script_name).await?;
-    if !explicit.is_empty() || !inherited.is_empty() {
-        options.vars = VarOverrides::Secrets {
-            explicit,
-            inherited,
-        };
+    let (active, baseline) = active_deployment_snapshot(bucket, &script_name).await?;
+    if fold {
+        let inherited = active
+            .as_ref()
+            .map(|active| secret_text_bindings(&active.manifest))
+            .unwrap_or_default();
+        if !explicit.is_empty() || !inherited.is_empty() {
+            options.vars = VarOverrides::Secrets {
+                explicit,
+                inherited,
+            };
+        }
     }
-    Ok(())
+    Ok(baseline)
 }
 
 /// Every `secret_text` binding in a manifest, by environment name.
@@ -1146,6 +1216,18 @@ pub(crate) fn validate_secret_name(name: &str) -> anyhow::Result<()> {
             "binding name {name:?} is reserved for the node's own identity \
              (`env.{name}` names the node the Worker runs on); rename the binding"
         );
+    }
+    Ok(())
+}
+
+/// CLI argument validation: names the position, never echoes the argv value
+/// (which may be a secret or an accidental canary).
+fn validate_secret_argument_name(name: &str) -> anyhow::Result<()> {
+    if !valid_binding(name) {
+        bail!("invalid secret binding name for KEY");
+    }
+    if name == NODE_IDENTITY_ENV {
+        bail!("secret binding name CELLO_NODE is reserved for the node's own identity");
     }
     Ok(())
 }
@@ -1366,13 +1448,21 @@ async fn staged_secret_mutation(
     })
 }
 
-async fn mutate_active_secret(
+struct PreparedSecretMutation {
+    built: Built,
+    script: String,
+    name: String,
+    action: SecretAction,
+    baseline: PointerBaseline,
+}
+
+async fn prepare_secret_mutation(
     bucket: &Bucket,
     script_name: &str,
     secret_name: &str,
     action: SecretAction,
     mutate: impl FnOnce(&mut Manifest) -> anyhow::Result<()>,
-) -> anyhow::Result<SecretChange> {
+) -> anyhow::Result<PreparedSecretMutation> {
     validate_secret_name(secret_name)?;
     let active = require_active_deployment(bucket, script_name).await?;
     ensure_worker_active(&active, script_name)?;
@@ -1380,28 +1470,65 @@ async fn mutate_active_secret(
     mutate(&mut manifest).with_context(|| format!("script {script_name:?}"))?;
     sync_secret_feature(&mut manifest);
     let built = staged_secret_mutation(bucket, &active, manifest).await?;
+    Ok(PreparedSecretMutation {
+        built,
+        script: script_name.to_string(),
+        name: secret_name.to_string(),
+        action,
+        baseline: active.baseline.clone(),
+    })
+}
+
+async fn commit_secret_mutation(
+    bucket: &Bucket,
+    prepared: PreparedSecretMutation,
+) -> anyhow::Result<SecretChange> {
+    let PreparedSecretMutation {
+        built,
+        script,
+        name,
+        action,
+        baseline,
+    } = prepared;
     // The existing version-write path, then the existing activation:
-    // staged upload first (nothing serving reads it), then `activate`'s
+    // staged upload first (nothing serving reads it), then activation's
     // compare-and-swap on the fleet pointer, queue convergence, and named
-    // pointers. A concurrent writer that lands first wins the CAS and
-    // this mutation heals toward it; never run writers concurrently.
+    // pointers. The commit is CASed against the fleet-pointer snapshot the
+    // mutation was prepared from; if any deploy, put, or delete moved the
+    // pointer while this mutation was staging, this fails with the lost-race
+    // error instead of overwriting that winner and dropping its change.
     write_staged(bucket, &built).await?;
-    activate(
+    let command = format!("secret {}", action.name());
+    activate_with_baseline(
         bucket,
         &[VersionRef {
-            script: script_name.to_string(),
+            script: script.clone(),
             version: built.version.clone(),
         }],
         None,
+        &baseline,
+        &command,
     )
     .await?;
     Ok(SecretChange {
-        script: script_name.to_string(),
-        name: secret_name.to_string(),
-        version: built.version.clone(),
-        prefix: built.prefix.clone(),
+        script,
+        name,
+        version: built.version,
+        prefix: built.prefix,
         action,
     })
+}
+
+async fn mutate_active_secret(
+    bucket: &Bucket,
+    script_name: &str,
+    secret_name: &str,
+    action: SecretAction,
+    mutate: impl FnOnce(&mut Manifest) -> anyhow::Result<()>,
+) -> anyhow::Result<SecretChange> {
+    let prepared =
+        prepare_secret_mutation(bucket, script_name, secret_name, action, mutate).await?;
+    commit_secret_mutation(bucket, prepared).await
 }
 
 /// Create or update one `secret_text` binding on the active deployment and
@@ -2239,13 +2366,25 @@ async fn ensure_image_tar(bucket: &Bucket, image: &str) -> anyhow::Result<()> {
 }
 
 pub async fn write(bucket: &Bucket, built: &Built) -> anyhow::Result<()> {
+    let (_, baseline) = read_fleet_pointer_snapshot(bucket).await?;
+    write_with_baseline(bucket, built, &baseline).await
+}
+
+/// [`write`] with the fleet-pointer snapshot the built deployment was based
+/// on, usually the baseline returned by [`prepare_deploy_overrides`]. The
+/// commit CASes on that snapshot's token instead of a fresh head read, so a
+/// concurrent deploy or secret mutation that landed while this build was
+/// reading inherited secrets wins and this writer fails with a lost-race
+/// error rather than overwriting it with a stale secret set.
+pub async fn write_with_baseline(
+    bucket: &Bucket,
+    built: &Built,
+    baseline: &PointerBaseline,
+) -> anyhow::Result<()> {
     // The fleet pointer's token before anything moves: the commit below
     // CASes on it, so a concurrent deploy or activate that lands first
     // produces a loser, not a lost write.
-    let commit_token = bucket
-        .head(crate::fleet::CURRENT_POINTER_KEY)
-        .await?
-        .map(|(_, token)| token);
+    let commit_token = baseline.token().map(str::to_string);
     // Read every attachment before uploading immutable deployment objects.
     // A competing consumer is a deploy refusal, so it must not leave a new
     // version in the bucket that an operator can mistake for a published one.
@@ -2413,9 +2552,33 @@ pub async fn activate(
     scripts: &[VersionRef],
     primary: Option<&str>,
 ) -> anyhow::Result<Activated> {
+    activate_with_expected(bucket, scripts, primary, None, "activate").await
+}
+
+/// Activation based on a fleet-pointer snapshot captured earlier (for example
+/// while reading the active deployment to mutate one secret). Fails with the
+/// existing lost-race error before moving any pointer or queue if the fleet
+/// pointer no longer matches that snapshot, including the CAS at commit.
+async fn activate_with_baseline(
+    bucket: &Bucket,
+    scripts: &[VersionRef],
+    primary: Option<&str>,
+    baseline: &PointerBaseline,
+    command: &str,
+) -> anyhow::Result<Activated> {
+    activate_with_expected(bucket, scripts, primary, Some(baseline), command).await
+}
+
+async fn activate_with_expected(
+    bucket: &Bucket,
+    scripts: &[VersionRef],
+    primary: Option<&str>,
+    expected_pointer: Option<&PointerBaseline>,
+    command: &str,
+) -> anyhow::Result<Activated> {
     anyhow::ensure!(
         !scripts.is_empty(),
-        "cello activate names at least one SCRIPT=VERSION"
+        "cello {command} names at least one SCRIPT=VERSION"
     );
     if let Some(primary) = primary {
         anyhow::ensure!(
@@ -2444,6 +2607,22 @@ pub async fn activate(
             ),
             None => (None, None),
         };
+    if let Some(expected) = expected_pointer {
+        let actual = match (&current, &commit_token) {
+            (Some(pointer), Some(token)) => PointerBaseline::Present {
+                version: pointer.version.clone(),
+                token: token.clone(),
+            },
+            _ => PointerBaseline::Absent,
+        };
+        if actual != *expected {
+            return Err(lost_pointer_race(
+                bucket,
+                crate::fleet::CURRENT_POINTER_KEY,
+                command,
+            ));
+        }
+    }
 
     // Every named version must exist and identify itself before anything
     // moves. The prefix is deterministic — `deploy/<script>/<version>` —
@@ -2559,7 +2738,7 @@ pub async fn activate(
     // lost commit race therefore heals toward the winner instead of
     // wedging it.
     let commit: anyhow::Result<bool> = async {
-        publish_activation_queues(bucket, activation_queues).await?;
+        publish_activation_queues(bucket, activation_queues, command).await?;
         converge_carried_queues(bucket, &carried).await?;
         if std::env::var("CELLO_TEST_ACTIVATE_ABORT").as_deref() == Ok("1") {
             bail!("injected activate abort after convergence, before the fleet-pointer commit");
@@ -2601,7 +2780,7 @@ pub async fn activate(
                 crate::fleet::CURRENT_POINTER_KEY,
                 serde_json::to_vec_pretty(&desired)?,
                 commit_token.as_deref(),
-                "activate",
+                command,
             )
             .await?;
         }
@@ -2610,7 +2789,7 @@ pub async fn activate(
     .await;
     let unchanged = match commit {
         Ok(unchanged) => unchanged,
-        Err(error) => return Err(heal_on_error(bucket, error, "activate").await),
+        Err(error) => return Err(heal_on_error(bucket, error, command).await),
     };
 
     // The named pointers converge AFTER the commit. A generation's
@@ -2620,19 +2799,19 @@ pub async fn activate(
     // pointer already named this generation, and this still heals skew
     // from under it. A failure here lands after the commit: the
     // generation is serving, and the error says to re-run to converge.
-    if let Err(error) = converge_named_pointers(bucket, &components, "activate").await {
-        if let Err(heal) = heal_derivative_state(bucket, "activate").await {
+    if let Err(error) = converge_named_pointers(bucket, &components, command).await {
+        if let Err(heal) = heal_derivative_state(bucket, command).await {
             note!("warning: healing toward the serving pointer failed: {heal:#}");
         }
         if unchanged {
             anyhow::bail!(
                 "the serving generation's named pointers did not converge: {error:#}; \
-                 re-run `cello activate` to converge them"
+                 re-run `cello {command}` to converge them"
             );
         }
         anyhow::bail!(
             "the generation committed, but its named pointers did not converge: {error:#}; \
-             re-run `cello activate` to converge them"
+             re-run `cello {command}` to converge them"
         );
     }
 
@@ -2779,6 +2958,7 @@ async fn prepare_activation_queues(
 async fn publish_activation_queues(
     bucket: &Bucket,
     states: Vec<ActivationQueueState>,
+    command: &str,
 ) -> anyhow::Result<()> {
     for state in states {
         let next = QueueConsumerAttachment {
@@ -2789,14 +2969,8 @@ async fn publish_activation_queues(
         if state.current.as_ref() == Some(&next) {
             continue;
         }
-        publish_one_queue_attachment(
-            bucket,
-            &state.key,
-            state.token.as_deref(),
-            &next,
-            "activate",
-        )
-        .await?;
+        publish_one_queue_attachment(bucket, &state.key, state.token.as_deref(), &next, command)
+            .await?;
     }
     Ok(())
 }
@@ -3668,6 +3842,15 @@ async fn put_pointer(
     }
 }
 
+fn lost_pointer_race(bucket: &Bucket, key: &str, command: &str) -> anyhow::Error {
+    anyhow!(
+        "write {}://{}/{key} lost a race\n\
+         Another deploy or activate landed first; re-run `cello {command}`.",
+        bucket.scheme(),
+        bucket.name
+    )
+}
+
 /// The fleet-pointer commit: a compare-and-swap on `token`, the token of
 /// the opening pointer read — not a fresh head. A writer that landed
 /// between that read and this write changed the token, so the CAS
@@ -3700,12 +3883,7 @@ async fn commit_pointer(
     }
     match bucket.put_cas(key, body, token).await {
         Ok(Some(_)) => Ok(()),
-        Ok(None) => Err(anyhow!(
-            "write {}://{}/{key} lost a race\n\
-             Another deploy or activate landed first; re-run `cello {command}`.",
-            bucket.scheme(),
-            bucket.name
-        )),
+        Ok(None) => Err(lost_pointer_race(bucket, key, command)),
         Err(error) => Err(error.context(format!(
             "Another deploy or activate may have landed first; re-run `cello {command}`."
         ))),
@@ -5604,7 +5782,13 @@ fn optional_asset_mode(
 }
 
 fn valid_binding(binding: &str) -> bool {
-    binding.len() <= 128
+    // `__proto__` on a plain env object runs the prototype setter instead of
+    // creating an own property, so the Worker cannot read it as a binding
+    // (and process.env skips it). Workerd does not expose it as an own env
+    // property either; refuse the name for every binding kind, vars and
+    // secrets alike.
+    binding != "__proto__"
+        && binding.len() <= 128
         && binding
             .chars()
             .next()
@@ -6519,6 +6703,12 @@ mod tests {
             })
     }
 
+    fn plain_deploy_options(config: &Path) -> Options {
+        let mut options = secret_build_options(config, BTreeMap::new());
+        options.vars = VarOverrides::None;
+        options
+    }
+
     fn secret_build_options(config: &Path, explicit: BTreeMap<String, String>) -> Options {
         Options {
             config: Some(config.to_path_buf()),
@@ -6652,6 +6842,122 @@ mod tests {
                 .unwrap()
                 .is_none(),
             "no subcommand prints secret help"
+        );
+    }
+
+    #[test]
+    fn secret_argument_errors_never_echo_canary_values() {
+        const CANARY: &str = "CANARY-ARG-9f3a";
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("secrets.json");
+        std::fs::write(&file, "{}").unwrap();
+        let deploy_error = match options_from_arguments(
+            ["app", "--secrets-file", file.to_str().unwrap(), CANARY].map(str::to_string),
+        ) {
+            Err(error) => error,
+            Ok(_) => panic!("the extra positional must be refused"),
+        };
+        assert!(
+            !format!("{deploy_error:#}").contains(CANARY),
+            "deploy argument error echoed a canary: {deploy_error:#}"
+        );
+
+        let bogus = format!("--bogus={CANARY}");
+        let cases: Vec<Vec<&str>> = vec![
+            vec!["put", "TOKEN", CANARY],
+            vec!["delete", "TOKEN", CANARY],
+            vec!["list", "app", CANARY],
+            vec!["put", "TOKEN", "--format", CANARY],
+            vec!["put", "TOKEN", "--bogus", CANARY],
+            vec!["put", "TOKEN", bogus.as_str()],
+            vec!["put", CANARY],
+            vec!["list", CANARY],
+            vec!["list", "--script", CANARY],
+            vec!["CANARY"],
+        ];
+        for arguments in cases {
+            let owned: Vec<String> = arguments.iter().map(|value| value.to_string()).collect();
+            let error = secret_options_from_arguments(owned).unwrap_err();
+            let message = format!("{error:#}");
+            assert!(
+                !message.contains(CANARY),
+                "secret argument error echoed a canary: {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn proto_binding_name_is_refused_for_vars_and_secrets() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = "proto-marker-value";
+        let config = deploy_secrets_project(
+            dir.path(),
+            &format!(r#", "vars": {{"__proto__": "{marker}"}}"#),
+        );
+        let error = match read_project(&config, dir.path(), &VarOverrides::None, false) {
+            Err(error) => error,
+            Ok(_) => panic!("__proto__ must be refused as a var"),
+        };
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("invalid var binding name"),
+            "unexpected var error: {message}"
+        );
+        assert!(
+            !message.contains(marker),
+            "var error echoed a value: {message}"
+        );
+
+        let config = deploy_secrets_project(dir.path(), "");
+        let mut dev_vars = BTreeMap::new();
+        dev_vars.insert("__proto__".to_string(), marker.to_string());
+        let error = match read_project(&config, dir.path(), &VarOverrides::DevVars(dev_vars), false)
+        {
+            Err(error) => error,
+            Ok(_) => panic!("__proto__ must be refused as a dev var"),
+        };
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("invalid var binding name"),
+            "unexpected dev-var error: {message}"
+        );
+        assert!(
+            !message.contains(marker),
+            "dev-var error echoed a value: {message}"
+        );
+
+        let mut explicit = BTreeMap::new();
+        explicit.insert("__proto__".to_string(), marker.to_string());
+        let error = match read_project(
+            &config,
+            dir.path(),
+            &VarOverrides::Secrets {
+                explicit,
+                inherited: BTreeMap::new(),
+            },
+            false,
+        ) {
+            Err(error) => error,
+            Ok(_) => panic!("__proto__ must be refused as a secret"),
+        };
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("invalid secret binding name"),
+            "unexpected secret error: {message}"
+        );
+        assert!(
+            !message.contains(marker),
+            "secret error echoed a value: {message}"
+        );
+
+        let error = secret_options_from_arguments(
+            ["put", "__proto__", "--bucket", "s3://fleet"].map(str::to_string),
+        )
+        .unwrap_err();
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("invalid secret binding name") && !message.contains("__proto__"),
+            "secret command error must refuse the name without echoing it: {message}"
         );
     }
 
@@ -7189,6 +7495,155 @@ mod tests {
                 .iter()
                 .any(|feature| feature == FEATURE_SECRET_TEXT_V1),
             "removing the last secret drops the secret-text feature gate"
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_secret_puts_have_one_winner() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = deploy_secrets_project(dir.path(), r#", "no_bundle": true"#);
+        let bucket = Bucket::for_test();
+        write_secret_build(
+            &bucket,
+            &config,
+            BTreeMap::from([("TOKEN".to_string(), "old-secret".to_string())]),
+        )
+        .await;
+
+        let first = prepare_secret_mutation(
+            &bucket,
+            "secret-app",
+            "KEY_A",
+            SecretAction::Put,
+            |manifest| set_secret_binding(manifest, "KEY_A", "value-a"),
+        )
+        .await
+        .unwrap();
+        let second = prepare_secret_mutation(
+            &bucket,
+            "secret-app",
+            "KEY_B",
+            SecretAction::Put,
+            |manifest| set_secret_binding(manifest, "KEY_B", "value-b"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(first.baseline, second.baseline);
+        assert!(matches!(first.baseline, PointerBaseline::Present { .. }));
+
+        let winner = commit_secret_mutation(&bucket, first)
+            .await
+            .expect("first prepared mutation commits");
+        assert_eq!(winner.name, "KEY_A");
+        let error = commit_secret_mutation(&bucket, second)
+            .await
+            .expect_err("the stale concurrent mutation must lose");
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("lost a race") && message.contains("re-run `cello secret put`"),
+            "unexpected race error: {message}"
+        );
+        let secrets = inherited_secrets(&bucket, "secret-app").await.unwrap();
+        assert_eq!(secrets.get("KEY_A").map(String::as_str), Some("value-a"));
+        assert!(
+            !secrets.contains_key("KEY_B"),
+            "the loser must not overwrite the winner: {secrets:?}"
+        );
+        assert_eq!(secrets.get("TOKEN").map(String::as_str), Some("old-secret"));
+    }
+
+    #[tokio::test]
+    async fn stale_deploy_snapshot_cannot_drop_a_put_secret() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = deploy_secrets_project(dir.path(), r#", "no_bundle": true"#);
+        let bucket = Bucket::for_test();
+        write_secret_build(
+            &bucket,
+            &config,
+            BTreeMap::from([("TOKEN".to_string(), "old-secret".to_string())]),
+        )
+        .await;
+
+        let mut options = plain_deploy_options(&config);
+        let deploy_baseline = prepare_deploy_overrides(&bucket, &mut options)
+            .await
+            .unwrap();
+        let deployed = build(&options).unwrap();
+        assert_eq!(
+            secret_text_bindings(&deployed.manifest)
+                .get("TOKEN")
+                .map(String::as_str),
+            Some("old-secret")
+        );
+        let put = prepare_secret_mutation(
+            &bucket,
+            "secret-app",
+            "KEY_B",
+            SecretAction::Put,
+            |manifest| set_secret_binding(manifest, "KEY_B", "value-b"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(put.baseline, deploy_baseline);
+
+        commit_secret_mutation(&bucket, put).await.unwrap();
+        let error = write_with_baseline(&bucket, &deployed, &deploy_baseline)
+            .await
+            .expect_err("a deploy based on the stale snapshot must lose the race");
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("lost a race") && message.contains("re-run `cello deploy`"),
+            "unexpected race error: {message}"
+        );
+        let secrets = inherited_secrets(&bucket, "secret-app").await.unwrap();
+        assert_eq!(secrets.get("KEY_B").map(String::as_str), Some("value-b"));
+        assert_eq!(secrets.get("TOKEN").map(String::as_str), Some("old-secret"));
+    }
+
+    #[tokio::test]
+    async fn concurrent_deploys_have_one_winner() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = deploy_secrets_project(dir.path(), r#", "no_bundle": true"#);
+        let bucket = Bucket::for_test();
+        write_secret_build(
+            &bucket,
+            &config,
+            BTreeMap::from([("TOKEN".to_string(), "old-secret".to_string())]),
+        )
+        .await;
+
+        let mut options_one = plain_deploy_options(&config);
+        let baseline_one = prepare_deploy_overrides(&bucket, &mut options_one)
+            .await
+            .unwrap();
+        let built_one = build(&options_one).unwrap();
+        let mut options_two = plain_deploy_options(&config);
+        options_two.vars = VarOverrides::Secrets {
+            explicit: BTreeMap::from([("EXTRA".to_string(), "extra-value".to_string())]),
+            inherited: BTreeMap::new(),
+        };
+        let baseline_two = prepare_deploy_overrides(&bucket, &mut options_two)
+            .await
+            .unwrap();
+        let built_two = build(&options_two).unwrap();
+        assert_eq!(baseline_one, baseline_two);
+
+        write_with_baseline(&bucket, &built_one, &baseline_one)
+            .await
+            .expect("first deploy commits");
+        let error = write_with_baseline(&bucket, &built_two, &baseline_two)
+            .await
+            .expect_err("the second deploy based on the same snapshot must lose");
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("lost a race") && message.contains("re-run `cello deploy`"),
+            "unexpected race error: {message}"
+        );
+        let secrets = inherited_secrets(&bucket, "secret-app").await.unwrap();
+        assert_eq!(secrets.get("TOKEN").map(String::as_str), Some("old-secret"));
+        assert!(
+            !secrets.contains_key("EXTRA"),
+            "the losing deploy must not be applied: {secrets:?}"
         );
     }
 
