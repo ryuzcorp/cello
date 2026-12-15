@@ -1456,8 +1456,17 @@ export default {
           return { sprayed: 512, refused };
         }
         case 'ws-spray-close': {
-          for (let i = 1; i <= 512; i++) wsForId(i).close(4000, 'sprayed');
-          return { sprayed: 512 };
+          // A forged id is not an accepted socket, so close() now throws
+          // before the ownership check; count the refusals and confirm the
+          // socket never closed locally or reached the host close path.
+          let refused = 0;
+          let open = 0;
+          for (let i = 1; i <= 512; i++) {
+            const ws = wsForId(i);
+            try { ws.close(4000, 'sprayed'); } catch { refused++; }
+            if (ws.readyState === 1) open++;
+          }
+          return { sprayed: 512, refused, open };
         }
         case 'tcp-probe': {
           return { probe: 'tcp-ok' };

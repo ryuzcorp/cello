@@ -44,6 +44,15 @@ export class Hib {
           };
         }
       };
+      const attemptGetTags = (socket) => {
+        try {
+          return { ok: true, value: this.state.getTags(socket) };
+        } catch (error) {
+          return { ok: false, ...errorInfo(error) };
+        }
+      };
+      const regular = new WebSocketPair();
+      regular[0].accept();
       return Response.json({
         before: pair[0].readyState,
         close: attemptClose(pair[0]),
@@ -52,6 +61,10 @@ export class Hib {
         closeInvalid: attemptClose(pair[0], 999.9),
         after: pair[0].readyState,
         send: attemptSend(pair[0], "x"),
+        getTagsUnaccepted: attemptGetTags(pair[0]),
+        getTagsHibernatable: attemptGetTags(pair[1]),
+        getTagsRegular: attemptGetTags(regular[0]),
+        getTagsNotSocket: attemptGetTags({}),
       });
     }
     if (pathname !== "/ws")

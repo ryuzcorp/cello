@@ -5395,12 +5395,19 @@ class DurableObjectState {
     return this._hibernationTimeout;
   }
   getTags(ws) {
-    if (!(ws instanceof WebSocket) || !__wsState(ws).hibernatable) {
+    if (!(ws instanceof WebSocket))
+      throw new TypeError(
+        "Failed to execute 'getTags' on 'DurableObjectState': parameter 1 " +
+        "is not of type 'WebSocket'.");
+    const state = __wsState(ws);
+    if (!state.hibernatable) {
+      if (state.accepted)
+        throw new Error("only hibernatable websockets can have tags.");
       throw new Error(
         "you must call 'acceptWebSocket()' before attempting to access " +
         "the tags of a WebSocket.");
     }
-    return Array.from(__wsState(ws).tags);
+    return Array.from(state.tags);
   }
   acceptWebSocket(ws, tags = []) {
     const accepted = __wsState(ws).accepted ||
