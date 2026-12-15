@@ -62,6 +62,8 @@ jobs:
         with:
           key: podman-${{ matrix.version }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Re-fetch rusty_v8 when the restored cache dropped it
+        run: scripts/ci-v8-cache.sh
       # Rootful Podman over its unix socket as the runner user (the socket
       # is world-accessible for the job's duration: an ephemeral runner,
       # no secrets). The daemon is started directly, not through the

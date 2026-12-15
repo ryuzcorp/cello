@@ -46,6 +46,8 @@ jobs:
         with:
           key: docker
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Re-fetch rusty_v8 when the restored cache dropped it
+        run: scripts/ci-v8-cache.sh
       # The daemon is the runner's own rootful Docker; the tests dial its
       # socket as the runner user. The fence container gets NET_ADMIN from
       # the manifest, and the test asserts the installed bridge table

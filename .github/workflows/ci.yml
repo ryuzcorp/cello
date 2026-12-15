@@ -67,6 +67,8 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Re-fetch rusty_v8 when the restored cache dropped it
+        run: scripts/ci-v8-cache.sh
       - name: Clippy
         run: cargo clippy --profile ci --all-targets --locked -- -D warnings
       - name: rustfmt
@@ -141,6 +143,8 @@ jobs:
         with:
           key: ${{ matrix.suffix }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Re-fetch rusty_v8 when the restored cache dropped it
+        run: scripts/ci-v8-cache.sh
       - name: Test
         run: cargo test --profile ci --locked
       # Differential conformance against workerd, Cloudflare's open-source
@@ -288,6 +292,8 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Re-fetch rusty_v8 when the restored cache dropped it
+        run: scripts/ci-v8-cache.sh
       - name: Generated manifest matches the committed copy
         run: cargo test -p cello --lib engine_manifest --locked
       # A PR that moves the generated manifest content must bump
