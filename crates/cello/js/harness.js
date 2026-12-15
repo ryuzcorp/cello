@@ -6185,6 +6185,7 @@ __cello.__makeLoader = () => {
       throw new Error(`Invalid compatibility date: ${c.compatibilityDate}`);
     const modules = {};
     const wasm = [];
+    const explicitModules = [];
     for (const [name, value] of Object.entries(c.modules)) {
       const wrapped = value !== null && typeof value === "object" ? value : {};
       const explicitKinds = moduleKinds.filter((kind) =>
@@ -6206,6 +6207,7 @@ __cello.__makeLoader = () => {
             `Worker Loader module ${JSON.stringify(name)} field ` +
             `${JSON.stringify(kind)} must be a string.`);
         modules[name] = source;
+        explicitModules.push(name);
         continue;
       }
       const bytes = kind === "wasm" ? toBytes(wrapped.wasm) : null;
@@ -6252,8 +6254,11 @@ __cello.__makeLoader = () => {
       tails: _tails,
       ...rest
     } = c;
+    const config = { ...rest, modules };
+    if (explicitModules.length !== 0)
+      config.__celloExplicitModules = explicitModules;
     return {
-      config: { ...rest, modules }, wasm, outbound, outboundProps,
+      config, wasm, outbound, outboundProps,
       env, envRoutes, tails,
     };
   };

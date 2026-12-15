@@ -2947,8 +2947,18 @@ struct LoaderEnv {
     routes: Vec<LoaderEnvRoute>,
 }
 
+/// A worker module's source in the shared config: text and ES module bodies
+/// are `Arc<str>` so every isolate built from one config shares the same
+/// allocation instead of copying it into its module registry; wasm is already
+/// shared `Bytes`.
+pub(super) enum StoredModuleSource {
+    Text(Arc<str>),
+    EsModule(Arc<str>),
+    Wasm(bytes::Bytes),
+}
+
 pub struct WorkerConfig {
-    src: String,
+    src: Arc<str>,
     /// The canonical module name for `src`. Dynamic Workers preserve the
     /// caller's `mainModule` path so relative imports use its directory.
     main_module_name: String,
@@ -2979,7 +2989,7 @@ pub struct WorkerConfig {
     vars: Vec<(String, String)>,
     node: String,
     /// The worker's non-main modules, so the main module can import siblings.
-    modules: Vec<(String, ModuleSource)>,
+    modules: Vec<(String, StoredModuleSource)>,
     compat: Compat,
     /// `[[services]]`: (binding name, target script, optional entrypoint).
     /// The target runs in this process; see [[service-bindings]].
@@ -3042,9 +3052,11 @@ pub struct WorkerConfig {
 ///
 /// The single definition of that order: `WorkerConfig::new` scans in it and
 /// `WorkerConfig::es_modules` zips against it, so the two cannot disagree.
-fn es_module_sources(modules: &[(String, ModuleSource)]) -> impl Iterator<Item = (&str, &str)> {
+fn es_module_sources(
+    modules: &[(String, StoredModuleSource)],
+) -> impl Iterator<Item = (&str, &Arc<str>)> {
     modules.iter().filter_map(|(name, source)| match source {
-        ModuleSource::EsModule(source) => Some((name.as_str(), source.as_str())),
+        StoredModuleSource::EsModule(source) => Some((name.as_str(), source)),
         _ => None,
     })
 }
@@ -3115,6 +3127,20 @@ impl WorkerConfig {
             modules,
             compat,
         } = options;
+        let src: Arc<str> = Arc::from(src);
+        let modules: Vec<(String, StoredModuleSource)> = modules
+            .into_iter()
+            .map(|(name, source)| {
+                let stored = match source {
+                    ModuleSource::Text(source) => StoredModuleSource::Text(Arc::from(source)),
+                    ModuleSource::EsModule(source) => {
+                        StoredModuleSource::EsModule(Arc::from(source))
+                    }
+                    ModuleSource::Wasm(bytes) => StoredModuleSource::Wasm(bytes),
+                };
+                (name, stored)
+            })
+            .collect();
         let main_imports = modules::scan_external_imports(&src);
         let module_imports = es_module_sources(&modules)
             .map(|(_name, source)| modules::scan_external_imports(source))
@@ -3219,9 +3245,15 @@ impl WorkerConfig {
         self.tail_reporting = enabled;
         self
     }
-    /// Every `ModuleSource::EsModule` sibling with its name, its source and
-    /// its scanned external imports.
-    fn es_modules(&self) -> impl Iterator<Item = (&str, &str, &modules::ExternalImports)> {
+    /// The shared main module source, so a module registry definition keeps
+    /// the config's single `Arc<str>` allocation.
+    pub(super) fn main_source(&self) -> Arc<str> {
+        Arc::clone(&self.src)
+    }
+
+    /// Every `StoredModuleSource::EsModule` sibling with its name, its shared
+    /// source and its scanned external imports.
+    fn es_modules(&self) -> impl Iterator<Item = (&str, &Arc<str>, &modules::ExternalImports)> {
         // `zip` would truncate silently if the two ever disagreed, and a
         // truncated scan means a sibling links against a stub missing its
         // names. Both are filled from `es_module_sources` in `new`, so a
@@ -7898,7 +7930,16 @@ impl Worker {
     }
 
     pub fn load_config(config: Arc<WorkerConfig>) -> Result<Worker> {
-        let src = config.src.as_str();
+        // workerd's processModuleName rejects reserved protocols before any
+        // module is registered.
+        for name in std::iter::once(config.main_module_name.as_str())
+            .chain(config.modules.iter().map(|(name, _)| name.as_str()))
+        {
+            if let Err(error) = modules::validate_bundle_module_name(name) {
+                return Err(anyhow!("{error}"));
+            }
+        }
+        let src: &str = &config.src;
         let script_name = config.script_name.as_str();
         let do_classes = config.do_classes.as_slice();
         let node = config.node.as_str();
@@ -9694,6 +9735,34 @@ fn loader_throw(scope: &mut v8::PinScope, message: &str) {
     scope.throw_exception(exception);
 }
 
+fn loader_type_error(scope: &mut v8::PinScope, message: &str) {
+    let message = v8::String::new(scope, message).unwrap();
+    let exception = v8::Exception::type_error(scope, message);
+    scope.throw_exception(exception);
+}
+
+/// Plain-string Worker Loader modules must have an explicit `.js`/`.py`
+/// extension, as workerd's `extractSource` requires; explicit module shapes
+/// (marked by the harness) are exempt.
+fn loader_module_name_valid(name: &str, main: &str, explicit: &HashSet<String>) -> bool {
+    explicit.contains(name)
+        || name.ends_with(".js")
+        || name.ends_with(".py")
+        || (main.ends_with(".py") && name.starts_with("python_modules/"))
+}
+
+fn loader_module_name_error(name: &str) -> String {
+    if name.ends_with(".ts") || name.ends_with(".tsx") || name.ends_with(".jsx") {
+        format!(
+            "Module name must end with '.js' or '.py' (or the content must be an object indicating the type explicitly). Got: {name}. If you're trying to load TypeScript, bundle it first with '@cloudflare/worker-bundler' and pass the generated JavaScript modules."
+        )
+    } else {
+        format!(
+            "Module name must end with '.js' or '.py' (or the content must be an object indicating the type explicitly). Got: {name}"
+        )
+    }
+}
+
 fn loader_invocation_limits(
     scope: &mut v8::PinScope,
     value: v8::Local<v8::Value>,
@@ -9769,6 +9838,19 @@ fn op_loader_load(
             &format!("worker loader: module {main:?} missing or not a string"),
         );
     };
+    let explicit_modules: HashSet<String> = code
+        .get("__celloExplicitModules")
+        .and_then(|value| value.as_array())
+        .map(|entries| {
+            entries
+                .iter()
+                .filter_map(|value| value.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    if !loader_module_name_valid(main, main, &explicit_modules) {
+        return loader_type_error(scope, &loader_module_name_error(main));
+    }
     // Every module other than the main one is a sibling the main module may
     // import. JS modules arrive in the JSON as strings; anything else there is
     // rejected — JSON.stringify would already have mangled it, and dropping it
@@ -9785,6 +9867,9 @@ fn op_loader_load(
                     &format!("worker loader: module {name:?} must be a string or wasm bytes"),
                 );
             };
+            if !loader_module_name_valid(name, main, &explicit_modules) {
+                return loader_type_error(scope, &loader_module_name_error(name));
+            }
             modules.push((name.clone(), ModuleSource::EsModule(source.to_string())));
         }
     }
@@ -14868,13 +14953,14 @@ impl BundleTree {
         ));
         let modules = config.modules.iter().map(|(name, source)| {
             let bytes = match source {
-                // A text or ES module body is a `String` in the config, so the
-                // projection copies it once per generation. A wasm body is
-                // already `Bytes`, so it is shared rather than copied.
-                ModuleSource::Text(source) | ModuleSource::EsModule(source) => {
+                // A text or ES module body is shared through the config's
+                // `Arc<str>`, so the projection copies it once per generation.
+                // A wasm body is already `Bytes`, so it is shared rather than
+                // copied.
+                StoredModuleSource::Text(source) | StoredModuleSource::EsModule(source) => {
                     bytes::Bytes::copy_from_slice(source.as_bytes())
                 }
-                ModuleSource::Wasm(bytes) => bytes.clone(),
+                StoredModuleSource::Wasm(bytes) => bytes.clone(),
             };
             (name.as_str(), bytes)
         });
@@ -18289,6 +18375,13 @@ export default {
                 Compat::default(),
                 Compat {
                     new_module_registry: false,
+                    ..Compat::default()
+                },
+                // Python workers force the legacy registry at runtime even
+                // when new_module_registry is configured on.
+                Compat {
+                    new_module_registry: true,
+                    python_workers: true,
                     ..Compat::default()
                 },
             ] {

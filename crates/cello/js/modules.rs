@@ -129,7 +129,7 @@ pub(super) fn compile_bundle_module<'s>(
 /// belongs to the isolate because its contents do.
 #[derive(Clone)]
 struct ModuleDefinition {
-    source: String,
+    source: Arc<str>,
     trusted: bool,
 }
 
@@ -155,6 +155,10 @@ pub(super) struct ModuleRegistry {
     definitions: Mutex<HashMap<String, ModuleDefinition>>,
     /// Canonical id of the bundle's main module, for `import.meta.main`.
     main_id: Mutex<Option<String>>,
+    /// Compiled Wasm module keys by module name, so every evaluation of a
+    /// stub (including query/fragment variants) rehydrates a fresh
+    /// `WebAssembly.Module` sharing the cached compiled code.
+    wasm_entries: Mutex<HashMap<String, CompiledWasmKey>>,
 }
 
 impl Default for ModuleRegistry {
@@ -166,13 +170,14 @@ impl Default for ModuleRegistry {
 impl ModuleRegistry {
     pub(super) fn new(compat: Compat) -> Self {
         Self {
-            new_module_registry: compat.new_module_registry,
+            new_module_registry: compat.new_module_registry_enabled(),
             modules: Mutex::new(HashMap::new()),
             source_names: Mutex::new(Vec::new()),
             trusted: Mutex::new(Vec::new()),
             internals: Mutex::new(None),
             definitions: Mutex::new(HashMap::new()),
             main_id: Mutex::new(None),
+            wasm_entries: Mutex::new(HashMap::new()),
         }
     }
 
@@ -319,6 +324,29 @@ fn is_external(spec: &str) -> bool {
         || BARE_NODE_BUILTINS.contains(&spec.split('/').next().unwrap_or(""))
 }
 
+/// The canonical external specifier for a bundle import, if it names a
+/// builtin. Workerd ignores a builtin specifier's search and fragment
+/// (`IGNORE_SEARCH | IGNORE_FRAGMENTS`) and maps Node's deprecated `sys` and
+/// `node:sys` aliases to `node:util`. Its `checkNodeSpecifier` only matches
+/// exact bare names, so a query or fragment on a bare builtin (or on the
+/// retired `node:sys` alias) is a bundle URL, not a builtin.
+fn external_specifier(spec: &str) -> Option<String> {
+    if spec == "sys" || spec == "node:sys" {
+        return Some("node:util".to_string());
+    }
+    if spec.starts_with("node:") || spec.starts_with("cloudflare:") {
+        let base = spec.split(['?', '#']).next().unwrap_or(spec);
+        if base == "node:sys" {
+            return None;
+        }
+        return Some(base.to_string());
+    }
+    if spec.contains(['?', '#']) {
+        return None;
+    }
+    is_external(spec).then(|| spec.to_string())
+}
+
 /// The import statement, and the brace group inside its clause.
 ///
 /// `Regex::new` compiles the pattern to a program and builds the matcher
@@ -367,11 +395,11 @@ pub(super) fn scan_external_imports(src: &str) -> ExternalImports {
     }
     let mut map = ExternalImports::default();
     for cap in IMPORT_RE.captures_iter(src) {
-        if !is_external(&cap[2]) {
+        let Some(spec) = external_specifier(&cap[2]) else {
             continue;
-        }
+        };
         let clause = cap[1].trim();
-        let set = map.entry(cap[2].to_string()).or_default();
+        let set = map.entry(spec).or_default();
         if let Some(b) = IMPORT_BRACES_RE.captures(clause) {
             for part in b[1].split(',') {
                 let name = part.split_whitespace().next().unwrap_or("");
@@ -646,6 +674,8 @@ fn install_lazy_module(scope: &mut v8::PinScope, spec: &str) -> Option<&'static 
 }
 
 fn stub_source(spec: &str, names: &std::collections::BTreeSet<String>) -> String {
+    let normalized = external_specifier(spec).unwrap_or_else(|| spec.to_string());
+    let spec = normalized.as_str();
     let cf = spec == "cloudflare:workers";
     let cf_sockets = spec == "cloudflare:sockets";
     // `cloudflare:workflows` is real, not a pass-through proxy: its one
@@ -704,6 +734,7 @@ pub(super) fn register_stubs(scope: &mut v8::PinScope, config: &WorkerConfig) {
     registry.trusted.lock().unwrap().clear();
     registry.definitions.lock().unwrap().clear();
     registry.source_names.lock().unwrap().clear();
+    registry.wasm_entries.lock().unwrap().clear();
     for (spec, names) in &config.main_imports {
         install_lazy_module(scope, spec);
         // `import * as x` binds the whole namespace, so the stub's exports
@@ -718,17 +749,17 @@ pub(super) fn register_stubs(scope: &mut v8::PinScope, config: &WorkerConfig) {
     }
     // sibling text modules (wrangler Text rule: `import md from './x.md'`)
     for (spec, source) in &config.modules {
-        let ModuleSource::Text(content) = source else {
+        let StoredModuleSource::Text(content) = source else {
             continue;
         };
-        let s = format!(
+        let source: Arc<str> = Arc::from(format!(
             "export default {};",
-            serde_json::to_string(content).unwrap()
-        );
-        match compile_bundle_module(scope, spec, &s) {
+            serde_json::to_string(content.as_ref()).unwrap()
+        ));
+        match compile_bundle_module(scope, spec, &source) {
             Some(m) => {
                 if modreg(scope).new_module_registry {
-                    register_named_module(scope, spec, m, &s, false);
+                    register_named_module(scope, spec, m, source, false);
                 } else {
                     modreg(scope).register(scope, [spec.clone()], m, false, None);
                 }
@@ -745,31 +776,29 @@ pub(super) fn register_stubs(scope: &mut v8::PinScope, config: &WorkerConfig) {
 /// Compile `source` and insert it into the isolate's module registry under
 /// its canonical bundle id (legacy: both `name` and `./name`), so sibling
 /// imports resolve to one module.
-fn register_sibling_module(scope: &mut v8::PinScope, name: &str, source: &str, trusted: bool) {
+fn register_sibling_module(scope: &mut v8::PinScope, name: &str, source: &Arc<str>, trusted: bool) {
     let Some(m) = compile_bundle_module(scope, name, source) else {
         tracing::warn!(%name, "sibling module failed to compile");
         return;
     };
-    register_named_module(scope, name, m, source, trusted);
+    register_named_module(scope, name, m, Arc::clone(source), trusted);
 }
 
 fn register_named_module(
     scope: &mut v8::PinScope,
     name: &str,
     module: v8::Local<v8::Module>,
-    source: &str,
+    source: Arc<str>,
     trusted: bool,
 ) {
     let registry = modreg(scope);
     if registry.new_module_registry {
         let id = registry.bundle_id(name);
-        registry.definitions.lock().unwrap().insert(
-            id.clone(),
-            ModuleDefinition {
-                source: source.to_string(),
-                trusted,
-            },
-        );
+        registry
+            .definitions
+            .lock()
+            .unwrap()
+            .insert(id.clone(), ModuleDefinition { source, trusted });
         // The canonical URL is the static id; the `dyn:` key lets import()
         // serve the same instance without treating it as a narrow builtin stub.
         let specs = [id.clone(), format!("dyn:{id}")];
@@ -806,6 +835,8 @@ struct CompiledWasmCache {
 }
 
 const MAX_COMPILED_WASM_MODULES: usize = 32;
+
+static COMPILED_WASM: LazyLock<Mutex<CompiledWasmCache>> = LazyLock::new(Default::default);
 
 impl CompiledWasmCache {
     fn get(&mut self, key: &CompiledWasmKey) -> Option<&v8::CompiledWasmModule> {
@@ -862,6 +893,49 @@ fn bundle_module_url(name: &str) -> String {
         url.set_fragment(None);
     }
     url.into()
+}
+
+/// Workerd's `processModuleName` rejects reserved protocols and empty or
+/// host-carrying `file:` module names before a module is registered.
+pub(super) fn validate_bundle_module_name(name: &str) -> Result<(), String> {
+    let trimmed = name.trim_matches(|c: char| c <= ' ');
+    let url = BUNDLE_BASE_URL
+        .join(trimmed)
+        .map_err(|_| format!("Invalid module name: {name}"))?;
+    match url.scheme() {
+        "cloudflare" => Err(
+            "The cloudflare: protocol is reserved and cannot be used in module bundles".to_string(),
+        ),
+        "workerd" => Err(
+            "The workerd: protocol is reserved and cannot be used in module bundles".to_string(),
+        ),
+        "data" => Err("The data: protocol cannot be used in module bundles".to_string()),
+        "file" => {
+            if url.host_str().is_some_and(|host| !host.is_empty()) {
+                return Err(format!("Invalid module name: {name}"));
+            }
+            let path = url.path();
+            if path == "/bundle/" {
+                return Err("Invalid empty module name".to_string());
+            }
+            if path.starts_with("/bundle/") {
+                return Ok(());
+            }
+            let stripped = path.trim_start_matches('/');
+            if stripped.is_empty() {
+                return Err("Invalid empty module name".to_string());
+            }
+            let resolved = BUNDLE_BASE_URL
+                .join(stripped)
+                .map_err(|_| format!("Invalid module name: {name}"))?;
+            if resolved.path().starts_with("/bundle/") && resolved.path() != "/bundle/" {
+                Ok(())
+            } else {
+                Err(format!("Invalid module name: {name}"))
+            }
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Compile a module whose stack frames must name `source_url`. V8's
@@ -944,24 +1018,51 @@ fn compile_wasm<'s>(
     Ok(module)
 }
 
+/// Capture a fresh `WebAssembly.Module` wrapper sharing the compiled code
+/// cached for `name`. Each evaluation of a Wasm stub (the canonical module or
+/// a query/fragment variant) gets its own object, as workerd's synthetic Wasm
+/// module handler does, while the compiled code is never recompiled.
+fn op_wasm_module_for(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let name = args.get(0).to_rust_string_lossy(scope);
+    let key = modreg(scope)
+        .wasm_entries
+        .lock()
+        .unwrap()
+        .get(&name)
+        .cloned();
+    let Some(key) = key else {
+        return;
+    };
+    let mut cache = COMPILED_WASM.lock().unwrap();
+    if let Some(compiled) = cache.get(&key) {
+        if let Some(module) = v8::WasmModuleObject::from_compiled_module(scope, compiled) {
+            rv.set(module.into());
+        }
+    }
+}
+
 /// Register each sibling wasm module under its name and `./name` as a stub
 /// whose default export is the compiled `WebAssembly.Module` — the shape
 /// workerd gives a `CompiledWasm` module import, which is what
 /// wasm-bindgen/workers-rs bundles expect from `import x from "./x.wasm"`.
-/// Each stub reads its compiled module from `__cello.__wasmModules`, and
-/// its one-time evaluation consumes that entry.
+/// Each stub asks the isolate's Wasm factory for a fresh wrapper over the
+/// shared compiled module, so every instance (including query/fragment
+/// variants) exports a usable `WebAssembly.Module` and never consumes the
+/// module out from under another variant.
 pub(super) fn register_wasm_modules(
     scope: &mut v8::PinScope,
-    modules: &[(String, ModuleSource)],
+    modules: &[(String, StoredModuleSource)],
     compat: Compat,
 ) -> Result<(), String> {
-    static COMPILED: LazyLock<Mutex<CompiledWasmCache>> = LazyLock::new(Default::default);
     let wasm = modules.iter().filter_map(|(name, source)| match source {
-        ModuleSource::Wasm(bytes) => Some((name, bytes)),
+        StoredModuleSource::Wasm(bytes) => Some((name, bytes)),
         _ => None,
     });
-    let mut table = None;
-    let cache = &*COMPILED;
+    let cache = &*COMPILED_WASM;
     for (name, bytes) in wasm {
         if let Some(builtin) = crate::wasm_builtins::builtin_import(bytes) {
             return Err(format!(
@@ -969,48 +1070,48 @@ pub(super) fn register_wasm_modules(
                  cannot compile (compatibility flag `wasm_esm_integration_builtins`)"
             ));
         }
-        let table = *table.get_or_insert_with(|| {
-            let internals = internals(scope);
-            let table = v8::Object::new(scope);
-            let table_key = v8::String::new(scope, "__wasmModules").unwrap();
-            internals.set(scope, table_key.into(), table.into());
-            table
-        });
         use sha2::Digest;
         let hash: [u8; 32] = sha2::Sha256::digest(bytes).into();
         let source_url = compat.wasm_source_url_support.then(|| {
-            if compat.new_module_registry {
+            if compat.new_module_registry_enabled() {
                 bundle_module_url(name)
             } else {
                 name.to_string()
             }
         });
         let key = (hash, source_url);
-        // `CompiledWasmModule` is not Clone, so the rehydrate reads the cache
-        // entry in place; `from_compiled_module` shares the compiled code
-        // rather than recompiling, so the lock is held only briefly.
         let cached = {
             let mut cache = cache.lock().unwrap();
-            cache
-                .get(&key)
-                .and_then(|compiled| v8::WasmModuleObject::from_compiled_module(scope, compiled))
+            cache.get(&key).is_some()
         };
-        let module = match cached {
-            Some(module) => Ok(module),
-            None => compile_wasm(scope, bytes, key, cache),
+        let compiled = if cached {
+            Ok(())
+        } else {
+            compile_wasm(scope, bytes, key.clone(), cache).map(|_| ())
         };
         let quoted = serde_json::to_string(name).unwrap();
-        let source = match module {
-            Ok(module) => {
-                let key = v8::String::new(scope, name).unwrap();
-                table.set(scope, key.into(), module.into());
+        let source: Arc<str> = match compiled {
+            Ok(()) => {
+                let registry = modreg(scope);
+                registry
+                    .wasm_entries
+                    .lock()
+                    .unwrap()
+                    .insert(name.clone(), key);
+                let internals = internals(scope);
+                let factory_key = v8::String::new(scope, "__wasmModuleFor").unwrap();
+                if internals
+                    .get(scope, factory_key.into())
+                    .is_none_or(|value| value.is_undefined())
+                {
+                    let factory = v8::Function::new(scope, op_wasm_module_for).unwrap();
+                    internals.set(scope, factory_key.into(), factory.into());
+                }
                 let mut source = internals_import();
                 source.push_str(&format!(
-                    "const m = __cello.__wasmModules[{quoted}];\n\
-                     delete __cello.__wasmModules[{quoted}];\n\
-                     export default m;"
+                    "export default __cello.__wasmModuleFor({quoted});"
                 ));
-                source
+                Arc::from(source)
             }
             // The importing module reports the failure, matching the eager
             // `new WebAssembly.Module(bytes)` stub this replaces.
@@ -1018,7 +1119,7 @@ pub(super) fn register_wasm_modules(
                 tracing::warn!(%name, %error, "wasm module failed to compile");
                 let message =
                     serde_json::to_string(&format!("{name} failed to compile: {error}")).unwrap();
-                format!("throw new WebAssembly.CompileError({message});")
+                Arc::from(format!("throw new WebAssembly.CompileError({message});"))
             }
         };
         register_sibling_module(scope, name, &source, true);
@@ -1069,7 +1170,13 @@ pub(super) fn register_loader_modules(
         register_internal_stub(scope, spec, &s);
     }
     modreg(scope).set_main_id(&config.main_module_name);
-    register_named_module(scope, &config.main_module_name, main, &config.src, false);
+    register_named_module(
+        scope,
+        &config.main_module_name,
+        main,
+        config.main_source(),
+        false,
+    );
     for (name, source, _imports) in config.es_modules() {
         register_sibling_module(scope, name, source, false);
     }
@@ -1098,18 +1205,19 @@ pub(super) fn resolve_external<'s>(
         scope.throw_exception(exception);
         return None;
     }
+    let external = external_specifier(&spec);
     if registry.new_module_registry {
         // External specifiers (node:*, cloudflare:*, bare node builtins and
         // cello's own host module) keep their canonical specifier as the key.
-        if is_external(&spec) {
+        if let Some(external) = &external {
             let m = registry
                 .modules
                 .lock()
                 .unwrap()
-                .get(&spec)
+                .get(external)
                 .map(|module| v8::Local::new(scope, module));
             if m.is_none() {
-                tracing::warn!(%spec, "resolve: no stub for specifier");
+                tracing::warn!(spec, "resolve: no stub for specifier");
             }
             return m;
         }
@@ -1135,10 +1243,14 @@ pub(super) fn resolve_external<'s>(
         scope.throw_exception(exception);
         return None;
     }
-    let resolved = registry
-        .source_name(scope, referrer)
-        .and_then(|referrer| resolve_relative_specifier(&referrer, &spec));
-    let key = resolved.as_deref().unwrap_or(&spec);
+    let resolved = if external.is_none() {
+        registry
+            .source_name(scope, referrer)
+            .and_then(|referrer| resolve_relative_specifier(&referrer, &spec))
+    } else {
+        None
+    };
+    let key = external.as_deref().or(resolved.as_deref()).unwrap_or(&spec);
     let m = registry
         .modules
         .lock()
@@ -1255,6 +1367,8 @@ fn resolve_relative_specifier(referrer: &str, spec: &str) -> Option<String> {
 /// The backing-object expression for a builtin specifier, or `None` if `spec`
 /// is not one. A lazy module is materialized from its external source first.
 fn builtin_source(scope: &mut v8::PinScope, spec: &str) -> Option<String> {
+    let normalized = external_specifier(spec).unwrap_or_else(|| spec.to_string());
+    let spec = normalized.as_str();
     if spec == "cloudflare:workers" {
         return Some("__cello.__cf".into());
     }
@@ -1291,6 +1405,8 @@ fn full_surface_source(
     spec: &str,
     extra: &std::collections::BTreeSet<String>,
 ) -> Option<String> {
+    let normalized = external_specifier(spec).unwrap_or_else(|| spec.to_string());
+    let spec = normalized.as_str();
     let expr = builtin_source(scope, spec)?;
     let probe = format!("return JSON.stringify(Object.keys(Object({expr})));");
     let keys = run_internal_snippet(scope, &probe)?.to_rust_string_lossy(scope);
@@ -1339,6 +1455,8 @@ fn dynamic_module<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     spec: &str,
 ) -> Result<v8::Local<'s, v8::Module>> {
+    let normalized = external_specifier(spec).unwrap_or_else(|| spec.to_string());
+    let spec = normalized.as_str();
     let key = format!("dyn:{spec}");
     let registry = modreg(scope);
     let cached = registry
@@ -1446,9 +1564,19 @@ pub(super) fn host_import_module_dynamically<'s>(
     let resolver = v8::PromiseResolver::new(scope)?;
     let promise = resolver.get_promise(scope);
     let spec = specifier.to_rust_string_lossy(scope);
+    if spec == INTERNALS_SPECIFIER {
+        // The internals module is trusted host plumbing, never dynamically
+        // importable. Report it as a missing module (workerd has no such
+        // builtin) while the static-link refusal stays a TypeError.
+        let message = v8::String::new(scope, "Module not found: cello:internals").unwrap();
+        let exception = v8::Exception::error(scope, message);
+        resolver.reject(scope, exception);
+        return Some(promise);
+    }
     let referrer = resource_name.to_rust_string_lossy(scope);
+    let external = external_specifier(&spec);
     let new_registry = modreg(scope).new_module_registry;
-    if new_registry && spec != INTERNALS_SPECIFIER && !is_external(&spec) {
+    if new_registry && external.is_none() {
         let resolved = match resolve_url_specifier(&referrer, &spec) {
             Ok(url) => url,
             Err(()) => {
@@ -1477,8 +1605,9 @@ pub(super) fn host_import_module_dynamically<'s>(
         }
         return Some(promise);
     }
-    let resolved = resolve_relative_specifier(&referrer, &spec);
-    let spec = resolved.as_deref().unwrap_or(&spec);
+    let spec = external.as_deref().unwrap_or(&spec);
+    let resolved = resolve_relative_specifier(&referrer, spec);
+    let spec = resolved.as_deref().unwrap_or(spec);
     let tc = std::pin::pin!(v8::TryCatch::new(scope));
     let tc = &mut tc.init();
     match evaluate_dynamic_module(tc, spec) {
@@ -1596,7 +1725,7 @@ pub(super) extern "C" fn initialize_import_meta(
 
 #[cfg(test)]
 mod bundle_url_tests {
-    use super::bundle_module_url;
+    use super::{bundle_module_url, validate_bundle_module_name};
 
     #[test]
     fn bundle_module_url_matches_workerd_new_registry() {
@@ -1629,6 +1758,29 @@ mod bundle_url_tests {
         assert_eq!(
             bundle_module_url("https://example.com/mod?x#y"),
             "https://example.com/mod"
+        );
+        assert!(validate_bundle_module_name("worker.js").is_ok());
+        assert!(validate_bundle_module_name("/lib/trap.wasm").is_ok());
+        assert!(validate_bundle_module_name("file:///x.js").is_ok());
+        assert_eq!(
+            validate_bundle_module_name("cloudflare:workers").unwrap_err(),
+            "The cloudflare: protocol is reserved and cannot be used in module bundles"
+        );
+        assert_eq!(
+            validate_bundle_module_name("workerd:x").unwrap_err(),
+            "The workerd: protocol is reserved and cannot be used in module bundles"
+        );
+        assert_eq!(
+            validate_bundle_module_name("data:text/javascript,0").unwrap_err(),
+            "The data: protocol cannot be used in module bundles"
+        );
+        assert_eq!(
+            validate_bundle_module_name("file://host/x.js").unwrap_err(),
+            "Invalid module name: file://host/x.js"
+        );
+        assert_eq!(
+            validate_bundle_module_name(".").unwrap_err(),
+            "Invalid empty module name"
         );
     }
 }

@@ -925,6 +925,16 @@ imports resolve against the importing module's URL. `import.meta` exposes
 URLs, and `resolve(specifier)` (equivalent to `new URL(specifier,
 import.meta.url).href`, mapping bare Node builtin names to `node:`).
 
+Specifiers in a builtin namespace (`node:`, `cloudflare:`) ignore any query
+or fragment (`node:fs?x` is the same module as `node:fs`), and Node's
+`sys`/`node:sys` aliases resolve to `node:util`; a query or fragment on a bare
+builtin name makes it a regular bundle specifier, as in workerd. Python
+Workers force the legacy registry even when
+`new_module_registry` is configured, while the reported compatibility flag
+keeps its configured value. In a Worker Loader bundle, plain-string module
+names must end in `.js` or `.py` (explicit module objects are exempt), and
+`cloudflare:`, `workerd:` and `data:` module names are refused.
+
 `legacy_module_registry` opts out on a dated Worker, and compatibility dates
 before 2026-11-17 keep the legacy behavior: stack frames use bare module names
 (`worker.js:L:C`) and `import.meta` is an empty object. Durable Objects and

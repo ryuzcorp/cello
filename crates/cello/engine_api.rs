@@ -331,10 +331,15 @@ pub struct Compat {
     /// `wasm://wasm/<hash>`. Runtime compilation stays refused.
     pub wasm_source_url_support: bool,
     /// `new_module_registry` (default on for dates >= 2026-11-17, or no
-    /// date; `legacy_module_registry` opts out): bundled Wasm modules are
-    /// named by percent-encoded `file:///bundle/...` URLs instead of bare
-    /// module names when `wasm_source_url_support` is active.
+    /// date; `legacy_module_registry` opts out): bundled modules are
+    /// identified by percent-encoded `file:///bundle/...` URLs instead of bare
+    /// module names. `python_workers` forces the legacy registry at runtime
+    /// while the reported flag still reflects this configured value; use
+    /// [`Compat::new_module_registry_enabled`] for behavior.
     pub new_module_registry: bool,
+    /// The explicit `python_workers` compatibility flag. Workerd's
+    /// `isNewModuleRegistryEnabled` is `newModuleRegistry && !pythonWorkers`.
+    pub python_workers: bool,
     /// `webcrypto_modern_algorithms` (or `experimental`): exposes the
     /// WICG Modern Algorithms subset workerd implements behind this flag:
     /// SHA-3, cSHAKE/TurboSHAKE, ChaCha20-Poly1305, ML-KEM, ML-DSA,
@@ -366,6 +371,13 @@ pub struct Compat {
 }
 
 impl Compat {
+    /// Whether the new module registry actually runs. Workerd's
+    /// `isNewModuleRegistryEnabled` disables it for Python workers even when
+    /// `new_module_registry` is configured on and reported as true.
+    pub fn new_module_registry_enabled(&self) -> bool {
+        self.new_module_registry && !self.python_workers
+    }
+
     /// The union of two scripts' switches, for the shared runtime cells.
     ///
     /// The runtime isolate pool hosts the shared classes for every script
@@ -408,10 +420,11 @@ impl Compat {
     ///   binds through its own adapter, and the queue, workflow and wake
     ///   tables bind typed values in Rust — so the union never changes
     ///   the type a script's own rows were written with.
-    /// - `temporal`, `nodejs_process_version_24`, `wasm_source_url_support` and
-    ///   `new_module_registry` shape the isolate's JS surface (globals,
-    ///   `process` identity, Wasm script names); no tenant code runs in the
-    ///   runtime isolate, and shared-cell host ops never read them.
+    /// - `temporal`, `nodejs_process_version_24`, `wasm_source_url_support`,
+    ///   `new_module_registry` and `python_workers` shape the isolate's JS
+    ///   surface (globals, `process` identity, module registry and Wasm script
+    ///   names); no tenant code runs in the runtime isolate, and shared-cell
+    ///   host ops never read them.
     ///
     /// No tenant code runs in the runtime isolate, so the reflected
     /// `Cloudflare.compatibilityFlags` there is unread too. A future
@@ -443,6 +456,7 @@ impl Compat {
                 || other.nodejs_process_version_24,
             wasm_source_url_support: self.wasm_source_url_support || other.wasm_source_url_support,
             new_module_registry: self.new_module_registry || other.new_module_registry,
+            python_workers: self.python_workers || other.python_workers,
             webcrypto_modern_algorithms: self.webcrypto_modern_algorithms
                 || other.webcrypto_modern_algorithms,
             rpc_dispose_cancels_call: self.rpc_dispose_cancels_call

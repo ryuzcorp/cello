@@ -451,12 +451,15 @@ pub fn worker_compat(metadata: &serde_json::Value) -> js::Compat {
             "2026-12-01",
         ),
         // Upstream `new_module_registry` / `legacy_module_registry`, default
-        // on for dates >= 2026-11-17 (and an absent date).
+        // on for dates >= 2026-11-17 (and an absent date). `python_workers`
+        // disables the new registry at runtime (workerd io/features.h), while
+        // the reported flag still reflects the configured value.
         new_module_registry: switch_newest(
             "new_module_registry",
             "legacy_module_registry",
             "2026-11-17",
         ),
+        python_workers: has_flag("python_workers"),
         // Workerd's `webcrypto_modern_algorithms` has no enable date and is
         // not part of the `experimental` catch-all.
         webcrypto_modern_algorithms: has_flag("webcrypto_modern_algorithms"),
@@ -777,6 +780,13 @@ mod compat_tests {
             &["legacy_module_registry"]
         ));
         assert!(!new_registry(None, &["legacy_module_registry"]));
+
+        let python = worker_compat(&metadata(Some("2026-12-14"), &["python_workers"]));
+        assert!(python.new_module_registry);
+        assert!(!python.new_module_registry_enabled());
+        let enabled = worker_compat(&metadata(Some("2026-12-14"), &[]));
+        assert!(enabled.new_module_registry);
+        assert!(enabled.new_module_registry_enabled());
     }
 
     #[test]
