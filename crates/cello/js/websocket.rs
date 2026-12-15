@@ -712,8 +712,11 @@ pub(super) fn op_ws_hold(
         .to_integer(scope)
         .map(|n| n.value() as u64)
         .unwrap_or(0);
-    if event_context(scope).is_none() {
+    let Some(event) = event_context(scope) else {
         return retired_event_throw(scope);
+    };
+    if !ws_may_use(&event, id) {
+        return;
     }
     let wait = ws_hold_begin(id);
     let async_id = asyncrt::enqueue_io_context(async move {
