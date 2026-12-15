@@ -374,7 +374,7 @@ dependencies = [
 
 [[package]]
 name = "cello"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "adler2",
  "aes",
@@ -465,11 +465,11 @@ dependencies = [
 
 [[package]]
 name = "cello-logic"
-version = "0.4.0"
+version = "0.4.1"
 
 [[package]]
 name = "cello-ltx"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "async-trait",
  "bytes",
