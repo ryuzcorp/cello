@@ -10947,6 +10947,11 @@ mod fanout_repro_tests {
         puts_err: AtomicUsize,
         fail_puts: AtomicBool,
         spans_us: Mutex<Vec<(u64, u64)>>,
+        /// While set, PUTs park before uploading until `release_puts`.
+        hold_puts: AtomicBool,
+        puts_parked: AtomicUsize,
+        put_gate: Notify,
+        puts_released: Notify,
     }
 
     impl ProbeStore {
@@ -10959,6 +10964,10 @@ mod fanout_repro_tests {
                 puts_err: AtomicUsize::new(0),
                 fail_puts: AtomicBool::new(false),
                 spans_us: Mutex::new(Vec::new()),
+                hold_puts: AtomicBool::new(false),
+                puts_parked: AtomicUsize::new(0),
+                put_gate: Notify::new(),
+                puts_released: Notify::new(),
             }
         }
 
@@ -10982,6 +10991,27 @@ mod fanout_repro_tests {
 
         fn set_fail_puts(&self, fail: bool) {
             self.fail_puts.store(fail, Ordering::SeqCst);
+        }
+
+        /// Park every later PUT inside the store until `release_puts`.
+        fn hold_puts(&self) {
+            self.hold_puts.store(true, Ordering::SeqCst);
+        }
+
+        fn release_puts(&self) {
+            self.hold_puts.store(false, Ordering::SeqCst);
+            self.puts_released.notify_waiters();
+        }
+
+        /// Resolves once `count` PUTs are parked on the hold together.
+        async fn wait_puts_parked(&self, count: usize) {
+            loop {
+                let changed = self.put_gate.notified();
+                if self.puts_parked.load(Ordering::SeqCst) >= count {
+                    return;
+                }
+                changed.await;
+            }
         }
 
         async fn note_put(
@@ -11036,6 +11066,18 @@ mod fanout_repro_tests {
             opts: PutOptions,
         ) -> StoreResult<PutResult> {
             let started_us = asyncrt::mono_us();
+            if self.hold_puts.load(Ordering::SeqCst) {
+                loop {
+                    let released = self.puts_released.notified();
+                    if !self.hold_puts.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    self.puts_parked.fetch_add(1, Ordering::SeqCst);
+                    self.put_gate.notify_waiters();
+                    released.await;
+                    self.puts_parked.fetch_sub(1, Ordering::SeqCst);
+                }
+            }
             if !self.put_latency.is_zero() {
                 asyncrt::sleep(self.put_latency).await;
             }
@@ -11436,13 +11478,14 @@ mod fanout_repro_tests {
 
     /// Pins the #298 non-collapse: spreading writes over more cells must
     /// not serialize their durability rounds. Eight cells with one pending
-    /// write each prove concurrently (their PUT spans overlap eight deep),
-    /// and the same 64 writes finish no slower spread over 8 cells than on
-    /// one. A loop that ran one cell's round at a time would show overlap 1
-    /// and a C=8 wall ~8x the C=1 wall (one programmed PUT per round per
-    /// cell); the 3x bound leaves a wide margin the other way, and each leg
-    /// runs twice with the faster rep kept so a one-sided stall cannot flake
-    /// it. Regression test for ryuzcorp/cello#298 (upstream
+    /// write each must park all eight PUTs concurrently on a store gate (a
+    /// serialized loop can park only one and trips the bounded wait), and
+    /// the same 64 writes finish no slower spread over 8 cells than on one.
+    /// A loop that ran one cell's round at a time would show overlap 1 and
+    /// a C=8 wall ~8x the C=1 wall (one programmed PUT per round per cell);
+    /// the 3x bound leaves a wide margin the other way, and each leg runs
+    /// twice with the faster rep kept so a one-sided stall cannot flake it.
+    /// Regression test for ryuzcorp/cello#298 (upstream
     /// denoland/celld#286): the end-to-end bench (K=32 writers against one
     /// node, DELAY_MS 10 and 100) shows req/s flat-to-rising from C=1 to
     /// C=32, so this pins the structure, not one machine's numbers.
@@ -11450,9 +11493,11 @@ mod fanout_repro_tests {
     fn fanout_cell_spread_does_not_serialize_rounds() {
         let runtime = asyncrt::shared_test_runtime();
         runtime.block_on(async {
-            // Overlap leg: 8 cells, one concurrent write each. Every round's
-            // upload lasts one programmed PUT (50 ms), so concurrent rounds
-            // overlap eight deep; serialized rounds would show one at a time.
+            // Overlap leg: 8 cells, one write each. Every PUT parks on the
+            // store gate, so all eight dirty cells must reach their upload
+            // together before any is released. A loop that ran one cell's
+            // round at a time can park only one PUT and trips the bounded
+            // wait below; no wall-clock overlap window is assumed.
             {
                 let _temp = test_watch();
                 let watch = _temp.path().to_path_buf();
@@ -11464,6 +11509,7 @@ mod fanout_repro_tests {
                 // Activation uploads are not the phase's rounds.
                 store.clear_spans();
                 let puts_at_start = store.puts();
+                store.hold_puts();
                 let phase = async {
                     let repl = &repl;
                     let mut waits = Vec::new();
@@ -11476,9 +11522,20 @@ mod fanout_repro_tests {
                     }
                     futures_util::future::join_all(waits).await
                 };
-                let results = asyncrt::timeout(Duration::from_secs(30), phase)
-                    .await
-                    .expect("eight concurrent single writes resolve together");
+                let gate = async {
+                    let parked =
+                        asyncrt::timeout(Duration::from_secs(10), store.wait_puts_parked(8)).await;
+                    store.release_puts();
+                    parked.expect(
+                        "eight dirty cells upload together; serialized rounds park only one PUT",
+                    );
+                };
+                let (results, ()) = asyncrt::timeout(
+                    Duration::from_secs(30),
+                    futures_util::future::join(phase, gate),
+                )
+                .await
+                .expect("eight concurrent single writes resolve together");
                 assert_eq!(results.len(), 8, "every cell's write resolved");
                 for result in &results {
                     let (_, source) = result.as_ref().expect("every waiter resolves");
