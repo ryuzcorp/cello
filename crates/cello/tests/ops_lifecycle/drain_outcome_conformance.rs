@@ -54,16 +54,7 @@ fn copy_fixture(prefix: &str) -> tempfile::TempDir {
 /// asserts an exactly-once install for the whole test binary, so every test
 /// reuses this one.
 fn deploy_runtime() -> &'static tokio::runtime::Runtime {
-    static RUNTIME: std::sync::LazyLock<tokio::runtime::Runtime> = std::sync::LazyLock::new(|| {
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .expect("deploy runtime");
-        cello::asyncrt::set_host_handle(runtime.handle().clone());
-        runtime
-    });
-    &RUNTIME
+    super::common::shared_runtime()
 }
 
 /// Deploy the fixture into a development store the node will open with

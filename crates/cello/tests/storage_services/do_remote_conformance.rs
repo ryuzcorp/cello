@@ -76,11 +76,7 @@ fn deploy_fixture(project: &Path) {
     let state = project.join(".cello/dev");
     std::fs::create_dir_all(&state).expect("state dir");
     let database = state.join("objects.sqlite3");
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("tokio runtime");
-    cello::asyncrt::set_host_handle(rt.handle().clone());
+    let rt = super::common::shared_runtime();
     rt.block_on(async {
         let bucket = cello::dev::open_local_bucket(&database).expect("open dev bucket");
         cello::fleet::validate_bucket(&bucket)

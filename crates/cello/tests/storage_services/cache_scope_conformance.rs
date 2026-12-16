@@ -48,18 +48,10 @@ use std::time::{Duration, Instant};
 /// One runtime for the whole binary: `asyncrt::set_host_handle` runs
 /// exactly once per process. Blocking is serialized so no two tests
 /// drive the runtime at once.
-static SHARED_RT: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
 static BLOCK_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn rt() -> &'static tokio::runtime::Runtime {
-    SHARED_RT.get_or_init(|| {
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()
-            .expect("tokio runtime");
-        cello::asyncrt::set_host_handle(rt.handle().clone());
-        rt
-    })
+    super::common::shared_runtime()
 }
 
 fn block_on<F: std::future::Future>(future: F) -> F::Output {

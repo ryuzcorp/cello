@@ -266,11 +266,7 @@ fn retiring_generation_frees_its_isolates() {
         })
         .expect("build v2");
         let version = built.version.clone();
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("tokio runtime");
-        cello::asyncrt::set_host_handle(rt.handle().clone());
+        let rt = super::common::shared_runtime();
         rt.block_on(async {
             let database = app_project.join(".cello/dev/objects.sqlite3");
             let bucket = cello::dev::open_local_bucket(&database).expect("open dev bucket");
