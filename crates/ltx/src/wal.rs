@@ -518,6 +518,51 @@ impl<'a> WalReader<'a> {
         Ok((pgno, commit))
     }
 
+    /// Reads and validates one WAL frame without copying the page bytes.
+    fn read_frame_meta(&mut self, verify_checksum: bool) -> WalResult<(u32, u32)> {
+        let frame_size = self.page_size as i64 + WAL_FRAME_HEADER_SIZE as i64;
+        let offset = WAL_HEADER_SIZE as i64 + (self.frame_n * frame_size);
+
+        let hdr = match self.read_at(offset, WAL_FRAME_HEADER_SIZE) {
+            Some(b) => b,
+            None => return Err(WalError::Eof),
+        };
+
+        let page = match self.read_at(offset + WAL_FRAME_HEADER_SIZE as i64, self.page_size as usize)
+        {
+            Some(b) => b,
+            None => return Err(WalError::Eof),
+        };
+
+        let salt1 = be_u32(&hdr[8..]);
+        let salt2 = be_u32(&hdr[12..]);
+        if self.salt1 != salt1 || self.salt2 != salt2 {
+            return Err(WalError::Eof);
+        }
+
+        let chksum1 = be_u32(&hdr[16..]);
+        let chksum2 = be_u32(&hdr[20..]);
+        if verify_checksum {
+            let (c0, c1) = wal_checksum(self.big_endian, self.chksum1, self.chksum2, &hdr[..8]);
+            let (c0, c1) = wal_checksum(self.big_endian, c0, c1, page);
+            self.chksum1 = c0;
+            self.chksum2 = c1;
+            if self.chksum1 != chksum1 || self.chksum2 != chksum2 {
+                return Err(WalError::Eof);
+            }
+        } else {
+            self.chksum1 = chksum1;
+            self.chksum2 = chksum2;
+        }
+
+        let pgno = be_u32(&hdr[0..]);
+        let commit = be_u32(&hdr[4..]);
+
+        self.frame_n += 1;
+
+        Ok((pgno, commit))
+    }
+
     /// Reads all committed frames to end-of-file and returns a map of page
     /// number → byte offset of the latest committed version of that page, the
     /// max offset of the WAL segment read, and the final database size in pages.
@@ -530,10 +575,9 @@ impl<'a> WalReader<'a> {
         let mut m: HashMap<u32, i64> = HashMap::new();
         let mut tx_map: HashMap<u32, i64> = HashMap::new();
         let mut commit: u32 = 0;
-        let mut data = vec![0u8; self.page_size as usize];
 
         loop {
-            let (pgno, fcommit) = match self.read_frame(&mut data) {
+            let (pgno, fcommit) = match self.read_frame_meta(true) {
                 Ok(v) => v,
                 Err(e) if e.is_eof() => break,
                 Err(e) => return Err(e),

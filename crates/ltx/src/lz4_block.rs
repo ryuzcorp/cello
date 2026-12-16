@@ -36,9 +36,19 @@ impl Compressor {
     /// Compresses one independent block with the algorithm used by
     /// `github.com/pierrec/lz4/v4@v4.1.23`.
     pub(crate) fn compress(&mut self, src: &[u8]) -> Vec<u8> {
+        let mut dst = Vec::new();
+        self.compress_into(src, &mut dst);
+        dst
+    }
+
+    /// Compresses `src` into a reusable `dst` buffer, avoiding per-page
+    /// allocations when encoding many pages in one LTX file.
+    pub(crate) fn compress_into(&mut self, src: &[u8], dst: &mut Vec<u8>) {
         self.in_use.fill(0);
 
-        let mut dst = vec![0; compress_bound(src.len())];
+        let bound = compress_bound(src.len());
+        dst.clear();
+        dst.resize(bound, 0);
         let mut si = 0usize;
         let mut di = 0usize;
         let mut anchor = 0usize;
@@ -107,7 +117,7 @@ impl Compressor {
                     dst[token_offset] |= (literal_len << 4) as u8;
                 } else {
                     dst[token_offset] |= 0xf0;
-                    di = write_length(&mut dst, di, literal_len - 0x0f);
+                    di = write_length(dst, di, literal_len - 0x0f);
                 }
 
                 dst[di..di + literal_len].copy_from_slice(&src[anchor..anchor + literal_len]);
@@ -117,7 +127,7 @@ impl Compressor {
                 anchor = si;
 
                 if match_len >= 0x0f {
-                    di = write_length(&mut dst, di, match_len - 0x0f);
+                    di = write_length(dst, di, match_len - 0x0f);
                 }
                 if si >= sn {
                     break;
@@ -144,7 +154,6 @@ impl Compressor {
         di += 1;
         di += copy_into(&mut dst[di..], &src[anchor..]);
         dst.truncate(di);
-        dst
     }
 
     fn get(&self, hash: u32, si: usize) -> isize {

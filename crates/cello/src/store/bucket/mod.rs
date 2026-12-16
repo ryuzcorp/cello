@@ -964,7 +964,12 @@ impl Bucket {
         let mut options = ClientOptions::new()
             .with_timeout(Duration::from_secs(15))
             .with_connect_timeout(Duration::from_secs(3))
-            .with_allow_http(true);
+            .with_allow_http(true)
+            .with_allow_http2()
+            .with_http2_keep_alive_interval(Duration::from_secs(30))
+            .with_http2_keep_alive_while_idle()
+            .with_pool_max_idle_per_host(64)
+            .with_pool_idle_timeout(Duration::from_secs(60));
         if let Some(app) = app {
             options = options.with_user_agent(
                 hyper::header::HeaderValue::from_str(&format!("cello app/{app}"))
@@ -1021,8 +1026,13 @@ impl Bucket {
                     builder = builder
                         .with_endpoint(endpoint)
                         .with_virtual_hosted_style_request(false);
+                    if endpoint.starts_with("https://") {
+                        builder = builder.with_unsigned_payload(true);
+                    }
                 } else {
-                    builder = builder.with_virtual_hosted_style_request(true);
+                    builder = builder
+                        .with_virtual_hosted_style_request(true)
+                        .with_unsigned_payload(true);
                 }
                 if let Some(credentials) = credentials {
                     // Replace the whole credential chain, including the
@@ -1305,8 +1315,22 @@ impl Bucket {
                     this.name
                 )
             })?;
+        let mut inflight = futures_util::stream::FuturesUnordered::new();
         for chunk in body.chunks(MULTIPART_PART_BYTES) {
-            if let Err(error) = upload.put_part(chunk.to_vec().into()).await {
+            inflight.push(upload.put_part(chunk.to_vec().into()));
+            if inflight.len() >= 4 {
+                if let Some(Err(error)) = inflight.next().await {
+                    let _ = upload.abort().await;
+                    return Err(anyhow!(error).context(format!(
+                        "write part {}://{}/{key}",
+                        this.scheme(),
+                        this.name
+                    )));
+                }
+            }
+        }
+        while let Some(res) = inflight.next().await {
+            if let Err(error) = res {
                 let _ = upload.abort().await;
                 return Err(anyhow!(error).context(format!(
                     "write part {}://{}/{key}",

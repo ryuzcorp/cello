@@ -356,17 +356,28 @@ impl ObjectStoreConfig {
             // PUTs remain unconditional.
             .with_conditional_put(object_store::aws::S3ConditionalPut::ETagMatch);
 
+        let allow_http = !self.endpoint.is_empty()
+            && (self.endpoint.starts_with("http://")
+                || replica_url::is_local_endpoint(&self.endpoint));
+        let client_options = ClientOptions::new()
+            .with_allow_http(allow_http)
+            .with_allow_invalid_certificates(self.skip_verify)
+            .with_allow_http2()
+            .with_http2_keep_alive_interval(std::time::Duration::from_secs(30))
+            .with_http2_keep_alive_while_idle()
+            .with_pool_max_idle_per_host(64)
+            .with_pool_idle_timeout(std::time::Duration::from_secs(60))
+            .with_connect_timeout(std::time::Duration::from_secs(3))
+            .with_timeout(std::time::Duration::from_secs(15));
+        builder = builder.with_client_options(client_options);
+        if !allow_http {
+            // Over HTTPS, TLS + LTX CRC64 already protect payload integrity;
+            // skipping full-body SHA-256 saves CPU on every PUT.
+            builder = builder.with_unsigned_payload(true);
+        }
+
         if !self.endpoint.is_empty() {
-            // A plaintext or local endpoint must allow HTTP. skip_verify applies
-            // only to TLS certificate validation.
-            let allow_http = self.endpoint.starts_with("http://")
-                || replica_url::is_local_endpoint(&self.endpoint);
-            let client_options = ClientOptions::new()
-                .with_allow_http(allow_http)
-                .with_allow_invalid_certificates(self.skip_verify);
-            builder = builder
-                .with_endpoint(&self.endpoint)
-                .with_client_options(client_options);
+            builder = builder.with_endpoint(&self.endpoint);
         }
 
         if !self.access_key_id.is_empty() {
@@ -669,16 +680,10 @@ impl ObjectStoreClient {
             )
         };
         // A fault runs on the caller's thread — which may be a Tokio worker
-        // where `block_on` panics — so range GETs run on a single dedicated
-        // helper thread owning a `current_thread` runtime and one pooled
-        // `reqwest::Client`. A normal fault is 65-200 ms; 10 s bounds one
-        // slow object read.
-        let client = reqwest::Client::builder()
-            .timeout(FAULT_TIMEOUT)
-            .danger_accept_invalid_certs(config.skip_verify)
-            .build()
-            .map_err(|e| Error::Other(format!("paged: build http client: {e}").into()))?;
-        let transport = SyncRangeTransport::spawn(client)?;
+        // where `block_on` panics — so range GETs run on a process-wide
+        // shared helper thread driving a pooled `reqwest::Client` with full
+        // async concurrency (no thread/pool proliferation per paged cell).
+        let transport = SyncRangeTransport::shared(config.skip_verify)?;
         Ok(Box::new(S3RangeReader {
             credential: std::sync::RwLock::new(credential),
             provider,
@@ -784,6 +789,50 @@ impl ReplicaClient for ObjectStoreClient {
         self.ltx_files_bounded(level, seek, usize::MAX).await
     }
 
+    async fn list_all_levels(&self) -> Result<Vec<Vec<FileInfo>>> {
+        let store = self.store().await?;
+        let root_prefix = self.root_prefix();
+        let prefix = ObjPath::from(root_prefix.as_str());
+        let num_levels = (crate::compaction_level::SNAPSHOT_LEVEL + 1) as usize;
+        let mut levels: Vec<Vec<FileInfo>> = (0..num_levels).map(|_| Vec::new()).collect();
+        let mut listed = store.list(Some(&prefix));
+        while let Some(meta) = listed.try_next().await.map_err(map_os_error)? {
+            let loc = meta.location.as_ref();
+            let Some(rest) = loc.strip_prefix(&root_prefix) else {
+                continue;
+            };
+            let Some((level_str, name)) = rest.split_once('/') else {
+                continue;
+            };
+            if name.contains('/') {
+                continue;
+            }
+            let Ok(level) = i32::from_str_radix(level_str, 16) else {
+                continue;
+            };
+            if level < 0 || (level as usize) >= num_levels {
+                continue;
+            }
+            let Ok((min_txid, max_txid)) = ltx::parse_filename(name) else {
+                continue;
+            };
+            levels[level as usize].push(FileInfo {
+                level,
+                min_txid,
+                max_txid,
+                size: meta.size as i64,
+                created_at: Some(std::time::SystemTime::from(meta.last_modified)),
+                ..Default::default()
+            });
+        }
+        for infos in &mut levels {
+            infos.sort_by(|a, b| {
+                (a.level, a.min_txid.0, a.max_txid.0).cmp(&(b.level, b.min_txid.0, b.max_txid.0))
+            });
+        }
+        Ok(levels)
+    }
+
     async fn ltx_files_bounded(
         &self,
         level: i32,
@@ -887,13 +936,24 @@ impl ReplicaClient for ObjectStoreClient {
         max_txid: TXID,
         data: &[u8],
     ) -> Result<FileInfo> {
+        self.write_ltx_bytes(level, min_txid, max_txid, bytes::Bytes::copy_from_slice(data))
+            .await
+    }
+
+    async fn write_ltx_bytes(
+        &self,
+        level: i32,
+        min_txid: TXID,
+        max_txid: TXID,
+        data: bytes::Bytes,
+    ) -> Result<FileInfo> {
         let store = self.store().await?;
 
         // Preserve the LTX header timestamp in the standard Litestream object
         // metadata. This costs no extra request and lets Litestream perform an
         // accurate timestamp restore without downloading every candidate file.
         // The name is per backend, because Azure refuses a hyphen in it.
-        let header = ltx::Header::parse(data)?;
+        let header = ltx::Header::parse(&data)?;
         let created_at = std::time::UNIX_EPOCH
             + std::time::Duration::from_millis(header.timestamp.max(0) as u64);
         let mut attributes = Attributes::new();
@@ -904,11 +964,10 @@ impl ReplicaClient for ObjectStoreClient {
         let key = ObjPath::from(self.ltx_key(level, min_txid, max_txid));
 
         // Multipart threshold: < 5 MiB → single PUT; ≥ 5 MiB → multipart with
-        // fixed-size parts. Ported from the Go uploader's 5 MiB PartSize default
-        // (s3/replica_client.go:99, brief §5.1).
+        // fixed-size parts uploaded concurrently.
         let part_size = self.config.effective_part_size();
         if data.len() < MULTIPART_THRESHOLD {
-            let payload = PutPayload::from(data.to_vec());
+            let payload = PutPayload::from(data.clone());
             let options = PutOptions {
                 attributes,
                 ..Default::default()
@@ -929,15 +988,26 @@ impl ReplicaClient for ObjectStoreClient {
             // Keep every fallible step inside one result. Otherwise, a new
             // early return can leave completed parts in the storage service.
             let upload_result: Result<()> = async {
-                // Upload in fixed-size parts (each ≥ 5 MiB except possibly the
-                // last, matching object_store's part-size requirement).
-                for chunk in data.chunks(part_size.max(MULTIPART_THRESHOLD)) {
-                    upload
-                        .put_part(PutPayload::from(chunk.to_vec()))
-                        .await
-                        .map_err(|e| {
-                            Error::Other(format!("replica: upload part to {key}: {e}").into())
-                        })?;
+                let step = part_size.max(MULTIPART_THRESHOLD);
+                let mut offset = 0usize;
+                let mut inflight = futures_util::stream::FuturesUnordered::new();
+                while offset < data.len() {
+                    let end = (offset + step).min(data.len());
+                    let chunk = data.slice(offset..end);
+                    offset = end;
+                    inflight.push(upload.put_part(PutPayload::from(chunk)));
+                    if inflight.len() >= 4 {
+                        if let Some(res) = inflight.next().await {
+                            res.map_err(|e| {
+                                Error::Other(format!("replica: upload part to {key}: {e}").into())
+                            })?;
+                        }
+                    }
+                }
+                while let Some(res) = inflight.next().await {
+                    res.map_err(|e| {
+                        Error::Other(format!("replica: upload part to {key}: {e}").into())
+                    })?;
                 }
                 upload.complete().await.map_err(|e| {
                     Error::Other(format!("replica: complete upload to {key}: {e}").into())
@@ -1215,7 +1285,7 @@ const FAULT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 /// sank every bridge on the fleet do not apply (`refresh_aws_credential`
 /// takes the same shape).
 pub struct StoreRangeReader {
-    requests: std::sync::mpsc::Sender<RangeRequest>,
+    requests: tokio::sync::mpsc::UnboundedSender<RangeRequest>,
     prefix: String,
 }
 
@@ -1223,12 +1293,12 @@ struct RangeRequest {
     key: String,
     offset: u64,
     len: u64,
-    reply: std::sync::mpsc::Sender<Result<Vec<u8>>>,
+    reply: std::sync::mpsc::SyncSender<Result<Vec<u8>>>,
 }
 
 impl StoreRangeReader {
     pub fn new(store: Arc<dyn ObjectStore>, prefix: String) -> Self {
-        let (requests, inbox) = std::sync::mpsc::channel::<RangeRequest>();
+        let (requests, mut inbox) = tokio::sync::mpsc::unbounded_channel::<RangeRequest>();
         std::thread::Builder::new()
             .name("paged-store-reader".into())
             .spawn(move || {
@@ -1236,15 +1306,22 @@ impl StoreRangeReader {
                     .enable_all()
                     .build()
                     .expect("paged store reader runtime");
-                for request in inbox {
-                    let path = ObjPath::from(request.key);
-                    let range = request.offset..request.offset + request.len;
-                    let out = runtime
-                        .block_on(store.get_range(&path, range))
-                        .map(|bytes| bytes.to_vec())
-                        .map_err(map_os_error);
-                    let _ = request.reply.send(out);
-                }
+                runtime.block_on(async move {
+                    while let Some(request) = inbox.recv().await {
+                        let store = store.clone();
+                        #[allow(clippy::disallowed_methods)]
+                        tokio::spawn(async move {
+                            let path = ObjPath::from(request.key);
+                            let range = request.offset..request.offset + request.len;
+                            let out = store
+                                .get_range(&path, range)
+                                .await
+                                .map(|bytes| bytes.to_vec())
+                                .map_err(map_os_error);
+                            let _ = request.reply.send(out);
+                        });
+                    }
+                });
             })
             .expect("spawn the paged store reader");
         Self { requests, prefix }
@@ -1258,7 +1335,7 @@ impl RangeReader for StoreRangeReader {
         }
         let filename = ltx::format_filename(info.min_txid, info.max_txid);
         let key = format!("{}/{:04x}/{filename}", self.prefix, info.level);
-        let (reply, inbox) = std::sync::mpsc::channel();
+        let (reply, inbox) = std::sync::mpsc::sync_channel(1);
         let stopped = || Error::Other("the paged store reader stopped".into());
         self.requests
             .send(RangeRequest {
@@ -1274,22 +1351,44 @@ impl RangeReader for StoreRangeReader {
 
 struct S3RangeRequest {
     url: String,
-    headers: Vec<(String, String)>,
+    headers: http::HeaderMap,
     offset: u64,
     len: u64,
     reply: std::sync::mpsc::SyncSender<Result<Vec<u8>>>,
 }
 
-/// Dedicated single-thread Tokio driver for synchronous VFS range GETs.
-/// Keeps one pooled `reqwest::Client` alive without touching the caller's
-/// Tokio runtime (if any).
+/// Process-wide async Tokio driver for synchronous VFS range GETs.
+/// Drives all concurrent range faults asynchronously on one shared pooled
+/// `reqwest::Client` without touching any caller's Tokio runtime.
+#[derive(Clone)]
 struct SyncRangeTransport {
-    tx: std::sync::mpsc::Sender<S3RangeRequest>,
+    tx: tokio::sync::mpsc::UnboundedSender<S3RangeRequest>,
 }
 
 impl SyncRangeTransport {
+    fn shared(skip_verify: bool) -> Result<Self> {
+        static VERIFIED: std::sync::OnceLock<std::result::Result<SyncRangeTransport, String>> =
+            std::sync::OnceLock::new();
+        static INSECURE: std::sync::OnceLock<std::result::Result<SyncRangeTransport, String>> =
+            std::sync::OnceLock::new();
+        let slot = if skip_verify { &INSECURE } else { &VERIFIED };
+        slot.get_or_init(|| {
+            let client = reqwest::Client::builder()
+                .timeout(FAULT_TIMEOUT)
+                .tcp_nodelay(true)
+                .pool_max_idle_per_host(64)
+                .pool_idle_timeout(std::time::Duration::from_secs(60))
+                .danger_accept_invalid_certs(skip_verify)
+                .build()
+                .map_err(|e| format!("paged: build http client: {e}"))?;
+            Self::spawn(client).map_err(|e| e.to_string())
+        })
+        .clone()
+        .map_err(|e| Error::Other(e.into()))
+    }
+
     fn spawn(client: reqwest::Client) -> Result<Self> {
-        let (tx, rx) = std::sync::mpsc::channel::<S3RangeRequest>();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<S3RangeRequest>();
         std::thread::Builder::new()
             .name("cello-ltx-range".to_string())
             .spawn(move || {
@@ -1299,44 +1398,52 @@ impl SyncRangeTransport {
                 else {
                     return;
                 };
-                while let Ok(req) = rx.recv() {
-                    let result = rt.block_on(async {
-                        let mut builder = client.get(&req.url);
-                        for (name, value) in &req.headers {
-                            builder = builder.header(name.as_str(), value.as_str());
-                        }
-                        let response = builder.send().await.map_err(|e| {
-                            Error::Io(std::io::Error::other(format!("paged get: {e}")))
-                        })?;
-                        let status = response.status();
-                        if status == reqwest::StatusCode::FORBIDDEN {
-                            return Err(Error::Forbidden);
-                        }
-                        if status != reqwest::StatusCode::PARTIAL_CONTENT {
-                            let detail = response.text().await.unwrap_or_default();
-                            let detail: String = detail.chars().take(8192).collect();
-                            return Err(Error::Other(
-                                format!(
-                                    "paged get: {status} for range {}+{} of {}: {detail}",
-                                    req.offset, req.len, req.url
-                                )
-                                .into(),
-                            ));
-                        }
-                        let body = response.bytes().await.map_err(|e| {
-                            Error::Io(std::io::Error::other(format!("paged body: {e}")))
-                        })?;
-                        if body.len() as u64 != req.len {
-                            return Err(Error::Io(std::io::Error::other(format!(
-                                "paged get: short range body {} of {}",
-                                body.len(),
-                                req.len
-                            ))));
-                        }
-                        Ok(body.to_vec())
-                    });
-                    let _ = req.reply.send(result);
-                }
+                rt.block_on(async move {
+                    while let Some(req) = rx.recv().await {
+                        let client = client.clone();
+                        #[allow(clippy::disallowed_methods)]
+                        tokio::spawn(async move {
+                            let result = async {
+                                let response = client
+                                    .get(&req.url)
+                                    .headers(req.headers)
+                                    .send()
+                                    .await
+                                    .map_err(|e| {
+                                        Error::Io(std::io::Error::other(format!("paged get: {e}")))
+                                    })?;
+                                let status = response.status();
+                                if status == reqwest::StatusCode::FORBIDDEN {
+                                    return Err(Error::Forbidden);
+                                }
+                                if status != reqwest::StatusCode::PARTIAL_CONTENT {
+                                    let detail = response.text().await.unwrap_or_default();
+                                    let detail: String = detail.chars().take(8192).collect();
+                                    return Err(Error::Other(
+                                        format!(
+                                            "paged get: {status} for range {}+{} of {}: {detail}",
+                                            req.offset, req.len, req.url
+                                        )
+                                        .into(),
+                                    ));
+                                }
+                                let body = response.bytes().await.map_err(|e| {
+                                    Error::Io(std::io::Error::other(format!("paged body: {e}")))
+                                })?;
+                                if body.len() as u64 != req.len {
+                                    return Err(Error::Io(std::io::Error::other(format!(
+                                        "paged get: short range body {} of {}",
+                                        body.len(),
+                                        req.len
+                                    ))));
+                                }
+                                Ok(body.to_vec())
+                            }
+                            .await;
+                            let _ = req.reply.send(result);
+                        });
+                    }
+                });
             })
             .map_err(|e| Error::Io(std::io::Error::other(format!("paged thread: {e}"))))?;
         Ok(Self { tx })
@@ -1345,7 +1452,7 @@ impl SyncRangeTransport {
     fn get(
         &self,
         url: &str,
-        headers: Vec<(String, String)>,
+        headers: http::HeaderMap,
         offset: u64,
         len: u64,
     ) -> Result<Vec<u8>> {
@@ -1386,15 +1493,8 @@ impl S3RangeReader {
             .map_err(|e| Error::Other(format!("paged: build request: {e}").into()))?;
         let credential = self.credential.read().unwrap().clone();
         AwsAuthorizer::new(&credential, "s3", &self.region).authorize(&mut signed, None);
-        let mut headers = Vec::with_capacity(signed.headers().len());
-        for (name, value) in signed.headers() {
-            if name != http::header::HOST {
-                let value = value
-                    .to_str()
-                    .map_err(|e| Error::Other(format!("paged: header: {e}").into()))?;
-                headers.push((name.as_str().to_string(), value.to_string()));
-            }
-        }
+        let mut headers = std::mem::take(signed.headers_mut());
+        headers.remove(http::header::HOST);
         self.transport.get(url, headers, offset, len)
     }
 }

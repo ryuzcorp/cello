@@ -16,12 +16,6 @@ use crate::error::Result;
 use crate::ltx::FileInfo;
 use crate::TXID;
 use async_trait::async_trait;
-use futures_util::stream;
-use futures_util::StreamExt;
-use futures_util::TryStreamExt;
-
-/// Listings per epoch in flight while a chain builds.
-const LIST_CONCURRENCY: usize = 4;
 
 struct Span<C> {
     epoch: u64,
@@ -107,11 +101,7 @@ impl<C: ReplicaClient> EpochChain<C> {
 }
 
 async fn list_levels<C: ReplicaClient>(client: &C) -> Result<Vec<Vec<FileInfo>>> {
-    stream::iter(0..=SNAPSHOT_LEVEL)
-        .map(|level| async move { client.ltx_files(level, TXID(0)).await })
-        .buffered(LIST_CONCURRENCY)
-        .try_collect()
-        .await
+    client.list_all_levels().await
 }
 
 #[async_trait]
@@ -124,6 +114,23 @@ impl<C: ReplicaClient> ReplicaClient for EpochChain<C> {
             .filter(|f| f.min_txid >= seek)
             .cloned()
             .collect())
+    }
+
+    async fn list_all_levels(&self) -> Result<Vec<Vec<FileInfo>>> {
+        let num_levels = (SNAPSHOT_LEVEL + 1) as usize;
+        let mut out: Vec<Vec<FileInfo>> = (0..num_levels).map(|_| Vec::new()).collect();
+        for span in &self.spans {
+            for (level, files) in span.levels.iter().enumerate() {
+                if level < num_levels {
+                    out[level].extend(files.iter().cloned());
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn listings_are_cached(&self) -> bool {
+        true
     }
 
     async fn open_ltx_file(&self, level: i32, min_txid: TXID, max_txid: TXID) -> Result<Vec<u8>> {
