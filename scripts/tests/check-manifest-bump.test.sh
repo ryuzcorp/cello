@@ -16,7 +16,7 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
 manifest_path=website/docs/reference/engine-manifest.json
-generator_path=crates/cello/container_engine_manifest.rs
+generator_path=crates/cello/src/container/engine_manifest.rs
 
 failures=0
 fail() {

@@ -41,7 +41,7 @@ use tokio::sync::{mpsc, watch};
 /// The versioned engine-request manifest (`cello engine-manifest`), generated
 /// from this module's own `const`s and `fn`s. A child module so the drift
 /// test lives next to the pinned constants it guards.
-#[path = "container_engine_manifest.rs"]
+pub mod docker;
 pub mod engine_manifest;
 
 /// One `containers[]` entry of a deployment, as the node sees it.

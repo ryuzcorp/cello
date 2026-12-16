@@ -11,6 +11,22 @@
 //! StartRuntime, Publish, and StopRuntime decide when a cell handle moves from
 //! starting to externally dispatchable to closed.
 
+pub mod cell_dispatch;
+pub(crate) mod cell_host;
+pub mod cell_runtime;
+pub mod engine_api;
+pub(crate) mod facet_streams;
+pub mod generation;
+pub mod host_channels;
+pub mod host_services;
+pub mod isolate_pipe;
+pub mod pool;
+pub(crate) mod queue_batching;
+pub mod queue_policy;
+pub mod stub_table;
+pub(crate) mod wasm_builtins;
+pub mod worker_cache;
+
 use crate::asyncrt;
 pub(crate) use crate::engine_api::StopMode;
 use crate::generation::{Generation, GenerationId};

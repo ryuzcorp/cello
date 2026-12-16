@@ -833,7 +833,7 @@ mod engine_manifest_tests {
     /// filesystem access (direct `std::fs` reads are disallowed in this
     /// crate). Regenerate it with `cello engine-manifest` from the repo
     /// root into `docs/reference/engine-manifest.json`.
-    const COMMITTED: &str = include_str!("../../website/docs/reference/engine-manifest.json");
+    const COMMITTED: &str = include_str!("../../../../website/docs/reference/engine-manifest.json");
 
     /// The committed copy is the generated manifest byte for byte: any
     /// engine-call change that moves the manifest fails here until the

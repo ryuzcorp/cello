@@ -68,7 +68,7 @@ mod tests {
 
     /// A self-signed CA fixture: `SSL_CERT_FILE` pointed here must surface
     /// its DER through the loader, which is the whole of the private-CA fix.
-    const TEST_CA_PEM: &str = include_str!("testdata/test-ca-230.pem");
+    const TEST_CA_PEM: &str = include_str!("../../testdata/test-ca-230.pem");
 
     fn test_ca_der() -> Vec<u8> {
         let mut reader = std::io::BufReader::new(TEST_CA_PEM.as_bytes());

@@ -26,34 +26,34 @@ macro_rules! ensure_internals_function {
 macro_rules! static_source {
     ($name:ident, $file:literal) => {
         static $name: v8::OneByteConst =
-            v8::String::create_external_onebyte_const(include_bytes!($file));
+            v8::String::create_external_onebyte_const(include_bytes!(concat!("../shims/", $file)));
     };
 }
 
-static_source!(NODE_ASSERT_SOURCE, "node_assert.js");
-static_source!(NODE_TIMERS_SOURCE, "node_timers.js");
-static_source!(NODE_TEST_SOURCE, "node_test.js");
-static_source!(NODE_UTIL_SOURCE, "node_util.js");
-static_source!(NODE_EVENTS_SOURCE, "node_events.js");
-static_source!(NODE_OS_SOURCE, "node_os.js");
-static_source!(NODE_PATH_SOURCE, "node_path.js");
-static_source!(NODE_BUFFER_SOURCE, "node_buffer.js");
-static_source!(NODE_CRYPTO_SOURCE, "node_crypto.js");
-static_source!(NODE_ASYNC_HOOKS_SOURCE, "node_async_hooks.js");
+static_source!(NODE_ASSERT_SOURCE, "node/node_assert.js");
+static_source!(NODE_TIMERS_SOURCE, "node/node_timers.js");
+static_source!(NODE_TEST_SOURCE, "node/node_test.js");
+static_source!(NODE_UTIL_SOURCE, "node/node_util.js");
+static_source!(NODE_EVENTS_SOURCE, "node/node_events.js");
+static_source!(NODE_OS_SOURCE, "node/node_os.js");
+static_source!(NODE_PATH_SOURCE, "node/node_path.js");
+static_source!(NODE_BUFFER_SOURCE, "node/node_buffer.js");
+static_source!(NODE_CRYPTO_SOURCE, "node/node_crypto.js");
+static_source!(NODE_ASYNC_HOOKS_SOURCE, "node/node_async_hooks.js");
 static_source!(
     NODE_DIAGNOSTICS_CHANNEL_SOURCE,
-    "node_diagnostics_channel.js"
+    "node/node_diagnostics_channel.js"
 );
-static_source!(NODE_STREAM_SOURCE, "node_stream.js");
-static_source!(NODE_URL_SOURCE, "node_url.js");
+static_source!(NODE_STREAM_SOURCE, "node/node_stream.js");
+static_source!(NODE_URL_SOURCE, "node/node_url.js");
 static_source!(
     IDENTITY_TRANSFORM_STREAM_SOURCE,
-    "identity_transform_stream.js"
+    "web/identity_transform_stream.js"
 );
-static_source!(COMPRESSION_STREAMS_SOURCE, "compression_streams.js");
-static_source!(BYTE_STREAMS_SOURCE, "byte_streams.js");
-static_source!(SET_IMMEDIATE_SOURCE, "set_immediate.js");
-static_source!(URL_PATTERN_SOURCE, "url_pattern.js");
+static_source!(COMPRESSION_STREAMS_SOURCE, "web/compression_streams.js");
+static_source!(BYTE_STREAMS_SOURCE, "web/byte_streams.js");
+static_source!(SET_IMMEDIATE_SOURCE, "web/set_immediate.js");
+static_source!(URL_PATTERN_SOURCE, "web/url_pattern.js");
 
 pub(super) fn compile_module<'s>(
     scope: &mut v8::PinScope<'s, '_>,
