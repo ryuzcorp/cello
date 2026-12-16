@@ -72,6 +72,19 @@ impl Actor {
                         break;
                     };
                     self.step(ActorInput::Message(message), &mut out);
+                    // Drain immediately-ready messages in a bounded burst so
+                    // high-QPS warm reads amortize Tokio select/poll overhead
+                    // without starving timers or effect completions.
+                    for _ in 0..63 {
+                        match rx.try_recv() {
+                            Ok(next) => self.step(ActorInput::Message(next), &mut out),
+                            Err(mpsc::error::TryRecvError::Empty) => break,
+                            Err(mpsc::error::TryRecvError::Disconnected) => {
+                                drain_step_output(&mut out, &mut effects, &mut delays, &mut timer_slots);
+                                return;
+                            }
+                        }
+                    }
                 }
                 Some(completed) = effects.next(), if !effects.is_empty() => {
                     let mut batch = vec![completed];

@@ -204,7 +204,7 @@ class DurableObjectNamespace {
           frameCellBody();
           let r;
           try {
-            r = JSON.parse(await invoke(() => {
+            const rawDo = await invoke(() => {
               if (!signal) return __do_call(
                 scope, dispatchName ?? null, request.url, request.method, body_,
                 headersJson, bodyStreamId,
@@ -216,7 +216,8 @@ class DurableObjectNamespace {
                 ),
                 signal,
               );
-            }));
+            });
+            r = typeof rawDo === "string" ? JSON.parse(rawDo) : rawDo;
           } catch (error) {
             // A cell call that fails before taking the stream leaves the pump
             // parked on a write nobody reads: release the producer and entry.

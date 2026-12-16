@@ -2696,15 +2696,15 @@ async fn drive_worker(
             }
         }
         // Finished with nothing keeping its native ops: nobody will poll
-        // whatever the last take finds, so reject it inside the turn
-        // instead of dropping it silently (denoland/celld#207). Same
-        // message as the refused-handoff path.
-        let rejected = slot
-            .turn(|worker| worker.turn_reject_trailing_handed_ops(&mut entry))
-            .await;
-        if !rejected {
+        // whatever the last take finds, so close the mailbox first without
+        // entering the isolate. Only enter V8 when a trailing handoff actually
+        // raced with exit (the rare case).
+        let trailing = entry.take_handed_ops_closed();
+        if trailing.is_empty() {
             break;
         }
+        slot.turn(|worker| worker.turn_reject_handed_ops(&mut entry, trailing))
+            .await;
         abort_ops(&mut ops, &mut entry);
         after_turn(&entry);
     }
@@ -4100,8 +4100,9 @@ async fn drive_cell_inner(
         Wake(Wake),
         Aborted(Option<crate::engine_api::CellHandlerError>),
     }
-    let (_abort_guard, abort_receiver) = CellAbortGuard::listen(&scope);
-    let mut abort_rx = Some(abort_receiver);
+    let mut _abort_guard: Option<CellAbortGuard> = None;
+    let mut abort_rx: Option<tokio::sync::oneshot::Receiver<crate::engine_api::CellHandlerError>> =
+        None;
     let mut abort_closed = false;
     // The exit take runs at the top of every pass, not only at the bottom of
     // one. A cell event can retire inside the turn that answered it — the
@@ -4131,19 +4132,22 @@ async fn drive_cell_inner(
                     }
                 }
             }
-            // Finished with nothing keeping its native ops: nobody will poll
-            // whatever the last take finds, so reject it inside the turn
-            // instead of dropping it silently (denoland/celld#207). Same
-            // message as the refused-handoff path.
-            let rejected = slot
-                .turn(|worker| worker.turn_reject_trailing_handed_ops(&mut entry))
-                .await;
-            if rejected {
+            // Finished with nothing keeping its native ops: close the mailbox
+            // without taking the isolate lock when empty (99.9% of requests).
+            let trailing = entry.take_handed_ops_closed();
+            if !trailing.is_empty() {
+                slot.turn(|worker| worker.turn_reject_handed_ops(&mut entry, trailing))
+                    .await;
                 // `abort_ops` abandons the entry, which closes its mailbox:
                 // another pass could only find it closed.
                 abort_ops(&mut ops, &mut entry);
             }
             break;
+        }
+        if !abort_closed && abort_rx.is_none() {
+            let (guard, receiver) = CellAbortGuard::listen(&scope);
+            _abort_guard = Some(guard);
+            abort_rx = Some(receiver);
         }
         let next = if abort_closed {
             Next::Wake(wake_with_cross_entry_gate(&mut ops, &mut entry, budget).await)
@@ -4295,8 +4299,10 @@ async fn drive_cell_inner(
         span.parent_remote = parent.map(|_| false);
         crate::telemetry::record(span);
     }
-    slot.turn(|worker| worker.turn_abandon_input_gates(&entry))
-        .await;
+    if entry.abandon_input_gates() {
+        slot.turn(|worker| worker.turn_retire_input_gate_context(&entry))
+            .await;
+    }
     entry.abandon();
     alarm_write
 }

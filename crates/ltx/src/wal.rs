@@ -528,8 +528,10 @@ impl<'a> WalReader<'a> {
             None => return Err(WalError::Eof),
         };
 
-        let page = match self.read_at(offset + WAL_FRAME_HEADER_SIZE as i64, self.page_size as usize)
-        {
+        let page = match self.read_at(
+            offset + WAL_FRAME_HEADER_SIZE as i64,
+            self.page_size as usize,
+        ) {
             Some(b) => b,
             None => return Err(WalError::Eof),
         };

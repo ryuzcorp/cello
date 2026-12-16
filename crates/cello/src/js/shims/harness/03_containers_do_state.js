@@ -1605,7 +1605,8 @@ __cello.__makeLoader = () => {
           }
           let r;
           try {
-            r = JSON.parse(await response);
+            const rawLoaded = await response;
+            r = typeof rawLoaded === "string" ? JSON.parse(rawLoaded) : rawLoaded;
           } catch (error) {
             // A binding that fails before the call leaves the pump parked on
             // a write nobody reads: release the producer and the stream entry.
@@ -1977,7 +1978,7 @@ const __makeServiceBinding = __cello.__makeServiceBinding =
       const { body, streamId, cancelUpload } = await __subrequestBody(request);
       let r;
       try {
-        r = JSON.parse(await (signal
+        const rawSvc = await (signal
           ? __awaitCancellableDoCall(
             __svc_call_cancellable(
               script, request.url, request.method, body, headers, streamId,
@@ -1985,7 +1986,8 @@ const __makeServiceBinding = __cello.__makeServiceBinding =
             signal)
           : __svc_call(
             script, request.url, request.method, body, headers, streamId,
-            entrypoint, propsSc)));
+            entrypoint, propsSc));
+        r = typeof rawSvc === "string" ? JSON.parse(rawSvc) : rawSvc;
       } catch (error) {
         // A binding that fails before the call leaves the pump parked on a
         // write nobody reads: release the producer and the stream entry.

@@ -172,6 +172,62 @@ impl State {
     /// proof covers yet. It joins a barrier on its cell whose position covers
     /// what it observed, and opens one at that position otherwise: the proof
     /// is then the reader's own, and the writer's later ticket opens a barrier
+    pub(crate) fn insert_barrier(&mut self, op: OpId, barrier: Barrier) {
+        if let GateOwner::Output(held) = &barrier.owner {
+            *self.barrier_requests.entry(held.request).or_insert(0) += 1;
+        }
+        for held in &barrier.followers {
+            *self.barrier_requests.entry(held.request).or_insert(0) += 1;
+        }
+        self.barriers_by_cell
+            .entry(barrier.cell.clone())
+            .or_default()
+            .push(op);
+        self.barriers.insert(op, barrier);
+    }
+
+    pub(crate) fn remove_barrier(&mut self, op: OpId) -> Option<Barrier> {
+        let gate = self.barriers.remove(&op)?;
+        if let Some(ops) = self.barriers_by_cell.get_mut(&gate.cell) {
+            ops.retain(|&id| id != op);
+            if ops.is_empty() {
+                self.barriers_by_cell.remove(&gate.cell);
+            }
+        }
+        if let GateOwner::Output(held) = &gate.owner {
+            self.dec_barrier_request(held.request);
+        }
+        for held in &gate.followers {
+            self.dec_barrier_request(held.request);
+        }
+        Some(gate)
+    }
+
+    pub(crate) fn cell_has_open_barrier(&self, cell: &str) -> bool {
+        self.barriers_by_cell
+            .get(cell)
+            .is_some_and(|ops| !ops.is_empty())
+    }
+
+    fn dec_barrier_request(&mut self, request: RequestId) {
+        if let Some(count) = self.barrier_requests.get_mut(&request) {
+            if *count <= 1 {
+                self.barrier_requests.remove(&request);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
+
+    fn push_barrier_follower(&mut self, op: OpId, held: Held) {
+        *self.barrier_requests.entry(held.request).or_insert(0) += 1;
+        self.barriers
+            .get_mut(&op)
+            .expect("indexed barrier exists")
+            .followers
+            .push(held);
+    }
+
     /// a proof already satisfies.
     fn hold_observed(
         &mut self,
@@ -182,10 +238,15 @@ impl State {
         effects: &mut Vec<Effect>,
     ) {
         self.probe(Probe::GateReadHeldOnObserved);
-        if let Some((_, barrier)) = self.barriers.iter_mut().rev().find(|(_, barrier)| {
-            barrier.cell == cell && barrier.epoch == epoch && barrier.position >= observed
-        }) {
-            barrier.followers.push(held);
+        let covering = self.barriers_by_cell.get(&cell).and_then(|ops| {
+            ops.iter().rev().copied().find(|op| {
+                self.barriers
+                    .get(op)
+                    .is_some_and(|barrier| barrier.epoch == epoch && barrier.position >= observed)
+            })
+        });
+        if let Some(op) = covering {
+            self.push_barrier_follower(op, held);
             return;
         }
         self.open_write_barrier(held, observed, effects);
@@ -242,7 +303,7 @@ impl State {
             return;
         }
         let op = self.op();
-        self.barriers.insert(
+        self.insert_barrier(
             op,
             Barrier {
                 owner: GateOwner::Output(held),
@@ -286,13 +347,12 @@ impl State {
             });
             return;
         };
-        if let Some((_, barrier)) = self
-            .barriers
-            .iter_mut()
-            .rev()
-            .find(|(_, barrier)| barrier.cell == cell)
+        if let Some(op) = self
+            .barriers_by_cell
+            .get(&cell)
+            .and_then(|ops| ops.last().copied())
         {
-            barrier.followers.push(held);
+            self.push_barrier_follower(op, held);
         } else {
             effects.push(Effect::Release {
                 request: held.request,
@@ -470,7 +530,7 @@ impl State {
     }
 
     fn settle_gate(&mut self, op: OpId, proven: bool, effects: &mut Vec<Effect>) {
-        let Some(gate) = self.barriers.remove(&op) else {
+        let Some(gate) = self.remove_barrier(op) else {
             return;
         };
         let result = if proven {

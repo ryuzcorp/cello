@@ -575,6 +575,10 @@ impl Pool {
     /// concurrency, and the configured limit was met only when serialised.
     fn grow(&self, cap: Option<usize>) -> Result<Arc<Slot>> {
         let worker = (self.build)()?;
+        self.insert_grown(worker, cap)
+    }
+
+    fn insert_grown(&self, worker: js::Worker, cap: Option<usize>) -> Result<Arc<Slot>> {
         let mut slots = self.slots.write().expect("pool poisoned");
         let live = slots.iter().filter(|slot| !slot.is_retiring()).count();
         if cap.is_some_and(|cap| live >= cap) {
@@ -582,9 +586,6 @@ impl Pool {
                 return Ok(slot.clone());
             }
         }
-        // A freed slot has no worker, work, affiliations, or cells. Reuse its
-        // stable index so placement scans scale with the current pool rather
-        // than with every isolate created during the process lifetime.
         let reusable = slots.iter().position(|slot| slot.is_reusable());
         let id = reusable.unwrap_or(slots.len());
         let heap_id = next_heap_id();
@@ -703,12 +704,19 @@ impl Pool {
     /// a cell needs a realm, ownership has already agreed the node serves
     /// it, so `cello_logic::isolate::place_cell` always answers.
     pub fn place_cell(&self) -> Result<Residency> {
+        {
+            let _maintenance = self.maintenance.write().expect("pool poisoned");
+            if let Placement::Existing(id) = cello_logic::isolate::place_cell(&self.load()) {
+                return Ok(self.get(id).house(self.limits.max_cells));
+            }
+        }
+        // Build the V8 isolate outside `maintenance.write()` so multi-core
+        // failover waves construct isolates in parallel and never block
+        // `Placement::Existing` callers waiting on a live slot with headroom.
+        let worker = (self.build)()?;
         let _maintenance = self.maintenance.write().expect("pool poisoned");
-        let placement = cello_logic::isolate::place_cell(&self.load());
-        // Cell isolates have no arbitrary total cap. The resident-cell and
-        // RSS limits bound node memory before placement. The lock keeps this
-        // reservation exact and prevents maintenance from retiring the slot.
-        Ok(self.resolve(placement, None)?.house(self.limits.max_cells))
+        let slot = self.insert_grown(worker, None)?;
+        Ok(slot.house(self.limits.max_cells))
     }
 
     /// One maintenance pass: give back an isolate the pool no longer needs,

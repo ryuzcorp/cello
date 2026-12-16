@@ -541,90 +541,182 @@ pub(super) fn op_sql_cursor_start(
             .split_once(':')
             .is_some_and(|(class, _)| class == crate::deploy::QUEUE_CLASS))
     .then(crate::asyncrt::mono_us);
-    // An undecodable bind payload used to become an empty bind list, and the
-    // query ran anyway. `sql_cursor_start` executes every parameter-free
-    // prefix statement before it compares the final statement's parameter
-    // count against the binds, so an empty default committed a prefix write
-    // and then reported a parameter-count mismatch that named nothing the
-    // caller had done. Refuse the call before SQLite sees any of it.
-    let json_binds: Vec<serde_json::Value> =
-        match serde_json::from_str(&args.get(2).to_rust_string_lossy(scope)) {
-            Ok(binds) => binds,
-            Err(error) => {
-                return loader_throw(
-                    scope,
-                    &format!("sql: the bind payload is not a JSON array: {error}"),
-                )
-            }
-        };
     let boolean_text = storage::sql_boolean_text(&cell);
-    let mut binds: Vec<rusqlite::types::Value> = json_binds
-        .iter()
-        .map(|bind| storage::json_to_sql(bind, boolean_text))
-        .collect();
-    if !args.get(3).is_undefined() {
-        let Ok(entries) = v8::Local::<v8::Array>::try_from(args.get(3)) else {
-            return loader_throw(scope, "sql: byte bindings must be an array");
-        };
-        if entries.length() as usize > binds.len() {
-            return loader_throw(scope, "sql: there are more byte bindings than placeholders");
+    let binds_arg = args.get(2);
+    let mut binds: Vec<rusqlite::types::Value> = if binds_arg.is_undefined() {
+        Vec::new()
+    } else if let Ok(array) = v8::Local::<v8::Array>::try_from(binds_arg) {
+        let len = array.length();
+        let mut out = Vec::with_capacity(len as usize);
+        for index in 0..len {
+            let Some(value) = array.get_index(scope, index) else {
+                return;
+            };
+            if value.is_null() || value.is_undefined() {
+                out.push(rusqlite::types::Value::Null);
+            } else if value.is_boolean() {
+                let b = value.boolean_value(scope);
+                if boolean_text {
+                    out.push(rusqlite::types::Value::Text(if b {
+                        "true".into()
+                    } else {
+                        "false".into()
+                    }));
+                } else {
+                    out.push(rusqlite::types::Value::Integer(i64::from(b)));
+                }
+            } else if let Some(i) = value.int32_value(scope).filter(|_| value.is_int32()) {
+                out.push(rusqlite::types::Value::Integer(i64::from(i)));
+            } else if value.is_number() {
+                let n = value.number_value(scope).unwrap_or(f64::NAN);
+                if !n.is_finite() {
+                    out.push(rusqlite::types::Value::Null);
+                } else if n.fract() == 0.0 && n.abs() <= 9_007_199_254_740_991.0 {
+                    out.push(rusqlite::types::Value::Integer(n as i64));
+                } else {
+                    out.push(rusqlite::types::Value::Real(n));
+                }
+            } else if value.is_string() {
+                out.push(rusqlite::types::Value::Text(
+                    value.to_rust_string_lossy(scope),
+                ));
+            } else if let Ok(view) = v8::Local::<v8::ArrayBufferView>::try_from(value) {
+                let Some(buffer) = view.buffer(scope) else {
+                    return loader_throw(
+                        scope,
+                        "sql: a byte binding value must be a readable view",
+                    );
+                };
+                if buffer.was_detached() {
+                    return loader_throw(
+                        scope,
+                        "sql: a byte binding value must be a readable view",
+                    );
+                }
+                let mut bytes = vec![0u8; view.byte_length()];
+                if view.copy_contents(&mut bytes) != bytes.len() {
+                    return loader_throw(
+                        scope,
+                        "sql: a byte binding value must be a readable view",
+                    );
+                }
+                out.push(rusqlite::types::Value::Blob(bytes));
+            } else if let Ok(ab) = v8::Local::<v8::ArrayBuffer>::try_from(value) {
+                if ab.was_detached() {
+                    return loader_throw(
+                        scope,
+                        "sql: a byte binding value must be a readable view",
+                    );
+                }
+                let store = ab.get_backing_store();
+                let mut bytes = Vec::with_capacity(store.byte_length());
+                for cell in &store[..] {
+                    bytes.push(cell.get());
+                }
+                out.push(rusqlite::types::Value::Blob(bytes));
+            } else {
+                return loader_throw(scope, "sql: unsupported direct bind value");
+            }
         }
-        let mut occupied = HashSet::with_capacity(entries.length() as usize);
-        for entry_offset in 0..entries.length() {
-            let Some(entry) = entries.get_index(scope, entry_offset) else {
-                // V8 has already installed the exception from the property
-                // read. Returning preserves that exception and, critically,
-                // keeps SQLite outside the failed validation path.
-                return;
+        out
+    } else {
+        // Fallback JSON path for complex values (objects with toJSON, BigInt,
+        // or direct internal callers passing a JSON string).
+        let json_binds: Vec<serde_json::Value> =
+            match serde_json::from_str(&binds_arg.to_rust_string_lossy(scope)) {
+                Ok(binds) => binds,
+                Err(error) => {
+                    return loader_throw(
+                        scope,
+                        &format!("sql: the bind payload is not a JSON array: {error}"),
+                    )
+                }
             };
-            let Ok(entry) = v8::Local::<v8::Array>::try_from(entry) else {
-                return loader_throw(scope, "sql: each byte binding must be an index/view pair");
+        let mut binds: Vec<rusqlite::types::Value> = json_binds
+            .iter()
+            .map(|bind| storage::json_to_sql(bind, boolean_text))
+            .collect();
+        if !args.get(3).is_undefined() {
+            let Ok(entries) = v8::Local::<v8::Array>::try_from(args.get(3)) else {
+                return loader_throw(scope, "sql: byte bindings must be an array");
             };
-            if entry.length() != 2 {
-                return loader_throw(scope, "sql: each byte binding must be an index/view pair");
+            if entries.length() as usize > binds.len() {
+                return loader_throw(scope, "sql: there are more byte bindings than placeholders");
             }
-            let Some(index_value) = entry.get_index(scope, 0) else {
-                return;
-            };
-            if !index_value.is_number() {
-                return loader_throw(scope, "sql: a byte binding index must be an integer");
+            let mut occupied = HashSet::with_capacity(entries.length() as usize);
+            for entry_offset in 0..entries.length() {
+                let Some(entry) = entries.get_index(scope, entry_offset) else {
+                    return;
+                };
+                let Ok(entry) = v8::Local::<v8::Array>::try_from(entry) else {
+                    return loader_throw(
+                        scope,
+                        "sql: each byte binding must be an index/view pair",
+                    );
+                };
+                if entry.length() != 2 {
+                    return loader_throw(
+                        scope,
+                        "sql: each byte binding must be an index/view pair",
+                    );
+                }
+                let Some(index_value) = entry.get_index(scope, 0) else {
+                    return;
+                };
+                if !index_value.is_number() {
+                    return loader_throw(scope, "sql: a byte binding index must be an integer");
+                }
+                let Some(index_number) = index_value.number_value(scope) else {
+                    return;
+                };
+                if !index_number.is_finite()
+                    || index_number < 0.0
+                    || index_number.fract() != 0.0
+                    || index_number >= binds.len() as f64
+                {
+                    return loader_throw(scope, "sql: a byte binding index is out of range");
+                }
+                let index = index_number as usize;
+                if !occupied.insert(index) {
+                    return loader_throw(scope, "sql: a byte binding index is duplicated");
+                }
+                if !json_binds[index].is_null() {
+                    return loader_throw(scope, "sql: a byte binding requires a null placeholder");
+                }
+                let Some(value) = entry.get_index(scope, 1) else {
+                    return;
+                };
+                let Ok(view) = v8::Local::<v8::ArrayBufferView>::try_from(value) else {
+                    return loader_throw(
+                        scope,
+                        "sql: a byte binding value must be a readable view",
+                    );
+                };
+                let Some(buffer) = view.buffer(scope) else {
+                    return loader_throw(
+                        scope,
+                        "sql: a byte binding value must be a readable view",
+                    );
+                };
+                if buffer.was_detached() {
+                    return loader_throw(
+                        scope,
+                        "sql: a byte binding value must be a readable view",
+                    );
+                }
+                let mut bytes = vec![0; view.byte_length()];
+                if view.copy_contents(&mut bytes) != bytes.len() {
+                    return loader_throw(
+                        scope,
+                        "sql: a byte binding value must be a readable view",
+                    );
+                }
+                binds[index] = rusqlite::types::Value::Blob(bytes);
             }
-            let Some(index_number) = index_value.number_value(scope) else {
-                return;
-            };
-            if !index_number.is_finite()
-                || index_number < 0.0
-                || index_number.fract() != 0.0
-                || index_number >= binds.len() as f64
-            {
-                return loader_throw(scope, "sql: a byte binding index is out of range");
-            }
-            let index = index_number as usize;
-            if !occupied.insert(index) {
-                return loader_throw(scope, "sql: a byte binding index is duplicated");
-            }
-            if !json_binds[index].is_null() {
-                return loader_throw(scope, "sql: a byte binding requires a null placeholder");
-            }
-            let Some(value) = entry.get_index(scope, 1) else {
-                return;
-            };
-            let Ok(view) = v8::Local::<v8::ArrayBufferView>::try_from(value) else {
-                return loader_throw(scope, "sql: a byte binding value must be a readable view");
-            };
-            let Some(buffer) = view.buffer(scope) else {
-                return loader_throw(scope, "sql: a byte binding value must be a readable view");
-            };
-            if buffer.was_detached() {
-                return loader_throw(scope, "sql: a byte binding value must be a readable view");
-            }
-            let mut bytes = vec![0; view.byte_length()];
-            if view.copy_contents(&mut bytes) != bytes.len() {
-                return loader_throw(scope, "sql: a byte binding value must be a readable view");
-            }
-            binds[index] = rusqlite::types::Value::Blob(bytes);
         }
-    }
+        binds
+    };
+    let _ = &mut binds;
     let result = storage::sql_cursor_start_values(&cell, &query, &binds);
     if let Some(timing_started) = timing_started {
         let statement = query

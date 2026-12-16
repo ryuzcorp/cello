@@ -6440,8 +6440,7 @@ async fn ship_loop(
         }
         // O(1) Queue-pending check via atomic counter instead of locking and
         // scanning every resident cell.
-        let queue_pending =
-            group_commit_ms != 0 && dirty_queue_cells.load(Ordering::Acquire) > 0;
+        let queue_pending = group_commit_ms != 0 && dirty_queue_cells.load(Ordering::Acquire) > 0;
         if queue_pending {
             let _ = lap_us(&mut lap);
             asyncrt::select_biased! {

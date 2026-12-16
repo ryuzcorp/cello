@@ -556,8 +556,9 @@ const __hostReplyBody = (status, reply, method) => {
     return null;
   }
   if (reply.streamId === undefined) {
-    return reply.body !== undefined ? reply.body
-      : Uint8Array.from(reply.bodyBytes || []);
+    if (reply.body !== undefined) return reply.body;
+    if (reply.bodyBytes instanceof Uint8Array) return reply.bodyBytes;
+    return Uint8Array.from(reply.bodyBytes || []);
   }
   const stream = new CelloHttpBodyStream(reply.streamId);
   // A forwarded host body uploads with the length its response advertised,
@@ -1846,7 +1847,7 @@ const __fetchImpl = async (input, init, chainDeadline) => {
     }
     throw error;
   }
-  const r = JSON.parse(raw);
+  const r = typeof raw === "string" ? JSON.parse(raw) : raw;
   // Direct network responses always carry a stream id. A transferred
   // globalOutbound Fetcher can answer with an inline body, as service
   // bindings do, so preserve both response representations -- except for a
@@ -1959,12 +1960,13 @@ const __fetchWebSocketUpgrade = __cello.__fetchWebSocketUpgrade =
 __cello.__makeAssetsBinding = (script) => ({
   async fetch(input, init) {
     const req = input instanceof Request ? new Request(input, init) : new Request(input, init);
-    const r = JSON.parse(await __asset_fetch(
+    const rawAsset = await __asset_fetch(
       script,
       req.method,
       req.url,
       JSON.stringify(Array.from(req.headers)),
-    ));
+    );
+    const r = typeof rawAsset === "string" ? JSON.parse(rawAsset) : rawAsset;
     // An asset 304 answers with no body, as workerd's does (#165).
     const responseBody = __hostReplyBody(r.status, r, req.method);
     const response = new Response(

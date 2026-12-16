@@ -1602,15 +1602,7 @@ impl Db {
         &mut self,
         info: &SyncInfo,
         start: usize,
-    ) -> Result<(
-        WalImage,
-        HashMap<u32, i64>,
-        i64,
-        u32,
-        u32,
-        u32,
-        usize,
-    )> {
+    ) -> Result<(WalImage, HashMap<u32, i64>, i64, u32, u32, u32, usize)> {
         let frame_size = self.page_size as usize + WAL_FRAME_HEADER_SIZE;
         let offset = info.offset;
         let salt1 = info.salt1;
@@ -1671,7 +1663,9 @@ impl Db {
                     } else {
                         reader.offset() as usize + frame_size
                     };
-                    (page_map, max_offset, wal_commit, rd_salt1, rd_salt2, valid_end)
+                    (
+                        page_map, max_offset, wal_commit, rd_salt1, rd_salt2, valid_end,
+                    )
                 };
 
                 if valid_end < cursor {

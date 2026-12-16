@@ -260,7 +260,8 @@ const __hostStubLocals = new Map();
 // snapshots the id and dispatch name at mint, so a later `stub.name =`
 // cannot pollute the receiver's idNames.
 let __nextStubId = 1;
-const __stubIsolate = Math.random().toString(36).slice(2);
+let __stubIsolate = Math.random().toString(36).slice(2);
+__cello.__setStubIsolate = (id) => { __stubIsolate = id; };
 const __newEntry = (target) => {
   // `scope` records the actor event that minted the entry (top of
   // the event stack at lift time), so an actor breakage can find

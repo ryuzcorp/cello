@@ -256,7 +256,7 @@ impl std::error::Error for CellOverloaded {}
 /// leaves the newer gates off, except the Node compatibility switches, which
 /// preserve the baseline used by unit tests; production derives real values
 /// in `main`.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Compat {
     pub delete_all_deletes_alarm: bool,
     /// `js_rpc`: RPC on a Durable Object class that does not extend
