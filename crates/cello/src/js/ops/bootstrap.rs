@@ -171,9 +171,55 @@ pub(super) fn run_internal_script<'s>(
     code: v8::Local<'s, v8::String>,
     arguments: &InternalArguments<'s>,
 ) -> Result<v8::Local<'s, v8::Value>> {
+    run_internal_script_with_mode(scope, cache, true, code, arguments)
+}
+
+/// Like [`run_internal_script`], caching bytecode across isolates while
+/// keeping V8 lazy function compilation on first compile (used by `LAZY_MODULES`
+/// and `LAZY_GLOBALS` where most helpers in a builtin module are never called).
+pub(super) fn run_internal_script_lazy_cached<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    cache_key: &'static str,
+    code: v8::Local<'s, v8::String>,
+    arguments: &InternalArguments<'s>,
+) -> Result<v8::Local<'s, v8::Value>> {
+    run_internal_script_with_mode(scope, Some(cache_key), false, code, arguments)
+}
+
+thread_local! {
+    static IN_SNAPSHOT_CREATOR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(super) struct SnapshotCreatorGuard(bool);
+
+impl Drop for SnapshotCreatorGuard {
+    fn drop(&mut self) {
+        IN_SNAPSHOT_CREATOR.set(self.0);
+    }
+}
+
+pub(super) fn enter_snapshot_creator() -> SnapshotCreatorGuard {
+    SnapshotCreatorGuard(IN_SNAPSHOT_CREATOR.replace(true))
+}
+
+fn run_internal_script_with_mode<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    cache: Option<&'static str>,
+    eager: bool,
+    code: v8::Local<'s, v8::String>,
+    arguments: &InternalArguments<'s>,
+) -> Result<v8::Local<'s, v8::Value>> {
     use v8::script_compiler::CompileOptions;
     use v8::script_compiler::NoCacheReason;
     let name = cache.unwrap_or("lazy script");
+    // V8 forbids `ScriptCompiler::CreateCodeCacheForFunction` inside a
+    // `SnapshotCreator` isolate; the snapshot blob itself captures bytecode
+    // via `FunctionCodeHandling::Keep`.
+    let cache = if IN_SNAPSHOT_CREATOR.get() {
+        None
+    } else {
+        cache
+    };
     let cached = cache.and_then(|name| bootstrap_code_cache().lock().unwrap().get(name).cloned());
     let function = match cached {
         // `CachedData` borrows `bytes`; the Arc binding outlives the Source.
@@ -189,21 +235,24 @@ pub(super) fn run_internal_script<'s>(
                 NoCacheReason::NoReason,
             )
             .ok_or_else(|| anyhow!("bootstrap compile {name}"))?;
-            debug_assert!(
-                !source.get_cached_data().is_some_and(|data| data.rejected()),
-                "code cache rejected for {name}"
-            );
+            if source.get_cached_data().is_some_and(|data| data.rejected()) {
+                if let Some((name, data)) =
+                    cache.and_then(|name| function.create_code_cache().map(|data| (name, data)))
+                {
+                    bootstrap_code_cache()
+                        .lock()
+                        .unwrap()
+                        .insert(name, std::sync::Arc::new(data.to_vec()));
+                }
+            }
             function
         }
-        // Eager for a cached bootstrap script: a lazily-compiled cache would
-        // push function-body compile cost back into every consumer's first
-        // request. A lazy script keeps V8's lazy compile: most of a builtin
-        // module is never called.
         None => {
             let mut source = v8::script_compiler::Source::new(code, None);
-            let options = match cache {
-                Some(_) => CompileOptions::EagerCompile,
-                None => CompileOptions::NoCompileOptions,
+            let options = if cache.is_some() && eager {
+                CompileOptions::EagerCompile
+            } else {
+                CompileOptions::NoCompileOptions
             };
             let function = v8::script_compiler::compile_function(
                 scope,
@@ -214,7 +263,9 @@ pub(super) fn run_internal_script<'s>(
                 NoCacheReason::NoReason,
             )
             .ok_or_else(|| anyhow!("bootstrap compile {name}"))?;
-            if let Some((name, data)) = cache.zip(function.create_code_cache()) {
+            if let Some((name, data)) =
+                cache.and_then(|name| function.create_code_cache().map(|data| (name, data)))
+            {
                 bootstrap_code_cache()
                     .lock()
                     .unwrap()
@@ -257,7 +308,7 @@ pub(super) fn install_prelude<'s>(
     Ok(())
 }
 
-pub(super) fn install_harness<'s>(
+pub(super) fn install_harness_scripts<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     arguments: &InternalArguments<'s>,
 ) -> Result<()> {
@@ -272,12 +323,15 @@ pub(super) fn install_harness<'s>(
     }
     // Last: the crypto instance and the globals every earlier script installed
     // get their final shape (see finalize.js).
-    run_bootstrap_static_script(scope, &FINALIZE, arguments)?;
+    run_bootstrap_static_script(scope, &FINALIZE, arguments)
+}
+
+pub(super) fn install_harness<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    arguments: &InternalArguments<'s>,
+) -> Result<()> {
+    install_harness_scripts(scope, arguments)?;
     install_performance_observer_property(scope)?;
-    // Resolving the event hooks belongs to installing the harness, not to the
-    // first event: the harness is what defines them, and a caller that
-    // installed the harness without them would silently fall back to nothing
-    // at all. `harness.js` has just run, so all four globals exist here.
     install_event_hooks(scope)
 }
 
@@ -297,7 +351,7 @@ fn performance_observer_supported_entry_types(
     rv.set(types.into());
 }
 
-fn install_performance_observer_property(scope: &mut v8::PinScope) -> Result<()> {
+pub(super) fn install_performance_observer_property(scope: &mut v8::PinScope) -> Result<()> {
     let global = scope.get_current_context().global(scope);
     let key = v8::String::new(scope, "PerformanceObserver").unwrap();
     let constructor = global
@@ -322,13 +376,37 @@ fn install_performance_observer_property(scope: &mut v8::PinScope) -> Result<()>
 }
 
 /// Resolve the per-event harness hooks once and hold them for the isolate.
-/// See [`EventHooks`] for why all four resolve together.
-fn install_event_hooks(scope: &mut v8::PinScope) -> Result<()> {
+pub(super) fn install_event_hooks(scope: &mut v8::PinScope) -> Result<()> {
+    static NEXT_STUB_ISOLATE_ID: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(1);
+    let set_stub_isolate = internal_function(scope, "__setStubIsolate")?;
+    let stub_id = format!(
+        "i{}",
+        NEXT_STUB_ISOLATE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    );
+    let stub_id = v8::String::new(scope, &stub_id).unwrap();
+    let recv = v8::undefined(scope).into();
+    set_stub_isolate
+        .call(scope, recv, &[stub_id.into()])
+        .ok_or_else(|| anyhow!("__setStubIsolate threw"))?;
+    let cell = cell_state(scope)?;
+    let release_key = v8::String::new(scope, "release").unwrap();
+    let cell_release: v8::Local<v8::Function> = cell
+        .get(scope, release_key.into())
+        .ok_or_else(|| anyhow!("no __cell.release"))?
+        .try_into()
+        .map_err(|_| anyhow!("__cell.release is not a function"))?;
     let hooks = EventHooks {
         begin_event: internal_global(scope, "__beginEvent")?,
         end_event: internal_global(scope, "__endEvent")?,
         advance_io_time: internal_global(scope, "__advanceIoTime")?,
         abort_incoming_request: internal_global(scope, "__abortIncomingRequest")?,
+        read_response: internal_global(scope, "__readResponse")?,
+        make_incoming_request: internal_global(scope, "__makeIncomingRequest")?,
+        make_request: internal_global(scope, "__makeRequest")?,
+        dispatch_to: internal_global(scope, "__dispatchTo")?,
+        dispatch_default_fetch: internal_global(scope, "__dispatchDefaultFetch")?,
+        cell_release: v8::Global::new(scope, cell_release),
     };
     actor_runtime_state(scope)
         .event_hooks
@@ -1215,14 +1293,23 @@ fn finish_cell_adoption(tc: &mut v8::PinScope, cell: &str, owned: bool) -> Resul
     // The release loses nothing the cell needs back: `register_actor_name`
     // persists the id name before writing it here, so the take-in below reads
     // it back.
-    let source = format!("__cello.__cell.release({cell:?});");
-    run_internal_snippet(tc, &source).ok_or_else(|| anyhow!("adopt failed"))?;
+    // Call cached `__cello.__cell.release(cell)` directly instead of compiling
+    // a fresh V8 script on every cell adoption and release.
+    let call_cell_release = |tc: &mut v8::PinScope, target: &str| -> Result<()> {
+        let release = event_hook(tc, |h| &h.cell_release)?;
+        let cell_obj = cell_state(tc)?;
+        let arg = v8::String::new(tc, target).unwrap();
+        release
+            .call(tc, cell_obj.into(), &[arg.into()])
+            .ok_or_else(|| anyhow!("cell release threw"))?;
+        Ok(())
+    };
+    call_cell_release(tc, cell).map_err(|_| anyhow!("adopt failed"))?;
     if !owned {
         // A facet of the root's own class lives in this isolate, and nothing
         // else releases it: its realm and connection would outlive the root.
         for facet in storage::embedded_facets(cell) {
-            let source = format!("__cello.__cell.release({facet:?});");
-            run_internal_snippet(tc, &source).ok_or_else(|| anyhow!("release failed"))?;
+            call_cell_release(tc, &facet).map_err(|_| anyhow!("release failed"))?;
             storage::close(&facet);
             crate::ws_registry::ws_close_facet(&facet, "the parent Durable Object was released");
         }
@@ -1234,7 +1321,11 @@ fn finish_cell_adoption(tc: &mut v8::PinScope, cell: &str, owned: bool) -> Resul
     Ok(storage::get_alarm(cell))
 }
 
-pub(super) fn inject_storage_compatibility(scope: &mut v8::PinScope, compat: Compat) -> Result<()> {
+pub(super) fn inject_storage_compatibility_with<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    internals: v8::Local<'s, v8::Object>,
+    compat: Compat,
+) -> Result<()> {
     let source = format!(
         "const c = __cello.__cell;\n\
          c.deleteAllDeletesAlarm = {};\n\
@@ -1268,8 +1359,19 @@ pub(super) fn inject_storage_compatibility(scope: &mut v8::PinScope, compat: Com
         compat.webcrypto_ed25519_spec_verify,
         crate::ws_message::WS_MAX_MESSAGE_BYTES,
     );
-    run_internal_snippet(scope, &source).ok_or_else(|| anyhow!("compatibility install failed"))?;
+    let code = v8::String::new(scope, &source).ok_or_else(|| anyhow!("compatibility source"))?;
+    let arguments = InternalArguments {
+        names: vec![v8_strings::key(scope, &v8_strings::INTERNALS)],
+        values: vec![internals.into()],
+    };
+    run_internal_script(scope, None, code, &arguments)
+        .map_err(|_| anyhow!("compatibility install failed"))?;
     Ok(())
+}
+
+pub(super) fn inject_storage_compatibility(scope: &mut v8::PinScope, compat: Compat) -> Result<()> {
+    let internals = internals(scope);
+    inject_storage_compatibility_with(scope, internals, compat)
 }
 
 /// `__cell.env`, the bindings object every handler receives as its second

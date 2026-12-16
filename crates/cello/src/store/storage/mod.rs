@@ -194,18 +194,23 @@ pub(crate) struct RootGate {
 /// `sqlite3_total_changes64` call, neither of which touches the file.
 struct SchemaCookie {
     cookie: u64,
+    data_version: u64,
     changes: u64,
     prepares: u64,
+    external_writes: u64,
 }
 
-/// Statements prepared across every cell in the process.
-///
-/// Bumped by the SQL authorizer, which SQLite calls while preparing each
-/// statement, so it counts exactly the events that can move a schema
-/// cookie. Process-wide rather than per cell because the authorizer is a
-/// bare function with no scope in hand — which only costs a cell an extra
-/// pragma when *another* cell ran SQL, and never returns a stale answer.
+/// DDL / schema-modifying statements prepared across cells in the process.
+/// Only bumped for statements that can actually alter `schema_version`, so
+/// ordinary `SELECT`/`INSERT`/`UPDATE`/`DELETE` prepares on one cell never
+/// invalidate `SchemaCookie` on another cell.
 static SQL_PREPARES: AtomicU64 = AtomicU64::new(0);
+
+/// Secondary-connection mutations (legacy facet deletes through a separate
+/// `Connection::open`). When unchanged, `PRAGMA data_version` cannot have
+/// moved from external mutations and can be served from `SchemaCookie` without
+/// taking a SQLite shared pager lock (`fcntl`).
+static EXTERNAL_DB_WRITES: AtomicU64 = AtomicU64::new(0);
 
 /// The KV statements. One text per operation, shared by every call site, so
 /// the connection's statement cache holds one compiled statement for each
@@ -490,6 +495,12 @@ pub fn schema(c: &Connection) -> anyhow::Result<()> {
     // loss is LTX replication either way, and replicated-WAL setups
     // conventionally run NORMAL.
     c.pragma_update(None, "synchronous", "NORMAL")?;
+    // LTX `Db` owns all checkpointing; disabling SQLite's default 1000-page
+    // autocheckpoint on the writer prevents V8 isolate threads from stalling
+    // on synchronous PASSIVE checkpoints and avoids racing `Db::checkpoint`.
+    c.pragma_update(None, "wal_autocheckpoint", 0)?;
+    // Keep SQL sorts and temp B-trees in RAM instead of spilling to disk.
+    c.pragma_update(None, "temp_store", "MEMORY")?;
     Ok(())
 }
 
@@ -516,10 +527,24 @@ fn as_user_sql<T>(callback: impl FnOnce() -> T) -> T {
 /// Read fresh on every statement so tests and operators observe the current
 /// value; startup already rejects non-positive values.
 fn statement_timeout() -> Option<std::time::Duration> {
-    crate::env_vars::optional::<u64>("CELLO_SQL_STATEMENT_MS")
-        .ok()
-        .flatten()
-        .map(std::time::Duration::from_millis)
+    #[cfg(not(test))]
+    {
+        static CACHED: std::sync::OnceLock<Option<std::time::Duration>> =
+            std::sync::OnceLock::new();
+        *CACHED.get_or_init(|| {
+            crate::env_vars::optional::<u64>("CELLO_SQL_STATEMENT_MS")
+                .ok()
+                .flatten()
+                .map(std::time::Duration::from_millis)
+        })
+    }
+    #[cfg(test)]
+    {
+        crate::env_vars::optional::<u64>("CELLO_SQL_STATEMENT_MS")
+            .ok()
+            .flatten()
+            .map(std::time::Duration::from_millis)
+    }
 }
 
 thread_local! {
@@ -710,10 +735,38 @@ fn allowed_sql_pragma(name: &str, value: Option<&str>) -> bool {
 fn authorize_sql(context: rusqlite::hooks::AuthContext<'_>) -> rusqlite::hooks::Authorization {
     use rusqlite::hooks::{AuthAction, Authorization};
 
-    // SQLite calls this while preparing a statement, which makes it the one
-    // place that sees everything able to move a schema cookie. See
-    // `SchemaCookie`.
-    SQL_PREPARES.fetch_add(1, Ordering::Relaxed);
+    // Only DDL/schema-capable actions can move SQLite's `schema_version`;
+    // skipping SELECT/INSERT/UPDATE/DELETE prepares avoids cross-cell
+    // `SchemaCookie` cache invalidations on warm reads.
+    if matches!(
+        context.action,
+        AuthAction::CreateIndex { .. }
+            | AuthAction::CreateTable { .. }
+            | AuthAction::CreateTempIndex { .. }
+            | AuthAction::CreateTempTable { .. }
+            | AuthAction::CreateTempTrigger { .. }
+            | AuthAction::CreateTempView { .. }
+            | AuthAction::CreateTrigger { .. }
+            | AuthAction::CreateView { .. }
+            | AuthAction::CreateVtable { .. }
+            | AuthAction::DropIndex { .. }
+            | AuthAction::DropTable { .. }
+            | AuthAction::DropTempIndex { .. }
+            | AuthAction::DropTempTable { .. }
+            | AuthAction::DropTempTrigger { .. }
+            | AuthAction::DropTempView { .. }
+            | AuthAction::DropTrigger { .. }
+            | AuthAction::DropView { .. }
+            | AuthAction::DropVtable { .. }
+            | AuthAction::AlterTable { .. }
+            | AuthAction::Reindex { .. }
+            | AuthAction::Pragma { .. }
+            | AuthAction::Attach { .. }
+            | AuthAction::Detach { .. }
+            | AuthAction::Unknown { .. }
+    ) {
+        SQL_PREPARES.fetch_add(1, Ordering::Relaxed);
+    }
 
     let prohibited = match context.action {
         // The Attach deny is also the only thing blocking VACUUM and VACUUM
@@ -1687,6 +1740,7 @@ pub(crate) fn delete_legacy_facet(parent: &StorageIdentity, name: &str) -> anyho
         }
     }
     transaction.commit()?;
+    EXTERNAL_DB_WRITES.fetch_add(1, Ordering::Release);
     Ok(())
 }
 
@@ -1833,7 +1887,9 @@ pub fn write_position(scope: &str) -> anyhow::Result<Option<u64>> {
 }
 
 fn fingerprint(scope: &str, connection: &Connection) -> u64 {
-    total_changes(connection) + data_version(connection) + schema_cookie(scope, connection)
+    let changes = total_changes(connection);
+    let (cookie, dv) = schema_cookie_and_data_version(scope, connection, changes);
+    changes + dv + cookie
 }
 
 /// A `RETURNING` cursor runs its write during the first step but holds the
@@ -1930,36 +1986,55 @@ pub fn sync_sample(scope: &str) -> anyhow::Result<Option<SyncSample>> {
     })
 }
 
-/// The cell's schema cookie, re-read only when something could have moved it.
-fn schema_cookie(scope: &str, connection: &Connection) -> u64 {
-    let changes = total_changes(connection);
+/// The cell's schema cookie and data version, re-read only when something
+/// could have moved either one. Avoids two SQLite shared pager locks (`fcntl`)
+/// on every warm cell event.
+fn schema_cookie_and_data_version(
+    scope: &str,
+    connection: &Connection,
+    changes: u64,
+) -> (u64, u64) {
     let prepares = SQL_PREPARES.load(Ordering::Relaxed);
+    let external_writes = EXTERNAL_DB_WRITES.load(Ordering::Acquire);
     let cached = cells(|c| {
         c.schema_cookies
             .borrow()
             .get(scope)
-            .filter(|seen| seen.changes == changes && seen.prepares == prepares)
-            .map(|seen| seen.cookie)
+            .filter(|seen| {
+                seen.changes == changes
+                    && seen.prepares == prepares
+                    && seen.external_writes == external_writes
+            })
+            .map(|seen| (seen.cookie, seen.data_version))
     });
-    if let Some(cookie) = cached {
-        return cookie;
+    if let Some(pair) = cached {
+        return pair;
     }
     let cookie = schema_version(connection);
-    // Read the counter *after* the pragma, not before: preparing it calls
-    // the authorizer too, so a count taken beforehand is already stale by
-    // the time it is stored and every later sample misses.
+    let dv = data_version(connection);
+    // Read counters *after* the pragmas, since preparing them calls the
+    // authorizer too.
     let prepares = SQL_PREPARES.load(Ordering::Relaxed);
+    let external_writes = EXTERNAL_DB_WRITES.load(Ordering::Acquire);
     cells(|c| {
         c.schema_cookies.borrow_mut().insert(
             scope.to_string(),
             SchemaCookie {
                 cookie,
+                data_version: dv,
                 changes,
                 prepares,
+                external_writes,
             },
         )
     });
-    cookie
+    (cookie, dv)
+}
+
+/// The cell's schema cookie, re-read only when something could have moved it.
+fn schema_cookie(scope: &str, connection: &Connection) -> u64 {
+    let changes = total_changes(connection);
+    schema_cookie_and_data_version(scope, connection, changes).0
 }
 
 unsafe fn total_changes_for_handle(database: *mut rusqlite::ffi::sqlite3) -> u64 {
@@ -2040,7 +2115,7 @@ pub fn sql_exec(scope: &str, query: &str, binds: &[serde_json::Value]) -> Result
                     total_changes(c).saturating_sub(changes_before),
                 ));
             }
-            let mut stmt = c.prepare(query).map_err(|e| e.to_string())?;
+            let mut stmt = c.prepare_cached(query).map_err(|e| e.to_string())?;
             let cols: Vec<String> = stmt.column_names().iter().map(|s| s.to_string()).collect();
             let n = cols.len();
             let params =
@@ -5722,11 +5797,15 @@ pub fn sql_critical_error(scope: &str) -> Option<String> {
 /// reopen clears the error.
 static BROKEN_SCOPES: std::sync::Mutex<std::collections::BTreeSet<String>> =
     std::sync::Mutex::new(std::collections::BTreeSet::new());
+static BROKEN_SCOPES_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// Whether the scope's SQLite destroyed a transaction and has not been
 /// reopened since. Reads stay failed until the cell restarts on a fresh
 /// isolate, which is what clears the error.
 pub fn sql_broken(scope: &str) -> bool {
+    if BROKEN_SCOPES_COUNT.load(Ordering::Acquire) == 0 {
+        return false;
+    }
     BROKEN_SCOPES
         .lock()
         .expect("broken scopes poisoned")
@@ -5740,18 +5819,21 @@ fn store_sql_critical_error(scope: &str, error: &str) {
             .entry(scope.to_string())
             .or_insert_with(|| error.to_string());
     });
-    BROKEN_SCOPES
-        .lock()
-        .expect("broken scopes poisoned")
-        .insert(scope.to_string());
+    let mut broken = BROKEN_SCOPES.lock().expect("broken scopes poisoned");
+    if broken.insert(scope.to_string()) {
+        BROKEN_SCOPES_COUNT.fetch_add(1, Ordering::Release);
+    }
 }
 
 fn clear_sql_critical_error(scope: &str) {
     sql_critical_errors(|errors| errors.borrow_mut().remove(scope));
-    BROKEN_SCOPES
-        .lock()
-        .expect("broken scopes poisoned")
-        .remove(scope);
+    if BROKEN_SCOPES_COUNT.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let mut broken = BROKEN_SCOPES.lock().expect("broken scopes poisoned");
+    if broken.remove(scope) {
+        BROKEN_SCOPES_COUNT.fetch_sub(1, Ordering::Release);
+    }
 }
 
 fn require_sql_healthy(scope: &str) -> Result<(), String> {

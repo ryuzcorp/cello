@@ -387,23 +387,14 @@ fn forwards_worker_header(
     preserve_representation_length: bool,
     status: StatusCode,
 ) -> bool {
-    !matches!(
-        name.to_ascii_lowercase().as_str(),
-        "connection" | "transfer-encoding"
-    ) && (!name.eq_ignore_ascii_case("content-length")
-        || (preserve_representation_length
-            && !status.is_informational()
-            && status != StatusCode::NO_CONTENT))
+    !name.eq_ignore_ascii_case("connection")
+        && !name.eq_ignore_ascii_case("transfer-encoding")
+        && (!name.eq_ignore_ascii_case("content-length")
+            || (preserve_representation_length
+                && !status.is_informational()
+                && status != StatusCode::NO_CONTENT))
 }
 
-/// A Worker response header the HTTP layer can represent, or none.
-///
-/// workerd keeps the response: a name its header layer cannot represent (an
-/// empty name, a non-ASCII one, anything with a separator) is dropped, and a
-/// value drops the bytes a field value may not carry instead of failing the
-/// whole response. Cello's `Headers` now accepts the same names workerd does
-/// (#182), so without this a Worker that replays a computed header name would
-/// turn its own response into `500 invalid Worker headers`.
 fn representable_worker_header(
     name: &str,
     value: &str,
@@ -411,11 +402,14 @@ fn representable_worker_header(
     let name = hyper::header::HeaderName::from_bytes(name.as_bytes()).ok()?;
     // The field-value grammar: HT, SP and every byte above SP except DEL.
     // Non-ASCII bytes are kept (obs-text), as workerd's writer keeps them.
-    let value: Vec<u8> = value
-        .bytes()
-        .filter(|byte| *byte == b'\t' || (*byte > 0x1F && *byte != 0x7F))
-        .collect();
-    let value = hyper::header::HeaderValue::from_bytes(&value).ok()?;
+    // Fast path: skip allocating a filtered Vec<u8> when all bytes are valid.
+    let valid = |byte: u8| byte == b'\t' || (byte > 0x1F && byte != 0x7F);
+    let value = if value.bytes().all(valid) {
+        hyper::header::HeaderValue::from_bytes(value.as_bytes()).ok()?
+    } else {
+        let filtered: Vec<u8> = value.bytes().filter(|&b| valid(b)).collect();
+        hyper::header::HeaderValue::from_bytes(&filtered).ok()?
+    };
     Some((name, value))
 }
 
@@ -2655,10 +2649,9 @@ async fn dispatch_cell_fetch(
     let preserve_representation_length = method.eq_ignore_ascii_case("HEAD");
     let (reply, receive) = oneshot::channel();
     let (cancel_tx, cancel) = oneshot::channel();
-    let accepted = cello::js::submit_do_call(cello::js::DoCallReq {
-        // Named, and named here: the abort fires only for a call that carries
-        // both an id and a cancel signal, so leaving this None silently costs
-        // the cancellation rather than failing.
+    // Run `dispatch_do_call` directly on this connection's Tokio worker task
+    // instead of bouncing through `DO_CALL_TX` onto `main`'s `block_on` loop.
+    let req = cello::js::DoCallReq {
         request_id: Some(cello::js::next_request_id()),
         cancel: Some(cancel),
         deliver_abort_to_handler: false,
@@ -2670,22 +2663,12 @@ async fn dispatch_cell_fetch(
         body,
         headers,
         reply,
-        // An ingress call has no caller in this process to be ordered against.
         order: None,
-        // Cross-node trace propagation is not available here, so a direct-DO
-        // ingress starts without a remote parent.
         parent: None,
-        // Set by the route that received the call: true only on the
-        // authenticated `/runtime/` path below.
         operator_ingress,
-    });
-    if !accepted {
-        return response(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "{\"error\":\"dispatcher unavailable\"}",
-        );
-    }
+    };
     let _hangup = HangUp(Some(cancel_tx));
+    dispatch_do_call(app.clone(), req).await;
     match receive.await {
         Ok(Ok(worker_response)) => {
             reply_without_upgrade(app, worker_response, preserve_representation_length).await
@@ -5795,60 +5778,90 @@ async fn async_main(
                 let Some(call) = call else {
                     anyhow::bail!("Durable Object call channel closed");
                 };
-                do_calls.push(Box::pin(dispatch_do_call(app.clone(), call)));
+                // Spawn onto the Tokio worker pool instead of polling on `main`'s
+                // single-threaded `block_on` loop; awaiting the JoinHandle keeps
+                // shutdown drain tracking exact.
+                let task = cello::asyncrt::spawn(dispatch_do_call(app.clone(), call));
+                do_calls.push(Box::pin(async move {
+                    let _ = task.await;
+                }));
             }
             Some(()) = do_calls.next(), if !do_calls.is_empty() => {}
             req = gate_rx.recv() => {
                 let Some(req) = req else {
                     anyhow::bail!("output-gate channel closed");
                 };
-                gate_calls.push(Box::pin(dispatch_gate(app.clone(), req)));
+                let task = cello::asyncrt::spawn(dispatch_gate(app.clone(), req));
+                gate_calls.push(Box::pin(async move {
+                    let _ = task.await;
+                }));
             }
             Some(()) = gate_calls.next(), if !gate_calls.is_empty() => {}
             call = service_call_rx.recv() => {
                 let Some(call) = call else {
                     anyhow::bail!("service call channel closed");
                 };
-                service_calls.push(Box::pin(dispatch_service_call(app.clone(), call)));
+                let task = cello::asyncrt::spawn(dispatch_service_call(app.clone(), call));
+                service_calls.push(Box::pin(async move {
+                    let _ = task.await;
+                }));
             }
             call = service_rpc_rx.recv() => {
                 let Some(call) = call else {
                     anyhow::bail!("service RPC channel closed");
                 };
-                service_calls.push(Box::pin(dispatch_service_rpc(app.clone(), call)));
+                let task = cello::asyncrt::spawn(dispatch_service_rpc(app.clone(), call));
+                service_calls.push(Box::pin(async move {
+                    let _ = task.await;
+                }));
             }
             Some(()) = service_calls.next(), if !service_calls.is_empty() => {}
             call = queue_dispatch_rx.recv() => {
                 let Some(call) = call else {
                     anyhow::bail!("Queue dispatch channel closed");
                 };
-                queue_calls.push(Box::pin(dispatch_queue_batch(app.clone(), call)));
+                let task = cello::asyncrt::spawn(dispatch_queue_batch(app.clone(), call));
+                queue_calls.push(Box::pin(async move {
+                    let _ = task.await;
+                }));
             }
             Some(()) = queue_calls.next(), if !queue_calls.is_empty() => {}
             call = rpc_call_rx.recv() => {
                 let Some(call) = call else {
                     anyhow::bail!("Durable Object RPC channel closed");
                 };
-                do_calls.push(Box::pin(dispatch_rpc_call(app.clone(), call)));
+                let task = cello::asyncrt::spawn(dispatch_rpc_call(app.clone(), call));
+                do_calls.push(Box::pin(async move {
+                    let _ = task.await;
+                }));
             }
             call = stub_call_rx.recv() => {
                 let Some(call) = call else {
                     anyhow::bail!("Durable Object RPC stub channel closed");
                 };
-                do_calls.push(Box::pin(dispatch_stub_call(app.clone(), call)));
+                let task = cello::asyncrt::spawn(dispatch_stub_call(app.clone(), call));
+                do_calls.push(Box::pin(async move {
+                    let _ = task.await;
+                }));
             }
             call = asset_call_rx.recv() => {
                 let Some(call) = call else {
                     anyhow::bail!("asset call channel closed");
                 };
-                asset_calls.push(Box::pin(dispatch_asset_call(app.clone(), call)));
+                let task = cello::asyncrt::spawn(dispatch_asset_call(app.clone(), call));
+                asset_calls.push(Box::pin(async move {
+                    let _ = task.await;
+                }));
             }
             Some(()) = asset_calls.next(), if !asset_calls.is_empty() => {}
             socket = websocket_rx.recv() => {
                 let Some(socket) = socket else {
                     anyhow::bail!("WebSocket channel closed");
                 };
-                websockets.push(socket);
+                let task = cello::asyncrt::spawn(socket);
+                websockets.push(Box::pin(async move {
+                    let _ = task.await;
+                }));
             }
             Some(()) = websockets.next(), if !websockets.is_empty() => {}
             _ = local_cache_prune.tick(), if local_cache_replication.is_some()
@@ -5888,10 +5901,13 @@ async fn async_main(
                     anyhow::bail!("outbound WebSocket channel closed");
                 };
                 let app = app.clone();
-                websockets.push(Box::pin(async move {
+                let task = cello::asyncrt::spawn(async move {
                     if let Err(error) = outbound_websocket_task(app, outbound).await {
                         cello::diagnostic!("cello outbound WebSocket failed: {error:#}");
                     }
+                });
+                websockets.push(Box::pin(async move {
+                    let _ = task.await;
                 }));
             }
             mode = shutdown_rx.recv() => break mode.unwrap_or(ShutdownMode::Handoff),

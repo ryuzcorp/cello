@@ -806,6 +806,11 @@ pub struct State {
     /// underneath it; a fence drains these to a failed response so a write is
     /// never acknowledged after the node loses authority.
     barriers: BTreeMap<OpId, Barrier>,
+    /// Secondary deterministic indices over `barriers` so per-cell and
+    /// per-request barrier lookups stay O(log N) instead of scanning all open
+    /// write barriers on every warm read.
+    barriers_by_cell: BTreeMap<CellId, Vec<OpId>>,
+    barrier_requests: BTreeMap<RequestId, usize>,
     /// Bucket-posture ownership reads in flight, keyed by the gate op that
     /// issued each read (the op its `OwnershipVerified` result carries).
     /// Concurrent proven gates on one cell and epoch share a read instead of
@@ -989,6 +994,8 @@ impl State {
             admitted_gates: BTreeSet::new(),
             admitted_gate_cells: BTreeMap::new(),
             barriers: BTreeMap::new(),
+            barriers_by_cell: BTreeMap::new(),
+            barrier_requests: BTreeMap::new(),
             verify_rounds: BTreeMap::new(),
             verify_rounds_by_cell: BTreeMap::new(),
             gate_pinned: BTreeSet::new(),
@@ -1246,14 +1253,7 @@ impl State {
                     cell: cell.clone(),
                     request: Some(request),
                     active_request_count,
-                    output_gate_count: self
-                        .barriers
-                        .values()
-                        .filter(|barrier| {
-                            matches!(&barrier.owner, GateOwner::Output(held) if held.request == request)
-                                || barrier.followers.iter().any(|held| held.request == request)
-                        })
-                        .count(),
+                    output_gate_count: self.barrier_requests.get(&request).copied().unwrap_or(0),
                     regular_websocket_count,
                     outbound_websocket_count,
                 });
@@ -3837,7 +3837,7 @@ impl State {
                 Some(Phase::Resident { epoch: current }) if *current == epoch
             ) {
                 let gate = self.op();
-                self.barriers.insert(
+                self.insert_barrier(
                     gate,
                     Barrier {
                         owner: GateOwner::Alarm {
@@ -6007,7 +6007,7 @@ impl State {
                 .values()
                 .any(|kind| matches!(kind, WebSocketKind::Regular | WebSocketKind::Outbound))
             && !matches!(cell.alarm, Some(AlarmState::Firing { .. }))
-            && !self.barriers.values().any(|barrier| barrier.cell == id)
+            && !self.cell_has_open_barrier(id)
     }
 
     /// The swap pump, run after every event once a generation change has
@@ -6337,15 +6337,19 @@ impl State {
     /// handoff can still prove and preserve that write for a later retry.
     fn cancel_cell_outputs(&mut self, id: &str, effects: &mut Vec<Effect>) {
         let outputs: Vec<OpId> = self
-            .barriers
-            .iter()
-            .filter(|(_, barrier)| {
-                barrier.cell == id && matches!(barrier.owner, GateOwner::Output(_))
+            .barriers_by_cell
+            .get(id)
+            .into_iter()
+            .flatten()
+            .copied()
+            .filter(|op| {
+                self.barriers
+                    .get(op)
+                    .is_some_and(|barrier| matches!(barrier.owner, GateOwner::Output(_)))
             })
-            .map(|(op, _)| *op)
             .collect();
         for op in outputs {
-            let Some(gate) = self.barriers.remove(&op) else {
+            let Some(gate) = self.remove_barrier(op) else {
                 continue;
             };
             let GateOwner::Output(owner) = gate.owner else {
@@ -6970,7 +6974,7 @@ impl State {
             || cell.swapping
             || cell.restart
             || !cell.requests.is_empty()
-            || self.barriers.values().any(|barrier| barrier.cell == id)
+            || self.cell_has_open_barrier(id)
             || (self.alarm_is_imminent(cell) && self.room_to_spare())
         {
             return false;
@@ -7103,7 +7107,7 @@ impl State {
                     }) else {
                         break;
                     };
-                    if self.barriers.values().any(|b| b.cell == candidate) {
+                    if self.cell_has_open_barrier(&candidate) {
                         break;
                     }
                     if !self.begin_park(&candidate, effects) {
@@ -7350,10 +7354,7 @@ impl State {
         // A write still on the output gate keeps its request pinned, so the
         // cell cannot be evicted before the write is proven durable. The unpin
         // moves to whichever path drains the last gate for this request.
-        if self.barriers.values().any(|barrier| {
-            matches!(&barrier.owner, GateOwner::Output(held) if held.request == request)
-                || barrier.followers.iter().any(|held| held.request == request)
-        }) {
+        if self.barrier_requests.contains_key(&request) {
             self.gate_pinned.insert(request);
             return;
         }
@@ -7414,13 +7415,19 @@ impl State {
         // Every other write still on the gate for this cell loses its runtime
         // here, so none of them may be acknowledged either.
         let doomed: Vec<OpId> = self
-            .barriers
-            .iter()
-            .filter(|(_, barrier)| barrier.cell == id && barrier.epoch == epoch)
-            .map(|(op, _)| *op)
+            .barriers_by_cell
+            .get(id)
+            .into_iter()
+            .flatten()
+            .copied()
+            .filter(|op| {
+                self.barriers
+                    .get(op)
+                    .is_some_and(|barrier| barrier.epoch == epoch)
+            })
             .collect();
         for op in doomed {
-            let Some(gate) = self.barriers.remove(&op) else {
+            let Some(gate) = self.remove_barrier(op) else {
                 continue;
             };
             match gate.owner {
@@ -7659,6 +7666,8 @@ impl State {
         // answer: a late read result finds no round and releases nothing.
         self.verify_rounds.clear();
         self.verify_rounds_by_cell.clear();
+        self.barriers_by_cell.clear();
+        self.barrier_requests.clear();
         for (_, gate) in std::mem::take(&mut self.barriers) {
             // An alarm has no output to fail, and unlike `reset_cell` it is not
             // replayed either. The per-cell teardown below retires its firing

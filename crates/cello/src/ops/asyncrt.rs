@@ -484,10 +484,21 @@ pub fn interval_at(start_ms: u64, period: Duration) -> Interval {
     }
 }
 
+/// A host HTTP response transferred directly into V8 without JSON encoding or
+/// parsing the status, headers, or body bytes.
+pub struct EncodedHttpResponse {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+    pub stream_id: Option<u64>,
+    pub ws_target_json: Option<String>,
+}
+
 /// The output of one asynchronous JavaScript operation.
 pub enum OpOut {
     Str(String),
     Bytes(Vec<u8>),
+    HttpResponse(Box<EncodedHttpResponse>),
     /// A teardown (background expiry, shutdown) settled the op without
     /// touching JavaScript: the resolver is dropped, the promise stays
     /// pending, and the retiring entry drops it with the isolate. Used

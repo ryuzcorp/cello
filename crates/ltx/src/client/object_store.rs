@@ -936,8 +936,13 @@ impl ReplicaClient for ObjectStoreClient {
         max_txid: TXID,
         data: &[u8],
     ) -> Result<FileInfo> {
-        self.write_ltx_bytes(level, min_txid, max_txid, bytes::Bytes::copy_from_slice(data))
-            .await
+        self.write_ltx_bytes(
+            level,
+            min_txid,
+            max_txid,
+            bytes::Bytes::copy_from_slice(data),
+        )
+        .await
     }
 
     async fn write_ltx_bytes(
@@ -1449,13 +1454,7 @@ impl SyncRangeTransport {
         Ok(Self { tx })
     }
 
-    fn get(
-        &self,
-        url: &str,
-        headers: http::HeaderMap,
-        offset: u64,
-        len: u64,
-    ) -> Result<Vec<u8>> {
+    fn get(&self, url: &str, headers: http::HeaderMap, offset: u64, len: u64) -> Result<Vec<u8>> {
         let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
         self.tx
             .send(S3RangeRequest {

@@ -55,16 +55,44 @@ static_source!(BYTE_STREAMS_SOURCE, "web/byte_streams.js");
 static_source!(SET_IMMEDIATE_SOURCE, "web/set_immediate.js");
 static_source!(URL_PATTERN_SOURCE, "web/url_pattern.js");
 
+/// Bounded process-wide V8 bytecode cache for ES modules (user Worker bundles
+/// and internal shims). Keyed by `(sha256_head(origin), sha256_head(source))`
+/// so identical bundle modules across cell isolates skip re-lexing and
+/// re-parsing on every cold isolate build.
+type ModuleCodeCache = std::collections::HashMap<(u64, u64), std::sync::Arc<Vec<u8>>>;
+
+const MODULE_CODE_CACHE_MAX_ENTRIES: usize = 512;
+
+fn module_code_cache() -> &'static std::sync::Mutex<ModuleCodeCache> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<ModuleCodeCache>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+
+fn module_cache_key(name: &str, src: &str) -> (u64, u64) {
+    use sha2::{Digest as _, Sha256};
+    let mut h = Sha256::new();
+    h.update((name.len() as u64).to_le_bytes());
+    h.update(name.as_bytes());
+    h.update((src.len() as u64).to_le_bytes());
+    h.update(src.as_bytes());
+    let digest = h.finalize();
+    let lo = u64::from_le_bytes(digest[0..8].try_into().unwrap());
+    let hi = u64::from_le_bytes(digest[8..16].try_into().unwrap());
+    (lo, hi)
+}
+
 pub(super) fn compile_module<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     name: &str,
     src: &str,
 ) -> Option<v8::Local<'s, v8::Module>> {
-    let name = v8::String::new(scope, name)?;
+    use v8::script_compiler::{CachedData, CompileOptions, NoCacheReason, Source};
+    let name_v8 = v8::String::new(scope, name)?;
     let source = v8::String::new(scope, src)?;
     let origin = v8::ScriptOrigin::new(
         scope,
-        name.into(),
+        name_v8.into(),
         0,
         0,
         false,
@@ -75,8 +103,50 @@ pub(super) fn compile_module<'s>(
         true,
         None,
     );
-    let mut src = v8::script_compiler::Source::new(source, Some(&origin));
-    v8::script_compiler::compile_module(scope, &mut src)
+    // Only cache non-trivial modules (> 512 bytes) so tiny dynamic wrapper
+    // stubs don't thrash the cache.
+    if src.len() < 512 {
+        let mut s = Source::new(source, Some(&origin));
+        return v8::script_compiler::compile_module(scope, &mut s);
+    }
+    let key = module_cache_key(name, src);
+    let cached = module_code_cache().lock().unwrap().get(&key).cloned();
+    if let Some(bytes) = cached {
+        let data = CachedData::new(&bytes);
+        let mut s = Source::new_with_cached_data(source, Some(&origin), data);
+        let module = v8::script_compiler::compile_module2(
+            scope,
+            &mut s,
+            CompileOptions::ConsumeCodeCache,
+            NoCacheReason::NoReason,
+        )?;
+        if !s.get_cached_data().is_some_and(|d| d.rejected()) {
+            return Some(module);
+        }
+        // Cache rejected (e.g. snapshot/V8 flag mismatch): overwrite below.
+        if let Some(fresh) = module.get_unbound_module_script(scope).create_code_cache() {
+            module_code_cache()
+                .lock()
+                .unwrap()
+                .insert(key, std::sync::Arc::new(fresh.to_vec()));
+        }
+        return Some(module);
+    }
+    let mut s = Source::new(source, Some(&origin));
+    let module = v8::script_compiler::compile_module2(
+        scope,
+        &mut s,
+        CompileOptions::NoCompileOptions,
+        NoCacheReason::NoReason,
+    )?;
+    if let Some(data) = module.get_unbound_module_script(scope).create_code_cache() {
+        let mut cache = module_code_cache().lock().unwrap();
+        if cache.len() >= MODULE_CODE_CACHE_MAX_ENTRIES {
+            cache.clear();
+        }
+        cache.insert(key, std::sync::Arc::new(data.to_vec()));
+    }
+    Some(module)
 }
 
 /// Compile a bundle module with the identity workerd's selected module
@@ -710,7 +780,9 @@ fn lazy_global_getter(
     let group = &LAZY_GLOBALS[index as usize];
     let code = v8_strings::source(scope, group.source);
     let arguments = internal_arguments(scope);
-    let exports = super::bootstrap::run_internal_script(scope, None, code, &arguments).unwrap();
+    let exports =
+        super::bootstrap::run_internal_script_lazy_cached(scope, group.names[0], code, &arguments)
+            .unwrap();
     let exports: v8::Local<v8::Object> = exports.try_into().unwrap();
     // The group's other names are still lazy; define them now or reading one
     // would compile the same script again. Not this one — V8 asserts the
@@ -785,7 +857,8 @@ fn install_lazy_module(scope: &mut v8::PinScope, spec: &str) -> Option<&'static 
     }
     let code = v8_strings::source(scope, module.source);
     let arguments = internal_arguments(scope);
-    super::bootstrap::run_internal_script(scope, None, code, &arguments).ok()?;
+    super::bootstrap::run_internal_script_lazy_cached(scope, module.global, code, &arguments)
+        .ok()?;
     Some(module)
 }
 

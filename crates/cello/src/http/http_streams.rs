@@ -1946,6 +1946,47 @@ fn joinable_worker_target(
 /// for real DO responses. `ws_target` is carried by the paths that can answer
 /// with a WebSocket upgrade: a Durable Object call, a service-binding call,
 /// and a loaded-worker fetch.
+pub(crate) fn encode_http_response_native(
+    mut response: HttpResponse,
+    ws_target: bool,
+    stream_service: &Arc<HttpStreamService>,
+) -> Result<crate::asyncrt::OpOut, String> {
+    let ws_target_json = if ws_target {
+        let target = match response.websocket.take() {
+            Some(HttpResponseWebSocket::Cell(target)) if target.tunnel.is_none() => {
+                let mut target = target;
+                target.bind = crate::js::ws_mint_bind_token(target.id);
+                Some(target)
+            }
+            Some(HttpResponseWebSocket::Cell(target)) => Some(target),
+            Some(HttpResponseWebSocket::Worker(worker)) => joinable_worker_target(worker),
+            _ => None,
+        };
+        target.and_then(|t| serde_json::to_string(&t).ok())
+    } else {
+        None
+    };
+    let (stream_id, body) = if let Some(stream) = response.stream.take() {
+        let Some(stream_id) = stream_service.register_source(HttpStreamSource::Stream(stream))
+        else {
+            return Err(HTTP_STREAM_REGISTRATION_CLOSED.into());
+        };
+        (Some(stream_id), Vec::new())
+    } else {
+        (None, response.body)
+    };
+    Ok(crate::asyncrt::OpOut::HttpResponse(Box::new(
+        crate::asyncrt::EncodedHttpResponse {
+            status: response.status,
+            headers: response.headers,
+            body,
+            stream_id,
+            ws_target_json,
+        },
+    )))
+}
+
+#[allow(dead_code)]
 pub(crate) fn encode_http_response(
     mut response: HttpResponse,
     ws_target: bool,

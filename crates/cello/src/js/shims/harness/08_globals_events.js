@@ -1691,8 +1691,8 @@ __cello.__readResponse = (r) => {
       status: r.status,
       bodyBytes: new Uint8Array(),
       bodyStreamId,
-      headersJson: JSON.stringify(Array.from(r.headers)),
-      wsTargetJson: JSON.stringify(wsTarget),
+      headers: Array.from(r.headers),
+      wsTargetJson: wsTarget ? JSON.stringify(wsTarget) : null,
       workerSocketId,
     };
   }
@@ -1702,8 +1702,8 @@ __cello.__readResponse = (r) => {
     status: r.status,
     bodyBytes: bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes),
     bodyStreamId: 0,
-    headersJson: JSON.stringify(Array.from(r.headers)),
-    wsTargetJson: JSON.stringify(wsTarget),
+    headers: Array.from(r.headers),
+    wsTargetJson: wsTarget ? JSON.stringify(wsTarget) : null,
     workerSocketId,
   };
 };

@@ -594,6 +594,36 @@ class SqlStorage {
     if (this.#state._aborted) {
       throw new Error("the Durable Object was reset; this event's storage is closed");
     }
+    if (binds.length === 0) {
+      return new SqlCursor(__sql_cursor_start(this.#scope, query));
+    }
+    // Fast path: pass primitive and binary binds directly as a V8 Array to
+    // avoid JSON.stringify + serde_json::from_str on every sql.exec().
+    let fast = true;
+    for (let index = 0; index < binds.length; index++) {
+      const value = binds[index];
+      const t = typeof value;
+      if (
+        value === null ||
+        t === "undefined" ||
+        t === "boolean" ||
+        t === "number" ||
+        t === "string"
+      ) {
+        continue;
+      }
+      if (
+        value instanceof ArrayBuffer ||
+        ArrayBuffer.isView(value)
+      ) {
+        continue;
+      }
+      fast = false;
+      break;
+    }
+    if (fast) {
+      return new SqlCursor(__sql_cursor_start(this.#scope, query, binds));
+    }
     const jsonBinds = [];
     const byteBinds = [];
     for (let index = 0; index < binds.length; index++) {
@@ -963,7 +993,10 @@ class DurableObjectStorage {
     // transaction. Its promise completes without flushing a later scope.
     if (DurableObjectStorage.#transactionStatus(self)) return false;
     if (self._state && self._state._aborted) return false;
+    const dirty = __cello.__dirtyPutScopes;
+    if (dirty !== undefined && !dirty.has(self._scope)) return true;
     __storage_flush_pending_puts(self._scope);
+    if (dirty !== undefined) dirty.delete(self._scope);
     return true;
   }
   async get(k, options) {
@@ -1021,6 +1054,7 @@ class DurableObjectStorage {
       __storage_queue_put_serialized(this._scope, key,
                                      __storedBytes(val, error));
     }
+    (__cello.__dirtyPutScopes ??= new Set()).add(this._scope);
     await Promise.resolve();
     DurableObjectStorage.#flushPendingPuts(this);
   }
@@ -1067,6 +1101,7 @@ class DurableObjectStorage {
       for (const [key, bytes] of encoded)
         __storage_queue_put_serialized(self._scope, key, bytes);
     }
+    (__cello.__dirtyPutScopes ??= new Set()).add(self._scope);
   }
   async delete(k, options) {
     DurableObjectStorage.#assertTransactionActive(this, "delete");
@@ -1939,9 +1974,10 @@ class DurableObjectFacets {
           const { body, streamId, cancelUpload } = await __subrequestBody(request);
           let response;
           try {
-            response = JSON.parse(await __facet_fetch(
+            const rawFacet = await __facet_fetch(
               loader, className, manager._state._scope, record.owner, name, id,
-              propsSc, request.url, request.method, body, headers, streamId));
+              propsSc, request.url, request.method, body, headers, streamId);
+            response = typeof rawFacet === "string" ? JSON.parse(rawFacet) : rawFacet;
           } catch (error) {
             // A stub that throws before the call leaves the pump parked on a
             // write nobody reads: release the producer and the stream entry.
