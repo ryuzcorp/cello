@@ -518,12 +518,44 @@ pub async fn restore_timed_with_host_and_download_slots<C: ReplicaClient>(
     host: crate::LtxHost,
     download_slots: Arc<Semaphore>,
 ) -> Result<RestoreTimingStats> {
+    restore_timed_with_host_and_download_slots_sync(
+        client,
+        output_path,
+        txid,
+        host,
+        download_slots,
+        true,
+    )
+    .await
+}
+
+/// Like [`restore_timed_with_host_and_download_slots`], with configurable
+/// final `fsync` on the restored local database file. Ephemeral local cell
+/// restores pass `sync_file = false` (still atomic `tmp -> rename`) because
+/// bucket LTX files remain the crash-recovery source of truth.
+pub async fn restore_timed_with_host_and_download_slots_sync<C: ReplicaClient>(
+    client: &C,
+    output_path: impl AsRef<Path>,
+    txid: TXID,
+    host: crate::LtxHost,
+    download_slots: Arc<Semaphore>,
+    sync_file: bool,
+) -> Result<RestoreTimingStats> {
     let output_path = output_path.as_ref();
     ensure_restore_output_absent(&host, output_path)?;
     let plan_started = Instant::now();
     let infos = calc_restore_plan_with_slots(client, txid, download_slots.clone()).await?;
     let plan_us = plan_started.elapsed().as_micros() as u64;
-    restore_from_plan_inner(client, output_path, infos, host, download_slots, plan_us).await
+    restore_from_plan_inner(
+        client,
+        output_path,
+        infos,
+        host,
+        download_slots,
+        plan_us,
+        sync_file,
+    )
+    .await
 }
 
 /// Restores a database from a plan which [`calc_restore_plan`] produced.
@@ -539,7 +571,7 @@ pub async fn restore_from_plan_with_download_slots<C: ReplicaClient>(
     let output_path = output_path.as_ref();
     let host = crate::LtxHost::default();
     ensure_restore_output_absent(&host, output_path)?;
-    restore_from_plan_inner(client, output_path, plan, host, download_slots, 0).await
+    restore_from_plan_inner(client, output_path, plan, host, download_slots, 0, true).await
 }
 
 fn ensure_restore_output_absent(host: &crate::LtxHost, output_path: &Path) -> Result<()> {
@@ -578,6 +610,7 @@ async fn restore_from_plan_inner<C: ReplicaClient>(
     host: crate::LtxHost,
     download_slots: Arc<Semaphore>,
     plan_us: u64,
+    sync_file: bool,
 ) -> Result<RestoreTimingStats> {
     // Validate the whole plan before starting I/O. An invalid later entry must
     // not cause a partial download burst before the restore fails.
@@ -633,20 +666,30 @@ async fn restore_from_plan_inner<C: ReplicaClient>(
         return Err(Error::Other("no matching backup files available".into()));
     }
 
-    // Merge the files (compactor) and reconstruct the SQLite database image.
+    // Merge the files (compactor), reconstruct the SQLite database image, and
+    // write atomically on the blocking pool so CPU-bound LZ4/CRC64 work and
+    // local file I/O never stall Tokio async worker threads.
     let apply_started = Instant::now();
-    let image = build_database_image(&files)?;
-
-    // Create the parent directory if needed (replica.go:649-655).
-    if let Some(parent) = output_path.parent() {
-        if !parent.as_os_str().is_empty() {
-            host.create_dir_all(parent)?;
+    let output_owned = output_path.to_path_buf();
+    let host_for_apply = host.clone();
+    host.run_blocking(move || {
+        let image = build_database_image(&files)?;
+        if let Some(parent) = output_owned.parent() {
+            if !parent.as_os_str().is_empty() {
+                host_for_apply.create_dir_all(parent)?;
+            }
         }
-    }
-
-    // Output to a temp file & atomically rename (replica.go:657-694).
-    let tmp_output_path = append_ext(output_path, "tmp");
-    write_file_atomic(&host, &tmp_output_path, output_path, &image)?;
+        let tmp_output_path = append_ext(&output_owned, "tmp");
+        write_file_atomic(
+            &host_for_apply,
+            &tmp_output_path,
+            &output_owned,
+            &image,
+            sync_file,
+        )
+    })
+    .await
+    .map_err(|error| Error::Other(error.to_string().into()))??;
     let apply_us = apply_started.elapsed().as_micros() as u64;
 
     Ok(RestoreTimingStats {
@@ -683,24 +726,24 @@ pub async fn calc_restore_plan_with_slots<C: ReplicaClient>(
 ) -> Result<Vec<FileInfo>> {
     let mut infos: Vec<FileInfo> = Vec::new();
 
-    // Every level is independent. List them together instead of paying ten
-    // object-store round trips in series. The shared request slots keep a cold
-    // cohort from multiplying this fan-out by its activation count.
-    let levels: Vec<(i32, Vec<FileInfo>)> = stream::iter((0..=SNAPSHOT_LEVEL).rev())
-        .map(|level| {
-            let request_slots = request_slots.clone();
-            async move {
-                let _permit = request_slots
-                    .acquire_owned()
-                    .await
-                    .expect("restore request semaphore closed");
-                Ok::<_, Error>((level, client.ltx_files(level, TXID(0)).await?))
-            }
-        })
-        .buffered(RESTORE_PLAN_CONCURRENCY)
-        .try_collect()
-        .await?;
-    let mut levels = levels.into_iter().collect::<BTreeMap<_, _>>();
+    // List all levels in one backend request when supported, avoiding 10
+    // per-level requests. When the client serves from an in-memory EpochChain,
+    // skip acquiring a remote download slot so planning never head-of-line
+    // blocks behind active downloads.
+    let all_levels = if client.listings_are_cached() {
+        client.list_all_levels().await?
+    } else {
+        let _permit = request_slots
+            .acquire_owned()
+            .await
+            .expect("restore request semaphore closed");
+        client.list_all_levels().await?
+    };
+    let mut levels: BTreeMap<i32, Vec<FileInfo>> = all_levels
+        .into_iter()
+        .enumerate()
+        .map(|(level, files)| (level as i32, files))
+        .collect();
 
     // Start with the latest snapshot before the target TXID (replica.go:1430-1452).
     let snapshot_files = levels.remove(&SNAPSHOT_LEVEL).unwrap_or_default();
@@ -1028,11 +1071,14 @@ fn write_file_atomic(
     tmp_path: &Path,
     final_path: &Path,
     data: &[u8],
+    sync_file: bool,
 ) -> Result<()> {
     let result = (|| -> Result<()> {
         let mut file = host.create(tmp_path)?;
         file.write_all(data)?;
-        file.sync_all()?;
+        if sync_file {
+            file.sync_all()?;
+        }
         drop(file);
         host.rename(tmp_path, final_path)?;
         Ok(())

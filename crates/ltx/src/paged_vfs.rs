@@ -140,12 +140,12 @@ struct VfsAppData {
     open_files: std::sync::atomic::AtomicUsize,
     retired: std::sync::atomic::AtomicBool,
     /// Pages whose newest bytes the local main-db file already holds, shared
-    /// by every connection opened through this registration. Per-connection
-    /// sets would let a later connection re-fault the older cut page over a
-    /// page another connection already checkpointed — silent data rollback.
-    /// One registration serves one database, so registration scope is
-    /// database scope.
+    /// by every connection opened through this registration.
     hydrated: Arc<Mutex<HydratedSet>>,
+    /// Lock-free fast-path flag set once every page of the cut (`1..=commit`,
+    /// excluding the lock page) is locally hydrated. Cleared if `x_truncate`
+    /// shrinks below `commit`.
+    fully_hydrated: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// Our `sqlite3_file` subclass: SQLite reads `methods` (first field); the rest is
@@ -164,6 +164,8 @@ struct FileState {
     reader: Option<Arc<dyn PageReader>>,
     /// The registration's shared hydration set (see [`VfsAppData::hydrated`]).
     hydrated: Arc<Mutex<HydratedSet>>,
+    /// Lock-free mirror of `hydrated.counted >= total_cut_pages`.
+    fully_hydrated: Arc<std::sync::atomic::AtomicBool>,
     page_size: u32,
 }
 
@@ -205,60 +207,55 @@ unsafe fn x_read_inner(
         let ps = state.page_size.max(1) as i64;
         let first = (ofst / ps) as u32 + 1;
         let last = ((ofst + amt as i64 - 1) / ps) as u32 + 1;
-        for pgno in first..=last {
-            if state.hydrated.lock().unwrap().contains(&pgno) {
-                continue;
-            }
-            // The fetch runs without the lock, so a fault by one connection
-            // never stalls another's read of a hydrated page, and a
-            // background hydration step never stalls a foreground fault.
-            // Two faults of one run both fetch; the loser writes nothing.
-            let run = match reader.read_run(pgno) {
-                Ok(run) => run,
-                // The fill can complete while this fetch is in flight, and
-                // then the owner's epoch GC may delete the objects the fetch
-                // reads. The page is in the local file by then; read it there
-                // instead of failing the query.
-                Err(_) if state.hydrated.lock().unwrap().contains(&pgno) => continue,
-                Err(_) => return ffi::SQLITE_IOERR_READ,
-            };
-            let mut hydrated = state.hydrated.lock().unwrap();
-            if hydrated.contains(&pgno) {
-                continue;
-            }
-            // Absent in the cut. Past the commit (or the lock page) the
-            // sparse file's zeros stand; mark resolved so we do not re-fault.
-            // Inside it the map is broken — a plan starts with a snapshot,
-            // and a snapshot carries every page — and zeros would go out as
-            // data (a 2 GB opener two thirds holes, fleet 2026-09-02): fail
-            // the read instead.
-            let commit = reader.commit();
-            let lock = lock_pgno(ps as u32);
-            if run.is_empty() {
-                if pgno <= commit && pgno != lock {
-                    return ffi::SQLITE_IOERR_READ;
-                }
-                hydrated.insert_counted(pgno, commit, lock);
-                continue;
-            }
-            // Hydrate the whole run, except a page that already holds newer
-            // bytes (a checkpoint, or an earlier run) — the cut is older.
-            for (pgno_, page) in run {
-                if pgno_ != pgno && hydrated.contains(&pgno_) {
+        let commit = reader.commit();
+        let lock = lock_pgno(ps as u32);
+        let total = commit - u32::from(lock <= commit);
+        // Once the entire cut is hydrated, every page within `1..=commit` is
+        // already in the local file; skip the per-page mutex lock completely.
+        if !(last <= commit && state.fully_hydrated.load(Ordering::Acquire)) {
+            for pgno in first..=last {
+                if state.hydrated.lock().unwrap().contains(&pgno) {
                     continue;
                 }
-                let base = (*paged).base;
-                let write = (*base_methods(file)).xWrite.unwrap();
-                let rc = write(
-                    base,
-                    page.as_ptr() as *const c_void,
-                    page.len() as c_int,
-                    (pgno_ as i64 - 1) * ps,
-                );
-                if rc != ffi::SQLITE_OK {
-                    return rc;
+                let run = match reader.read_run(pgno) {
+                    Ok(run) => run,
+                    Err(_) if state.hydrated.lock().unwrap().contains(&pgno) => continue,
+                    Err(_) => return ffi::SQLITE_IOERR_READ,
+                };
+                let mut hydrated = state.hydrated.lock().unwrap();
+                if hydrated.contains(&pgno) {
+                    continue;
                 }
-                hydrated.insert_counted(pgno_, commit, lock);
+                if run.is_empty() {
+                    if pgno <= commit && pgno != lock {
+                        return ffi::SQLITE_IOERR_READ;
+                    }
+                    hydrated.insert_counted(pgno, commit, lock);
+                    if hydrated.counted >= total {
+                        state.fully_hydrated.store(true, Ordering::Release);
+                    }
+                    continue;
+                }
+                for (pgno_, page) in run {
+                    if pgno_ != pgno && hydrated.contains(&pgno_) {
+                        continue;
+                    }
+                    let base = (*paged).base;
+                    let write = (*base_methods(file)).xWrite.unwrap();
+                    let rc = write(
+                        base,
+                        page.as_ptr() as *const c_void,
+                        page.len() as c_int,
+                        (pgno_ as i64 - 1) * ps,
+                    );
+                    if rc != ffi::SQLITE_OK {
+                        return rc;
+                    }
+                    hydrated.insert_counted(pgno_, commit, lock);
+                }
+                if hydrated.counted >= total {
+                    state.fully_hydrated.store(true, Ordering::Release);
+                }
             }
         }
     }
@@ -290,6 +287,10 @@ unsafe extern "C" fn x_write(
         // the page into a hole the fault path never fills.
         if rc == ffi::SQLITE_OK {
             hydrated.mark_range(first, last, commit, lock);
+            let total = commit - u32::from(lock <= commit);
+            if hydrated.counted >= total {
+                state.fully_hydrated.store(true, Ordering::Release);
+            }
         }
         return rc;
     }
@@ -345,11 +346,12 @@ unsafe extern "C" fn x_truncate(file: *mut ffi::sqlite3_file, size: ffi::sqlite3
         let keep = ((size + ps - 1) / ps).max(0) as u32;
         let commit = reader.commit();
         let lock = lock_pgno(state.page_size.max(1));
-        state
-            .hydrated
-            .lock()
-            .unwrap()
-            .retain_above(keep, commit, lock);
+        let mut hydrated = state.hydrated.lock().unwrap();
+        hydrated.retain_above(keep, commit, lock);
+        let total = commit - u32::from(lock <= commit);
+        if hydrated.counted < total {
+            state.fully_hydrated.store(false, Ordering::Release);
+        }
     }
     let truncate = (*base_methods(file)).xTruncate.unwrap();
     truncate((*paged).base, size)
@@ -458,6 +460,7 @@ unsafe extern "C" fn x_open(
         vfs,
         reader,
         hydrated: app.hydrated.clone(),
+        fully_hydrated: app.fully_hydrated.clone(),
         page_size,
     }));
     app.open_files.fetch_add(1, Ordering::AcqRel);
@@ -550,11 +553,15 @@ pub fn register_paged_vfs(
         let Some(path) = full_pathname(base, path) else {
             return Err(crate::error::Error::Other("paged vfs path".into()));
         };
+        let commit = reader.commit();
+        let lock = lock_pgno(reader.page_size());
+        let total = commit - u32::from(lock <= commit);
         let app = Box::into_raw(Box::new(VfsAppData {
             base,
             path,
             reader,
             hydrated: Arc::new(Mutex::new(HydratedSet::default())),
+            fully_hydrated: Arc::new(std::sync::atomic::AtomicBool::new(total == 0)),
             open_files: std::sync::atomic::AtomicUsize::new(0),
             retired: std::sync::atomic::AtomicBool::new(false),
         }));

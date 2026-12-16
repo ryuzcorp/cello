@@ -164,7 +164,8 @@ pub(crate) struct Encoder<W> {
     pub(crate) trailer: Trailer,
     hash: Crc64,
     index: BTreeMap<u32, (u64, u64)>,
-    compressor: crate::lz4_block::Compressor,
+    compressor: Option<crate::lz4_block::Compressor>,
+    scratch: Vec<u8>,
     page_encoding: PageEncoding,
     bytes_written: u64,
     previous_page_number: u32,
@@ -174,21 +175,37 @@ pub(crate) struct Encoder<W> {
 
 impl<W: Write> Encoder<W> {
     pub(crate) fn new_legacy(writer: W) -> Self {
-        Self::new(writer, PageEncoding::LegacyFrame)
+        Self::new(writer, PageEncoding::LegacyFrame, None)
     }
 
     pub(crate) fn new_block(writer: W) -> Self {
-        Self::new(writer, PageEncoding::SizedBlock)
+        Self::new(writer, PageEncoding::SizedBlock, None)
     }
 
-    fn new(writer: W, page_encoding: PageEncoding) -> Self {
+    pub(crate) fn new_block_with_compressor(
+        writer: W,
+        compressor: crate::lz4_block::Compressor,
+    ) -> Self {
+        Self::new(writer, PageEncoding::SizedBlock, Some(compressor))
+    }
+
+    pub(crate) fn take_compressor(&mut self) -> Option<crate::lz4_block::Compressor> {
+        self.compressor.take()
+    }
+
+    fn new(
+        writer: W,
+        page_encoding: PageEncoding,
+        compressor: Option<crate::lz4_block::Compressor>,
+    ) -> Self {
         Self {
             writer,
             header: Header::default(),
             trailer: Trailer::default(),
             hash: Crc64::new(),
             index: BTreeMap::new(),
-            compressor: crate::lz4_block::Compressor::default(),
+            compressor,
+            scratch: Vec::new(),
             page_encoding,
             bytes_written: 0,
             previous_page_number: 0,
@@ -240,7 +257,7 @@ impl<W: Write> Encoder<W> {
         }
 
         let offset = self.bytes_written;
-        let compressed = match self.page_encoding {
+        match self.page_encoding {
             PageEncoding::LegacyFrame => {
                 if page.flags != 0 {
                     return Err(Error::LTXCorrupted);
@@ -256,21 +273,25 @@ impl<W: Write> Encoder<W> {
                 let mut encoder =
                     lz4_flex::frame::FrameEncoder::with_frame_info(frame_info, Vec::new());
                 encoder.write_all(data)?;
-                encoder.finish().map_err(|_| Error::LTXCorrupted)?
+                let compressed = encoder.finish().map_err(|_| Error::LTXCorrupted)?;
+                self.writer.write_all(&compressed)?;
+                self.bytes_written += compressed.len() as u64;
             }
             PageEncoding::SizedBlock => {
-                let compressed = self.compressor.compress(data);
+                let compressor = self
+                    .compressor
+                    .get_or_insert_with(crate::lz4_block::Compressor::default);
+                compressor.compress_into(data, &mut self.scratch);
                 page.flags |= PAGE_HEADER_FLAG_SIZE;
                 self.write_hashed(&page.marshal())?;
-                let size = u32::try_from(compressed.len())
+                let size = u32::try_from(self.scratch.len())
                     .map_err(|_| Error::LTXCorrupted)?
                     .to_be_bytes();
                 self.write_hashed(&size)?;
-                compressed
+                self.writer.write_all(&self.scratch)?;
+                self.bytes_written += self.scratch.len() as u64;
             }
-        };
-        self.writer.write_all(&compressed)?;
-        self.bytes_written += compressed.len() as u64;
+        }
         self.hash.update(data);
 
         self.previous_page_number = page.pgno;

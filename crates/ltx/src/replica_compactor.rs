@@ -201,38 +201,81 @@ impl<'a, C: ReplicaClient> ReplicaCompactor<'a, C> {
             .iter()
             .map(|file| (file.min_txid, file.max_txid))
             .collect();
-        let mut readers = Vec::with_capacity(source.len());
+        let mut readers: Vec<Option<Cursor<Vec<u8>>>> = vec![None; source.len()];
         let mut local_input_files = 0usize;
-        for file in &source {
-            let bytes = match &self.local_path {
-                Some(path) => {
-                    let filename = ltx_file_path(
-                        &path.to_string_lossy(),
-                        file.level as u32,
-                        file.min_txid,
-                        file.max_txid,
-                    );
-                    match self.host.read_file(filename).await {
-                        Ok(bytes) => {
-                            local_input_files += 1;
-                            bytes
+        let mut remote_indices = Vec::new();
+        if let Some(path) = &self.local_path {
+            // Batch all local L0 reads in one blocking job instead of up to
+            // 256 sequential spawn_blocking round-trips.
+            let local_specs: Vec<(usize, PathBuf)> = source
+                .iter()
+                .enumerate()
+                .map(|(i, file)| {
+                    (
+                        i,
+                        PathBuf::from(ltx_file_path(
+                            &path.to_string_lossy(),
+                            file.level as u32,
+                            file.min_txid,
+                            file.max_txid,
+                        )),
+                    )
+                })
+                .collect();
+            let host = self.host.clone();
+            let local_results = self
+                .host
+                .run_blocking(move || {
+                    let mut out = Vec::with_capacity(local_specs.len());
+                    for (i, filename) in local_specs {
+                        match host.read(&filename) {
+                            Ok(bytes) => out.push((i, Some(bytes))),
+                            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                                out.push((i, None))
+                            }
+                            Err(error) => return Err(Error::Io(error)),
                         }
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                            self.client
-                                .open_ltx_file(file.level, file.min_txid, file.max_txid)
-                                .await?
-                        }
-                        Err(error) => return Err(Error::Io(error)),
                     }
+                    Ok::<_, Error>(out)
+                })
+                .await
+                .map_err(|_| invalid("the compaction local read task panicked"))??;
+            for (i, maybe_bytes) in local_results {
+                match maybe_bytes {
+                    Some(bytes) => {
+                        local_input_files += 1;
+                        readers[i] = Some(Cursor::new(bytes));
+                    }
+                    None => remote_indices.push(i),
                 }
-                None => {
-                    self.client
-                        .open_ltx_file(file.level, file.min_txid, file.max_txid)
-                        .await?
-                }
-            };
-            readers.push(Cursor::new(bytes));
+            }
+        } else {
+            remote_indices.extend(0..source.len());
         }
+        if !remote_indices.is_empty() {
+            use futures_util::stream::{self, StreamExt as _, TryStreamExt as _};
+            let client = &self.client;
+            let fetched: Vec<(usize, Vec<u8>)> = stream::iter(remote_indices)
+                .map(|i| {
+                    let file = source[i].clone();
+                    async move {
+                        let bytes = client
+                            .open_ltx_file(file.level, file.min_txid, file.max_txid)
+                            .await?;
+                        Ok::<_, Error>((i, bytes))
+                    }
+                })
+                .buffer_unordered(16)
+                .try_collect()
+                .await?;
+            for (i, bytes) in fetched {
+                readers[i] = Some(Cursor::new(bytes));
+            }
+        }
+        let readers: Vec<Cursor<Vec<u8>>> = readers
+            .into_iter()
+            .map(|r| r.expect("every compaction input read"))
+            .collect();
 
         // The merge is pure CPU over as much as 64 MiB and must not hold a
         // runtime worker: a restart drain runs rounds back-to-back, and on a

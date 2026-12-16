@@ -39,6 +39,25 @@ pub trait HostFileIo: Send {
     fn write_all(&mut self, bytes: &[u8]) -> io::Result<()>;
     fn read_exact_at(&mut self, offset: u64, len: usize) -> io::Result<Vec<u8>>;
     fn sync_all(&mut self) -> io::Result<()>;
+    /// Flushes file data without forcing unrelated inode metadata updates
+    /// (`fdatasync` on Unix). Defaults to `sync_all` for custom/simulated hosts.
+    fn sync_data(&mut self) -> io::Result<()> {
+        self.sync_all()
+    }
+    /// Writes `bytes` at `offset` on an open read/write file handle.
+    fn write_all_at(&mut self, _offset: u64, _bytes: &[u8]) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "the host file does not support positional writes",
+        ))
+    }
+    /// Sets the file's logical length (used to preallocate WAL segments).
+    fn set_len(&mut self, _len: u64) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "the host file does not support resizing",
+        ))
+    }
     /// The file's current length, from the open handle (an `fstat`, not a
     /// path walk).
     fn file_len(&mut self) -> io::Result<u64>;
@@ -60,6 +79,18 @@ impl HostFile {
 
     pub fn sync_all(&mut self) -> io::Result<()> {
         self.inner.sync_all()
+    }
+
+    pub fn sync_data(&mut self) -> io::Result<()> {
+        self.inner.sync_data()
+    }
+
+    pub fn write_all_at(&mut self, offset: u64, bytes: &[u8]) -> io::Result<()> {
+        self.inner.write_all_at(offset, bytes)
+    }
+
+    pub fn set_len(&mut self, len: u64) -> io::Result<()> {
+        self.inner.set_len(len)
     }
 
     pub fn file_len(&mut self) -> io::Result<u64> {
@@ -89,6 +120,14 @@ pub trait FileSystem: Send + Sync {
     fn metadata(&self, path: &Path) -> io::Result<HostMetadata>;
     fn create(&self, path: &Path) -> io::Result<HostFile>;
     fn open(&self, path: &Path) -> io::Result<HostFile>;
+    /// Opens an existing or new file for read/write positional appends
+    /// (without truncating). Used by preallocated follower WAL segments.
+    fn open_rw(&self, _path: &Path) -> io::Result<HostFile> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "the filesystem does not support read/write open",
+        ))
+    }
     fn write(&self, path: &Path, bytes: &[u8]) -> io::Result<()>;
     fn sync_all(&self, path: &Path) -> io::Result<()>;
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()>;
@@ -136,6 +175,20 @@ impl HostFileIo for DirectFile {
 
     fn sync_all(&mut self) -> io::Result<()> {
         self.file.sync_all()
+    }
+
+    fn sync_data(&mut self) -> io::Result<()> {
+        self.file.sync_data()
+    }
+
+    fn write_all_at(&mut self, offset: u64, bytes: &[u8]) -> io::Result<()> {
+        use std::io::{Seek as _, SeekFrom, Write as _};
+        self.file.seek(SeekFrom::Start(offset))?;
+        self.file.write_all(bytes)
+    }
+
+    fn set_len(&mut self, len: u64) -> io::Result<()> {
+        self.file.set_len(len)
     }
 
     fn file_len(&mut self) -> io::Result<u64> {
@@ -196,6 +249,16 @@ impl FileSystem for DirectFileSystem {
         Ok(HostFile::from_io(DirectFile {
             file: std::fs::File::open(path)?,
         }))
+    }
+
+    fn open_rw(&self, path: &Path) -> io::Result<HostFile> {
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)?;
+        Ok(HostFile::from_io(DirectFile { file }))
     }
 
     fn write(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {

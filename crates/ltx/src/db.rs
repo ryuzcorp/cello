@@ -349,6 +349,17 @@ pub struct Db {
     wal_file: Option<crate::HostFile>,
     /// Last L0 `FileInfo` (db.go:99-102; only L0 is tracked in the one-shot).
     max_l0_file_info: Option<ltx::FileInfo>,
+    /// Whether `sync_inner` fsyncs each local L0 staging file before rename.
+    /// Defaults to `true` for standalone/CLI use; Cello sets `false` because
+    /// RPO=0 durability comes from follower/bucket replication and unclean
+    /// restarts wipe live local epochs (`prune_unclean_restart`).
+    pub sync_fsync: bool,
+    /// Reusable LZ4 block compressor for v0.5.2 L0 and snapshot encoding.
+    compressor: Option<crate::lz4_block::Compressor>,
+    /// The encoded bytes of the most recently captured L0 file, keyed by its
+    /// TXID, so callers (`sync_cell`, `ship_loop`) can upload/ship without
+    /// immediately re-opening and re-reading `<txid>.ltx` from disk.
+    last_l0_bytes: Option<(TXID, Vec<u8>)>,
 }
 
 /// DDL for the replication control tables managed inside each database:
@@ -456,6 +467,8 @@ impl Db {
             .map_err(sql_err)?;
         conn.pragma_update(None, "wal_autocheckpoint", 0)
             .map_err(sql_err)?;
+        conn.pragma_update(None, "synchronous", "NORMAL")
+            .map_err(sql_err)?;
 
         // Enable WAL; SQLite returns the new mode on success (db.go:849-853).
         let mode: String = conn
@@ -506,6 +519,9 @@ impl Db {
             l0_dir_ready: false,
             wal_file: None,
             max_l0_file_info: None,
+            sync_fsync: true,
+            compressor: None,
+            last_l0_bytes: None,
         };
 
         // Recover before any DDL can rewrite a torn header with reused salts,
@@ -996,8 +1012,9 @@ impl Db {
         // Write the baseline file atomically (db.go:1260-1286).
         let local_path = self.ltx_path(0, min_txid, max_txid);
         let tmp_path = format!("{local_path}.tmp");
-        let _ = write_file_atomic(&self.host, &tmp_path, &local_path, data)?;
+        let _ = write_file_atomic(&self.host, &tmp_path, &local_path, data, self.sync_fsync)?;
         self.last_l0_header = None;
+        self.last_l0_bytes = None;
         self.invalidate_pos_cache();
         Ok(())
     }
@@ -1054,6 +1071,81 @@ impl Db {
     /// capture loop. This function is synchronous as described in the module docs.
     pub fn sync(&mut self) -> Result<()> {
         self.sync_with_verify_hook(None, true)
+    }
+
+    /// Captures pending WAL pages into the next L0 LTX file without running a
+    /// non-emergency checkpoint inline. Returns `(orig_wal_size, new_wal_size,
+    /// synced)` so the caller can ship/upload the L0 first and then invoke
+    /// [`Self::run_deferred_checkpoint`] off the foreground ack critical path.
+    /// An emergency high-water WAL (4× `truncate_page_n`) still checkpoints
+    /// inline so WAL growth stays strictly bounded.
+    pub fn sync_without_checkpoint(&mut self) -> Result<(i64, i64, bool)> {
+        self.last_sync_timing = SyncTiming::default();
+        let phase = crate::host::telemetry_us();
+        self.ensure_control_tables()?;
+        let schema_done = crate::host::telemetry_us();
+        self.last_sync_timing.schema_check_us = schema_done.saturating_sub(phase);
+
+        self.ensure_wal_exists()?;
+        self.last_sync_timing.wal_exists_us =
+            crate::host::telemetry_us().saturating_sub(schema_done);
+        self.last_sync_timing.prepare_us = crate::host::telemetry_us().saturating_sub(phase);
+
+        let (orig_wal_size, new_wal_size, synced) = self.verify_and_sync(None)?;
+        if synced {
+            self.synced_since_checkpoint = true;
+        }
+        // Only run an emergency synchronous checkpoint if the WAL reached 4×
+        // the truncate threshold; ordinary checkpoints run via
+        // `run_deferred_checkpoint` after shipping/uploading.
+        if self.truncate_page_n > 0 {
+            let emergency = calc_wal_size(self.page_size, self.truncate_page_n.saturating_mul(4));
+            if new_wal_size >= emergency {
+                let phase = crate::host::telemetry_us();
+                self.checkpoint_if_needed(orig_wal_size, new_wal_size, false)?;
+                self.last_sync_timing.checkpoint_us =
+                    crate::host::telemetry_us().saturating_sub(phase);
+            }
+        }
+        let _ = self.pos()?;
+        Ok((orig_wal_size, new_wal_size, synced))
+    }
+
+    /// Runs the checkpoint policy deferred from [`Self::sync_without_checkpoint`].
+    pub fn run_deferred_checkpoint(
+        &mut self,
+        orig_wal_size: i64,
+        new_wal_size: i64,
+        timed_checkpoint: bool,
+    ) -> Result<()> {
+        let phase = crate::host::telemetry_us();
+        self.checkpoint_if_needed(orig_wal_size, new_wal_size, timed_checkpoint)?;
+        self.last_sync_timing.checkpoint_us = crate::host::telemetry_us().saturating_sub(phase);
+        let _ = self.pos()?;
+        Ok(())
+    }
+
+    /// Returns a clone of the encoded L0 bytes cached by the most recent
+    /// `sync_inner` if it matches `txid`, avoiding a disk open+read+close.
+    pub fn cached_l0_bytes(&self, txid: TXID) -> Option<&[u8]> {
+        self.last_l0_bytes
+            .as_ref()
+            .filter(|(cached, _)| *cached == txid)
+            .map(|(_, bytes)| bytes.as_slice())
+    }
+
+    /// Takes ownership of the encoded L0 bytes cached by the most recent
+    /// `sync_inner` if it matches `txid`.
+    pub fn take_last_l0_bytes(&mut self, txid: TXID) -> Option<Vec<u8>> {
+        if self
+            .last_l0_bytes
+            .as_ref()
+            .is_some_and(|(cached, _)| *cached == txid)
+        {
+            self.last_l0_bytes.take().map(|(_, bytes)| bytes)
+        } else {
+            None
+        }
     }
 
     /// `sync` for the capture that precedes a handoff: it skips the
@@ -1505,7 +1597,20 @@ impl Db {
     /// that were read. The geometric window keeps parsing linear overall and
     /// reads at most one prior window past the valid end. The returned byte
     /// count includes that discarded probe for an honest I/O ledger.
-    fn read_valid_wal_image(&mut self, info: &SyncInfo, start: usize) -> Result<(WalImage, usize)> {
+    #[allow(clippy::type_complexity)]
+    fn read_valid_wal_image(
+        &mut self,
+        info: &SyncInfo,
+        start: usize,
+    ) -> Result<(
+        WalImage,
+        HashMap<u32, i64>,
+        i64,
+        u32,
+        u32,
+        u32,
+        usize,
+    )> {
         let frame_size = self.page_size as usize + WAL_FRAME_HEADER_SIZE;
         let offset = info.offset;
         let salt1 = info.salt1;
@@ -1525,7 +1630,9 @@ impl Db {
             let mut bytes = file.read_exact_at(0, WAL_HEADER_SIZE)?;
             let mut read_bytes = bytes.len();
             let mut cursor = start;
-            let mut target_frames = 1_usize;
+            // Start with 16 frames (covers prev_frame + typical multi-frame
+            // commit in a single pread instead of always taking >=2 reads).
+            let mut target_frames = 16_usize;
             loop {
                 let target_end = start
                     .saturating_add(target_frames.saturating_mul(frame_size))
@@ -1537,7 +1644,7 @@ impl Db {
                     cursor = target_end;
                 }
 
-                let valid_end = {
+                let (page_map, max_offset, wal_commit, rd_salt1, rd_salt2, valid_end) = {
                     let parsed = if offset == WAL_HEADER_SIZE as i64 {
                         WalReader::new(&bytes)
                     } else if tail_base == 0 {
@@ -1554,14 +1661,17 @@ impl Db {
                     let mut reader = parsed.map_err(|error| {
                         std::io::Error::new(std::io::ErrorKind::InvalidData, error.to_string())
                     })?;
-                    reader.page_map().map_err(|error| {
-                        std::io::Error::new(std::io::ErrorKind::InvalidData, error.to_string())
-                    })?;
-                    if reader.offset() == 0 {
+                    let (page_map, max_offset, wal_commit) =
+                        reader.page_map().map_err(|error| {
+                            std::io::Error::new(std::io::ErrorKind::InvalidData, error.to_string())
+                        })?;
+                    let (rd_salt1, rd_salt2) = reader.salt();
+                    let valid_end = if reader.offset() == 0 {
                         WAL_HEADER_SIZE
                     } else {
                         reader.offset() as usize + frame_size
-                    }
+                    };
+                    (page_map, max_offset, wal_commit, rd_salt1, rd_salt2, valid_end)
                 };
 
                 if valid_end < cursor {
@@ -1577,6 +1687,11 @@ impl Db {
                             tail_base,
                             file_len,
                         },
+                        page_map,
+                        max_offset,
+                        wal_commit,
+                        rd_salt1,
+                        rd_salt2,
                         read_bytes,
                     ));
                 }
@@ -1587,6 +1702,11 @@ impl Db {
                             tail_base,
                             file_len,
                         },
+                        page_map,
+                        max_offset,
+                        wal_commit,
+                        rd_salt1,
+                        rd_salt2,
                         read_bytes,
                     ));
                 }
@@ -1633,6 +1753,8 @@ impl Db {
         // unchanged. An I/O race or a previous-frame mismatch falls back to
         // the full read the port always did.
         let frame_size_bytes = self.page_size as i64 + WAL_FRAME_HEADER_SIZE as i64;
+        type ParsedWal = (HashMap<u32, i64>, i64, u32, u32, u32);
+        let mut pre_parsed: Option<ParsedWal> = None;
         let mut wal = if info.snapshotting {
             self.last_sync_timing.wal_read_kind = 1;
             let bytes = self.host.read(&self.wal_path())?;
@@ -1646,11 +1768,12 @@ impl Db {
                 (info.offset - frame_size_bytes) as usize
             };
             match self.read_valid_wal_image(&info, start) {
-                Ok((image, read_bytes)) => {
+                Ok((image, page_map, max_offset, wal_commit, rd_salt1, rd_salt2, read_bytes)) => {
                     self.last_sync_timing.wal_read_kind =
                         if start == WAL_HEADER_SIZE { 2 } else { 0 };
                     self.last_sync_timing.wal_read_bytes = read_bytes as u64;
                     self.last_sync_timing.wal_len_bytes = image.file_len as u64;
+                    pre_parsed = Some((page_map, max_offset, wal_commit, rd_salt1, rd_salt2));
                     image
                 }
                 Err(_) => {
@@ -1673,40 +1796,38 @@ impl Db {
         };
         let phase = crate::host::telemetry_us();
 
-        // Choose the WAL reader start: from the header, or seek to info.offset.
-        // A previous-frame mismatch falls back to a full read (snapshot),
-        // mirroring NewWALReaderWithOffset's PrevFrameMismatchError handling
-        // (db.go:1565-1581).
-        // A previous-frame mismatch restarts the read from the header. The
-        // sparse tail image is zero-filled below `start`, so a from-header
-        // reader over it would see no valid frame and report "nothing to
-        // capture" — a silent miss the ship loop would then credit. The
-        // mismatch path therefore re-reads the complete WAL first, which is
-        // exactly the port's former full-read behavior on this branch.
-        let mismatch = !(info.offset == WAL_HEADER_SIZE as i64)
-            && matches!(
-                wal.reader_at(info.offset, info.salt1, info.salt2),
-                Err(crate::wal::WalError::PrevFrameMismatch)
-            );
-        if mismatch {
-            info.offset = WAL_HEADER_SIZE as i64;
-            if self.last_sync_timing.wal_read_kind == 0 {
-                let bytes = self.host.read(&self.wal_path())?;
-                self.last_sync_timing.wal_read_kind = 3;
-                self.last_sync_timing.wal_read_bytes = bytes.len() as u64;
-                self.last_sync_timing.wal_len_bytes = bytes.len() as u64;
-                self.last_sync_timing.wal_image_bytes = bytes.len() as u64;
-                wal = WalImage::whole(bytes);
-            }
-        }
-        let mut rd = if info.offset == WAL_HEADER_SIZE as i64 {
-            WalReader::new(&wal.bytes).map_err(Error::from)?
-        } else {
-            wal.reader_at(info.offset, info.salt1, info.salt2)
-                .map_err(Error::from)?
-        };
+        let (page_map, max_offset, wal_commit, rd_salt1, rd_salt2) =
+            if let Some(parsed) = pre_parsed {
+                parsed
+            } else {
+                let mismatch = !(info.offset == WAL_HEADER_SIZE as i64)
+                    && matches!(
+                        wal.reader_at(info.offset, info.salt1, info.salt2),
+                        Err(crate::wal::WalError::PrevFrameMismatch)
+                    );
+                if mismatch {
+                    info.offset = WAL_HEADER_SIZE as i64;
+                    if self.last_sync_timing.wal_read_kind == 0 {
+                        let bytes = self.host.read(&self.wal_path())?;
+                        self.last_sync_timing.wal_read_kind = 3;
+                        self.last_sync_timing.wal_read_bytes = bytes.len() as u64;
+                        self.last_sync_timing.wal_len_bytes = bytes.len() as u64;
+                        self.last_sync_timing.wal_image_bytes = bytes.len() as u64;
+                        wal = WalImage::whole(bytes);
+                    }
+                }
+                let mut rd = if info.offset == WAL_HEADER_SIZE as i64 {
+                    WalReader::new(&wal.bytes).map_err(Error::from)?
+                } else {
+                    wal.reader_at(info.offset, info.salt1, info.salt2)
+                        .map_err(Error::from)?
+                };
 
-        let (page_map, max_offset, wal_commit) = rd.page_map().map_err(Error::from)?;
+                let (page_map, max_offset, wal_commit) = rd.page_map().map_err(Error::from)?;
+                let (rd_salt1, rd_salt2) = rd.salt();
+                (page_map, max_offset, wal_commit, rd_salt1, rd_salt2)
+            };
+
         if wal_commit > 0 {
             commit = wal_commit;
         }
@@ -1732,17 +1853,6 @@ impl Db {
             return Ok(false);
         }
 
-        let (rd_salt1, rd_salt2) = rd.salt();
-
-        // Build the page set for the encoder.
-        let pages: Vec<(u32, Vec<u8>)> = if info.snapshotting {
-            self.collect_snapshot_pages(&wal, &page_map, commit)?
-        } else {
-            self.collect_wal_pages(&wal, &page_map, info.prev_commit, commit)?
-        };
-        self.last_sync_timing.map_collect_us = crate::host::telemetry_us().saturating_sub(phase);
-        let phase = crate::host::telemetry_us();
-
         let header = ltx::Header {
             version: ltx::VERSION,
             flags: ltx::HEADER_FLAG_NO_CHECKSUM,
@@ -1759,12 +1869,66 @@ impl Db {
             node_id: 0,
         };
 
-        // Encode the LTX file (with HeaderFlagNoChecksum, so post-apply is 0).
-        let encoded = ltx::encode_file(&header, &pages, 0)?;
+        // Stream pages directly into the reusable v0.5.2 SizedBlock encoder
+        // (no intermediate Vec<(u32, Vec<u8>)> page copies, no per-page LZ4
+        // frame allocations).
+        let lock = lock_pgno(self.page_size);
+        let pgnos: Vec<u32> = if info.snapshotting {
+            Vec::new()
+        } else {
+            let mut pgnos: Vec<u32> = page_map.keys().copied().collect();
+            if commit > info.prev_commit {
+                for pgno in (info.prev_commit + 1)..=commit {
+                    if pgno != lock && !page_map.contains_key(&pgno) {
+                        pgnos.push(pgno);
+                    }
+                }
+            }
+            pgnos.sort_unstable();
+            pgnos
+        };
+        self.last_sync_timing.map_collect_us = crate::host::telemetry_us().saturating_sub(phase);
+        let phase = crate::host::telemetry_us();
+
+        let compressor = self.compressor.take().unwrap_or_default();
+        let mut encoder =
+            crate::codec::Encoder::new_block_with_compressor(Vec::with_capacity(4096), compressor);
+        let mut db_page_buf = Vec::new();
+        let encode_result: Result<()> = (|| {
+            encoder.encode_header(header)?;
+            if info.snapshotting {
+                for pgno in (1..=commit).filter(|p| *p != lock) {
+                    let page_slice: &[u8] = match page_map.get(&pgno) {
+                        Some(&offset) => wal.page_slice(offset, self.page_size)?,
+                        None => {
+                            self.read_db_page_into(pgno, &mut db_page_buf)?;
+                            &db_page_buf
+                        }
+                    };
+                    encoder.encode_page(ltx::PageHeader { pgno, flags: 0 }, page_slice)?;
+                }
+            } else {
+                for pgno in pgnos {
+                    let page_slice: &[u8] = match page_map.get(&pgno) {
+                        Some(&offset) => wal.page_slice(offset, self.page_size)?,
+                        None => {
+                            self.read_db_page_into(pgno, &mut db_page_buf)?;
+                            &db_page_buf
+                        }
+                    };
+                    encoder.encode_page(ltx::PageHeader { pgno, flags: 0 }, page_slice)?;
+                }
+            }
+            encoder.close(0)?;
+            Ok(())
+        })();
+        self.compressor = encoder.take_compressor();
+        encode_result?;
+        let encoded = encoder.writer;
         self.last_sync_timing.ltx_encode_us = crate::host::telemetry_us().saturating_sub(phase);
         let phase = crate::host::telemetry_us();
 
-        // Atomic tmp → fsync → rename (db.go:1609-1685).
+        // Atomic tmp → (optional fsync) → rename (db.go:1609-1685).
         let tmp_filename = format!("{filename}.tmp");
         let parent = Path::new(&tmp_filename).parent().map(Path::to_path_buf);
         if !self.l0_dir_ready {
@@ -1773,17 +1937,14 @@ impl Db {
             }
             self.l0_dir_ready = true;
         }
-        // On rename failure, clear the L0 cache + invalidate pos
-        // (db.go:1680-1684); the error path below does that. A directory
-        // that vanished under a ready flag is recreated once and the cut
-        // retried, so the flag saves a `mkdir` per sync without trusting it.
+        let sync_fsync = self.sync_fsync;
         self.last_sync_timing.fsync_us =
-            match write_file_atomic(&self.host, &tmp_filename, &filename, &encoded) {
+            match write_file_atomic(&self.host, &tmp_filename, &filename, &encoded, sync_fsync) {
                 Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
                     if let Some(parent) = &parent {
                         self.host.create_dir_all(parent)?;
                     }
-                    write_file_atomic(&self.host, &tmp_filename, &filename, &encoded)?
+                    write_file_atomic(&self.host, &tmp_filename, &filename, &encoded, sync_fsync)?
                 }
                 other => other?,
             };
@@ -1816,13 +1977,15 @@ impl Db {
         ));
 
         // Update the L0 file-info cache and the cached position (db.go:1687-1702).
+        let encoded_len = encoded.len() as i64;
+        self.last_l0_bytes = Some((tx_id, encoded));
         self.max_l0_file_info = Some(ltx::FileInfo {
             level: 0,
             min_txid: tx_id,
             max_txid: tx_id,
             pre_apply_checksum: 0,
             post_apply_checksum: 0,
-            size: encoded.len() as i64,
+            size: encoded_len,
             created_at: Some(system_time_from_unix_millis(self.host.now_unix_millis())),
         });
         // The encoder's post-apply pos: for a NoChecksum file the post-apply
@@ -1841,66 +2004,9 @@ impl Db {
         Ok(true)
     }
 
-    /// Collects the page set for an incremental sync, in ascending page-number
-    /// order. Pages absent from the WAL growth range come from the database file
-    /// (Litestream #1292 / cello #150).
-    fn collect_wal_pages(
-        &self,
-        wal: &WalImage,
-        page_map: &HashMap<u32, i64>,
-        prev_commit: u32,
-        commit: u32,
-    ) -> Result<Vec<(u32, Vec<u8>)>> {
-        let mut pgnos: Vec<u32> = page_map.keys().copied().collect();
-        let lock = lock_pgno(self.page_size);
-        if commit > prev_commit {
-            for pgno in (prev_commit + 1)..=commit {
-                if pgno != lock && !page_map.contains_key(&pgno) {
-                    pgnos.push(pgno);
-                }
-            }
-        }
-        pgnos.sort_unstable();
-
-        let mut out = Vec::with_capacity(pgnos.len());
-        for pgno in pgnos {
-            let data = match page_map.get(&pgno) {
-                Some(&offset) => wal.page(offset, self.page_size)?,
-                None => self.read_db_page(pgno)?,
-            };
-            out.push((pgno, data));
-        }
-        Ok(out)
-    }
-
-    /// Collects the full page set for a snapshot: every page `1..=commit`
-    /// (skipping the lock page), reading from the WAL where present, else the DB
-    /// file. Ported from `DB.writeLTXFromDB` (db.go:1725-1770).
-    fn collect_snapshot_pages(
-        &self,
-        wal: &WalImage,
-        page_map: &HashMap<u32, i64>,
-        commit: u32,
-    ) -> Result<Vec<(u32, Vec<u8>)>> {
-        let lock = lock_pgno(self.page_size);
-        let mut out = Vec::with_capacity(commit as usize);
-        for pgno in (1..=commit).filter(|pgno| *pgno != lock) {
-            let data = match page_map.get(&pgno) {
-                Some(&offset) => wal.page(offset, self.page_size)?,
-                None => self.read_db_page(pgno)?,
-            };
-            out.push((pgno, data));
-        }
-        Ok(out)
-    }
-
-    /// Reads one page of the main database through the connection's VFS file,
-    /// never through a host read of the path. A paged cell's file is a sparse
-    /// cache of its cut, and the host read returned every unfaulted page as
-    /// zeros: each paged epoch's opener snapshot shipped holes, and the next
-    /// epoch restored a database whose integrity_check named every overflow
-    /// chain (fleet, 2026-09-02). The VFS faults the page in instead.
-    fn read_db_page(&self, pgno: u32) -> Result<Vec<u8>> {
+    /// Reads one page of the main database through the connection's VFS file
+    /// into a reusable buffer.
+    fn read_db_page_into(&self, pgno: u32, page: &mut Vec<u8>) -> Result<()> {
         let mut file: *mut ffi::sqlite3_file = std::ptr::null_mut();
         // SAFETY: `conn` is open, and FILE_POINTER hands out the main file,
         // which lives as long as the connection.
@@ -1916,7 +2022,7 @@ impl Db {
             return Err(std::io::Error::other("no main database file").into());
         }
         let n = self.page_size as usize;
-        let mut page = vec![0u8; n];
+        page.resize(n, 0);
         let offset = i64::from(pgno - 1) * i64::from(self.page_size);
         // SAFETY: `file` is the live main file and `page` holds `n` bytes.
         let rc = unsafe {
@@ -1926,6 +2032,12 @@ impl Db {
         if rc != ffi::SQLITE_OK {
             return Err(std::io::Error::other(format!("read page {pgno}: sqlite rc {rc}")).into());
         }
+        Ok(())
+    }
+
+    fn read_db_page(&self, pgno: u32) -> Result<Vec<u8>> {
+        let mut page = Vec::new();
+        self.read_db_page_into(pgno, &mut page)?;
         Ok(page)
     }
 
@@ -2302,18 +2414,6 @@ impl Db {
         };
         let (salt1, salt2) = rd.salt();
 
-        let pages = self.collect_snapshot_pages(&wal, &page_map, commit)?;
-
-        // A snapshot tracks the rolling post-apply checksum (MinTXID==1, no
-        // NoChecksum flag) — compute it the way decode_file verifies it.
-        let lock = lock_pgno(self.page_size);
-        let mut rolling: crate::Checksum = crate::CHECKSUM_FLAG;
-        for (p, d) in &pages {
-            if *p != lock {
-                rolling = crate::CHECKSUM_FLAG | (rolling ^ ltx::checksum_page(*p, d));
-            }
-        }
-
         let header = ltx::Header {
             version: ltx::VERSION,
             flags: 0,
@@ -2330,8 +2430,32 @@ impl Db {
             node_id: 0,
         };
 
-        let encoded = ltx::encode_file(&header, &pages, rolling)?;
-        w.write_all(&encoded)?;
+        // Stream pages one by one directly into the writer so peak snapshot
+        // memory stays O(1 page) instead of 2× DB size, and bounded writers
+        // abort immediately when over budget.
+        let lock = lock_pgno(self.page_size);
+        let mut rolling: crate::Checksum = crate::CHECKSUM_FLAG;
+        let compressor = self.compressor.take().unwrap_or_default();
+        let mut encoder = crate::codec::Encoder::new_block_with_compressor(&mut *w, compressor);
+        let mut db_page_buf = Vec::new();
+        let encode_result: Result<()> = (|| {
+            encoder.encode_header(header)?;
+            for pgno in (1..=commit).filter(|p| *p != lock) {
+                let page_slice: &[u8] = match page_map.get(&pgno) {
+                    Some(&offset) => wal.page_slice(offset, self.page_size)?,
+                    None => {
+                        self.read_db_page_into(pgno, &mut db_page_buf)?;
+                        &db_page_buf
+                    }
+                };
+                rolling = crate::CHECKSUM_FLAG | (rolling ^ ltx::checksum_page(pgno, page_slice));
+                encoder.encode_page(ltx::PageHeader { pgno, flags: 0 }, page_slice)?;
+            }
+            encoder.close(rolling)?;
+            Ok(())
+        })();
+        self.compressor = encoder.take_compressor();
+        encode_result?;
 
         Ok(Pos::new(pos.txid, rolling))
     }
@@ -2483,11 +2607,9 @@ impl WalImage {
         (end <= self.bytes.len()).then(|| &self.bytes[start..end])
     }
 
-    /// One page's worth of bytes at frame `offset` (the offset is the start of
-    /// the *frame header*; the page data follows it).
-    fn page(&self, offset: i64, page_size: u32) -> Result<Vec<u8>> {
+    /// One page's worth of bytes at frame `offset` as a borrowed slice.
+    fn page_slice(&self, offset: i64, page_size: u32) -> Result<&[u8]> {
         self.slice(offset + WAL_FRAME_HEADER_SIZE as i64, page_size as usize)
-            .map(<[u8]>::to_vec)
             .ok_or_else(|| {
                 Error::Io(std::io::Error::new(
                     std::io::ErrorKind::UnexpectedEof,
@@ -2495,23 +2617,34 @@ impl WalImage {
                 ))
             })
     }
+
+    /// One page's worth of bytes at frame `offset` (the offset is the start of
+    /// the *frame header*; the page data follows it).
+    #[allow(dead_code)]
+    fn page(&self, offset: i64, page_size: u32) -> Result<Vec<u8>> {
+        self.page_slice(offset, page_size).map(<[u8]>::to_vec)
+    }
 }
 
-/// Writes `data` to `tmp_path`, fsyncs, then renames to `final_path` — the
-/// crash-consistent atomic-write idiom. On any failure the temp
-/// file is removed.
+/// Writes `data` to `tmp_path`, optionally fsyncs, then renames to `final_path`.
+/// On any failure the temp file is removed.
 fn write_file_atomic(
     host: &crate::LtxHost,
     tmp_path: &str,
     final_path: &str,
     data: &[u8],
+    sync_fsync: bool,
 ) -> Result<u64> {
     let result = (|| -> Result<u64> {
         let mut file = host.create(Path::new(tmp_path))?;
         file.write_all(data)?;
-        let fsync = crate::host::telemetry_us();
-        file.sync_all()?;
-        let fsync_us = crate::host::telemetry_us().saturating_sub(fsync);
+        let fsync_us = if sync_fsync {
+            let fsync = crate::host::telemetry_us();
+            file.sync_all()?;
+            crate::host::telemetry_us().saturating_sub(fsync)
+        } else {
+            0
+        };
         drop(file);
         host.rename(Path::new(tmp_path), Path::new(final_path))?;
         Ok(fsync_us)

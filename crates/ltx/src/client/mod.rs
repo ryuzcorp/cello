@@ -61,6 +61,24 @@ pub trait ReplicaClient: Send + Sync {
         Ok(files)
     }
 
+    /// Lists all compaction levels (`0..=SNAPSHOT_LEVEL`) in a single backend
+    /// call when supported. Backends that store all levels under a common
+    /// prefix override this with one recursive listing instead of issuing ten
+    /// per-level requests.
+    async fn list_all_levels(&self) -> Result<Vec<Vec<FileInfo>>> {
+        let mut out = Vec::with_capacity((crate::compaction_level::SNAPSHOT_LEVEL + 1) as usize);
+        for level in 0..=crate::compaction_level::SNAPSHOT_LEVEL {
+            out.push(self.ltx_files(level, TXID(0)).await?);
+        }
+        Ok(out)
+    }
+
+    /// True when `ltx_files` / `list_all_levels` serves from in-memory data
+    /// and does not need a remote download/list semaphore permit.
+    fn listings_are_cached(&self) -> bool {
+        false
+    }
+
     /// Reads an LTX file. Returns an `io::ErrorKind::NotFound` error (wrapped)
     /// if the file does not exist.
     async fn open_ltx_file(&self, level: i32, min_txid: TXID, max_txid: TXID) -> Result<Vec<u8>>;
@@ -96,6 +114,17 @@ pub trait ReplicaClient: Send + Sync {
         max_txid: TXID,
         data: &[u8],
     ) -> Result<FileInfo>;
+
+    /// Zero-copy variant of [`Self::write_ltx_file`] taking owned `Bytes`.
+    async fn write_ltx_bytes(
+        &self,
+        level: i32,
+        min_txid: TXID,
+        max_txid: TXID,
+        data: bytes::Bytes,
+    ) -> Result<FileInfo> {
+        self.write_ltx_file(level, min_txid, max_txid, &data).await
+    }
 
     /// Uploads a validated scratch file without buffering its complete body.
     /// Backends that support oversized compaction must implement this method.
