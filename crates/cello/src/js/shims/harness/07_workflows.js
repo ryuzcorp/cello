@@ -4066,12 +4066,17 @@ Object.defineProperty(__NativeDate.prototype, "constructor", {
 });
 globalThis.Date = __CloudflareDate;
 // Temporal.Now reads the system clock natively, so it would advance inside a
-// JS turn and disagree with the frozen Date/performance clock. When Temporal
-// is exposed, derive every clock-reading Now method from the same
-// __ioTimestamp, preserving property attributes and each method's name and
-// length. Capture the builtin helpers before user code can patch them.
-if (globalThis.Temporal &&
-    globalThis.Cloudflare?.compatibilityFlags?.temporal) {
+// JS turn and disagree with the frozen Date/performance clock. V8 also attaches
+// conditional builtins like Temporal during snapshot deserialization rather
+// than snapshot creation, so expose this hook so restored isolates run it once
+// right after `v8::Context::new`.
+const __finalizeTemporal = __cello.__finalizeTemporal = () => {
+  if (!globalThis.Cloudflare?.compatibilityFlags?.temporal) {
+    delete globalThis.Temporal;
+    delete Date.prototype.toTemporalInstant;
+    return;
+  }
+  if (!globalThis.Temporal) return;
   const __temporalNow = globalThis.Temporal.Now;
   const __TemporalInstant = globalThis.Temporal.Instant;
   const __instantPrototype = __TemporalInstant.prototype;
@@ -4117,4 +4122,5 @@ if (globalThis.Temporal &&
       configurable: descriptor?.configurable ?? true,
     });
   }
-}
+};
+__finalizeTemporal();

@@ -389,6 +389,10 @@ pub(super) fn install_event_hooks(scope: &mut v8::PinScope) -> Result<()> {
     set_stub_isolate
         .call(scope, recv, &[stub_id.into()])
         .ok_or_else(|| anyhow!("__setStubIsolate threw"))?;
+    let finalize_temporal = internal_function(scope, "__finalizeTemporal")?;
+    finalize_temporal
+        .call(scope, recv, &[])
+        .ok_or_else(|| anyhow!("__finalizeTemporal threw"))?;
     let cell = cell_state(scope)?;
     let release_key = v8::String::new(scope, "release").unwrap();
     let cell_release: v8::Local<v8::Function> = cell
