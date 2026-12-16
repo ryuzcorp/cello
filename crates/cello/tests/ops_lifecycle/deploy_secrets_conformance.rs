@@ -222,20 +222,11 @@ fn deploy_secrets_file_refuses_bad_files_names_and_collisions() {
     }
 }
 
-static SHARED_RT: std::sync::LazyLock<tokio::runtime::Runtime> = std::sync::LazyLock::new(|| {
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .expect("tokio runtime");
-    cello::asyncrt::set_host_handle(runtime.handle().clone());
-    runtime
-});
 static BLOCK_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn block_on<F: Future>(future: F) -> F::Output {
-    let runtime = &*SHARED_RT;
     let _guard = BLOCK_LOCK.lock().expect("block lock");
-    runtime.block_on(future)
+    super::common::shared_runtime().block_on(future)
 }
 
 const SCRIPT: &str = "secret-runtime";

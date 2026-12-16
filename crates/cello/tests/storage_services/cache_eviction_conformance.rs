@@ -62,11 +62,7 @@ fn preseed_probe(app_project: &Path, probe_src: &Path) {
     let state = app_project.join(".cello/dev");
     std::fs::create_dir_all(state.join("runtime")).expect("state dir");
     let database = state.join("objects.sqlite3");
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("tokio runtime");
-    cello::asyncrt::set_host_handle(rt.handle().clone());
+    let rt = super::common::shared_runtime();
     rt.block_on(async {
         let bucket = cello::dev::open_local_bucket(&database).expect("open dev bucket");
         cello::fleet::validate_bucket(&bucket)

@@ -86,7 +86,7 @@ mod tests {
     /// The child re-enters this test with the marker set, sets the flag,
     /// and reports what the kernel says.
     const CHILD_ENV: &str = "CELLO_HARDENING_TEST_CHILD";
-    const TEST: &str = "hardening::tests::a_serving_child_is_not_dumpable";
+    const TEST: &str = "ops::hardening::tests::a_serving_child_is_not_dumpable";
 
     #[test]
     fn a_serving_child_is_not_dumpable() {

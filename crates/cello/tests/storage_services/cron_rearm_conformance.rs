@@ -245,11 +245,7 @@ fn deploy_with_crons(project: &Path) {
         read_roots: Vec::new(),
     })
     .expect("build v2");
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("tokio runtime");
-    cello::asyncrt::set_host_handle(rt.handle().clone());
+    let rt = super::common::shared_runtime();
     rt.block_on(async {
         let database = project.join(".cello/dev/objects.sqlite3");
         let bucket = cello::dev::open_local_bucket(&database).expect("open dev bucket");

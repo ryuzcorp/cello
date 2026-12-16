@@ -26,7 +26,7 @@ use std::time::{Duration, Instant};
 
 fn fixture_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../scripts/workerd-diff/corpus/crypto")
+        .join("../../tools/workerd-diff/corpus/crypto")
         .canonicalize()
         .expect("gate crypto fixture exists")
 }

@@ -291,3 +291,19 @@ impl Drop for DevServer {
         let _ = self.child.wait();
     }
 }
+
+/// One shared multi-thread Tokio runtime per integration test binary, with
+/// `asyncrt::set_host_handle` installed exactly once.
+#[allow(dead_code)]
+pub fn shared_runtime() -> &'static tokio::runtime::Runtime {
+    static RUNTIME: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
+    RUNTIME.get_or_init(|| {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("shared test tokio runtime");
+        cello::asyncrt::set_host_handle(rt.handle().clone());
+        rt
+    })
+}

@@ -83,7 +83,7 @@ mod tests {
     /// fixture path from its own (parent-supplied) environment, and reports
     /// whether the loader surfaced the anchor.
     const CHILD_ENV: &str = "CELLO_TLS_ROOTS_TEST_CHILD";
-    const TEST: &str = "tls_roots::tests::native_loader_honors_ssl_cert_file";
+    const TEST: &str = "http::tls_roots::tests::native_loader_honors_ssl_cert_file";
 
     #[test]
     fn native_loader_honors_ssl_cert_file() {
