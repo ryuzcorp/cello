@@ -15,7 +15,7 @@ script=$root/scripts/check-manifest-bump.sh
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
-manifest_path=docs/reference/engine-manifest.json
+manifest_path=website/docs/reference/engine-manifest.json
 generator_path=crates/cello/container_engine_manifest.rs
 
 failures=0

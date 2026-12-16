@@ -24,7 +24,7 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-FIXTURE="$SCRIPT_DIR/release-smoke"
+FIXTURE="$SCRIPT_DIR/../tools/release-smoke"
 CONTAINER_PORT=9876
 
 usage() {

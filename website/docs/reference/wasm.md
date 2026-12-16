@@ -99,12 +99,6 @@ shim's Proxy wrapper. A workers-rs API that needs a runtime feature
 missing from [Cloudflare compatibility](cloudflare-compat.md) does not
 work.
 
-## Write Python Workers instead
-
-For Python Workers, see [Workers](../services/workers.md#python-workers):
-that page owns the Pyodide runtime version, the build steps, and the list
-of supported Python APIs. This page covers WebAssembly only.
-
 ## Dynamic Workers
 
 Give a dynamically loaded worker wasm as `{ wasm: bytes }` in the

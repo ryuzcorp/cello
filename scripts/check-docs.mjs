@@ -5,7 +5,7 @@
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 
-const docs = new URL("../docs/", import.meta.url).pathname;
+const docs = new URL("../website/docs/", import.meta.url).pathname;
 
 function* markdown(dir) {
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
@@ -48,14 +48,14 @@ if (!crateVersion) {
   console.error("FAIL crates/cello/Cargo.toml: no version line");
   versionFailures++;
 } else {
-  const hero = readFileSync(new URL("../components/landing/Hero.astro", import.meta.url), "utf8");
+  const hero = readFileSync(new URL("../website/components/landing/Hero.astro", import.meta.url), "utf8");
   if (!hero.includes(`v${crateVersion} ·`)) {
-    console.error(`FAIL components/landing/Hero.astro: eyebrow does not carry v${crateVersion}`);
+    console.error(`FAIL website/components/landing/Hero.astro: eyebrow does not carry v${crateVersion}`);
     versionFailures++;
   }
-  const landing = readFileSync(new URL("../pages/index.astro", import.meta.url), "utf8");
+  const landing = readFileSync(new URL("../website/pages/index.astro", import.meta.url), "utf8");
   if (!landing.includes(`softwareVersion: "${crateVersion}"`)) {
-    console.error(`FAIL pages/index.astro: softwareVersion is not "${crateVersion}"`);
+    console.error(`FAIL website/pages/index.astro: softwareVersion is not "${crateVersion}"`);
     versionFailures++;
   }
 }

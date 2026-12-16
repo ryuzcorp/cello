@@ -37,7 +37,7 @@ use. An unsupported feature that stays silent is a defect.
 | Hyperdrive | **No** | Not implemented |
 | Browser Rendering | **No** | Not implemented |
 | Email Workers | **No** | Not implemented |
-| [Python Workers](../services/workers.md#python-workers) | **Partial** | `fetch` handlers on the Pyodide 0.28 runtime line |
+| Python Workers | **No** | Not implemented (`.py` entry points are refused at deploy) |
 
 ## Runtime APIs
 

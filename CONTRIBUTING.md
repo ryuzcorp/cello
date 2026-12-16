@@ -108,7 +108,7 @@ checks.
 
 ## Differential conformance against workerd
 
-`scripts/workerd-diff/` runs each corpus Worker on
+`tools/workerd-diff/` runs each corpus Worker on
 [workerd](https://github.com/cloudflare/workerd), Cloudflare's open-source
 runtime, and on the locally built `cello` binary, then diffs a normalized
 transcript (status, stable headers, body bytes). Fixtures put anything

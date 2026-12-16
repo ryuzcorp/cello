@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="public/cello-icon.svg" alt="Cello" width="72" height="72" />
+  <img src="website/public/cello-icon.svg" alt="Cello" width="72" height="72" />
 </p>
 
 <h1 align="center">Cello</h1>

@@ -8,30 +8,18 @@ name: docs
 on:
   pull_request:
     paths:
-      - docs/**
-      - pages/**
-      - public/**
+      - website/**
       - README.md
       - scripts/install.sh
-      - blume.config.ts
-      - components.ts
-      - components/**
-      - package.json
-      - package-lock.json
+      - scripts/check-docs.mjs
       - .github/workflows/docs.yml
   push:
     branches: [main]
     paths:
-      - public/**
-      - pages/**
-      - docs/**
+      - website/**
       - README.md
       - scripts/install.sh
-      - blume.config.ts
-      - components.ts
-      - components/**
-      - package.json
-      - package-lock.json
+      - scripts/check-docs.mjs
       - .github/workflows/docs.yml
   workflow_dispatch:
 
@@ -49,6 +37,9 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: read
+    defaults:
+      run:
+        working-directory: website
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -58,17 +49,18 @@ jobs:
         with:
           node-version: 24
           cache: npm
+          cache-dependency-path: website/package-lock.json
       - run: npm ci
       - run: npm run validate
       - run: npm run build
       - name: Ship the installer and the domain with the site
         run: |
           set -euo pipefail
-          cp scripts/install.sh dist/install.sh
+          cp ../scripts/install.sh dist/install.sh
           printf 'cello.ryuzcorp.com' > dist/CNAME
       - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5
         with:
-          path: dist
+          path: website/dist
           include-hidden-files: true
 
   deploy:
