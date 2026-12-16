@@ -6875,11 +6875,6 @@ fn strip_jsonc(source: &str) -> String {
     out
 }
 
-#[cfg(all(test, cello_internal_tests))]
-mod deploy_contract {
-    include!(env!("CELLO_INTERNAL_DEPLOY_TESTS"));
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

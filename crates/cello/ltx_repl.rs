@@ -43,6 +43,169 @@ use cello_ltx::ReplicaClient;
 use cello_ltx::TimestampMetadataKey;
 use cello_ltx::TXID;
 use tokio::sync::mpsc;
+
+/// The node's replication engine: the in-process `cello-ltx` replicator behind
+/// a cloneable handle.
+#[derive(Clone)]
+pub struct Replication {
+    ltx: Arc<LtxRepl>,
+}
+
+impl Replication {
+    /// See `LtxRepl::set_paged_fleet`: the fleet sampler's answer to whether
+    /// every live lease reads a paged epoch.
+    pub fn set_paged_fleet(&self, ready: bool) -> bool {
+        self.ltx.set_paged_fleet(ready)
+    }
+
+    /// Whether this node would page a large takeover now.
+    pub fn paged_fleet(&self) -> bool {
+        self.ltx.paged_fleet()
+    }
+
+    /// See `LtxRepl::set_bucket_bundles_fleet`: the fleet sampler's answer to
+    /// whether every live lease reads bucket-posture bundle proofs (format 3).
+    pub fn set_bucket_bundles_fleet(&self, ready: bool) -> bool {
+        self.ltx.set_bucket_bundles_fleet(ready)
+    }
+
+    /// Whether the fleet sample currently permits bucket bundles (format gate only).
+    pub fn bucket_bundles_fleet(&self) -> bool {
+        self.ltx.bucket_bundles_fleet()
+    }
+
+    pub fn start(
+        bucket: crate::bucket::Bucket,
+        watch: &Path,
+        endpoint: Option<String>,
+        region: String,
+        credentials: Option<StorageCredentials>,
+    ) -> anyhow::Result<Self> {
+        Ok(Self {
+            ltx: Arc::new(LtxRepl::start(
+                watch,
+                bucket.backend(),
+                bucket.name,
+                bucket.prefix,
+                endpoint,
+                region,
+                credentials,
+            )?),
+        })
+    }
+
+    /// The log tier installs its shipper and takeover interlock here.
+    pub fn ltx(&self) -> Arc<LtxRepl> {
+        self.ltx.clone()
+    }
+
+    pub(crate) async fn restore(
+        &self,
+        cell: &str,
+        spec: &cello_logic::RestoreSpec,
+        allow_paged: bool,
+    ) -> anyhow::Result<(PathBuf, bool, Option<String>)> {
+        let options = ActivationOptions {
+            cell,
+            epoch: spec.epoch,
+            fresh: spec.fresh,
+            took_over: spec.took_over,
+            resume_local: spec.resume_local,
+            prior: spec.prior.clone(),
+        };
+        let activated = self.ltx.activate_with(options, allow_paged).await?;
+        Ok((activated.path, activated.restored, activated.vfs))
+    }
+
+    pub fn process_status(&self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        self.ltx.process_status()
+    }
+
+    /// Enforce the byte ceiling on preserved eviction snapshots.
+    pub fn prune_local_cache(&self, max_bytes: u64) -> std::io::Result<(usize, usize, u64)> {
+        self.ltx.prune_local_cache(max_bytes)
+    }
+
+    pub async fn close_for_reload(&self, cell: &str, epoch: u64) -> anyhow::Result<()> {
+        self.ltx.close_for_reload(cell, epoch).await
+    }
+
+    pub fn local_cells(&self) -> Vec<cello_logic::LocalCell> {
+        self.ltx.local_cells()
+    }
+
+    pub async fn close_activations_for_reload(&self) {
+        self.ltx.close_activations_for_reload().await
+    }
+
+    pub async fn prune_for_reload(&self, keep: &BTreeSet<(String, u64)>) -> anyhow::Result<usize> {
+        self.ltx.prune_for_reload(keep).await
+    }
+
+    pub fn prune_unclean_restart(&self) -> anyhow::Result<usize> {
+        self.ltx.prune_unclean_restart()
+    }
+
+    pub fn take_pruned_at_boot(&self) -> Vec<cello_logic::LocalCell> {
+        self.ltx.take_pruned_at_boot()
+    }
+
+    /// Copy the exact published epoch into a private read-only snapshot.
+    pub fn snapshot_active(
+        &self,
+        cell: &str,
+        epoch: u64,
+    ) -> anyhow::Result<Option<crate::replication::RestoredSnapshot>> {
+        self.ltx.snapshot_active(cell, epoch)
+    }
+
+    /// Restore the newest completed replica without claiming or activating it.
+    pub async fn restore_snapshot(
+        &self,
+        cell: &str,
+    ) -> anyhow::Result<Option<crate::replication::RestoredSnapshot>> {
+        self.ltx.restore_snapshot(cell).await
+    }
+
+    pub(crate) async fn ensure_durable(
+        &self,
+        cell: &str,
+        epoch: u64,
+        revocable: bool,
+    ) -> anyhow::Result<()> {
+        self.ltx.handoff_gate(cell, epoch, revocable).await
+    }
+
+    pub(crate) async fn await_durable(
+        &self,
+        cell: &str,
+        epoch: u64,
+        position: u64,
+    ) -> anyhow::Result<(u64, cello_logic::ProofSource)> {
+        self.ltx.await_durable(cell, epoch, position).await
+    }
+
+    pub(crate) async fn evict(
+        &self,
+        cell: &str,
+        epoch: u64,
+        preserve_local: bool,
+        abandon: Option<&crate::replication::EvictionAbandon>,
+    ) -> anyhow::Result<()> {
+        self.ltx
+            .evict(cell, epoch, preserve_local, abandon)
+            .await
+            .map(|_| ())
+    }
+
+    pub(crate) async fn release(&self, cell: &str, epoch: u64) -> anyhow::Result<()> {
+        self.ltx.release(cell, epoch).await
+    }
+
+    pub(crate) async fn close_in_place(&self, cell: &str, epoch: u64) -> anyhow::Result<()> {
+        self.ltx.close_in_place(cell, epoch).await
+    }
+}
 use tokio::sync::Notify;
 use tokio::sync::Semaphore;
 use tracing::info;
@@ -107,10 +270,6 @@ const SYNC_CONCURRENCY: usize = 64;
 /// put a second cell's upload in the queue on purpose, which is the state
 /// the durability wait's queued regime exists for.
 fn sync_concurrency() -> usize {
-    #[cfg(cello_internal_tests)]
-    if let Some(slots) = sync_concurrency_for_world() {
-        return slots;
-    }
     SYNC_CONCURRENCY
 }
 
@@ -491,10 +650,6 @@ struct OwnedTask {
 struct TaskGroupInner {
     next_id: AtomicU64,
     tasks: Mutex<Vec<OwnedTask>>,
-    #[cfg(cello_internal_tests)]
-    started_roles: Mutex<std::collections::BTreeSet<&'static str>>,
-    #[cfg(cello_internal_tests)]
-    joined_failures: AtomicU64,
 }
 
 struct TaskCompletion {
@@ -547,10 +702,6 @@ impl TaskGroup {
             inner: Arc::new(TaskGroupInner {
                 next_id: AtomicU64::new(0),
                 tasks: Mutex::new(Vec::new()),
-                #[cfg(cello_internal_tests)]
-                started_roles: Mutex::new(std::collections::BTreeSet::new()),
-                #[cfg(cello_internal_tests)]
-                joined_failures: AtomicU64::new(0),
             }),
         }
     }
@@ -568,8 +719,6 @@ impl TaskGroup {
             return false;
         }
         let id = self.inner.next_id.fetch_add(1, Ordering::SeqCst);
-        #[cfg(cello_internal_tests)]
-        self.inner.started_roles.lock().unwrap().insert(role);
         let completion = TaskCompletion {
             group: Arc::downgrade(&self.inner),
             id,
@@ -609,33 +758,9 @@ impl TaskGroup {
             let result = (&mut joining.task.as_mut().unwrap().handle).await;
             let _completed = joining.task.take().unwrap();
             if let Err(error) = result {
-                #[cfg(cello_internal_tests)]
-                self.inner.joined_failures.fetch_add(1, Ordering::SeqCst);
                 warn!(role, %error, "durability task stopped with an error");
             }
         }
-    }
-
-    #[cfg(cello_internal_tests)]
-    pub(crate) fn roles_for_world(&self) -> Vec<&'static str> {
-        self.inner
-            .started_roles
-            .lock()
-            .unwrap()
-            .iter()
-            .copied()
-            .collect()
-    }
-
-    #[cfg(cello_internal_tests)]
-    pub(crate) fn live_roles_for_world(&self) -> Vec<&'static str> {
-        self.inner
-            .tasks
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|task| task.role)
-            .collect()
     }
 }
 
@@ -796,8 +921,6 @@ struct CellCompaction {
     /// that handoff attempt ends. See `HandoffCompactionPause`.
     handoff_paused: AtomicBool,
     cancel: Notify,
-    #[cfg(all(test, cello_internal_tests))]
-    finish_pause: Mutex<Option<Arc<CompactionFinishPauseForWorld>>>,
     /// Serializes threshold compaction with the final handoff snapshot. The
     /// handoff path pauses background work, then waits here before it reads
     /// the quiesced database image.
@@ -1074,20 +1197,6 @@ struct Cell {
     /// highest-ticket first so concurrent gates share one ownership read.
     ready: ReadyWaiters,
     compaction: Option<CellCompaction>,
-    #[cfg(all(test, cello_internal_tests))]
-    sync_credit_pause: Mutex<Option<Arc<SyncCreditPauseForWorld>>>,
-    #[cfg(all(test, cello_internal_tests))]
-    observer_cell: String,
-    #[cfg(all(test, cello_internal_tests))]
-    observer_epoch: u64,
-    #[cfg(all(test, cello_internal_tests))]
-    durability_ticket_receipts: Mutex<Vec<LtxDurabilityTicketReceiptForWorldV1>>,
-    #[cfg(all(test, cello_internal_tests))]
-    upload_round_receipts: Mutex<Vec<LtxUploadRoundReceiptForWorldV1>>,
-    #[cfg(all(test, cello_internal_tests))]
-    fleet_credit_receipts: Mutex<Vec<LtxFleetCreditReceiptForWorldV1>>,
-    #[cfg(all(test, cello_internal_tests))]
-    fleet_capture_receipts: Mutex<Vec<LtxFleetCaptureReceiptForWorld>>,
     /// Test seam: bundle-round captures still to refuse before they read the
     /// WAL, so a failed capture is deterministic. One per unit taken.
     #[cfg(test)]
@@ -1685,12 +1794,6 @@ pub struct LtxRepl {
     /// production code never waits on it.
     trim_inflight: Arc<AtomicU64>,
     trim_changed: Arc<Notify>,
-    #[cfg(cello_internal_tests)]
-    activation_install_pause: Mutex<Option<Arc<LtxActivationInstallPause>>>,
-    #[cfg(cello_internal_tests)]
-    close_local_replicas_pause: Mutex<Option<Arc<LtxReplicaClosePause>>>,
-    #[cfg(cello_internal_tests)]
-    panic_next_release_close: AtomicBool,
     /// The budget for one durability proof, in milliseconds. Fixed at
     /// construction, so the hot write path pays no environment lookup.
     durability_timeout_ms: u64,
@@ -1736,14 +1839,14 @@ pub struct LtxRepl {
 
 impl LtxRepl {
     /// Cfg-gated constructor over an injected store.
-    #[cfg(any(test, cello_internal_tests))]
+    #[cfg(test)]
     pub fn start_with_store_for_test(watch: &Path, store: Arc<dyn ObjectStore>) -> Self {
         Self::start_with_store(watch, store, None, 0)
     }
 
     /// Build the production loop topology over an injected object store,
     /// with the settings that production reads from the environment.
-    #[cfg(any(test, cello_internal_tests))]
+    #[cfg(test)]
     pub fn start_with_store(
         watch: &Path,
         store: Arc<dyn ObjectStore>,
@@ -1760,28 +1863,7 @@ impl LtxRepl {
         )
     }
 
-    /// Build the same loop topology with `config`, and route managed SQLite
-    /// through `vfs`. A simulated fleet passes each node its own config.
-    #[cfg(cello_internal_tests)]
-    pub(crate) fn start_with_store_on_vfs(
-        watch: &Path,
-        store: Arc<dyn ObjectStore>,
-        compaction: Option<CompactionConfig>,
-        flush_ms: u64,
-        vfs: &str,
-        config: LtxConfig,
-    ) -> Self {
-        Self::start_with_store_and_optional_vfs(
-            watch,
-            store,
-            compaction,
-            flush_ms,
-            Some(vfs.to_string()),
-            config,
-        )
-    }
-
-    #[cfg(any(test, cello_internal_tests))]
+    #[cfg(test)]
     fn start_with_store_and_optional_vfs(
         watch: &Path,
         store: Arc<dyn ObjectStore>,
@@ -1805,37 +1887,6 @@ impl LtxRepl {
             vfs_name,
             DEFAULT_DURABILITY_TIMEOUT_SECS * 1_000,
             config,
-            false,
-        )
-    }
-
-    /// Cfg-gated constructor with additive L1 compaction enabled.
-    #[cfg(cello_internal_tests)]
-    pub fn start_with_compaction_for_test(
-        watch: &Path,
-        store: Arc<dyn ObjectStore>,
-        min_txids: u64,
-        concurrency: usize,
-    ) -> Self {
-        Self::assemble(
-            watch,
-            store,
-            TimestampMetadataKey::default(),
-            "test".into(),
-            String::new(),
-            None,
-            "auto".into(),
-            None,
-            Some(CompactionConfig {
-                min_txids,
-                min_bytes: COMPACTION_MAX_INPUT_BYTES / 2,
-                concurrency,
-            }),
-            0,
-            deterministic_ltx_host(),
-            None,
-            DEFAULT_DURABILITY_TIMEOUT_SECS * 1_000,
-            LtxConfig::from_env(),
             false,
         )
     }
@@ -2033,12 +2084,6 @@ impl LtxRepl {
             })),
             trim_inflight: Arc::new(AtomicU64::new(0)),
             trim_changed: Arc::new(Notify::new()),
-            #[cfg(cello_internal_tests)]
-            activation_install_pause: Mutex::new(None),
-            #[cfg(cello_internal_tests)]
-            close_local_replicas_pause: Mutex::new(None),
-            #[cfg(cello_internal_tests)]
-            panic_next_release_close: AtomicBool::new(false),
             durability_timeout_ms,
             node_proof_ms: Arc::new(AtomicU64::new(0)),
             snapshot_budget_bytes: AtomicU64::new(
@@ -2085,11 +2130,7 @@ impl LtxRepl {
         if cells.is_empty() {
             return None;
         }
-        #[cfg(cello_internal_tests)]
-        let pause = self.take_replica_close_pause_for_world();
         Some(asyncrt::blocking(move || {
-            #[cfg(cello_internal_tests)]
-            pause_replica_close_for_world(pause);
             for ((cell, epoch), handle) in cells {
                 close_replica_or_warn(&handle, &cell, epoch);
             }
@@ -2109,15 +2150,6 @@ impl LtxRepl {
             shipper: manager.clone(),
             manager,
         })
-    }
-
-    #[cfg(all(test, cello_internal_tests))]
-    pub(crate) fn register_durability_for_world(
-        &self,
-        manager: Arc<crate::node_log::NodeLogManager>,
-        shipper: Arc<dyn Shipper>,
-    ) -> Option<DurabilityRegistration> {
-        self.register_targets(RegisteredTargets { shipper, manager })
     }
 
     fn register_targets(&self, targets: RegisteredTargets) -> Option<DurabilityRegistration> {
@@ -3231,9 +3263,6 @@ impl LtxRepl {
                 Some(vfs_name) => Db::open_with_host_and_vfs(&dst_, ltx_host, vfs_name),
                 None => Db::open_with_host(&dst_, ltx_host),
             };
-            #[cfg(cello_internal_tests)]
-            let mut db = crate::fault::with_connection_role("cello_ltx_db", || open_db(ltx_host))?;
-            #[cfg(not(cello_internal_tests))]
             let mut db = open_db(ltx_host)?;
             if let Some(pages) = truncate_pages {
                 db.truncate_page_n = pages;
@@ -3405,20 +3434,6 @@ impl LtxRepl {
             handoff_ticket: AtomicU64::new(0),
             syncing: AtomicBool::new(false),
             ready: ReadyWaiters::default(),
-            #[cfg(all(test, cello_internal_tests))]
-            sync_credit_pause: Mutex::new(None),
-            #[cfg(all(test, cello_internal_tests))]
-            observer_cell: cell.to_string(),
-            #[cfg(all(test, cello_internal_tests))]
-            observer_epoch: epoch,
-            #[cfg(all(test, cello_internal_tests))]
-            durability_ticket_receipts: Mutex::new(Vec::new()),
-            #[cfg(all(test, cello_internal_tests))]
-            upload_round_receipts: Mutex::new(Vec::new()),
-            #[cfg(all(test, cello_internal_tests))]
-            fleet_credit_receipts: Mutex::new(Vec::new()),
-            #[cfg(all(test, cello_internal_tests))]
-            fleet_capture_receipts: Mutex::new(Vec::new()),
             #[cfg(test)]
             fail_bundle_capture: AtomicU64::new(0),
             compaction: self.compaction_queue.as_ref().map(|queue| {
@@ -3454,14 +3469,10 @@ impl LtxRepl {
                     cancelled: AtomicBool::new(false),
                     handoff_paused: AtomicBool::new(false),
                     cancel: Notify::new(),
-                    #[cfg(all(test, cello_internal_tests))]
-                    finish_pause: Mutex::new(None),
                     run: tokio::sync::Mutex::new(()),
                 }
             }),
         });
-        #[cfg(cello_internal_tests)]
-        self.pause_activation_install_for_world().await;
         // Shutdown publishes stop before it takes the close gate and this map.
         // An activation that linearizes first is in shutdown's snapshot; one
         // that linearizes later closes its just-opened database and cannot
@@ -3594,34 +3605,6 @@ impl LtxRepl {
         });
     }
 
-    /// How much of the cut a paged activation's file holds, for a world
-    /// that waits on the background fill.
-    #[cfg(all(test, cello_internal_tests))]
-    pub fn hydration_for_test(
-        &self,
-        cell: &str,
-        epoch: u64,
-    ) -> Option<cello_ltx::paged_vfs::Hydration> {
-        cello_ltx::paged_vfs::hydration(&self.paged_vfs_name(cell, epoch)?)
-    }
-
-    /// The test chain-size threshold for paging, so a world can
-    /// page a small cut or clone one.
-    #[cfg(all(test, cello_internal_tests))]
-    pub fn set_paged_min_bytes_for_test(&self, bytes: u64) {
-        self.paged_min_bytes.store(bytes, Ordering::Relaxed);
-    }
-
-    /// The test switch for paged restore, so a world runs its
-    /// schedules over the fault path without the process environment. It
-    /// pages every cut; `set_paged_min_bytes_for_test` restores a threshold.
-    #[cfg(all(test, cello_internal_tests))]
-    pub fn set_paged_restore_for_test(&self, on: bool) {
-        self.paged_restore.store(on, Ordering::Relaxed);
-        self.paged_fleet.store(on, Ordering::Relaxed);
-        self.paged_min_bytes.store(0, Ordering::Relaxed);
-    }
-
     /// The fleet's answer to "can every live node read a paged epoch". The
     /// fleet sampler sets it from the leases; returns the prior value so the
     /// caller logs a transition once.
@@ -3710,49 +3693,8 @@ impl LtxRepl {
             .and_then(|handle| handle.paged_vfs.clone())
     }
 
-    /// Run the managed database's real checkpoint at a controlled test cut.
-    /// A second SQLite connection keeps the managed reader's lock held and
-    /// cannot exercise its truncate path. The test driver selects timing;
-    /// the shipping Db still owns capture, lock release, and checkpoint order.
-    /// Observe the result on the native lane before waking its async caller.
-    /// A later writer can repair a failed WAL header before that caller runs,
-    /// so delayed classification against the current image loses the cause.
-    #[cfg(all(test, cello_internal_tests))]
-    pub(crate) async fn checkpoint_for_world<T, F>(
-        &self,
-        cell: &str,
-        epoch: u64,
-        mode: cello_ltx::CheckpointMode,
-        observe: F,
-    ) -> anyhow::Result<T>
-    where
-        T: Send + 'static,
-        F: FnOnce(anyhow::Result<()>) -> anyhow::Result<T> + Send + 'static,
-    {
-        let handle = self
-            .cells
-            .lock()
-            .unwrap()
-            .get(&(cell.to_owned(), epoch))
-            .cloned()
-            .ok_or_else(|| anyhow!("checkpoint requires a resident {cell} epoch {epoch}"))?;
-        asyncrt::blocking(move || {
-            let mut replica = handle.replica.lock().unwrap();
-            let result = managed_db_mut(&mut replica)
-                .ok_or_else(|| anyhow!("checkpoint lost its managed database"))
-                .and_then(|db| db.checkpoint(mode).map_err(anyhow::Error::new));
-            observe(result)
-        })
-        .await
-        .map_err(|error| anyhow!("checkpoint task failed: {error}"))?
-    }
-
     // Reopening a frozen image must use the same execution-domain host as
     // activation. A direct test host would bypass clock and filesystem adapters.
-    #[cfg(all(test, cello_internal_tests))]
-    pub(crate) fn host_for_world(&self) -> LtxHost {
-        self.ltx_host.clone()
-    }
 
     /// The output gate's primitive: take a durability ticket and return once a
     /// background sync that captured this write has completed, coalescing
@@ -3778,8 +3720,6 @@ impl LtxRepl {
             anyhow::bail!("ltx cell not resident: {cell} epoch {epoch}");
         };
         let ticket = handle.req_seq.fetch_add(1, Ordering::SeqCst) + 1;
-        #[cfg(all(test, cello_internal_tests))]
-        handle.record_durability_ticket_for_world(position, ticket);
         self.dirty.notify_one();
         self.dirty_ship.notify_one();
         self.dirty_bundle.notify_one();
@@ -3990,16 +3930,9 @@ impl LtxRepl {
         }
     }
 
-    /// Return the configured durability deadline to a deterministic
-    /// world, so a bounded-liveness assertion uses the production value.
-    #[cfg(all(test, cello_internal_tests))]
-    pub(crate) fn durability_timeout_ms_for_world(&self) -> u64 {
-        self.durability_timeout_ms
-    }
-
     /// Lower the handoff snapshot budget, so a test world can hand off a
     /// small database the way production hands off a whale.
-    #[cfg(any(test, cello_internal_tests))]
+    #[cfg(test)]
     pub(crate) fn set_handoff_snapshot_budget_for_world(&self, bytes: u64) {
         self.snapshot_budget_bytes.store(bytes, Ordering::Relaxed);
     }
@@ -4008,7 +3941,7 @@ impl LtxRepl {
     /// with it off: production enables it only for the Local backend in
     /// `start`, and no other test drives folds. Must run before activation:
     /// the handle copies the policy when the cell activates.
-    #[cfg(any(test, cello_internal_tests))]
+    #[cfg(test)]
     pub(crate) fn set_live_l0_trim_for_test(&mut self, enabled: bool) {
         self.live_l0_trim = enabled;
     }
@@ -4083,10 +4016,6 @@ impl LtxRepl {
                     "managed replica close was deferred to local shutdown for {cell} epoch {epoch}"
                 ));
             }
-            #[cfg(cello_internal_tests)]
-            let pause = self.take_replica_close_pause_for_world();
-            #[cfg(cello_internal_tests)]
-            let panic_close = self.take_release_close_panic_for_world();
             let stopped_cells = self.stopped_cells.clone();
             let failed_release_closes = self.failed_release_closes.clone();
             let close_key = key.clone();
@@ -4098,10 +4027,6 @@ impl LtxRepl {
                 async move {
                     let task_handle = close_handle.clone();
                     let close_result = asyncrt::blocking(move || {
-                        #[cfg(cello_internal_tests)]
-                        assert!(!panic_close, "injected managed release-close panic");
-                        #[cfg(cello_internal_tests)]
-                        pause_replica_close_for_world(pause);
                         close_replica(&task_handle)
                     })
                     .await;
@@ -5887,18 +5812,11 @@ async fn sync_cell(handle: CellHandle) -> Option<bool> {
                 .pending_bytes
                 .fetch_add(bytes.len() as u64, Ordering::SeqCst);
         }
-        #[cfg(all(test, cello_internal_tests))]
-        let round_ordinal = handle.begin_upload_round_for_world(captured, *min_txid, *max_txid);
         if let Err(error) = handle
             .client
             .write_ltx_file(0, TXID(*min_txid), TXID(*max_txid), bytes)
             .await
         {
-            #[cfg(all(test, cello_internal_tests))]
-            handle.finish_upload_round_for_world(
-                round_ordinal,
-                LtxUploadRoundStatusForWorldV1::Failed,
-            );
             warn!(%error, min_txid, max_txid, "ltx upload failed");
             handle
                 .last_sync_ms
@@ -5906,11 +5824,6 @@ async fn sync_cell(handle: CellHandle) -> Option<bool> {
             handle.ready.notify_waiters();
             return Some(false);
         }
-        #[cfg(all(test, cello_internal_tests))]
-        handle.finish_upload_round_for_world(
-            round_ordinal,
-            LtxUploadRoundStatusForWorldV1::Completed,
-        );
         // The PUT acked: journal the key so the eviction trim can delete this
         // L0 from the journal alone, with no LIST.
         note_epoch_upload(&handle, 0, *min_txid, *max_txid);
@@ -5931,8 +5844,6 @@ async fn sync_cell(handle: CellHandle) -> Option<bool> {
             replica.seed_pos(Pos::new(TXID(last), 0));
         }
         credit_percell_upload(&handle, last);
-        #[cfg(all(test, cello_internal_tests))]
-        handle.pause_after_sync_credit_for_world().await;
     }
     handle.synced_seq.fetch_max(captured, Ordering::SeqCst);
     maybe_queue_compaction(&handle, handle.durable_txid.load(Ordering::SeqCst));
@@ -6101,14 +6012,6 @@ async fn compact_cell(
     };
 
     *compaction.fetcher.rows.lock().await = None;
-    #[cfg(all(test, cello_internal_tests))]
-    {
-        let pause = compaction.finish_pause.lock().unwrap().take();
-        if let Some(pause) = pause {
-            pause.reached.store(true, Ordering::SeqCst);
-            pause.release.notified().await;
-        }
-    }
     let outcome = match result {
         Some(Ok(CompactionResult {
             output: Some(output),
@@ -7267,19 +7170,6 @@ async fn ship_loop(
         // frame, not only that the bucket already covers them. Queue the
         // empty credit through the same ordered pipeline, so an earlier
         // failure discards it instead of releasing an unproved fleet ticket.
-        #[cfg(all(test, cello_internal_tests))]
-        let observer_rounds = credits
-            .iter()
-            .map(|(handle, tickets, position)| {
-                let count = entries
-                    .iter()
-                    .filter(|entry| {
-                        entry.cell == handle.observer_cell && entry.epoch == handle.observer_epoch
-                    })
-                    .count();
-                handle.begin_fleet_capture_for_world(*tickets, *position, count, capture_epoch)
-            })
-            .collect::<Vec<_>>();
         let append = if entries.is_empty() {
             None
         } else {
@@ -7296,8 +7186,6 @@ async fn ship_loop(
         let submitted = asyncrt::mono_ms();
         inflight.push_back(Box::pin(async move {
             ShipRound {
-                #[cfg(all(test, cello_internal_tests))]
-                observer_rounds,
                 completion: match append {
                     Some(append) => ShipRoundCompletion::Append(append.await),
                     None => ShipRoundCompletion::OrderedEmpty,
@@ -7335,8 +7223,6 @@ enum ShipRoundCompletion {
 
 /// One pipelined round's completion, applied strictly in submission order.
 struct ShipRound {
-    #[cfg(all(test, cello_internal_tests))]
-    observer_rounds: Vec<LtxFleetCaptureForWorld>,
     completion: ShipRoundCompletion,
     credits: Vec<(CellHandle, u64, u64)>,
     covered_seq: u64,
@@ -7374,10 +7260,6 @@ fn apply_round(
     let proof_last_seq = match &round.completion {
         ShipRoundCompletion::Append(completion) => {
             let Some(last_seq) = completion.last_seq() else {
-                #[cfg(all(test, cello_internal_tests))]
-                for observer in &round.observer_rounds {
-                    observer.finish(LtxFleetCaptureStatusForWorld::Failed);
-                }
                 return false;
             };
             if last_seq > round.covered_seq {
@@ -7445,13 +7327,7 @@ fn apply_round(
         proof_last_seq = ?proof_last_seq,
         "shipped a log batch"
     );
-    #[cfg(all(test, cello_internal_tests))]
-    for observer in &round.observer_rounds {
-        observer.finish(LtxFleetCaptureStatusForWorld::Applied);
-    }
     for (handle, tickets, position) in round.credits {
-        #[cfg(all(test, cello_internal_tests))]
-        handle.record_fleet_credit_for_world(tickets, position, proof_last_seq);
         handle.shipped_txid.fetch_max(position, Ordering::SeqCst);
         handle.shipped_seq.fetch_max(tickets, Ordering::SeqCst);
         note_proof(&handle);
@@ -7530,7 +7406,7 @@ fn production_ltx_host() -> LtxHost {
     execution_domain_ltx_host()
 }
 
-#[cfg(any(test, cello_internal_tests))]
+#[cfg(test)]
 fn deterministic_ltx_host() -> LtxHost {
     execution_domain_ltx_host()
 }
@@ -11612,5 +11488,3 @@ mod fanout_repro_tests {
         });
     }
 }
-#[cfg(cello_internal_tests)]
-include!(env!("CELLO_INTERNAL_LTX_REPL_OBSERVERS"));

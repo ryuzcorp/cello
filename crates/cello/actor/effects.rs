@@ -16,15 +16,6 @@ enum EffectJob {
     Lease(EffectFuture),
 }
 
-#[cfg(cello_internal_tests)]
-impl EffectJob {
-    fn into_future(self) -> EffectFuture {
-        match self {
-            Self::Spawn(future) | Self::Lease(future) => future,
-        }
-    }
-}
-
 pub(crate) enum LeaseRequest {
     ReadSelf {
         op: OpId,
@@ -232,26 +223,8 @@ impl StepOutput {
 
     // Binary test harnesses compile the library without cfg(test).
     // cello_internal_tests is never set in a shipped build.
-    #[cfg(cello_internal_tests)]
-    pub fn take_effects(&mut self) -> Vec<EffectFuture> {
-        self.effects.drain(..).map(EffectJob::into_future).collect()
-    }
-
-    #[cfg(cello_internal_tests)]
-    pub fn effects_is_empty(&self) -> bool {
-        self.effects.is_empty()
-    }
 
     // A driver that runs only the newest effect must retain every older job.
-    #[cfg(cello_internal_tests)]
-    pub fn pop_effect(&mut self) -> Option<EffectFuture> {
-        self.effects.pop().map(EffectJob::into_future)
-    }
-
-    #[cfg(cello_internal_tests)]
-    pub fn effects_len(&self) -> usize {
-        self.effects.len()
-    }
 }
 
 pub(crate) fn drain_step_output(

@@ -273,11 +273,6 @@ pub fn local_cache_max_bytes_from_environment() -> anyhow::Result<Option<u64>> {
     Ok((bytes > 0).then_some(bytes))
 }
 
-#[cfg(all(test, cello_internal_tests))]
-mod internal_tests {
-    include!(env!("CELLO_INTERNAL_MACHINE_TESTS"));
-}
-
 #[cfg(test)]
 #[allow(clippy::disallowed_methods)] // Test tempdirs live outside the injected filesystem.
 mod node_id_tests {

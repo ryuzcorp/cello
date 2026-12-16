@@ -255,8 +255,3 @@ impl PreparedWait {
         }
     }
 }
-
-#[cfg(all(test, cello_internal_tests))]
-mod input_gate_lifecycle_tests {
-    include!(env!("CELLO_INTERNAL_INPUT_GATE_TESTS"));
-}

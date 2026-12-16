@@ -18,7 +18,7 @@ use crate::asyncrt;
 use crate::engine_api::AlarmObserver;
 use crate::generation::Generation;
 use crate::generation::GenerationId;
-use crate::ltx_replication::Replication;
+use crate::ltx_repl::Replication;
 use crate::wake::WakeFlusher;
 
 /// The generations a node can resolve a call against: the one it serves and

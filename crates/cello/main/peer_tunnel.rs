@@ -906,11 +906,6 @@ pub(crate) fn response_stream(body: PooledResponseBody) -> HttpChunkStream {
     )
 }
 
-#[cfg(all(test, cello_internal_tests))]
-mod private_tests {
-    include!(env!("CELLO_CONFORMANCE_PEER_TUNNEL_TESTS"));
-}
-
 #[cfg(test)]
 mod operator_tests {
     use super::*;

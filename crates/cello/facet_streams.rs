@@ -18,7 +18,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
 
-use crate::ltx_replication::Replication;
+use crate::ltx_repl::Replication;
 
 /// The backoff of a facet stop that failed after its root stopped.
 const FACET_STOP_RETRY_FIRST: std::time::Duration = std::time::Duration::from_millis(50);

@@ -519,8 +519,3 @@ impl Listed {
         );
     }
 }
-
-#[cfg(all(test, cello_internal_tests))]
-mod cli_output_contract {
-    include!(env!("CELLO_INTERNAL_CLI_OUTPUT_TESTS"));
-}

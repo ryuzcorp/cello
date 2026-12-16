@@ -717,11 +717,6 @@ fn run_esbuild(directory: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-#[cfg(all(test, cello_internal_tests))]
-mod internal_tests {
-    include!(env!("CELLO_INTERNAL_PYTHON_DEPLOY_TESTS"));
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

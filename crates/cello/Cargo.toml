@@ -14,10 +14,6 @@ path = "lib.rs"
 name = "cello"
 path = "main.rs"
 
-[lints.rust.unexpected_cfgs]
-level = "warn"
-check-cfg = ["cfg(cello_internal_tests)", "cfg(cello_proxy_internals)"]
-
 [lints.clippy]
 disallowed_macros = "forbid"
 

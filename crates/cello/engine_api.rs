@@ -1059,20 +1059,6 @@ pub fn queue_cell_scope(queue: &str) -> String {
     )
 }
 
-#[cfg(cello_internal_tests)]
-#[doc(hidden)]
-pub fn workflow_cell_scope_for_test(
-    script_name: &str,
-    workflow_name: &str,
-    instance_id: &str,
-) -> String {
-    let class = crate::deploy::workflow_class(script_name);
-    let namespace = namespace_key(script_name, &class);
-    let name = format!("{workflow_name}/{instance_id}");
-    let id = durable_object_id_for_name(&namespace, &name);
-    format!("{class}:{}", durable_object_id_hex(&id))
-}
-
 pub(crate) fn durable_object_id_hex(bytes: &[u8; 32]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut output = String::with_capacity(64);
@@ -1192,7 +1178,7 @@ impl std::error::Error for AdmitError {}
 /// `Generation::build` instead.
 pub struct RuntimeOptions {
     pub data_dir: std::path::PathBuf,
-    pub replication: Option<crate::ltx_replication::Replication>,
+    pub replication: Option<crate::ltx_repl::Replication>,
     pub wake: Option<Arc<crate::wake::WakeFlusher>>,
     pub alarm_observer: AlarmObserver,
     pub node: String,
@@ -1385,7 +1371,7 @@ pub fn handler_budget() -> std::time::Duration {
 /// alike. The clock starts when the response is fully released (past the
 /// output gate), not when the handler settles.
 pub fn background_budget() -> std::time::Duration {
-    #[cfg(any(test, cello_internal_tests))]
+    #[cfg(test)]
     if let Some(budget) = background_budget_for_test() {
         return budget;
     }
@@ -1401,12 +1387,12 @@ pub fn background_budget() -> std::time::Duration {
 /// A test's background budget override, if one is armed. Process-wide
 /// rather than thread-local: drives run on runtime worker threads, not the
 /// test's thread.
-#[cfg(any(test, cello_internal_tests))]
+#[cfg(test)]
 static BACKGROUND_BUDGET_OVERRIDE: std::sync::Mutex<Option<std::time::Duration>> =
     std::sync::Mutex::new(None);
 
 /// Read a test's background budget override, if one is armed.
-#[cfg(any(test, cello_internal_tests))]
+#[cfg(test)]
 fn background_budget_for_test() -> Option<std::time::Duration> {
     *BACKGROUND_BUDGET_OVERRIDE
         .lock()
@@ -1415,7 +1401,7 @@ fn background_budget_for_test() -> Option<std::time::Duration> {
 
 /// Arm a background budget for the scope's duration, restoring the prior
 /// policy on unwind so one scenario cannot alter another.
-#[cfg(any(test, cello_internal_tests))]
+#[cfg(test)]
 pub fn with_background_budget_for_test<T>(
     budget: std::time::Duration,
     build: impl FnOnce() -> T,

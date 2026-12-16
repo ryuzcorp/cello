@@ -90,33 +90,9 @@ fn owns(owner: &Weak<IoContext>, context: &Arc<IoContext>) -> bool {
         .is_some_and(|owner| Arc::ptr_eq(&owner, context))
 }
 
-/// The shared tenant roots (`crate::tls_roots`), the same choice `ws_client`
-/// makes: Mozilla's plus the OS store and `SSL_CERT_FILE`, so a downloaded
-/// Cello still reaches public TLS hosts on a machine with no
-/// `/etc/ssl/certs`. Test TLS servers use a root injected through the
-/// gated seam below.
-#[cfg(cello_internal_tests)]
-fn test_root() -> &'static Mutex<Option<Vec<u8>>> {
-    static ROOT: OnceLock<Mutex<Option<Vec<u8>>>> = OnceLock::new();
-    ROOT.get_or_init(Default::default)
-}
-
-/// Trust one extra DER root for outbound TLS, so test servers with
-/// self-signed certificates verify. No compatibility guarantee.
-#[cfg(cello_internal_tests)]
-#[doc(hidden)]
-pub fn test_extra_tls_root(der: Vec<u8>) {
-    *test_root().lock().unwrap() = Some(der);
-}
-
 // Rebuilt per handshake only under the internal-tests cfg, where the
 // injected root must be visible; production caches the connector.
-#[cfg(cello_internal_tests)]
-fn tls_connector() -> tokio_rustls::TlsConnector {
-    build_tls_connector(test_root().lock().unwrap().clone())
-}
 
-#[cfg(not(cello_internal_tests))]
 fn tls_connector() -> tokio_rustls::TlsConnector {
     static CONNECTOR: OnceLock<tokio_rustls::TlsConnector> = OnceLock::new();
     CONNECTOR.get_or_init(|| build_tls_connector(None)).clone()
