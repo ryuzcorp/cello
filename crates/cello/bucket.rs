@@ -34,9 +34,13 @@ use futures_util::StreamExt;
 use object_store::aws::AmazonS3Builder;
 use object_store::aws::AwsCredential;
 use object_store::aws::S3ConditionalPut;
+#[cfg(feature = "azure")]
 use object_store::azure::authority_hosts;
+#[cfg(feature = "azure")]
 use object_store::azure::AzureConfigKey;
+#[cfg(feature = "azure")]
 use object_store::azure::MicrosoftAzureBuilder;
+#[cfg(feature = "gcs")]
 use object_store::gcp::GoogleCloudStorageBuilder;
 use object_store::list::PaginatedListOptions;
 use object_store::list::PaginatedListStore;
@@ -939,10 +943,11 @@ impl Bucket {
         app: Option<&str>,
         sources: CloudSources,
     ) -> anyhow::Result<Bucket> {
-        let CloudSources {
-            gcs: gcs_builder,
-            azure: azure_env,
-        } = sources;
+        let _sources = sources;
+        #[cfg(feature = "gcs")]
+        let gcs_builder = _sources.gcs;
+        #[cfg(feature = "azure")]
+        let azure_env = _sources.azure;
         let (backend, bucket, prefix) = split_spec(bucket);
         // The prefix is spliced into keys as plain text and stripped off
         // listed keys the same way. A character `object_store` would
@@ -1041,13 +1046,8 @@ impl Bucket {
                     Arc::new(cas_builder.build().context("build s3 cas client")?),
                 )
             }
+            #[cfg(feature = "gcs")]
             StorageBackend::Gcs => {
-                // The generation dialect only. cello's S3 client fences
-                // with If-Match, which GCS does not apply to a PUT; and
-                // this GCS client authenticates with OAuth, not HMAC keys.
-                // So an S3 endpoint or S3 static credentials with gs:// is
-                // a configuration error, not something to quietly
-                // reinterpret.
                 if endpoint.is_some() {
                     anyhow::bail!(
                         "a gs:// bucket takes no S3 endpoint; unset --endpoint / S3_ENDPOINT"
@@ -1071,12 +1071,12 @@ impl Bucket {
                     Arc::new(cas_builder.build().context("build gcs cas client")?),
                 )
             }
+            #[cfg(not(feature = "gcs"))]
+            StorageBackend::Gcs => {
+                anyhow::bail!("gs:// buckets require building cello with the `gcs` Cargo feature");
+            }
+            #[cfg(feature = "azure")]
             StorageBackend::Azure => {
-                // The etag dialect again — Put Blob applies If-None-Match
-                // and If-Match — but a different client and different
-                // credentials. So an S3 endpoint or S3 static credentials
-                // with az:// is a configuration error, exactly as it is
-                // with gs://, and not something to quietly reinterpret.
                 if endpoint.is_some() {
                     anyhow::bail!(
                         "an az:// bucket takes no S3 endpoint; unset --endpoint / S3_ENDPOINT"
@@ -1099,6 +1099,12 @@ impl Bucket {
                     client,
                     Arc::new(cas_builder.build().context("build azure cas client")?),
                 )
+            }
+            #[cfg(not(feature = "azure"))]
+            StorageBackend::Azure => {
+                anyhow::bail!(
+                    "az:// buckets require building cello with the `azure` Cargo feature"
+                );
             }
             StorageBackend::Local => {
                 unreachable!("the local development store has its own constructor")
@@ -2354,13 +2360,21 @@ fn is_invalid_range_response(error: &anyhow::Error) -> bool {
 /// (OAuth via Application Default Credentials or the `GOOGLE_*` env),
 /// with the same bounded retry policy the S3 replica lane uses. Replica
 /// writes are plain puts, so retries stay on.
+#[cfg(feature = "gcs")]
 #[doc(hidden)]
 pub fn gcs_replica_store(bucket: &str) -> anyhow::Result<Arc<dyn ObjectStore>> {
     gcs_replica_store_with_builder(GoogleCloudStorageBuilder::from_env(), bucket)
 }
 
+#[cfg(not(feature = "gcs"))]
+#[doc(hidden)]
+pub fn gcs_replica_store(_bucket: &str) -> anyhow::Result<Arc<dyn ObjectStore>> {
+    anyhow::bail!("gs:// buckets require building cello with the `gcs` Cargo feature")
+}
+
 /// The body of [`gcs_replica_store`], taking the base builder for the same
 /// reason [`Bucket::open_with_sources`] does.
+#[cfg(feature = "gcs")]
 #[doc(hidden)]
 pub fn gcs_replica_store_with_builder(
     builder: GoogleCloudStorageBuilder,
@@ -2379,13 +2393,21 @@ pub fn gcs_replica_store_with_builder(
 /// and connection pool, authenticated like [`Bucket::open`]'s az:// path,
 /// with the same bounded retry policy the S3 replica lane uses. Replica
 /// writes are plain puts, so retries stay on.
+#[cfg(feature = "azure")]
 #[doc(hidden)]
 pub fn azure_replica_store(container: &str) -> anyhow::Result<Arc<dyn ObjectStore>> {
     azure_replica_store_with_env(&AzureEnv::from_process(), container)
 }
 
+#[cfg(not(feature = "azure"))]
+#[doc(hidden)]
+pub fn azure_replica_store(_container: &str) -> anyhow::Result<Arc<dyn ObjectStore>> {
+    anyhow::bail!("az:// buckets require building cello with the `azure` Cargo feature")
+}
+
 /// The body of [`azure_replica_store`], taking the environment for the
 /// same reason [`Bucket::open_with_sources`] does.
+#[cfg(feature = "azure")]
 #[doc(hidden)]
 pub fn azure_replica_store_with_env(
     env: &AzureEnv,
@@ -2399,18 +2421,15 @@ pub fn azure_replica_store_with_env(
     ))
 }
 
-/// The `AZURE_*` variables an `az://` bucket can inspect. cello captures
-/// them instead of letting `MicrosoftAzureBuilder::from_env` read the
-/// process environment, because the fleet client must decide which
-/// recognized settings it honors, and a caller can supply an explicit set.
-/// Names that `AzureConfigKey` does not parse are inert
-/// and stay ignored, as they are in `from_env`.
+/// The `AZURE_*` variables an `az://` bucket can inspect.
+#[cfg(feature = "azure")]
 #[derive(Clone, Default)]
 #[doc(hidden)]
 pub struct AzureEnv {
     variables: Vec<(String, String)>,
 }
 
+#[cfg(feature = "azure")]
 impl AzureEnv {
     /// Every `AZURE_*` variable in the process environment.
     fn from_process() -> AzureEnv {
@@ -2434,37 +2453,27 @@ impl AzureEnv {
 }
 
 /// The cloud configuration [`Bucket::open`] derives from the process
-/// environment: the GCS builder, and the `AZURE_*` variables. Bundled so
-/// the seam that makes construction environment-independent stays one
-/// parameter as backends are added.
+/// environment.
 #[doc(hidden)]
 pub struct CloudSources {
+    #[cfg(feature = "gcs")]
     pub gcs: GoogleCloudStorageBuilder,
+    #[cfg(feature = "azure")]
     pub azure: AzureEnv,
 }
 
 impl CloudSources {
     fn from_process() -> CloudSources {
         CloudSources {
+            #[cfg(feature = "gcs")]
             gcs: GoogleCloudStorageBuilder::from_env(),
+            #[cfg(feature = "azure")]
             azure: AzureEnv::from_process(),
         }
     }
 }
 
-/// Is this a setting an `az://` bucket accepts? cello supports three
-/// credential families — a storage account key, a managed identity, and
-/// a workload identity — on the public Azure cloud, and no other
-/// recognized Azure setting.
-///
-/// This is an allowlist, and the wildcard arm is the point of it.
-/// `AzureConfigKey` is `#[non_exhaustive]`, so a key that a later
-/// `object_store` adds falls to `false` and refuses, instead of reaching
-/// the client unexamined. A denylist gave the opposite default and let
-/// three settings through: `AZURE_USE_FABRIC_ENDPOINT` retargets the
-/// client at OneLake, the four `AZURE_FABRIC_*` variables form a fourth
-/// credential that wins ahead of the account key, and
-/// `AZURE_SKIP_SIGNATURE` makes every request anonymous.
+#[cfg(feature = "azure")]
 fn accepts_azure_config_key(key: &AzureConfigKey) -> bool {
     matches!(
         key,
@@ -2497,6 +2506,7 @@ fn accepts_azure_config_key(key: &AzureConfigKey) -> bool {
 /// A refused variable fails at startup with a message that names it. A
 /// silently ignored credential surfaces much later as a permission
 /// error, and it points at the container instead of the configuration.
+#[cfg(feature = "azure")]
 fn azure_builder_for(env: &AzureEnv, container: &str) -> anyhow::Result<MicrosoftAzureBuilder> {
     let mut parsed: Vec<(AzureConfigKey, &str, &str)> = Vec::new();
     let mut seen: Vec<(AzureConfigKey, &str)> = Vec::new();
