@@ -70,6 +70,38 @@ opt-level = 3
 [profile.ci.package.crypto-primes]
 opt-level = 3
 
+# Hot inner-loop crates (LTX/WAL/LZ4/CRC64, sans-IO state machine, JSON/HTTP/WS
+# framing): optimize for speed (`opt-level = 3`) so LLVM vectorizes and inlines
+# hot loops while keeping the rest of the binary size-tuned (`opt-level = "s"`).
+[profile.release.package.cello-ltx]
+opt-level = 3
+[profile.release.package.cello-logic]
+opt-level = 3
+[profile.release.package.lz4_flex]
+opt-level = 3
+[profile.release.package.crc-fast]
+opt-level = 3
+[profile.release.package.serde_json]
+opt-level = 3
+[profile.release.package.hyper]
+opt-level = 3
+[profile.release.package.fastwebsockets]
+opt-level = 3
+[profile.ci.package.cello-ltx]
+opt-level = 3
+[profile.ci.package.cello-logic]
+opt-level = 3
+[profile.ci.package.lz4_flex]
+opt-level = 3
+[profile.ci.package.crc-fast]
+opt-level = 3
+[profile.ci.package.serde_json]
+opt-level = 3
+[profile.ci.package.hyper]
+opt-level = 3
+[profile.ci.package.fastwebsockets]
+opt-level = 3
+
 [profile.dev.package.sha2]
 opt-level = 3
 [profile.dev.package.rsa]
