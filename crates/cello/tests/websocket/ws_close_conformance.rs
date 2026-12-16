@@ -666,10 +666,15 @@ impl RawDialServer {
                 "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\
                  Connection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
             );
-            stream.write_all(response.as_bytes()).expect("101 write");
+            let mut frame = vec![0x88, close_payload.len() as u8];
+            frame.extend_from_slice(&close_payload);
             // Optionally wait for the client's ready text frame, so its
             // accept() policy is installed before the server sends Close.
+            // Otherwise coalesce the 101 handshake and Close frame into a
+            // single write so OS thread preemption cannot let the client
+            // retire the request before the Close frame hits the socket.
             if wait_ready {
+                stream.write_all(response.as_bytes()).expect("101 write");
                 loop {
                     let header = read_exact(&mut stream, 2, "dial frame header", "raw-dial");
                     let opcode = header[0] & 0x0f;
@@ -702,10 +707,14 @@ impl RawDialServer {
                         break;
                     }
                 }
+                stream.write_all(&frame).expect("server close write");
+            } else {
+                let mut combined = response.into_bytes();
+                combined.extend_from_slice(&frame);
+                stream
+                    .write_all(&combined)
+                    .expect("101 + server close write");
             }
-            let mut frame = vec![0x88, close_payload.len() as u8];
-            frame.extend_from_slice(&close_payload);
-            stream.write_all(&frame).expect("server close write");
             stream.set_read_timeout(Some(linger)).expect("echo timeout");
             let mut got = Vec::new();
             loop {
