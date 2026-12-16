@@ -94,8 +94,6 @@ Telemetry variables (`CELLO_OTEL*`, `OTEL_*`) live on the [telemetry](../guides/
 | Variable | Default | Effect |
 | --- | --- | --- |
 | `CELLO_DURABILITY` | `fleet` | `fleet`: each write waits for one or two peer nodes to hold it on disk (a single node waits for the bucket instead). `bucket`: always wait for the bucket. |
-| `CELLO_BUCKET_BUNDLES` | `0` | In bucket posture, `1` groups each flush round's dirty rows into shared bundle proofs. Any other value stops startup. |
-| `CELLO_BUCKET_BUNDLE_LINGER_MS` | `0` | Hold a bundle round open this many milliseconds after the first dirty wake so concurrent writes share one PUT. Values above `1000` clamp to `1000`. |
 | `CELLO_LOG_PIPELINE` | `4` | Fleet log rounds in flight. |
 | `CELLO_LOG_HEDGE_MS` | adaptive (4x the slowest recent append, at least 250 ms) | The wait before a second copy of a slow log append. `0` disables the copy. |
 | `CELLO_LTX_TRUNCATE_PAGES` | `128` (512 KiB) | The WAL size, in pages, at which Cello truncates the WAL at the next checkpoint. A database larger than 4 MiB waits until the WAL is larger than the database. `0` disables it. |

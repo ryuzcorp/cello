@@ -57,7 +57,6 @@ Cello holds all externally visible output until a durability proof covers every 
 ### How each proof closes the gate
 
 - **Bucket proof:** After the upload lands, Cello reads the cell's ownership record once (shared across concurrent writes on that cell) and acknowledges only if the record still names this node and epoch. Because it checks the record rather than a local clock, a paused process or skewed clock cannot falsely acknowledge.
-- **Bucket-posture bundles (`CELLO_BUCKET_BUNDLES=1`):** Groups dirty rows across multiple cells into one shared `log/<node>/<generation>/bundle/` PUT per flush round. `CELLO_BUCKET_BUNDLE_LINGER_MS` only lingers when more than one cell is dirty. Bundles write only when all live leases speak format 3.
 - **Fleet proof:** Each follower fsyncs the batch on disk. A takeover seals the prior node-log session before restoring, preventing a stale owner from completing another fleet proof.
 
 ## Fencing, ownership, and epochs

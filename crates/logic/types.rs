@@ -723,18 +723,6 @@ pub enum Event {
         op: OpId,
         result: Result<(), Failure>,
     },
-    /// A round-level fence read answered, without any per-gate
-    /// `VerifyOwnership` read: for each cell of a flush round, the fence
-    /// entry read AFTER the round's bundle proof completed, with the
-    /// proof-then-read ordering witness. Credited cells settle their covered
-    /// gates proven; uncredited cells fail them exactly like a refused
-    /// ownership read. A round whose read predates its proof fails the gates
-    /// it covers. Layer 2 produces this (per-cell `own.json` reads now,
-    /// shard reads later); layer 1 only settles it.
-    /// Modified by Ryuz Corp (Cello): round-level fence settlement (0062).
-    FenceRoundVerified {
-        round: log_tier::FenceRoundSettlement,
-    },
     WebSocketOpened {
         cell: CellId,
         websocket: WebSocketId,

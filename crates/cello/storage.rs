@@ -1716,10 +1716,8 @@ fn with_batch_savepoint<T>(
     })
 }
 
-/// The blob key in bound-parameter JSON. celld spelled it `__celld_bytes`;
-/// payloads it captured still decode (read-both, write-new).
+/// The blob key in bound-parameter JSON.
 const BYTES_KEY: &str = "__cello_bytes";
-const LEGACY_BYTES_KEY: &str = "__celld_bytes";
 
 /// The deployment's `sql_boolean_text` switch for an open cell. A cell that
 /// is not open has no binds to convert, so `false` is the only answer the
@@ -1748,12 +1746,9 @@ pub(crate) fn json_to_sql(v: &serde_json::Value, boolean_text: bool) -> rusqlite
         serde_json::Value::Number(n) if n.is_i64() => Value::Integer(n.as_i64().unwrap()),
         serde_json::Value::Number(n) => Value::Real(n.as_f64().unwrap_or(0.0)),
         serde_json::Value::String(s) => Value::Text(s.clone()),
-        serde_json::Value::Object(o)
-            if o.contains_key(BYTES_KEY) || o.contains_key(LEGACY_BYTES_KEY) =>
-        {
+        serde_json::Value::Object(o) if o.contains_key(BYTES_KEY) => {
             let bytes = o
                 .get(BYTES_KEY)
-                .or_else(|| o.get(LEGACY_BYTES_KEY))
                 .and_then(|v| v.as_array())
                 .map(|values| {
                     values
@@ -8699,16 +8694,10 @@ mod json_to_sql_tests {
     use super::*;
 
     #[test]
-    fn blob_json_decodes_under_both_spellings() {
+    fn blob_json_decodes() {
         use rusqlite::types::Value;
-        for key in [BYTES_KEY, LEGACY_BYTES_KEY] {
-            let v = serde_json::json!({ key: [1, 2, 255] });
-            assert_eq!(
-                json_to_sql(&v, false),
-                Value::Blob(vec![1, 2, 255]),
-                "{key}"
-            );
-        }
+        let v = serde_json::json!({ BYTES_KEY: [1, 2, 255] });
+        assert_eq!(json_to_sql(&v, false), Value::Blob(vec![1, 2, 255]));
     }
 
     #[test]

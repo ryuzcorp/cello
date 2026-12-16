@@ -7930,7 +7930,6 @@ pub fn on_event(state: &mut State, event: Event) -> Vec<Effect> {
         Event::OwnershipVerified { op, result } => {
             state.ownership_verified(op, result, &mut effects)
         }
-        Event::FenceRoundVerified { round } => state.fence_round_verified(&round, &mut effects),
         Event::WebSocketOpened {
             cell,
             websocket,

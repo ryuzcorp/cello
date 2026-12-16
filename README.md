@@ -75,11 +75,9 @@ Walk through a counter Durable Object on `cello dev` and a two-node failover fle
 
 ---
 
-## Based on `celld` (+136 patches)
+## Origin
 
-Cello is an actively maintained, renamed continuation of [celld](https://github.com/denoland/celld) by Deno Land Inc. — carrying **136 patches** including the Workers Cache API, fail-closed binding and socket isolation, Landlock-confined deploys, staged activation with `cello invoke`, OTLP telemetry, per-invocation CPU limits, S3 request-cost reductions, and 311 `workerd` differential tests. See [what Cello adds over upstream](https://cello.ryuzcorp.com/project/what-cello-adds).
-
-Cello reads `celld`-written buckets: stop all `celld` nodes first (mixed fleets are unsupported), rename `CELLD_*` variables to `CELLO_*`, and start Cello. See [Upgrading to 0.2.0](https://cello.ryuzcorp.com/guides/upgrade).
+Cello builds on the Apache-2.0 foundation of [celld](https://github.com/denoland/celld) by Deno Land Inc. and adds the Workers Cache API, fail-closed binding and socket isolation, Landlock-confined deploys, staged activation with `cello invoke`, OTLP telemetry, per-invocation CPU limits, S3 request-cost optimizations, and a `workerd` differential conformance suite. See [Cloudflare compatibility](https://cello.ryuzcorp.com/reference/cloudflare-compat) and the [Changelog](https://cello.ryuzcorp.com/changelog).
 
 ---
 

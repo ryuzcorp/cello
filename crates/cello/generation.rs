@@ -846,19 +846,9 @@ pub struct GenerationTag(pub GenerationId);
 /// resolve identically whichever script name hosts them.
 pub(crate) const RUNTIME_SCRIPT: &str = "__cello-runtime";
 
-/// The pre-rename spelling of [`RUNTIME_SCRIPT`], recorded in stored
-/// deployment graphs a celld node wrote. Cello writes the new spelling
-/// and reads both, so the bucket carries over after the swap: accepting
-/// is not migrating, and nothing rewrites the old spelling in place.
-/// See `docs/compatibility.md`.
-pub(crate) const LEGACY_RUNTIME_SCRIPT: &str = "__celld-runtime";
-
-/// Whether `name` addresses the runtime isolate pool, under either the
-/// current or the pre-rename spelling. The one place cell-to-script
-/// resolution forgives the old name; delete it when celld-written graphs
-/// are gone.
+/// Whether `name` addresses the runtime isolate pool.
 pub(crate) fn is_runtime_script(name: &str) -> bool {
-    name == RUNTIME_SCRIPT || name == LEGACY_RUNTIME_SCRIPT
+    name == RUNTIME_SCRIPT
 }
 
 /// The entry module of a runtime isolate. The harness plus this fixed inert
@@ -1186,15 +1176,7 @@ mod tests {
     #[test]
     fn runtime_script_name_stays_frozen() {
         assert_eq!(RUNTIME_SCRIPT, "__cello-runtime");
-        assert_eq!(LEGACY_RUNTIME_SCRIPT, "__celld-runtime");
-    }
-
-    /// A graph a celld node wrote names the old runtime script: it still
-    /// resolves to the runtime pool. Anything else is untouched.
-    #[test]
-    fn legacy_runtime_script_still_resolves() {
         assert!(is_runtime_script("__cello-runtime"));
-        assert!(is_runtime_script("__celld-runtime"));
         assert!(!is_runtime_script("app"));
         assert!(!is_runtime_script(""));
     }

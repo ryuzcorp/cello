@@ -63,17 +63,6 @@ impl Replication {
         self.ltx.paged_fleet()
     }
 
-    /// See `LtxRepl::set_bucket_bundles_fleet`: the fleet sampler's answer to
-    /// whether every live lease reads bucket-posture bundle proofs (format 3).
-    pub fn set_bucket_bundles_fleet(&self, ready: bool) -> bool {
-        self.ltx.set_bucket_bundles_fleet(ready)
-    }
-
-    /// Whether the fleet sample currently permits bucket bundles (format gate only).
-    pub fn bucket_bundles_fleet(&self) -> bool {
-        self.ltx.bucket_bundles_fleet()
-    }
-
     pub fn start(
         bucket: crate::bucket::Bucket,
         watch: &Path,
@@ -220,47 +209,6 @@ use crate::replication::StorageCredentials;
 use crate::replication::SyncWait;
 use crate::replication::{EvictionAbandon, EvictionRestoreArtifact};
 use cello_logic::durability::{proof_deadline, ProofProgress, ProofWait};
-
-/// Test seam for the bundle loop's idle wait: the "no durability target, no
-/// bucket demand" park. A test uses it to place the loop in that posture
-/// before flipping the posture without timing. Production carries the empty
-/// struct and the call compiles to nothing.
-#[derive(Default)]
-pub(crate) struct BundleIdlePark {
-    #[cfg(test)]
-    parks: AtomicU64,
-    #[cfg(test)]
-    changed: Notify,
-}
-
-impl BundleIdlePark {
-    fn entered(&self) {
-        #[cfg(test)]
-        {
-            self.parks.fetch_add(1, Ordering::SeqCst);
-            self.changed.notify_one();
-        }
-    }
-
-    #[cfg(test)]
-    fn count(&self) -> u64 {
-        self.parks.load(Ordering::SeqCst)
-    }
-
-    /// Wait until the loop has entered `count` idle parks. Deterministic: the
-    /// counter moves before the loop sleeps and the notice is checked against
-    /// it, so a caller never waits on a park that already happened.
-    #[cfg(test)]
-    async fn wait_for(&self, count: u64) {
-        loop {
-            let changed = self.changed.notified();
-            if self.count() >= count {
-                return;
-            }
-            changed.await;
-        }
-    }
-}
 
 /// Max cells uploading concurrently across the node. Caps blocking-pool threads
 /// and in-flight object-store requests under high write fan-out.
@@ -1197,10 +1145,6 @@ struct Cell {
     /// highest-ticket first so concurrent gates share one ownership read.
     ready: ReadyWaiters,
     compaction: Option<CellCompaction>,
-    /// Test seam: bundle-round captures still to refuse before they read the
-    /// WAL, so a failed capture is deterministic. One per unit taken.
-    #[cfg(test)]
-    fail_bundle_capture: AtomicU64,
 }
 type CellHandle = Arc<Cell>;
 
@@ -1267,126 +1211,17 @@ fn credit_percell_upload(handle: &Cell, txid: u64) {
     handle.percell_txid.fetch_max(txid, Ordering::SeqCst);
     handle.durable_txid.fetch_max(txid, Ordering::SeqCst);
 }
-/// Whether the operator enabled bucket-posture bundles: off by default, and
-/// only an explicit `CELLO_BUCKET_BUNDLES=1` enables it. The format-3 fleet
-/// gate still governs (see `bucket_bundles_enabled`). Pure value helper
-/// keeps tests deterministic without touching the process environment;
-/// startup rejects any other value before a flush can read it
-/// (`env_vars::validate`).
-fn bucket_bundles_env_value(value: Option<&str>) -> bool {
-    matches!(value.map(str::trim), Some("1"))
+
+/// Whether `sync_loop` must skip per-cell L0 uploads because the fleet bundle
+/// loop owns paced tiering.
+fn sync_should_bundle(paced: bool, bundle_active: bool) -> bool {
+    paced && bundle_active
 }
 
-/// Production read of the operator switch, per flush (not per process).
-pub(crate) fn bucket_bundles_env_on() -> bool {
-    bucket_bundles_env_value(std::env::var("CELLO_BUCKET_BUNDLES").ok().as_deref())
-}
-
-/// The longest linger `CELLO_BUCKET_BUNDLE_LINGER_MS` accepts: one bucket round
-/// trip's worth of extra ack latency is the point of the knob, and anything near
-/// the durability timeout would only turn into failed writes.
-const BUCKET_BUNDLE_LINGER_MAX_MS: u64 = 1_000;
-
-/// Parse `CELLO_BUCKET_BUNDLE_LINGER_MS`: absent, empty or unparsable is 0 (no
-/// linger), and values above the cap clamp to it.
-fn bucket_bundle_linger_value(value: Option<&str>) -> Duration {
-    let ms = value
-        .and_then(|raw| raw.trim().parse::<u64>().ok())
-        .unwrap_or(0)
-        .min(BUCKET_BUNDLE_LINGER_MAX_MS);
-    Duration::from_millis(ms)
-}
-
-fn bucket_bundle_linger() -> Duration {
-    bucket_bundle_linger_value(
-        std::env::var("CELLO_BUCKET_BUNDLE_LINGER_MS")
-            .ok()
-            .as_deref(),
-    )
-}
-/// Cap a bucket bundle by rows and bytes; the flush splits above the cap into one
-/// PUT per chunk, each with its own sequence. The limits are policy (triggers stay
-/// out of the core): small enough to bound one object, large enough that ordinary
-/// agent workloads flush in one PUT.
-const BUCKET_BUNDLE_MAX_ROWS: usize = 1024;
-const BUCKET_BUNDLE_MAX_BYTES: usize = 8 * 1024 * 1024;
-
-/// Split captured entries into PUT-sized chunks by rows and payload bytes. Empty
-/// input yields no chunks; the caller credits without a PUT in that case.
-fn split_bundle_entries(
-    entries: Vec<cello_ltx::bundle::BundleEntry>,
-) -> Vec<Vec<cello_ltx::bundle::BundleEntry>> {
-    let mut chunks: Vec<Vec<cello_ltx::bundle::BundleEntry>> = Vec::new();
-    let mut current: Vec<cello_ltx::bundle::BundleEntry> = Vec::new();
-    let mut current_bytes: usize = 0;
-    for entry in entries {
-        let entry_bytes = entry.bytes.len();
-        if !current.is_empty()
-            && (current.len() >= BUCKET_BUNDLE_MAX_ROWS
-                || current_bytes.saturating_add(entry_bytes) > BUCKET_BUNDLE_MAX_BYTES)
-        {
-            chunks.push(std::mem::take(&mut current));
-            current_bytes = 0;
-        }
-        current_bytes = current_bytes.saturating_add(entry_bytes);
-        current.push(entry);
-    }
-    if !current.is_empty() {
-        chunks.push(current);
-    }
-    chunks
-}
-/// Whether `sync_loop` must skip per-cell L0 uploads because the bundle loop owns
-/// them. Fleet bundling is paced (`paced && bundle_active`); bucket bundling stops
-/// per-cell uploads even though `paced` is false (no shipper) — the bundle PUT is
-/// the ack path there. Pure predicate so tests pin the pacing without a daemon.
-fn sync_should_bundle(paced: bool, bundle_active: bool, bucket_bundling: bool) -> bool {
-    (paced && bundle_active) || bucket_bundling
-}
-
-/// Whether the bundle loop currently owns tiering, for a sync worker to yield
-/// to. Mirrors the scan's `sync_should_bundle` predicate exactly (same inputs,
-/// same order): a worker spawned before the arm must observe the same answer
-/// the next scan would give, not a second convention that can drift.
+/// Whether the bundle loop currently owns tiering, for a sync worker to yield to.
 fn bundle_owns_tiering(registration: &Arc<Mutex<RegistrationState>>, paced: bool) -> bool {
-    registered_durability(registration).is_some_and(|targets| {
-        sync_should_bundle(
-            paced,
-            targets.manager.bundle_active(),
-            targets.manager.bucket_bundling(),
-        )
-    })
-}
-
-/// Consume one injected bundle-capture failure, so a test can make a round's
-/// capture refuse deterministically (see [`LtxRepl::fail_bundle_capture_for_test`]).
-#[cfg(test)]
-fn take_capture_failure(cell: &Cell) -> bool {
-    let mut remaining = cell.fail_bundle_capture.load(Ordering::SeqCst);
-    while remaining > 0 {
-        match cell.fail_bundle_capture.compare_exchange_weak(
-            remaining,
-            remaining - 1,
-            Ordering::SeqCst,
-            Ordering::SeqCst,
-        ) {
-            Ok(_) => return true,
-            Err(actual) => remaining = actual,
-        }
-    }
-    false
-}
-
-/// Cells with uncredited tickets, for the bucket linger gate: the linger is a
-/// batching window, and batching needs concurrency. Holding it while a lone
-/// cell is dirty would add the whole window to one ack for no fewer PUTs.
-fn dirty_cells(cells: &Mutex<BTreeMap<(String, u64), CellHandle>>) -> usize {
-    cells
-        .lock()
-        .unwrap()
-        .values()
-        .filter(|cell| cell.req_seq.load(Ordering::SeqCst) > cell.synced_seq.load(Ordering::SeqCst))
-        .count()
+    registered_durability(registration)
+        .is_some_and(|targets| sync_should_bundle(paced, targets.manager.bundle_active()))
 }
 
 /// Cap the per-cell upload journal: entries are one upload round each, and a
@@ -1695,9 +1530,6 @@ pub struct LtxRepl {
     replica_close_tasks: TaskGroup,
     /// The node's root task group, for the per-cell background hydration.
     tasks: TaskGroup,
-    /// Test seam: the bundle loop's idle parks.
-    #[cfg(test)]
-    bundle_idle: Arc<BundleIdlePark>,
     /// Woken when a cell's `committed` advances, so the background loop syncs
     /// without polling; a slow tick backstops any missed notification.
     dirty: Arc<Notify>,
@@ -1722,18 +1554,6 @@ pub struct LtxRepl {
     /// release cannot restore. `CELLO_LTX_PAGED` is the operator's switch;
     /// this one is the fleet's.
     paged_fleet: AtomicBool,
-    /// Whether every live lease reads bucket-posture bundle proofs
-    /// (`cello_logic::format::BUCKET_BUNDLES_FORMAT`). Off until the first
-    /// fleet sample (mirrors the paged gate): a failed or missing sample
-    /// closes it. The per-flush bundle path additionally requires the
-    /// operator switch (opt-in; `CELLO_BUCKET_BUNDLES=1` enables it),
-    /// see `bucket_bundles_enabled`.
-    bucket_bundles_fleet: AtomicBool,
-    /// Test-only override for the `CELLO_BUCKET_BUNDLES` leg, so deterministic
-    /// tests do not mutate the process environment. `None` (production) reads
-    /// the env per flush; `Some(on)` forces the answer.
-    #[cfg(test)]
-    bucket_env_override: Mutex<Option<bool>>,
     /// The chain size, in bytes, from which a restore pages instead of
     /// cloning (`CELLO_LTX_PAGED_MIN_MB`). Below it the clone is cheaper:
     /// one download the node can afford, no fault path, no hydration.
@@ -1985,7 +1805,6 @@ impl LtxRepl {
         let dirty = Arc::new(Notify::new());
         let dirty_ship = Arc::new(Notify::new());
         let dirty_bundle = Arc::new(Notify::new());
-        let bundle_idle = Arc::new(BundleIdlePark::default());
         let registration: Arc<Mutex<RegistrationState>> = Arc::default();
         let stop = StopToken::new();
         let tasks = TaskGroup::new(stop.clone());
@@ -2027,7 +1846,6 @@ impl LtxRepl {
                 stop.clone(),
                 flush_ms,
                 dirty_bundle.clone(),
-                bundle_idle.clone(),
             ),
         );
         let compaction_queue =
@@ -2050,8 +1868,6 @@ impl LtxRepl {
             replica_close_stop,
             replica_close_tasks: replica_close_tasks.clone(),
             tasks: tasks.clone(),
-            #[cfg(test)]
-            bundle_idle,
             dirty,
             restore_slots: Arc::new(Semaphore::new(RESTORE_DOWNLOAD_CONCURRENCY)),
             compaction_queue,
@@ -2060,9 +1876,6 @@ impl LtxRepl {
             live_l0_trim,
             paged_restore: AtomicBool::new(config.paged_restore),
             paged_fleet: AtomicBool::new(false),
-            bucket_bundles_fleet: AtomicBool::new(false),
-            #[cfg(test)]
-            bucket_env_override: Mutex::new(None),
             paged_min_bytes: AtomicU64::new(config.paged_min_bytes),
             hydrate_bytes_per_s: config.hydrate_bytes_per_s,
             hydrations: Arc::new(Semaphore::new(1)),
@@ -3434,8 +3247,6 @@ impl LtxRepl {
             handoff_ticket: AtomicU64::new(0),
             syncing: AtomicBool::new(false),
             ready: ReadyWaiters::default(),
-            #[cfg(test)]
-            fail_bundle_capture: AtomicU64::new(0),
             compaction: self.compaction_queue.as_ref().map(|queue| {
                 let fetcher = Arc::new(SinkFetcher {
                     registration: self.registration.clone(),
@@ -3615,61 +3426,6 @@ impl LtxRepl {
     /// Whether this node would page a large takeover now.
     pub fn paged_fleet(&self) -> bool {
         self.paged_fleet.load(Ordering::Relaxed)
-    }
-
-    /// The fleet's answer to "may this node write bucket-posture bundle proofs".
-    /// The fleet sampler sets it from the leases via
-    /// `cello_logic::format::bucket_bundles_allowed`; returns the prior value so
-    /// the caller logs a transition once. Off until the first sample, mirroring
-    /// the paged gate: a failed or missing sample closes it. The per-flush path
-    /// additionally requires the operator switch (opt-in;
-    /// `CELLO_BUCKET_BUNDLES=1` enables it), see `bucket_bundles_enabled`.
-    pub fn set_bucket_bundles_fleet(&self, ready: bool) -> bool {
-        self.bucket_bundles_fleet.swap(ready, Ordering::Relaxed)
-    }
-
-    /// Whether the fleet sample currently permits bucket bundles (format gate
-    /// only; the operator switch is checked per flush in `bucket_bundles_enabled`).
-    pub fn bucket_bundles_fleet(&self) -> bool {
-        self.bucket_bundles_fleet.load(Ordering::Relaxed)
-    }
-
-    /// Whether this flush may write bucket-posture bundles: the fleet gate
-    /// (set by the sampler, off until the first sample) AND the operator switch
-    /// (opt-in; `CELLO_BUCKET_BUNDLES=1` enables it). Re-checked per
-    /// flush, not per process: when the gate closes, the node falls back at once
-    /// to per-cell L0 uploads for new writes. Already-credited bundle rows stay
-    /// covered by the existing drain and GC paths.
-    pub(crate) fn bucket_bundles_enabled(&self) -> bool {
-        if !self.bucket_bundles_fleet.load(Ordering::Relaxed) {
-            return false;
-        }
-        #[cfg(test)]
-        if let Some(forced) = *self.bucket_env_override.lock().unwrap() {
-            return forced;
-        }
-        bucket_bundles_env_on()
-    }
-
-    /// Idle parks the bundle loop has entered, so a test can place it in the
-    /// "no durability target, no bucket demand" posture deterministically.
-    #[cfg(test)]
-    pub(crate) fn bundle_idle_parks(&self) -> u64 {
-        self.bundle_idle.count()
-    }
-
-    /// Wait for the bundle loop's `count`-th idle park.
-    #[cfg(test)]
-    pub(crate) async fn wait_for_bundle_idle_parks(&self, count: u64) {
-        self.bundle_idle.wait_for(count).await;
-    }
-
-    /// Test override for the operator switch, so deterministic tests do not touch
-    /// the process environment. `Some(on)` forces the env leg; `None` restores the
-    /// real `CELLO_BUCKET_BUNDLES` read.
-    #[cfg(test)]
-    pub fn set_bucket_bundles_env_override_for_test(&self, on: Option<bool>) {
-        *self.bucket_env_override.lock().unwrap() = on;
     }
 
     /// The VFS the actor's connection must open through, for a resident
@@ -4355,88 +4111,6 @@ impl LtxRepl {
         Ok(artifact)
     }
 
-    /// Resident cells holding acked rows outside the per-cell layout
-    /// (bundle-credited), for the graceful-close drain. Each is one
-    /// per-cell snapshot away from covering its bundle rows; the seal scan
-    /// decides, this only lists the work.
-    pub(crate) fn bundle_drain_candidates(&self) -> Vec<(String, u64)> {
-        self.cells
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|(_, handle)| {
-                handle.durable_txid.load(Ordering::SeqCst) > percell_coverage(handle)
-            })
-            .map(|(key, _)| key.clone())
-            .collect()
-    }
-
-    /// Cover one bundled cell per-cell without giving up the handle: publish
-    /// the same authoritative snapshot the eviction publishes and feed the
-    /// same `covered_txid` watermark the fleet path uses, so the graceful
-    /// seal's retained scan can see the rows. A snapshot the store cannot
-    /// carry (paged, over budget) or cannot publish falls back to the direct
-    /// per-cell drain, exactly like the eviction's L0 fallback. Returns
-    /// whether the cell is per-cell-covered now; anything uncovered keeps the
-    /// record Open for successor recovery, which folds the bundles.
-    pub(crate) async fn drain_bundled_cell(&self, cell: &str, epoch: u64) -> bool {
-        let Some(handle) = self
-            .cells
-            .lock()
-            .unwrap()
-            .get(&(cell.to_string(), epoch))
-            .cloned()
-        else {
-            // Raced away: an eviction covered it or nothing was ever acked.
-            // The retained tail, not the missing handle, decides.
-            return !self
-                .dirty_tails
-                .lock()
-                .unwrap()
-                .get(cell)
-                .is_some_and(|epochs| epochs.contains_key(&epoch));
-        };
-        if handle.durable_txid.load(Ordering::SeqCst) <= percell_coverage(&handle) {
-            return true;
-        }
-        // 0078 leaves the graceful seal untouched: it only runs with a
-        // durable-ahead-of-percell gap, where the lazy-handoff policy would
-        // demand the snapshot anyway, so it always attempts it.
-        match self.prepare_handoff_snapshot(&handle, false).await {
-            Ok((Some(snapshot), pause)) => {
-                let published = self
-                    .publish_handoff_snapshot(cell, epoch, &snapshot)
-                    .await
-                    .is_ok();
-                // A row credited past the image is not in it: report
-                // uncovered and let the L0 fallback below cover it, instead
-                // of certifying a snapshot that stops short of an ack.
-                let covered =
-                    published && handle.durable_txid.load(Ordering::SeqCst) <= snapshot.max_txid.0;
-                if covered {
-                    handle.uploaded_epoch_objects.store(true, Ordering::SeqCst);
-                    credit_percell_upload(&handle, snapshot.max_txid.0);
-                }
-                drop(pause);
-                if covered {
-                    return true;
-                }
-            }
-            Ok((None, _pause)) => {}
-            Err(_) => {}
-        }
-        // The snapshot cannot carry this cell: drain per-cell like the
-        // eviction fallback, under the same barrier budget. A failed drain
-        // leaves the rows uncovered and the record Open.
-        if !matches!(
-            self.sync_wait(cell, epoch, Duration::from_secs(10)).await,
-            SyncWait::Durable
-        ) {
-            return false;
-        }
-        handle.durable_txid.load(Ordering::SeqCst) <= percell_coverage(&handle)
-    }
-
     /// Test-only: stage the bundle-loop credit for one cell without a
     /// per-cell upload, exactly as `bundle_loop` advances the handle after a
     /// credited `put_bundle`: durable and ticket watermarks move, per-cell
@@ -4454,90 +4128,6 @@ impl LtxRepl {
             handle.durable_txid.fetch_max(position, Ordering::SeqCst);
             handle.ready.notify_waiters();
         }
-    }
-
-    /// Test-only: take one durability ticket for each cell without waiting for
-    /// a proof, so a test can arm a round and then sequence on the round's
-    /// effect instead of racing the await. The tickets are bumped under the
-    /// cell map's lock, which the loop's dirty snapshot also takes, so the loop
-    /// can never observe half the round's tickets: a multi-cell round is
-    /// deterministic. Returns the tickets in `cells` order.
-    #[cfg(test)]
-    pub(crate) fn bump_durability_tickets_for_test(
-        &self,
-        cells_to_bump: &[(&str, u64)],
-    ) -> Option<Vec<u64>> {
-        let cells = self.cells.lock().unwrap();
-        let mut handles = Vec::with_capacity(cells_to_bump.len());
-        for (cell, epoch) in cells_to_bump {
-            handles.push(cells.get(&(cell.to_string(), *epoch)).cloned()?);
-        }
-        let tickets = handles
-            .iter()
-            .map(|handle| handle.req_seq.fetch_add(1, Ordering::SeqCst) + 1)
-            .collect();
-        drop(cells);
-        self.dirty.notify_one();
-        self.dirty_ship.notify_one();
-        self.dirty_bundle.notify_one();
-        Some(tickets)
-    }
-
-    /// Test-only: wait for one already-taken ticket's proof, so a test can hold
-    /// a ticket from `bump_durability_tickets_for_test` without taking a second
-    /// one (a fresh ticket would change what the round sees).
-    #[cfg(test)]
-    pub(crate) async fn await_durability_ticket_for_test(
-        &self,
-        cell: &str,
-        epoch: u64,
-        ticket: u64,
-    ) -> anyhow::Result<cello_logic::ProofSource> {
-        let Some(handle) = self
-            .cells
-            .lock()
-            .unwrap()
-            .get(&(cell.to_string(), epoch))
-            .cloned()
-        else {
-            anyhow::bail!("ltx cell not resident: {cell} epoch {epoch}");
-        };
-        self.wait_for_durability_ticket(&handle, cell, epoch, ticket)
-            .await
-    }
-
-    /// Test-only: make the next `count` bundle-round captures of this cell
-    /// refuse before they read the WAL, as a capture error does, so the
-    /// fallback has a deterministic trigger. Returns whether the cell is
-    /// resident.
-    #[cfg(test)]
-    pub(crate) fn fail_bundle_capture_for_test(&self, cell: &str, epoch: u64, count: u64) -> bool {
-        self.cells
-            .lock()
-            .unwrap()
-            .get(&(cell.to_string(), epoch))
-            .is_some_and(|handle| {
-                handle.fail_bundle_capture.store(count, Ordering::SeqCst);
-                true
-            })
-    }
-
-    /// Test-only: hold (or release) one cell's sync claim, as a sync worker
-    /// does between its CAS and its exit, so loop tests can pin what the
-    /// bundle loop does when the claim is taken. Returns whether the claim
-    /// changed hands.
-    #[cfg(test)]
-    pub(crate) fn set_sync_claim_for_test(&self, cell: &str, epoch: u64, held: bool) -> bool {
-        self.cells
-            .lock()
-            .unwrap()
-            .get(&(cell.to_string(), epoch))
-            .is_some_and(|handle| {
-                handle
-                    .syncing
-                    .compare_exchange(!held, held, Ordering::SeqCst, Ordering::SeqCst)
-                    .is_ok()
-            })
     }
 
     /// Drain this handle's upload journal to the trim candidate list: only
@@ -6311,13 +5901,10 @@ async fn sync_loop(
         // PUT is the ack path there, not the per-cell one. When the gate closes
         // (or credit is refused and bundling stops), this falls back at once to
         // today's per-cell uploads for new writes.
-        let bucket_bundling = registered
-            .as_ref()
-            .is_some_and(|targets| targets.manager.bucket_bundling());
         let bundle_active = registered
             .as_ref()
             .is_some_and(|targets| targets.manager.bundle_active());
-        let bundling = sync_should_bundle(paced, bundle_active, bucket_bundling);
+        let bundling = sync_should_bundle(paced, bundle_active);
         let now = asyncrt::wall_ms().max(0) as u64;
         let work: Vec<CellHandle> = {
             let map = cells.lock().unwrap();
@@ -6423,75 +6010,15 @@ async fn bundle_loop(
     stop: StopToken,
     flush_ms: u64,
     dirty: Arc<Notify>,
-    idle: Arc<BundleIdlePark>,
 ) {
-    // Fleet path keeps its interval pacing; bucket path is event-driven: flush
-    // when dirty and no PUT is in flight, accumulating while one is in flight
-    // and flushing again as soon as it completes. The loop awaits each PUT, so
-    // writes arriving mid-PUT are captured by the next iteration — batching
-    // grows with load. An optional linger (`CELLO_BUCKET_BUNDLE_LINGER_MS`,
-    // default 0) holds a shared round open that long after the first dirty
-    // wake — but only while batching can help: a lone dirty cell has nothing
-    // to batch with, so it flushes at once instead of paying the full linger
-    // for no fewer PUTs. At moderate load with spread-out writes, no linger
-    // means ~one bundle per write (the s3bench agent workload measured 1206
-    // bundle PUTs for 1200 writes); a linger batches concurrent dirt into
-    // fewer PUTs at that much ack latency each.
-    let bucket_linger = bucket_bundle_linger();
     let fleet_tick_ms = flush_ms;
     let mut fleet_tick = (fleet_tick_ms > 0).then(|| {
         let mut tick = asyncrt::interval(Duration::from_millis(fleet_tick_ms));
         tick.set_missed_tick_behavior(asyncrt::MissedTickBehavior::Delay);
         tick
     });
-    // Whether a wake has arrived that this loop has not yet spent. An
-    // iteration that only re-evaluates the posture (the branch below parks and
-    // `continue`s) would otherwise consume the wake and park again: the gate
-    // opening, the registration landing, or a ticket taken while the loop slept
-    // each deliver exactly ONE wake, and the round that wake enables must ride
-    // it. Parking with a dirty cell waiting is the whole-node stall (#200):
-    // `sync_loop` suppresses per-cell uploads while bundling is armed, so the
-    // ticket waits out its durability budget for a write that may never come.
-    // A wake is spent on at most one round, so a round that cannot progress
-    // (claim held, credit refused, store down) re-parks instead of spinning.
-    let mut wake_unspent = true;
     loop {
-        // Choose the wait by posture: bucket waits on dirty (event-driven), fleet on
-        // its interval tick. Re-evaluate every iteration so a gate close/open flips
-        // at once without waiting out the other posture's cadence.
-        let bucket_wake = registered_durability(&registration)
-            .is_some_and(|targets| targets.manager.bucket_candidate());
-        if bucket_wake {
-            // Level-triggered before parking: a cell already dirty is this
-            // loop's work now, so spend the wake on it instead of parking and
-            // consuming it. Only a loop that has already spent its wake — or
-            // that has nothing waiting — waits here.
-            if wake_unspent && dirty_cells(&cells) > 0 {
-                wake_unspent = false;
-            } else {
-                asyncrt::select_biased! {
-                    "a stop signal that ties the bucket bundle wait prevents another flush";
-                    _ = stop.stopped() => break,
-                    _ = dirty.notified() => {},
-                }
-                if stop.is_stopped() {
-                    break;
-                }
-                wake_unspent = true;
-            }
-            // The linger is a batching window, not a pacing delay: hold it
-            // open only while more than one cell is dirty. A lone cell
-            // flushes at once — waiting would add the whole linger to one
-            // ack without batching anything (writes arriving mid-PUT still
-            // join the next round).
-            if !bucket_linger.is_zero() && dirty_cells(&cells) > 1 {
-                asyncrt::select_biased! {
-                    "a stop signal that ties the bucket bundle linger prevents another flush";
-                    _ = stop.stopped() => break,
-                    _ = asyncrt::sleep(bucket_linger) => {},
-                }
-            }
-        } else if let Some(tick) = fleet_tick.as_mut() {
+        if let Some(tick) = fleet_tick.as_mut() {
             asyncrt::select_biased! {
                 "a stop signal that ties the bundle tick prevents another bucket flush";
                 _ = stop.stopped() => break,
@@ -6500,12 +6027,7 @@ async fn bundle_loop(
             if stop.is_stopped() {
                 break;
             }
-            wake_unspent = false;
         } else {
-            // No fleet interval and no bucket demand: park until dirty or stop, then
-            // re-evaluate. This keeps `flush_ms == 0` test topologies (which never
-            // pace) able to bundle event-driven while fleet stays off.
-            idle.entered();
             asyncrt::select_biased! {
                 "a stop signal that ties the idle bundle wait prevents another flush";
                 _ = stop.stopped() => break,
@@ -6514,24 +6036,12 @@ async fn bundle_loop(
             if stop.is_stopped() {
                 break;
             }
-            // The posture may have changed while parked (a registration lands,
-            // the gate opens): carry the wake into the next iteration so the
-            // round it enables is not lost to the re-evaluation.
-            wake_unspent = true;
             continue;
         }
         let installed = registered_durability(&registration).map(|targets| targets.manager.clone());
         let Some(active) = installed else {
             continue;
         };
-        // Bucket record-before-first-ack: the lease chain publishes the
-        // bucket-session record before any bundle-credited ack, and the record
-        // is never deleted. A fenced session, a failed lease write or a closed
-        // gate refuses here; `bucket_bundling` stays false, so `sync_loop`
-        // keeps uploading per cell and the acks ride those uploads.
-        if active.bucket_candidate() && !active.ensure_bucket_record().await.unwrap_or(false) {
-            continue;
-        }
         if !active.bundle_active() {
             continue;
         }
@@ -6547,100 +6057,28 @@ async fn bundle_loop(
         if work.is_empty() {
             continue;
         }
-
-        // A round whose dirty set is a single cell with a single pending
-        // ticket uploads that cell per-cell, exactly as the gate-closed
-        // fallback does today: a one-cell bundle saves no PUT but adds a
-        // record re-read, a GC delete and bookkeeping. `sync_cell` IS that
-        // fallback's function (journal, uploaded flag, per-cell + durable
-        // credit, waiter notify), so there is no second upload convention.
-        // A lone cell with more pending rides a one-cell bundle as before:
-        // batching those rows into one PUT is the whole point, and the hot
-        // shape is one cell with many concurrent writers — routing it
-        // per-cell would serialize one PUT per round and never batch
-        // (measured: 135 per-cell PUTs and zero bundles). Rounds with two
-        // or more dirty cells bundle as now. Fleet posture is untouched:
-        // followers need the bundle rows, so the paced path keeps batching
-        // single cells into node bundles.
-        if active.bucket_bundling() && work.len() == 1 {
-            let pending = work[0]
-                .1
-                .req_seq
-                .load(Ordering::SeqCst)
-                .saturating_sub(work[0].1.synced_seq.load(Ordering::SeqCst));
-            if pending <= 1 {
-                let handle = work[0].1.clone();
-                // Claim the cell the way the sync scan does. A sync worker
-                // that already holds the claim may be about to yield to this
-                // loop (`bundle_owns_tiering`) without uploading, and its exit
-                // nudges only the scan, which bundling suppresses: skipping the
-                // round here would park the ticket until the next write or the
-                // durability timeout. So a failed claim falls through to a
-                // one-cell bundle instead; a worker upload that races it only
-                // duplicates rows the `fetch_max` watermarks absorb.
-                if handle
-                    .syncing
-                    .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-                    .is_ok()
-                {
-                    // The verdict needs no branch: credited rows ride per-cell
-                    // acks through `sync_cell`'s own notify, and anything still
-                    // dirty stays dirty for the next round.
-                    if sync_cell(handle.clone()).await != Some(true) {
-                        // A failed lone-cell upload must fall back like a failed bundle PUT:
-                        // drop bundling so the scan re-spawns a sync worker that retries with
-                        // backoff, instead of parking this round with the scan suppressed.
-                        active.note_bucket_bundle_stalled();
-                    }
-                    handle.syncing.store(false, Ordering::SeqCst);
-                    continue;
-                }
-            }
-        }
         type Credits = Vec<(CellHandle, u64, u64)>;
-        type Capture = (
-            Vec<cello_ltx::bundle::BundleEntry>,
-            Credits,
-            /* capture_failed */ bool,
-        );
-        let (entries, credits, capture_failed): Capture = asyncrt::blocking(move || {
+        type Capture = (Vec<cello_ltx::bundle::BundleEntry>, Credits);
+        let (entries, credits): Capture = asyncrt::blocking(move || {
             let mut entries = Vec::new();
             let mut credits = Vec::new();
-            // A capture that refused leaves its cell's tickets uncredited
-            // while bundling stays armed, so the round must hand them back
-            // to the per-cell path instead of parking them (#243).
-            let mut capture_failed = false;
             for ((cell, epoch), handle) in work {
                 let tickets = handle.req_seq.load(Ordering::SeqCst);
                 note_capture(&handle, tickets);
-                #[cfg(test)]
-                if take_capture_failure(&handle) {
-                    capture_failed = true;
-                    continue;
-                }
                 let mut replica = handle.replica.lock().unwrap();
                 let Some(db) = managed_db_mut(&mut replica) else {
-                    // A closed replica has no credit path at all (the cell
-                    // is leaving), so it is not a failed capture.
                     continue;
                 };
                 if db.sync().is_err() {
-                    capture_failed = true;
                     continue;
                 }
                 let Ok(pos) = db.pos() else {
-                    capture_failed = true;
                     continue;
                 };
                 let covered = handle
                     .durable_txid
                     .load(Ordering::SeqCst)
                     .max(percell_coverage(&handle));
-                // Stage this cell's rows aside. An incomplete capture leaves
-                // them for the per-cell retry to upload, so the bundle never
-                // carries rows that a retry would upload again: the failed
-                // cell stays out of the bundle entirely, and a restore sees
-                // each row once (per-cell objects, or bundle rows).
                 let mut staged = Vec::new();
                 let mut complete = true;
                 let mut txid = covered.checked_add(1);
@@ -6672,13 +6110,11 @@ async fn bundle_loop(
                             }
                             warn!(%error, txid = t, "read staged l0 for bundle failed");
                             complete = false;
-                            capture_failed = true;
                             break;
                         }
                         Err(error) => {
                             warn!(%error, txid = t, "read staged l0 for bundle failed");
                             complete = false;
-                            capture_failed = true;
                             break;
                         }
                     }
@@ -6689,37 +6125,15 @@ async fn bundle_loop(
                     credits.push((handle, tickets, pos.txid.0));
                 }
             }
-            (entries, credits, capture_failed)
+            (entries, credits)
         })
         .await
         .unwrap_or_default();
         if credits.is_empty() {
-            // Nothing was captured, so there is no flush to protect: hand the
-            // whole round back before parking (#243).
-            if capture_failed && active.bucket_bundling() {
-                active.note_bucket_bundle_stalled();
-            }
             continue;
         }
         let count = entries.len();
-        // Cap a bundle by rows and bytes and split above the cap: one PUT per chunk,
-        // each with its own sequence, so a hot node never builds an unbounded object.
-        // Credit requires every chunk credited; any refusal falls back to per-cell.
-        let is_bucket = active.bucket_bundling();
-        let mut flushed_ok = false;
-        if entries.is_empty() {
-            flushed_ok = true;
-        } else if is_bucket {
-            flushed_ok = true;
-            for chunk in split_bundle_entries(entries) {
-                if !active.put_bundle(chunk).await {
-                    flushed_ok = false;
-                    break;
-                }
-            }
-        } else if active.put_bundle(entries).await {
-            flushed_ok = true;
-        }
+        let flushed_ok = entries.is_empty() || active.put_bundle(entries).await;
         if flushed_ok {
             if count > 0 {
                 info!(
@@ -6735,21 +6149,10 @@ async fn bundle_loop(
                 handle
                     .last_sync_ms
                     .store(asyncrt::wall_ms().max(0) as u64, Ordering::SeqCst);
-                // Bundle credits also queue the overlay compactor.
                 maybe_queue_compaction(&handle, position);
                 note_proof(&handle);
                 handle.ready.notify_waiters();
             }
-        }
-        if capture_failed && active.bucket_bundling() {
-            // Flush first, fall back second: this round's PUT is already done,
-            // so the cells it did capture are credited. Noting the stall before
-            // the flush would clear the epoch, and `put_bundle` refuses a
-            // bucket flush without a live epoch — the healthy cells' rows would
-            // be discarded and nobody credited (#243 review). The failed cell
-            // left no rows in the bundle (its capture staged none), so its
-            // per-cell retry uploads each row exactly once.
-            active.note_bucket_bundle_stalled();
         }
     }
 }
@@ -8225,8 +7628,6 @@ mod evict_trim_tests {
             let watch = _temp.path().to_path_buf();
             let store = Arc::new(CountingStore::new("cells/c/ltx/"));
             let repl = LtxRepl::start_with_store_for_test(&watch, store.clone());
-            repl.set_bucket_bundles_env_override_for_test(Some(true));
-            repl.set_bucket_bundles_fleet(true);
             activate_epoch(&repl, "c", 1, true).await;
             sql_write(&db_path(&watch, "c", 1));
             {
@@ -8286,8 +7687,6 @@ mod evict_trim_tests {
             let watch = _temp.path().to_path_buf();
             let store = Arc::new(CountingStore::new("cells/c/ltx/"));
             let repl = LtxRepl::start_with_store_for_test(&watch, store.clone());
-            repl.set_bucket_bundles_env_override_for_test(Some(true));
-            repl.set_bucket_bundles_fleet(true);
             activate_epoch(&repl, "c", 1, true).await;
             sql_write(&db_path(&watch, "c", 1));
             {
@@ -8329,8 +7728,6 @@ mod evict_trim_tests {
             let watch = _temp.path().to_path_buf();
             let store = Arc::new(CountingStore::new("cells/c/ltx/"));
             let repl = LtxRepl::start_with_store_for_test(&watch, store.clone());
-            repl.set_bucket_bundles_env_override_for_test(Some(true));
-            repl.set_bucket_bundles_fleet(true);
             activate_epoch(&repl, "c", 1, true).await;
             sql_write(&db_path(&watch, "c", 1));
             {
@@ -8390,8 +7787,6 @@ mod evict_trim_tests {
             let watch = _temp.path().to_path_buf();
             let store = Arc::new(CountingStore::new("cells/c/ltx/"));
             let repl = LtxRepl::start_with_store_for_test(&watch, store.clone());
-            repl.set_bucket_bundles_env_override_for_test(Some(true));
-            repl.set_bucket_bundles_fleet(true);
             activate_epoch(&repl, "c", 1, true).await;
             sql_write(&db_path(&watch, "c", 1));
             {
@@ -8446,8 +7841,6 @@ mod evict_trim_tests {
             let watch = _temp.path().to_path_buf();
             let store = Arc::new(CountingStore::new("cells/c/ltx/"));
             let repl = LtxRepl::start_with_store_for_test(&watch, store.clone());
-            repl.set_bucket_bundles_env_override_for_test(Some(true));
-            repl.set_bucket_bundles_fleet(true);
             activate_epoch(&repl, "c", 1, true).await;
             {
                 let sync_position = || {
@@ -10605,152 +9998,6 @@ mod live_l0_trim_tests {
             );
             shutdown(repl).await;
         });
-    }
-}
-
-/// Bucket-posture group-commit unit tests (layer 2, executor policy). Plain
-/// `#[cfg(test)]`: CI runs without `cello_internal_tests`. Deterministic, no
-/// sleeps or polling; each behaviour has a fail-before shown by reverting.
-#[cfg(test)]
-mod bucket_bundles_tests {
-    use super::*;
-    async fn shutdown(repl: LtxRepl) {
-        let owner = repl.take_task_owner();
-        drop(repl);
-        owner.join().await;
-    }
-    /// The operator switch is OFF by default; only an explicit
-    /// `CELLO_BUCKET_BUNDLES=1` enables it. The format-3 fleet gate still
-    /// governs (see `bucket_gate_stays_closed_until_the_first_sample`).
-    /// Fail-before: `!matches!(Some("1"))` enables with no env set.
-    #[test]
-    fn bucket_env_is_off_unless_explicit_one() {
-        assert!(!bucket_bundles_env_value(None), "absent env disables");
-        assert!(!bucket_bundles_env_value(Some("")), "empty disables");
-        assert!(bucket_bundles_env_value(Some("1")), "explicit 1 enables");
-        assert!(!bucket_bundles_env_value(Some("0")), "explicit 0 disables");
-        assert!(
-            !bucket_bundles_env_value(Some(" 0 ")),
-            "surrounding whitespace does not save a 0"
-        );
-    }
-
-    /// The linger defaults to none and clamps to its cap, so a typo can never
-    /// stretch every bucket ack toward the durability timeout.
-    #[test]
-    fn bucket_linger_defaults_to_zero_and_clamps() {
-        assert_eq!(bucket_bundle_linger_value(None), Duration::ZERO);
-        assert_eq!(bucket_bundle_linger_value(Some("")), Duration::ZERO);
-        assert_eq!(bucket_bundle_linger_value(Some("x")), Duration::ZERO);
-        assert_eq!(
-            bucket_bundle_linger_value(Some(" 200 ")),
-            Duration::from_millis(200)
-        );
-        assert_eq!(
-            bucket_bundle_linger_value(Some("60000")),
-            Duration::from_millis(BUCKET_BUNDLE_LINGER_MAX_MS)
-        );
-    }
-
-    /// Gate: off until the first fleet sample, and closed while any live reader is
-    /// format-2. The fleet flag mirrors `set_paged_fleet` (off until first sample;
-    /// failed sample publishes an empty view, which closes it). Fail-before: initial
-    /// `AtomicBool::new(true)` opens bundles before the first sample.
-    #[test]
-    fn bucket_gate_stays_closed_until_the_first_sample() {
-        let runtime = asyncrt::shared_test_runtime();
-        runtime.block_on(async {
-            let _temp = tempfile::tempdir().unwrap();
-            let watch = _temp.path().to_path_buf();
-            let store = Arc::new(cello_ltx::object_store::memory::InMemory::new());
-            let repl = LtxRepl::start_with_store_for_test(&watch, store);
-            repl.set_bucket_bundles_env_override_for_test(Some(true));
-            assert!(!repl.bucket_bundles_enabled(), "off until the first sample");
-            repl.set_bucket_bundles_fleet(true);
-            assert!(repl.bucket_bundles_enabled(), "own format-3 lease opens");
-            repl.set_bucket_bundles_fleet(false);
-            assert!(
-                !repl.bucket_bundles_enabled(),
-                "a live format-2 lease closes"
-            );
-            repl.set_bucket_bundles_env_override_for_test(Some(false));
-            repl.set_bucket_bundles_fleet(true);
-            assert!(!repl.bucket_bundles_enabled(), "operator switch off closes");
-            repl.set_bucket_bundles_env_override_for_test(None);
-            shutdown(repl).await;
-        });
-    }
-
-    /// `sync_loop` pacing: per-cell L0 uploads stop while bucket bundling is active
-    /// even though no shipper is installed (`paced` false) — the bundle PUT is the
-    /// ack path there. When the gate closes (or credit is refused), per-cell resumes
-    /// at once. Fail-before: `paced && bundle_active` alone keeps per-cell uploads
-    /// running under bucket bundling.
-    #[test]
-    fn sync_pacing_stops_per_cell_while_bucket_bundling() {
-        assert!(
-            sync_should_bundle(true, true, false),
-            "fleet paced bundling"
-        );
-        assert!(
-            sync_should_bundle(false, false, true),
-            "bucket bundling stops per-cell with no shipper"
-        );
-        assert!(
-            !sync_should_bundle(false, false, false),
-            "gate closed: per-cell as today"
-        );
-        assert!(
-            !sync_should_bundle(true, false, false),
-            "paced but no sink: per-cell"
-        );
-        assert!(
-            !sync_should_bundle(false, true, false),
-            "bundle without pace or bucket: per-cell"
-        );
-    }
-
-    fn bundle_entry(cell: &str, txid: u64, bytes: usize) -> cello_ltx::bundle::BundleEntry {
-        cello_ltx::bundle::BundleEntry {
-            cell: cell.to_string(),
-            cell_epoch: 1,
-            txid,
-            bytes: vec![0u8; bytes],
-        }
-    }
-
-    /// Cross-cell batching: N dirty cells under the cap ride ONE bundle PUT, where
-    /// per-cell flush would need N PUTs. Fail-before: flushing per-cell (one chunk
-    /// per entry) needs N PUTs here.
-    #[test]
-    fn four_cells_batch_into_one_bundle_put() {
-        let entries: Vec<_> = (0..4)
-            .map(|i| bundle_entry(&format!("c{i}"), 1, 100))
-            .collect();
-        let chunks = split_bundle_entries(entries);
-        assert_eq!(chunks.len(), 1, "four small cells share one PUT");
-        assert_eq!(chunks[0].len(), 4, "the chunk carries all four rows");
-    }
-
-    /// Cap and split: above the row cap the flush splits into one PUT per chunk.
-    /// Fail-before: a single unbounded PUT never splits.
-    #[test]
-    fn oversized_bundle_splits_above_the_cap() {
-        let entries: Vec<_> = (0..(BUCKET_BUNDLE_MAX_ROWS + 10))
-            .map(|i| bundle_entry("hot", (i as u64) + 1, 10))
-            .collect();
-        let chunks = split_bundle_entries(entries);
-        assert!(chunks.len() >= 2, "above-cap rows split");
-        assert!(
-            chunks.iter().all(|c| c.len() <= BUCKET_BUNDLE_MAX_ROWS),
-            "no chunk exceeds the row cap"
-        );
-        let total: usize = chunks.iter().map(|c| c.len()).sum();
-        assert_eq!(total, BUCKET_BUNDLE_MAX_ROWS + 10, "split loses no rows");
-        assert!(
-            split_bundle_entries(Vec::new()).is_empty(),
-            "empty captures credit without a PUT"
-        );
     }
 }
 

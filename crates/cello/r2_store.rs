@@ -45,15 +45,8 @@ const STREAM_PART: usize = 8 << 20;
 
 /// The user-metadata name the R2 object record lives under. See
 /// [`Envelope`]. The bucket stores it as `cello_r2` on Azure, which
-/// refuses a hyphen in a metadata name. Cello writes this spelling and
-/// reads [`LEGACY_ENVELOPE`] too, so objects a celld node wrote keep
-/// loading after the swap: accepting is not migrating, and nothing
-/// rewrites the old name in place.
+/// refuses a hyphen in a metadata name.
 const ENVELOPE: &str = "cello-r2";
-
-/// The pre-rename spelling of [`ENVELOPE`], recorded on objects a celld
-/// node wrote. Read-only: writes always use [`ENVELOPE`].
-const LEGACY_ENVELOPE: &str = "celld-r2";
 
 /// The key space one binding owns inside the fleet bucket. `bucket_name`
 /// comes from the deployment manifest, which validates it, so the prefix
@@ -127,9 +120,7 @@ impl Envelope {
     /// headers come off the response, because they are the object's own
     /// headers and stay right even for an object written by another tool.
     fn read(attributes: &BlobAttributes) -> Self {
-        let record = attributes
-            .metadata_value(ENVELOPE)
-            .or_else(|| attributes.metadata_value(LEGACY_ENVELOPE));
+        let record = attributes.metadata_value(ENVELOPE);
         let mut envelope = record
             .and_then(|value| serde_json::from_str::<Self>(value).ok())
             .unwrap_or_else(|| Self {
@@ -602,16 +593,9 @@ fn unscope_key(strip: &str, key: &str) -> String {
 /// cursor is opaque, and a client that mints its own string gets the empty
 /// page workerd answers rather than a listing restarted from the top. The
 /// token is shell-safe base64url over JSON, so the CLI prints it back
-/// unchanged. Cello writes this spelling and reads
-/// [`LEGACY_CURSOR_FAMILY`] too, so a cursor an operator holds from a celld
-/// node keeps working after the swap.
+/// unchanged.
 const CURSOR_FAMILY: &str = "cello-r2-cursor-";
 const CURSOR_V1: &str = "cello-r2-cursor-v1.";
-
-/// The pre-rename spelling of the cursor family. Read-only: an operator
-/// may still hold one from a celld node, and it must keep working.
-const LEGACY_CURSOR_FAMILY: &str = "celld-r2-cursor-";
-const LEGACY_CURSOR_V1: &str = "celld-r2-cursor-v1.";
 
 /// A listing's cursor: the consumed position plus the decoded bound of the
 /// listing it came from, both in the caller's key space. An unseeded
@@ -636,18 +620,14 @@ fn encode_cursor(pos: &str, bound: Option<&str>) -> String {
     )
 }
 
-/// Read a cursor. A token in this family (either spelling, so a celld node's
-/// cursor keeps working) is a listing position on its own. Any other string
-/// is the invalid cursor workerd answers empty for, never a resume somewhere
-/// surprising.
+/// Read a cursor. A token in this family is a listing position on its own.
+/// Any other string is the invalid cursor workerd answers empty for, never a
+/// resume somewhere surprising.
 fn decode_cursor(cursor: &str) -> Cursor {
-    if !cursor.starts_with(CURSOR_FAMILY) && !cursor.starts_with(LEGACY_CURSOR_FAMILY) {
+    if !cursor.starts_with(CURSOR_FAMILY) {
         return Cursor::Invalid(format!("invalid R2 cursor: {cursor:?}"));
     }
-    let Some(payload) = cursor
-        .strip_prefix(CURSOR_V1)
-        .or_else(|| cursor.strip_prefix(LEGACY_CURSOR_V1))
-    else {
+    let Some(payload) = cursor.strip_prefix(CURSOR_V1) else {
         return Cursor::Invalid(format!("unsupported R2 cursor version: {cursor:?}"));
     };
     let Ok(json) = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(payload) else {
@@ -1043,95 +1023,8 @@ mod tests {
     #[test]
     fn envelope_and_cursor_keys_stay_frozen() {
         assert_eq!(ENVELOPE, "cello-r2");
-        assert_eq!(LEGACY_ENVELOPE, "celld-r2");
         assert_eq!(CURSOR_FAMILY, "cello-r2-cursor-");
         assert_eq!(CURSOR_V1, "cello-r2-cursor-v1.");
-        assert_eq!(LEGACY_CURSOR_FAMILY, "celld-r2-cursor-");
-        assert_eq!(LEGACY_CURSOR_V1, "celld-r2-cursor-v1.");
-    }
-
-    /// An object a celld node wrote carries its record under the legacy
-    /// name: it still reads, with the response headers winning as always.
-    /// A corrupt legacy record falls back to raw user metadata, exactly
-    /// like a corrupt new one.
-    #[test]
-    fn legacy_envelope_still_reads() {
-        use std::collections::BTreeMap;
-        let record = serde_json::to_string(&Envelope {
-            custom: BTreeMap::from([("k".to_string(), "v".to_string())]),
-            http: HttpMeta {
-                content_type: None,
-                content_language: None,
-                content_disposition: None,
-                content_encoding: None,
-                cache_control: None,
-                cache_expiry: None,
-            },
-            ..Default::default()
-        })
-        .expect("the record serializes");
-        let attributes = BlobAttributes {
-            metadata: vec![(LEGACY_ENVELOPE.to_string(), record)],
-            content_type: Some("text/plain".to_string()),
-            ..Default::default()
-        };
-        let envelope = Envelope::read(&attributes);
-        assert_eq!(
-            envelope.custom.get("k").map(String::as_str),
-            Some("v"),
-            "the legacy record parses"
-        );
-        assert_eq!(
-            envelope.http.content_type.as_deref(),
-            Some("text/plain"),
-            "response headers still win"
-        );
-        assert!(
-            !envelope.custom.contains_key(LEGACY_ENVELOPE),
-            "the legacy record is not leaked as custom metadata"
-        );
-    }
-
-    /// A cursor an operator holds from a celld node keeps working: the
-    /// legacy family decodes like the new one, and new writes keep the
-    /// new spelling. A corrupt legacy token is the invalid cursor, never a
-    /// resumed walk.
-    #[test]
-    fn legacy_cursor_still_decodes() {
-        let token = encode_cursor("a/1", Some("a"));
-        let legacy = token
-            .strip_prefix(CURSOR_V1)
-            .map(|payload| format!("{LEGACY_CURSOR_V1}{payload}"))
-            .expect("a written token carries the new prefix");
-        assert_eq!(
-            decode_cursor(&legacy),
-            Cursor::Token {
-                pos: "a/1".to_string(),
-                bound: Some("a".to_string()),
-            },
-            "a legacy cursor decodes"
-        );
-        assert!(
-            matches!(
-                decode_cursor(&format!("{LEGACY_CURSOR_V1}not-base64!!!")),
-                Cursor::Invalid(_)
-            ),
-            "a corrupt legacy cursor is the invalid cursor"
-        );
-        let wrapped = wrap_cursor("b/", None, &format!("b/{LEGACY_CURSOR_FAMILY}x"));
-        assert_ne!(
-            wrapped,
-            format!("{LEGACY_CURSOR_FAMILY}x"),
-            "a legacy-looking key is wrapped, never answered raw"
-        );
-        assert_eq!(
-            decode_cursor(&wrapped),
-            Cursor::Token {
-                pos: format!("{LEGACY_CURSOR_FAMILY}x"),
-                bound: None,
-            },
-            "the wrapped legacy-looking key resumes after itself"
-        );
     }
 
     static STORE: OnceLock<()> = OnceLock::new();
@@ -1265,11 +1158,7 @@ mod tests {
     #[test]
     fn keys_named_like_tokens_resume() {
         let strip = blob_key("b", "");
-        for planted in [
-            "a/1".to_string(),
-            format!("{CURSOR_FAMILY}x"),
-            format!("{LEGACY_CURSOR_FAMILY}x"),
-        ] {
+        for planted in ["a/1".to_string(), format!("{CURSOR_FAMILY}x")] {
             let cursor = wrap_cursor(&strip, None, &format!("{strip}{planted}"));
             assert!(cursor.starts_with(CURSOR_V1), "every cursor is a token");
             assert_eq!(

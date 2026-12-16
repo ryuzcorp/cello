@@ -131,7 +131,7 @@ export const DIRECTORY_GROUPS: DirectoryGroup[] = [
       {
         name: "Fail-closed isolation",
         desc: "Declared-binding enforcement, socket ownership tokens, non-dumpable serving process.",
-        href: "/project/what-cello-adds/security-hardening",
+        href: "/concepts/security-boundary",
       },
       {
         name: "Landlock deploys & egress policy",
@@ -141,7 +141,7 @@ export const DIRECTORY_GROUPS: DirectoryGroup[] = [
       {
         name: "OTLP telemetry & S3 cost cuts",
         desc: "OpenTelemetry traces/logs, same-epoch dormant resume, lazy L0 handoffs, s3bench.",
-        href: "/project/what-cello-adds/efficiency",
+        href: "/guides/telemetry",
       },
     ],
   },

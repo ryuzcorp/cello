@@ -483,12 +483,6 @@ TUNING:
                                   2+ nodes, else every ack waits for the
                                   bucket and writes are much slower
                                   (default: `fleet`; `bucket` always waits)
-  CELLO_BUCKET_BUNDLES            Group a bucket-posture flush round into one
-                                  shared bundle proof (default: `0` uploads
-                                  per-cell; `1` enables group commit)
-  CELLO_BUCKET_BUNDLE_LINGER_MS   Hold a bundle round open for concurrent
-                                  writes while 2+ cells are dirty (default: 0;
-                                  clamps to 1000)
   CELLO_LOG_PIPELINE              Fleet log rounds in flight (default: 4)
   CELLO_LOG_HEDGE_MS              Duplicate a slow log append (default: adaptive; 0 disables)
   CELLO_LTX_TRUNCATE_PAGES        WAL pages before a truncate checkpoint (default: 128; Queues never truncate; 0 disables)

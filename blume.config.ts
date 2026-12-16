@@ -226,20 +226,6 @@ export default defineConfig({
       {
         label: "Project",
         items: [
-          {
-            label: "What Cello adds",
-            items: [
-              "/project/what-cello-adds",
-              "/project/what-cello-adds/fleet-durability",
-              "/project/what-cello-adds/workers-compat",
-              "/project/what-cello-adds/runtime",
-              "/project/what-cello-adds/storage",
-              "/project/what-cello-adds/security-hardening",
-              "/project/what-cello-adds/efficiency",
-              "/project/what-cello-adds/cli",
-              "/project/what-cello-adds/telemetry",
-            ],
-          },
           "/project/contributing",
           "/project/release-smoke",
           "/project/style-guide",
@@ -319,7 +305,7 @@ export default defineConfig({
     { from: "/limitations", to: "/reference/limits", status: 301 },
     { from: "/wasm", to: "/reference/wasm", status: 301 },
     { from: "/contributing", to: "/project/contributing", status: 301 },
-    { from: "/what-cello-adds", to: "/project/what-cello-adds", status: 301 },
-    { from: "/what-cello-adds/:slug*", to: "/project/what-cello-adds/:slug*", status: 301 },
+    { from: "/what-cello-adds", to: "/introduction", status: 301 },
+    { from: "/what-cello-adds/:slug*", to: "/introduction", status: 301 },
   ],
 });
