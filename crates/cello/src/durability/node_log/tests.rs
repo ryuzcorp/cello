@@ -1203,6 +1203,7 @@ mod fragment_gc_tests {
     }
 }
 
+#[allow(clippy::disallowed_methods)]
 mod wal_segment_tests {
     use super::super::*;
     use std::sync::Arc;
