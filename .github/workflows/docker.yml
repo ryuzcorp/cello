@@ -68,7 +68,7 @@ jobs:
           test -S /var/run/docker.sock
       # Workload image the engine tests start, plus the fence image the
       # fence install needs. The fence Dockerfile is the
-      # `FENCE_DOCKERFILE` const in `crates/cello/deploy.rs` (pinned by
+      # `FENCE_DOCKERFILE` const in `crates/cello/src/deploy/mod.rs` (pinned by
       # its unit test); the job extracts it rather than duplicating it.
       - name: Pull and build test images
         run: |
@@ -76,7 +76,7 @@ jobs:
           docker pull "$CELLO_TEST_IMAGE"
           python3 - <<'EOF' > /tmp/fence.Dockerfile
           import re
-          src = open('crates/cello/deploy.rs').read()
+          src = open('crates/cello/src/deploy/mod.rs').read()
           m = re.search(r'const FENCE_DOCKERFILE: &str = "(.*?)";', src)
           assert m, "FENCE_DOCKERFILE const not found"
           open('/tmp/fence.Dockerfile', 'w').write(
