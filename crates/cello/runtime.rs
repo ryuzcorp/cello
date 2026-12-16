@@ -23,7 +23,7 @@ pub use crate::engine_api::RuntimeFetch;
 pub use crate::engine_api::RuntimeOptions;
 pub use crate::engine_api::ServiceFetch;
 pub use crate::engine_api::{AlarmObserver, WakeCoverage};
-pub use crate::ltx_replication::Replication;
+pub use crate::ltx_repl::Replication;
 use anyhow::{anyhow, Context};
 use futures_util::StreamExt as _;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
@@ -103,10 +103,6 @@ impl RequestCancellationLifetime {
     /// drain ends in-flight work instead of sitting out its deadline on it.
     #[doc(hidden)]
     pub fn publish_shutdown_abort(&self) {
-        #[cfg(all(test, cello_internal_tests))]
-        // Same seam as the plain publish: retirement must win the ordering
-        // without deadlocking on the lock under test.
-        js::pause_abort_request_if_armed_for_test(self.request_id);
         let finished = self
             .finished
             .lock()
@@ -119,10 +115,6 @@ impl RequestCancellationLifetime {
     /// Publish an abort from an embedder that owns this lifetime.
     #[doc(hidden)]
     pub fn publish_abort(&self) {
-        #[cfg(all(test, cello_internal_tests))]
-        // Pause before taking `finished`: the test must let retirement win
-        // this ordering without deadlocking on the very lock under test.
-        js::pause_abort_request_if_armed_for_test(self.request_id);
         let finished = self
             .finished
             .lock()
@@ -781,63 +773,6 @@ async fn wait_service_rpc_cancel(mut rx: tokio::sync::watch::Receiver<bool>) {
             Err(_) => std::future::pending::<()>().await,
         }
     }
-}
-
-#[cfg(cello_internal_tests)]
-#[doc(hidden)]
-pub async fn receive_cell_fetch_reply_for_test(
-    receive: tokio::sync::oneshot::Receiver<anyhow::Result<HttpResponse>>,
-    request_id: Option<js::RequestId>,
-    cancel: Option<tokio::sync::oneshot::Receiver<()>>,
-) -> anyhow::Result<HttpResponse> {
-    let cancellation = request_id.map(RequestCancellationLifetime::from_request_id);
-    receive_cell_fetch_reply(receive, cancellation, cancel).await
-}
-
-#[cfg(cello_internal_tests)]
-#[derive(Clone)]
-#[doc(hidden)]
-pub struct RequestCancellationLifetimeForTest(Arc<RequestCancellationLifetime>);
-
-#[cfg(cello_internal_tests)]
-#[doc(hidden)]
-pub fn request_cancellation_lifetime_for_test(
-    request_id: js::RequestId,
-) -> RequestCancellationLifetimeForTest {
-    RequestCancellationLifetimeForTest(RequestCancellationLifetime::from_request_id(request_id))
-}
-
-#[cfg(cello_internal_tests)]
-#[doc(hidden)]
-pub fn finish_request_cancellation_for_test(lifetime: &RequestCancellationLifetimeForTest) {
-    lifetime.0.finish();
-}
-
-#[cfg(cello_internal_tests)]
-#[doc(hidden)]
-pub fn finish_active_request_cancellation_for_test(lifetime: &Arc<RequestCancellationLifetime>) {
-    lifetime.finish();
-}
-
-#[cfg(cello_internal_tests)]
-#[doc(hidden)]
-pub async fn receive_cell_fetch_reply_with_lifetime_for_test(
-    receive: tokio::sync::oneshot::Receiver<anyhow::Result<HttpResponse>>,
-    lifetime: RequestCancellationLifetimeForTest,
-    cancel: tokio::sync::oneshot::Receiver<()>,
-    entered: tokio::sync::oneshot::Sender<()>,
-) -> anyhow::Result<HttpResponse> {
-    let _ = entered.send(());
-    receive_cell_fetch_reply(receive, Some(lifetime.0), Some(cancel)).await
-}
-
-#[cfg(all(test, cello_internal_tests))]
-pub(crate) async fn receive_service_fetch_response_for_test(
-    response: impl std::future::Future<Output = anyhow::Result<HttpResponse>>,
-    lifetime: Arc<RequestCancellationLifetime>,
-    cancel: tokio::sync::oneshot::Receiver<()>,
-) -> anyhow::Result<HttpResponse> {
-    receive_service_fetch_response(response, lifetime, Some(cancel)).await
 }
 
 impl RuntimeManager {
@@ -2510,16 +2445,6 @@ fn restored_alarm_from_persisted(
     })
 }
 
-#[cfg(all(test, cello_internal_tests))]
-pub(crate) fn restored_alarm_for_test(
-    cell: &str,
-    path: &std::path::Path,
-    covered: bool,
-) -> Option<cello_logic::RestoredAlarm> {
-    let persisted = crate::storage::persisted_alarm(&path.to_string_lossy(), cell, None);
-    restored_alarm_from_persisted(cell, persisted, |_| covered)
-}
-
 /// The caller's trace context, when the ingress request carried one.
 /// Malformed headers are ignored; nothing here is trusted for anything
 /// but correlation and (under parentbased samplers, deliberately) the
@@ -2606,22 +2531,6 @@ fn drive_affiliated_with_budget(
     let StatelessWorkerJob { job, cancellation } = job;
     let driving = drive_affiliated_inner(affiliation, job, telemetry, budget);
     drive_with_request_cancellation(driving, cancellation)
-}
-
-#[cfg(cello_internal_tests)]
-#[doc(hidden)]
-pub fn drive_affiliated_with_budget_for_test(
-    affiliation: crate::pool::Affiliation,
-    job: crate::WorkerJob,
-    telemetry: Option<(Arc<str>, Arc<str>)>,
-    budget: Duration,
-) -> impl std::future::Future<Output = ()> + Send + 'static {
-    drive_affiliated_with_budget(
-        affiliation,
-        StatelessWorkerJob::driver_owned(job),
-        telemetry,
-        budget,
-    )
 }
 
 async fn drive_affiliated_inner(
@@ -3897,18 +3806,6 @@ pub async fn drive_cell(
     let cancellation = job
         .request_id()
         .map(RequestCancellationLifetime::from_request_id);
-    #[cfg(cello_internal_tests)]
-    let _ = drive_cell_inner(
-        affiliation,
-        job,
-        report,
-        parent,
-        js::handler_budget(),
-        cancellation,
-        DriveCellTestObservers::default(),
-    )
-    .await;
-    #[cfg(not(cello_internal_tests))]
     let _ = drive_cell_inner(
         affiliation,
         job,
@@ -3972,34 +3869,8 @@ pub(crate) async fn drive_alarm(
         None,
         js::handler_budget(),
         cancellation,
-        #[cfg(cello_internal_tests)]
-        DriveCellTestObservers::default(),
     )
     .await
-}
-
-#[cfg(cello_internal_tests)]
-#[doc(hidden)]
-pub async fn drive_cell_with_budget_for_test(
-    affiliation: crate::pool::Affiliation,
-    job: CellJob,
-    report: Option<AlarmReporter>,
-    parent: Option<crate::telemetry::TraceContext>,
-    budget: Duration,
-) {
-    let cancellation = job
-        .request_id()
-        .map(RequestCancellationLifetime::from_request_id);
-    let _ = drive_cell_inner(
-        affiliation,
-        job,
-        report,
-        parent,
-        budget,
-        cancellation,
-        DriveCellTestObservers::default(),
-    )
-    .await;
 }
 
 async fn drive_cell_with_request_cancellation(
@@ -4014,18 +3885,6 @@ async fn drive_cell_with_request_cancellation(
         cancellation.as_ref().map(|lifetime| lifetime.request_id),
         "a cell fetch and its cancellation lifetime must have the same request id"
     );
-    #[cfg(cello_internal_tests)]
-    let _ = drive_cell_inner(
-        affiliation,
-        job,
-        report,
-        parent,
-        js::handler_budget(),
-        cancellation,
-        DriveCellTestObservers::default(),
-    )
-    .await;
-    #[cfg(not(cello_internal_tests))]
     let _ = drive_cell_inner(
         affiliation,
         job,
@@ -4035,104 +3894,6 @@ async fn drive_cell_with_request_cancellation(
         cancellation,
     )
     .await;
-}
-
-#[cfg(cello_internal_tests)]
-#[doc(hidden)]
-pub async fn drive_cell_observing_gated_failure_for_test(
-    affiliation: crate::pool::Affiliation,
-    job: CellJob,
-    gated_failure: tokio::sync::oneshot::Sender<bool>,
-) {
-    let cancellation = job
-        .request_id()
-        .map(RequestCancellationLifetime::from_request_id);
-    let _ = drive_cell_inner(
-        affiliation,
-        job,
-        None,
-        None,
-        js::handler_budget(),
-        cancellation,
-        DriveCellTestObservers {
-            gated_failure: Some(gated_failure),
-            ..DriveCellTestObservers::default()
-        },
-    )
-    .await;
-}
-
-#[cfg(cello_internal_tests)]
-#[doc(hidden)]
-pub async fn drive_cell_observing_gated_op_drop_for_test(
-    affiliation: crate::pool::Affiliation,
-    job: CellJob,
-    gated_failure: tokio::sync::oneshot::Sender<bool>,
-    native_op_dropped: tokio::sync::oneshot::Sender<()>,
-) {
-    let cancellation = job
-        .request_id()
-        .map(RequestCancellationLifetime::from_request_id);
-    let _ = drive_cell_inner(
-        affiliation,
-        job,
-        None,
-        None,
-        js::handler_budget(),
-        cancellation,
-        DriveCellTestObservers {
-            gated_failure: Some(gated_failure),
-            native_op_dropped: Some(native_op_dropped),
-        },
-    )
-    .await;
-}
-
-#[cfg(cello_internal_tests)]
-#[derive(Default)]
-struct DriveCellTestObservers {
-    gated_failure: Option<tokio::sync::oneshot::Sender<bool>>,
-    native_op_dropped: Option<tokio::sync::oneshot::Sender<()>>,
-}
-
-#[cfg(cello_internal_tests)]
-struct NativeOpDropProbe(Option<tokio::sync::oneshot::Sender<()>>);
-
-#[cfg(cello_internal_tests)]
-impl Drop for NativeOpDropProbe {
-    fn drop(&mut self) {
-        if let Some(dropped) = self.0.take() {
-            let _ = dropped.send(());
-        }
-    }
-}
-
-#[cfg(cello_internal_tests)]
-fn adopt_cell_ops_for_test(
-    ops: &mut Ops,
-    started: Vec<js::Op>,
-    observer: &mut Option<tokio::sync::oneshot::Sender<()>>,
-) {
-    for (id, future) in started {
-        let probe = observer
-            .take()
-            .map(|observer| NativeOpDropProbe(Some(observer)));
-        ops.push(Box::pin(async move {
-            let _probe = probe;
-            (id, future.await)
-        }));
-    }
-}
-
-#[cfg(cello_internal_tests)]
-fn notify_gated_failure_for_test(
-    entry: &mut js::InFlight,
-    observer: &mut Option<tokio::sync::oneshot::Sender<bool>>,
-) {
-    let gated = entry.gated_reply_and_io_context().0.is_some();
-    if let Some(observer) = observer.take() {
-        let _ = observer.send(gated);
-    }
 }
 
 /// Abort-signal registration for one cell drive. The receiver fails the
@@ -4172,7 +3933,6 @@ async fn drive_cell_inner(
     parent: Option<crate::telemetry::TraceContext>,
     budget: Duration,
     request_cancellation: Option<Arc<RequestCancellationLifetime>>,
-    #[cfg(cello_internal_tests)] mut test_observers: DriveCellTestObservers,
 ) -> anyhow::Result<Option<u64>> {
     let _request_cancellation = request_cancellation.map(RequestCancellationGuard::shared);
     // Held to the end of this function: the event's claim on the isolate
@@ -4219,8 +3979,6 @@ async fn drive_cell_inner(
             CellJob::WsOpen { .. } => "cello.ws_open",
             CellJob::WsMessage { .. } => "cello.ws_message",
             CellJob::WsClosed { .. } => "cello.ws_close",
-            #[cfg(cello_internal_tests)]
-            CellJob::SyncErrorForTest { .. } => "cello.sync_error_test",
         };
         // The RPC method names a stub method, not an HTTP request, so only a
         // fetch contributes its method to the span.
@@ -4311,20 +4069,10 @@ async fn drive_cell_inner(
         return Ok(None);
     };
     if entry.keeps_native_ops() {
-        #[cfg(cello_internal_tests)]
-        adopt_cell_ops_for_test(&mut ops, started, &mut test_observers.native_op_dropped);
-        #[cfg(not(cello_internal_tests))]
         adopt(&mut ops, started);
     } else {
-        #[cfg(cello_internal_tests)]
-        adopt_cell_ops_for_test(&mut ops, started, &mut test_observers.native_op_dropped);
-        #[cfg(not(cello_internal_tests))]
         drop(started);
         abort_ops(&mut ops, &mut entry);
-    }
-    #[cfg(cello_internal_tests)]
-    if entry.gated_reply_and_io_context().0.is_some() {
-        notify_gated_failure_for_test(&mut entry, &mut test_observers.gated_failure);
     }
 
     // A block failure aborts the cell while begun-but-suspended events wait
@@ -4362,13 +4110,6 @@ async fn drive_cell_inner(
                 match entry.close_handed_ops_or_take() {
                     None => break,
                     Some(trailing) => {
-                        #[cfg(cello_internal_tests)]
-                        adopt_cell_ops_for_test(
-                            &mut ops,
-                            trailing,
-                            &mut test_observers.native_op_dropped,
-                        );
-                        #[cfg(not(cello_internal_tests))]
                         adopt(&mut ops, trailing);
                         continue;
                     }
@@ -4436,16 +4177,12 @@ async fn drive_cell_inner(
                         })
                         .await;
                     entry.cancel_gated_reply();
-                    #[cfg(cello_internal_tests)]
-                    notify_gated_failure_for_test(&mut entry, &mut test_observers.gated_failure);
                     cancelled
                 }
                 Wake::Expired => {
                     entry.time_out(budget);
                     slot.turn(|worker| worker.turn_retire_input_gates(&entry))
                         .await;
-                    #[cfg(cello_internal_tests)]
-                    notify_gated_failure_for_test(&mut entry, &mut test_observers.gated_failure);
                     (Vec::new(), Vec::new())
                 }
                 Wake::BackgroundExpired => {
@@ -4466,8 +4203,6 @@ async fn drive_cell_inner(
                     entry.stuck();
                     slot.turn(|worker| worker.turn_retire_input_gates(&entry))
                         .await;
-                    #[cfg(cello_internal_tests)]
-                    notify_gated_failure_for_test(&mut entry, &mut test_observers.gated_failure);
                     (Vec::new(), Vec::new())
                 }
                 Wake::PendingEventIdle => {
@@ -4499,14 +4234,7 @@ async fn drive_cell_inner(
             // Re-wait; the receiver stays closed so this arm runs once.
             Next::Aborted(None) => (Vec::new(), Vec::new()),
         };
-        #[cfg(cello_internal_tests)]
-        if entry.gated_reply_and_io_context().0.is_some() {
-            notify_gated_failure_for_test(&mut entry, &mut test_observers.gated_failure);
-        }
         if entry.keeps_native_ops() {
-            #[cfg(cello_internal_tests)]
-            adopt_cell_ops_for_test(&mut ops, started, &mut test_observers.native_op_dropped);
-            #[cfg(not(cello_internal_tests))]
             adopt(&mut ops, started);
         } else {
             drop(started);

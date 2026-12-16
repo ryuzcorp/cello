@@ -10,6 +10,3 @@ license = "Apache-2.0"
 path = "lib.rs"
 test = false
 
-[lints.rust.unexpected_cfgs]
-level = "warn"
-check-cfg = ["cfg(cello_internal_tests)"]

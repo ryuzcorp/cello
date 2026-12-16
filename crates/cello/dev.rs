@@ -485,11 +485,6 @@ fn ignored_project_path(
         })
 }
 
-#[cfg(all(test, cello_internal_tests))]
-mod dev_contract {
-    include!(env!("CELLO_INTERNAL_DEV_TESTS"));
-}
-
 struct ShutdownSignals {
     #[cfg(unix)]
     interrupt: tokio::signal::unix::Signal,
