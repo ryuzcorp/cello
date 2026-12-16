@@ -3619,7 +3619,7 @@ async fn internal_log(request: Request<Incoming>, app: AppHandle, path: String) 
             Ok(req) => {
                 let collected = cello::asyncrt::mono_us();
                 let resp = follower.append(req).await;
-                tracing::info!(
+                tracing::debug!(
                     event = "log_append_router",
                     collect_ms = collected.saturating_sub(entered) / 1000,
                     append_ms = (cello::asyncrt::mono_us() - collected) / 1000,

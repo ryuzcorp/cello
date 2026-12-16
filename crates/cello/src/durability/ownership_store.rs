@@ -447,7 +447,16 @@ pub struct BucketOwnership {
     /// bucket lifecycle rule deletes `cells/*/own.json`; saves 1 Class A LIST
     /// and 1 S3 RTT on every cold `idFromName` create.
     skip_orphan_ltx_check: bool,
+    /// Single-flight coalescing of concurrent `read_node_lease(owner)` GETs.
+    /// Entries are removed before waking waiters so subsequent reads always
+    /// hit the bucket (zero staleness) while a burst of displaced cells after
+    /// a node crash collapses from N S3 GETs to 1.
+    in_flight_leases: std::sync::Mutex<InFlightLeaseMap>,
 }
+
+type InFlightLeaseOutcome = Option<Result<Option<NodeLeaseRecord>, String>>;
+type InFlightLeaseMap =
+    std::collections::HashMap<String, tokio::sync::watch::Receiver<InFlightLeaseOutcome>>;
 
 /// Maximum number of freshly minted `newUniqueId()` hex IDs remembered for the
 /// one-shot cold-create fast path. Bounded with FIFO eviction so rapid ID
@@ -496,6 +505,29 @@ impl MintedUniqueIds {
 /// claim that stalls between the read and the CAS pays the listing again.
 static CLAIM_LTX_SKIPS: std::sync::LazyLock<Mutex<std::collections::BTreeMap<String, u64>>> =
     std::sync::LazyLock::new(|| Mutex::new(std::collections::BTreeMap::new()));
+
+/// Maximum lifetime (in monotonic ms) a recent `!ltx_exists(cell)` check from
+/// `read_owner_for_claim` stays valid for the immediate `cas_owner(Absent)`.
+/// Eliminates the back-to-back duplicate S3 LIST on every cold `idFromName`
+/// create while still re-listing if a claim stalls or queues.
+const RECENT_LTX_ABSENT_TTL_MS: u64 = 500;
+
+static RECENT_LTX_ABSENT: std::sync::LazyLock<Mutex<std::collections::BTreeMap<String, u64>>> =
+    std::sync::LazyLock::new(|| Mutex::new(std::collections::BTreeMap::new()));
+
+pub(crate) fn note_recent_ltx_absent(cell: &str, observed_at: u64) {
+    let mut map = RECENT_LTX_ABSENT.lock().unwrap();
+    map.retain(|_, at| observed_at.saturating_sub(*at) <= RECENT_LTX_ABSENT_TTL_MS);
+    map.insert(cell.to_string(), observed_at);
+}
+
+pub(crate) fn take_recent_ltx_absent(cell: &str) -> bool {
+    let now = crate::asyncrt::mono_ms();
+    let Some(observed_at) = RECENT_LTX_ABSENT.lock().unwrap().remove(cell) else {
+        return false;
+    };
+    now.saturating_sub(observed_at) <= RECENT_LTX_ABSENT_TTL_MS
+}
 
 /// Record that `cell`'s pending claim rests on a fresh minted-ID proof.
 pub(crate) fn note_claim_ltx_skip(cell: &str, minted_at: u64) {
@@ -653,6 +685,7 @@ impl BucketOwnership {
             lost_records: std::sync::Mutex::default(),
             skip_orphan_ltx_check: crate::env_vars::flag("CELLO_SKIP_ORPHAN_LTX_CHECK", false)
                 .unwrap_or(false),
+            in_flight_leases: std::sync::Mutex::default(),
         }
     }
 
@@ -756,7 +789,53 @@ impl BucketOwnership {
     }
 
     pub async fn read_node_lease(&self, owner: &str) -> anyhow::Result<Option<NodeLeaseRecord>> {
-        load_node_lease(&self.bucket, owner).await
+        let mut follower_rx = None;
+        let leader_tx = {
+            let mut inflight = self.in_flight_leases.lock().unwrap();
+            if let Some(rx) = inflight.get(owner) {
+                follower_rx = Some(rx.clone());
+                None
+            } else {
+                let (tx, rx) = tokio::sync::watch::channel(None);
+                inflight.insert(owner.to_string(), rx);
+                Some(tx)
+            }
+        };
+        if let Some(mut rx) = follower_rx {
+            loop {
+                if let Some(outcome) = rx.borrow().clone() {
+                    return outcome.map_err(anyhow::Error::msg);
+                }
+                if rx.changed().await.is_err() {
+                    return load_node_lease(&self.bucket, owner).await;
+                }
+            }
+        }
+        let tx = leader_tx.expect("leader branch holds sender");
+        struct Cleanup<'a> {
+            map: &'a std::sync::Mutex<InFlightLeaseMap>,
+            key: String,
+        }
+        impl Drop for Cleanup<'_> {
+            fn drop(&mut self) {
+                self.map.lock().unwrap().remove(&self.key);
+            }
+        }
+        let cleanup = Cleanup {
+            map: &self.in_flight_leases,
+            key: owner.to_string(),
+        };
+        let result = load_node_lease(&self.bucket, owner).await;
+        drop(cleanup);
+        match &result {
+            Ok(lease) => {
+                let _ = tx.send(Some(Ok(lease.clone())));
+            }
+            Err(error) => {
+                let _ = tx.send(Some(Err(format!("{error:#}"))));
+            }
+        }
+        result
     }
 
     /// Read this process's authority record through the isolated lease pool.
@@ -1844,6 +1923,62 @@ mod serving_version_tests {
                     .is_none(),
                 "the claim wrote a record over a lost one"
             );
+        });
+    }
+
+    #[test]
+    fn read_node_lease_coalesces_concurrent_reads_and_stays_fresh() {
+        let runtime = crate::asyncrt::shared_test_runtime();
+        runtime.block_on(async {
+            let bucket = crate::bucket::Bucket::for_test();
+            let ownership = Arc::new(BucketOwnership::new(
+                bucket.clone(),
+                bucket.clone(),
+                "n1".to_string(),
+                "probe".to_string(),
+            ));
+            let wire = NodeLeaseWire {
+                node: "n2".to_string(),
+                expires_ms: now_ms() + 30_000,
+                addr: "127.0.0.1:9002".to_string(),
+                probe_public_key: "pk2".to_string(),
+                peer_protocol: 1,
+                paced_handoff: false,
+                generation: "g1".to_string(),
+                serving: None,
+                log: None,
+                load: Default::default(),
+            };
+            bucket
+                .put("nodes/n2.json", serde_json::to_vec(&wire).unwrap())
+                .await
+                .expect("seed lease");
+
+            let futs = (0..16).map(|_| {
+                let o = ownership.clone();
+                async move { o.read_node_lease("n2").await }
+            });
+            let results = futures_util::future::join_all(futs).await;
+            for res in results {
+                let lease = res.expect("ok").expect("present");
+                assert_eq!(lease.generation, "g1");
+            }
+
+            // Subsequent update must be observed immediately (no stale cache).
+            let wire2 = NodeLeaseWire {
+                generation: "g2".to_string(),
+                ..wire
+            };
+            bucket
+                .put("nodes/n2.json", serde_json::to_vec(&wire2).unwrap())
+                .await
+                .expect("update lease");
+            let fresh = ownership
+                .read_node_lease("n2")
+                .await
+                .expect("ok")
+                .expect("present");
+            assert_eq!(fresh.generation, "g2");
         });
     }
 }

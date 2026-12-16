@@ -97,7 +97,13 @@ pub trait LogTransport: Send + Sync + 'static {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<LogStreamIo>> + Send + 'a>>
     {
         let _ = (node, addr, path);
-        Box::pin(async { anyhow::bail!("transport does not support ordered streams") })
+        Box::pin(async {
+            Err(anyhow::Error::new(PeerHttpError {
+                status: reqwest::StatusCode::NOT_IMPLEMENTED,
+                stale_route: false,
+            })
+            .context("transport does not support ordered streams"))
+        })
     }
 }
 
@@ -148,11 +154,32 @@ where
     W: tokio::io::AsyncWrite + Unpin,
 {
     use tokio::io::AsyncWriteExt;
-    io.write_all(&u32::try_from(payload.len())?.to_le_bytes())
-        .await?;
-    io.write_all(payload).await?;
+    let len = u32::try_from(payload.len())?;
+    let mut buf = Vec::with_capacity(4 + payload.len());
+    buf.extend_from_slice(&len.to_le_bytes());
+    buf.extend_from_slice(payload);
+    io.write_all(&buf).await?;
     io.flush().await?;
     Ok(())
+}
+
+async fn write_preframed<W>(io: &mut W, framed: &[u8]) -> anyhow::Result<()>
+where
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    use tokio::io::AsyncWriteExt;
+    io.write_all(framed).await?;
+    io.flush().await?;
+    Ok(())
+}
+
+fn frame_append(req: &AppendReq) -> Vec<u8> {
+    let payload = encode_append(req);
+    let len = u32::try_from(payload.len()).expect("append frame fits in u32");
+    let mut framed = Vec::with_capacity(4 + payload.len());
+    framed.extend_from_slice(&len.to_le_bytes());
+    framed.extend_from_slice(&payload);
+    framed
 }
 
 /// Frames one commit may carry from one stream. The leader's window holds
@@ -167,7 +194,8 @@ const SERVE_READ_CHUNK: usize = 64 * 1024;
 /// One complete frame from the front of `buf`, when it holds one. A partial
 /// frame stays put for the next read; a header past the cap is the same
 /// error `read_frame` reports.
-fn take_buffered_frame(buf: &mut Vec<u8>) -> anyhow::Result<Option<Vec<u8>>> {
+fn take_buffered_frame(buf: &mut bytes::BytesMut) -> anyhow::Result<Option<bytes::BytesMut>> {
+    use bytes::Buf as _;
     if buf.len() < 4 {
         return Ok(None);
     }
@@ -178,9 +206,8 @@ fn take_buffered_frame(buf: &mut Vec<u8>) -> anyhow::Result<Option<Vec<u8>>> {
     if buf.len() < 4 + len {
         return Ok(None);
     }
-    let frame = buf[4..4 + len].to_vec();
-    buf.drain(..4 + len);
-    Ok(Some(frame))
+    buf.advance(4);
+    Ok(Some(buf.split_to(len)))
 }
 
 /// Serve one ordered append stream as a group commit: block for the next
@@ -207,8 +234,9 @@ pub async fn serve_log_stream<IO>(mut io: IO, store: Arc<FollowerStore>) -> anyh
 where
     IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
-    use tokio::io::AsyncReadExt;
-    let mut buf: Vec<u8> = Vec::new();
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut buf = bytes::BytesMut::with_capacity(SERVE_READ_CHUNK);
+    let mut reply_buf: Vec<u8> = Vec::with_capacity(1024);
     // A delivered frame that belongs to another fragment: it could not ride
     // the batch it arrived with, so it opens the next one.
     let mut carried: Option<AppendReq> = None;
@@ -280,11 +308,20 @@ where
         let entries = batch.entry_count();
         let answers = store.append_batch(batch).await;
         let append_done = mono_us();
+        reply_buf.clear();
         for resp in &answers {
-            write_frame(&mut io, &serde_json::to_vec(resp)?).await?;
+            let start = reply_buf.len();
+            reply_buf.extend_from_slice(&[0_u8; 4]);
+            serde_json::to_writer(&mut reply_buf, resp)?;
+            let payload_len = u32::try_from(reply_buf.len() - start - 4)?;
+            reply_buf[start..start + 4].copy_from_slice(&payload_len.to_le_bytes());
+        }
+        if !reply_buf.is_empty() {
+            io.write_all(&reply_buf).await?;
+            io.flush().await?;
         }
         let ack_done = mono_us();
-        info!(
+        tracing::debug!(
             event = "log_serve_cycle",
             frames,
             entries,
@@ -313,7 +350,7 @@ const RECRUIT_FOLLOWERS: usize = 2;
 /// lookup each. A dead session on a loaded fleet holds thousands of cells,
 /// and at eight in flight the 2026-09-03 restart spent 388 s of its 403 s
 /// recovery in this phase; the bucket takes far more in flight than that.
-const RECOVERY_UPLOAD_CONCURRENCY: usize = 32;
+const RECOVERY_UPLOAD_CONCURRENCY: usize = 64;
 /// How long one follower-tail byte batch may take to arrive before the read
 /// fails (upstream #250). This is a PROGRESS budget, not a transfer budget:
 /// it matches the old whole-request timeout for a stalled peer, while a
@@ -1368,6 +1405,73 @@ struct FollowerPersistTiming {
     directory_us: u64,
 }
 
+const WAL_SEGMENT_MAGIC: &[u8; 4] = b"CWAL";
+/// Preallocated follower WAL segment size (16 MiB). Each segment pays one
+/// `set_len` + `sync_all` + directory fsync on creation; steady-state commits
+/// inside the segment overwrite preallocated blocks with a single `sync_data`
+/// (`fdatasync`) and zero directory fsyncs.
+const WAL_SEGMENT_SIZE: u64 = 16 * 1024 * 1024;
+
+struct ActiveWalSegment {
+    path: PathBuf,
+    file: cello_ltx::HostFile,
+    offset: u64,
+    capacity: u64,
+    max_seq: u64,
+}
+
+#[derive(Default)]
+struct LeaderWal {
+    next_seg_id: u64,
+    active: Option<ActiveWalSegment>,
+    sealed: Vec<(PathBuf, u64)>,
+    unsupported: bool,
+}
+
+fn wal_segment_id(name: &str) -> Option<u64> {
+    name.strip_prefix("seg-")?
+        .strip_suffix(".wal")?
+        .parse()
+        .ok()
+}
+
+fn sync_directory_chain(
+    filesystem: &dyn cello_ltx::FileSystem,
+    root: &Path,
+    synced_namespaces: &Mutex<std::collections::BTreeSet<String>>,
+    leader: &str,
+    dir: &Path,
+) -> anyhow::Result<()> {
+    let first_commit = synced_namespaces.lock().unwrap().insert(leader.to_string());
+    if first_commit {
+        let data_root = root
+            .parent()
+            .ok_or_else(|| anyhow!("peerlog root has no data-root parent"))?;
+        let mut ok = false;
+        for directory in dir.ancestors() {
+            if let Err(error) = filesystem.sync_all(directory) {
+                synced_namespaces.lock().unwrap().remove(leader);
+                return Err(error.into());
+            }
+            if directory == data_root {
+                ok = true;
+                break;
+            }
+        }
+        if !ok {
+            synced_namespaces.lock().unwrap().remove(leader);
+            anyhow::bail!(
+                "follower directory {} is outside data root {}",
+                dir.display(),
+                data_root.display()
+            );
+        }
+        return Ok(());
+    }
+    filesystem.sync_all(dir)?;
+    Ok(())
+}
+
 /// One node's store of the log fragments that it follows.
 ///
 /// Each follower session uses `<root>/peerlog/<node>/<generation>/`. The store
@@ -1394,7 +1498,11 @@ pub struct FollowerStore {
     /// persist was one serial fsync chain per append — the write-latency
     /// floor the 2026-08-25 gate decomposition landed on. A restart
     /// starts empty and conservatively re-syncs each chain once.
-    synced_namespaces: Mutex<std::collections::BTreeSet<String>>,
+    synced_namespaces: Arc<Mutex<std::collections::BTreeSet<String>>>,
+    /// Preallocated append-only WAL segments per leader. Steady-state commits
+    /// pay one `write_all_at` + one `sync_data` (`fdatasync`) with no file
+    /// creation or directory fsync.
+    wal_writers: Mutex<HashMap<String, Arc<Mutex<LeaderWal>>>>,
 }
 
 impl FollowerStore {
@@ -1407,8 +1515,18 @@ impl FollowerStore {
             node: node.to_string(),
             logs: Mutex::new(HashMap::new()),
             guards: Mutex::new(HashMap::new()),
-            synced_namespaces: Mutex::new(std::collections::BTreeSet::new()),
+            synced_namespaces: Arc::new(Mutex::new(std::collections::BTreeSet::new())),
+            wal_writers: Mutex::new(HashMap::new()),
         }
+    }
+
+    fn wal_writer(&self, leader: &str) -> Arc<Mutex<LeaderWal>> {
+        self.wal_writers
+            .lock()
+            .unwrap()
+            .entry(leader.to_string())
+            .or_default()
+            .clone()
     }
 
     fn sync_directory(&self, path: &Path) -> std::io::Result<()> {
@@ -1540,12 +1658,13 @@ impl FollowerStore {
         let mut batches = Vec::new();
         let mut unreadable_ranges = Vec::new();
         let mut unknown_unreadable_range = false;
+        let mut wal_files: Vec<(u64, PathBuf)> = Vec::new();
         for item in read {
             let Some(name) = item.file_name.to_str() else {
                 if item
                     .path
                     .extension()
-                    .is_some_and(|suffix| suffix == "batch")
+                    .is_some_and(|suffix| suffix == "batch" || suffix == "wal")
                 {
                     unknown_unreadable_range = true;
                     warn!(
@@ -1556,6 +1675,10 @@ impl FollowerStore {
                 }
                 continue;
             };
+            if let Some(seg_id) = wal_segment_id(name) {
+                wal_files.push((seg_id, item.path));
+                continue;
+            }
             if !name.ends_with(".batch") {
                 continue;
             }
@@ -1605,6 +1728,78 @@ impl FollowerStore {
                         %error,
                         "invalid committed follower batch ignored"
                     );
+                }
+            }
+        }
+        wal_files.sort_by_key(|(seg_id, _)| *seg_id);
+        for (_seg_id, path) in wal_files {
+            let bytes = match self.filesystem.read(&path) {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    unknown_unreadable_range = true;
+                    warn!(leader, path = %path.display(), %error, "follower WAL segment could not be read");
+                    continue;
+                }
+            };
+            let mut offset = 0_usize;
+            while offset + 8 <= bytes.len() {
+                let magic = &bytes[offset..offset + 4];
+                if magic == [0, 0, 0, 0] {
+                    if bytes[offset..].iter().any(|&b| b != 0) {
+                        unknown_unreadable_range = true;
+                        warn!(
+                            leader,
+                            path = %path.display(),
+                            offset,
+                            "follower WAL segment has non-zero bytes after zero tail"
+                        );
+                    }
+                    break;
+                }
+                if magic != WAL_SEGMENT_MAGIC {
+                    unknown_unreadable_range = true;
+                    warn!(
+                        leader,
+                        path = %path.display(),
+                        offset,
+                        "follower WAL segment has corrupt record magic"
+                    );
+                    break;
+                }
+                let len = u32::from_le_bytes([
+                    bytes[offset + 4],
+                    bytes[offset + 5],
+                    bytes[offset + 6],
+                    bytes[offset + 7],
+                ]) as usize;
+                let end = offset.saturating_add(8).saturating_add(len);
+                if len == 0 || end > bytes.len() {
+                    unknown_unreadable_range = true;
+                    warn!(
+                        leader,
+                        path = %path.display(),
+                        offset,
+                        len,
+                        "follower WAL segment has truncated record length"
+                    );
+                    break;
+                }
+                match decode_committed_batch(&bytes[offset + 8..end]) {
+                    Ok(batch) => {
+                        batches.push(batch);
+                        offset = end;
+                    }
+                    Err(error) => {
+                        unknown_unreadable_range = true;
+                        warn!(
+                            leader,
+                            path = %path.display(),
+                            offset,
+                            %error,
+                            "invalid committed follower WAL record ignored"
+                        );
+                        break;
+                    }
                 }
             }
         }
@@ -1806,6 +2001,27 @@ impl FollowerStore {
     }
 
     fn remove_entries_below(&self, leader: &str, seq: u64) -> anyhow::Result<()> {
+        if seq == u64::MAX {
+            if let Some(wal) = self.wal_writers.lock().unwrap().get(leader).cloned() {
+                let mut wal = wal.lock().unwrap();
+                wal.active = None;
+                wal.sealed.clear();
+            }
+        } else if let Some(wal) = self.wal_writers.lock().unwrap().get(leader).cloned() {
+            let mut wal = wal.lock().unwrap();
+            let mut i = 0;
+            while i < wal.sealed.len() {
+                if wal.sealed[i].1 <= seq {
+                    let (path, _) = wal.sealed.swap_remove(i);
+                    let _ = self.filesystem.remove_file(&path);
+                } else {
+                    i += 1;
+                }
+            }
+            if !wal.unsupported {
+                return Ok(());
+            }
+        }
         let dir = self.dir(leader);
         let read = match self.filesystem.read_dir(&dir) {
             Ok(read) => read,
@@ -1815,7 +2031,9 @@ impl FollowerStore {
         for item in read {
             let name = item.file_name;
             let Some(name) = name.to_str() else { continue };
-            if let Some(stem) = name.strip_suffix(".entry") {
+            if seq == u64::MAX && wal_segment_id(name).is_some() {
+                self.filesystem.remove_file(&item.path)?;
+            } else if let Some(stem) = name.strip_suffix(".entry") {
                 if stem.parse::<u64>().is_ok_and(|s| s <= seq) {
                     self.filesystem.remove_file(&item.path)?;
                 }
@@ -1929,7 +2147,9 @@ impl FollowerStore {
             sealed_to: state.sealed_to,
         };
         let dir = self.dir(&leader);
-        if self.filesystem.create_dir_all(&dir).is_err() {
+        if !self.synced_namespaces.lock().unwrap().contains(&leader)
+            && self.filesystem.create_dir_all(&dir).is_err()
+        {
             return refusals(frames.len(), state);
         }
         // The accepted prefix of every frame in the burst persists as ONE
@@ -2025,35 +2245,133 @@ impl FollowerStore {
                 .last()
                 .expect("an accepted batch has a last entry")
                 .seq;
-            let path = dir.join(format!("{first}-{last}.batch"));
             let encoded = encode_committed_batch(new_state, &accepted);
-            let write_started = mono_us();
-            let write = self.filesystem.write(&path, &encoded);
-            entry_write_us = mono_us().saturating_sub(write_started);
-            let write = write.and_then(|()| {
+            let filesystem = self.filesystem.clone();
+            let root = self.root.clone();
+            let synced_namespaces = self.synced_namespaces.clone();
+            let wal_writer = self.wal_writer(&leader);
+            let leader_owned = leader.clone();
+            let dir_owned = dir.clone();
+            let persisted = crate::asyncrt::blocking(move || -> anyhow::Result<(u64, u64, u64)> {
+                let mut wal = wal_writer.lock().unwrap();
+                if !wal.unsupported {
+                    let record_len = 8_u64 + encoded.len() as u64;
+                    let need_new_seg = wal
+                        .active
+                        .as_ref()
+                        .is_none_or(|seg| seg.offset + record_len > seg.capacity);
+                    let mut dir_us = 0_u64;
+                    if need_new_seg {
+                        if let Some(prev) = wal.active.take() {
+                            wal.sealed.push((prev.path, prev.max_seq));
+                        }
+                        if wal.next_seg_id == 0 {
+                            let mut max_id = 0_u64;
+                            if let Ok(entries) = filesystem.read_dir(&dir_owned) {
+                                for item in entries {
+                                    if let Some(id) =
+                                        item.file_name.to_str().and_then(wal_segment_id)
+                                    {
+                                        max_id = max_id.max(id);
+                                    }
+                                }
+                            }
+                            wal.next_seg_id = max_id + 1;
+                        }
+                        let seg_id = wal.next_seg_id;
+                        let seg_path = dir_owned.join(format!("seg-{seg_id:08}.wal"));
+                        match filesystem.open_rw(&seg_path) {
+                            Ok(mut file) => {
+                                let capacity = WAL_SEGMENT_SIZE.max(record_len);
+                                file.set_len(capacity)?;
+                                file.sync_all()?;
+                                let dir_started = mono_us();
+                                sync_directory_chain(
+                                    filesystem.as_ref(),
+                                    &root,
+                                    &synced_namespaces,
+                                    &leader_owned,
+                                    &dir_owned,
+                                )?;
+                                dir_us = mono_us().saturating_sub(dir_started);
+                                wal.next_seg_id = seg_id + 1;
+                                wal.active = Some(ActiveWalSegment {
+                                    path: seg_path,
+                                    file,
+                                    offset: 0,
+                                    capacity,
+                                    max_seq: 0,
+                                });
+                            }
+                            Err(error) if error.kind() == std::io::ErrorKind::Unsupported => {
+                                wal.unsupported = true;
+                            }
+                            Err(error) => return Err(error.into()),
+                        }
+                    }
+                    if let Some(seg) = wal.active.as_mut() {
+                        let mut record = Vec::with_capacity(8 + encoded.len());
+                        record.extend_from_slice(WAL_SEGMENT_MAGIC);
+                        record.extend_from_slice(&u32::try_from(encoded.len())?.to_le_bytes());
+                        record.extend_from_slice(&encoded);
+                        let write_started = mono_us();
+                        seg.file.write_all_at(seg.offset, &record)?;
+                        let write_us = mono_us().saturating_sub(write_started);
+                        let fsync_started = mono_us();
+                        seg.file.sync_data()?;
+                        let fsync_us = mono_us().saturating_sub(fsync_started);
+                        seg.offset += record.len() as u64;
+                        seg.max_seq = seg.max_seq.max(last);
+                        return Ok((write_us, fsync_us, dir_us));
+                    }
+                }
+                drop(wal);
+                // Fallback for filesystems without `open_rw` (e.g. sim/mock FS).
+                let path = dir_owned.join(format!("{first}-{last}.batch"));
+                let write_started = mono_us();
+                filesystem.write(&path, &encoded)?;
+                let write_us = mono_us().saturating_sub(write_started);
                 let fsync_started = mono_us();
-                let result = self.filesystem.sync_all(&path);
-                entry_fsync_us = mono_us().saturating_sub(fsync_started);
-                result
-            });
-            if write.is_err() {
-                commit_ok = false;
-            } else {
-                let directory_started = mono_us();
-                if let Err(error) = self.sync_leader_directory(&leader, &dir) {
-                    // The complete file can survive despite a failed barrier.
-                    // Recovering it is safe because its own fsync finished; if
-                    // its name disappears, the failed append was never acked.
+                filesystem.sync_all(&path)?;
+                let fsync_us = mono_us().saturating_sub(fsync_started);
+                let dir_started = mono_us();
+                sync_directory_chain(
+                    filesystem.as_ref(),
+                    &root,
+                    &synced_namespaces,
+                    &leader_owned,
+                    &dir_owned,
+                )?;
+                let dir_us = mono_us().saturating_sub(dir_started);
+                Ok((write_us, fsync_us, dir_us))
+            })
+            .await;
+            match persisted {
+                Ok(Ok((w, f, d))) => {
+                    entry_write_us = w;
+                    entry_fsync_us = f;
+                    entry_directory_us = d;
+                }
+                Ok(Err(error)) => {
                     warn!(
                         leader,
                         epoch,
                         end = state.end,
                         %error,
-                        "append refused: batch directory sync failed"
+                        "append refused: batch persist failed"
                     );
                     commit_ok = false;
                 }
-                entry_directory_us = mono_us().saturating_sub(directory_started);
+                Err(error) => {
+                    warn!(
+                        leader,
+                        epoch,
+                        end = state.end,
+                        %error,
+                        "append refused: batch persist task failed"
+                    );
+                    commit_ok = false;
+                }
             }
         }
         let handle_ms = mono_us().saturating_sub(_emit.handled) / 1000;
@@ -2063,10 +2381,12 @@ impl FollowerStore {
             Err(anyhow!("the follower batch did not reach its commit point"))
         } else if !accepted.is_empty() {
             self.cache_state(&leader, new_state);
-            // Reclaim committed ranges only after the new base is durable.
+            // Reclaim committed ranges only after the new base advances.
             // The deletion is best-effort and needs no second directory sync:
             // a crash can retain covered files, which `tail` already hides.
-            let _ = self.remove_entries_below(&leader, new_state.base);
+            if new_state.base > state.base {
+                let _ = self.remove_entries_below(&leader, new_state.base);
+            }
             Ok(FollowerPersistTiming::default())
         } else if new_state != state {
             // A duplicate append can still advance only the bucket watermark.
@@ -2077,7 +2397,7 @@ impl FollowerStore {
         };
         let state_ok = state_persist.is_ok();
         let state_timing = state_persist.unwrap_or_default();
-        info!(
+        tracing::debug!(
             event = "log_append_serve",
             leader,
             frames = frame_count,
@@ -2649,17 +2969,10 @@ impl LogTransport for SignedPeerTransport {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<LogStreamIo>> + Send + 'a>>
     {
         Box::pin(async move {
-            // A dedicated client: the shared one carries a 10 s whole-request
-            // timeout that would sever a healthy long-lived stream. The
-            // handshake is authenticated both ways — the request by the
-            // peer HMAC, the 101 by the response validation — and the
-            // upgraded byte channel inherits that establishment, which is
-            // the same trust shape as every other authenticated connection.
-            let client = reqwest::Client::builder()
-                .connect_timeout(std::time::Duration::from_secs(5))
-                .tcp_nodelay(true)
-                .build()?;
-            let builder = client
+            // Reuse the dedicated stream client (no whole-request timeout) so
+            // stream reconnects don't construct a fresh reqwest pool every time.
+            let builder = self
+                .stream_http
                 .post(format!("http://{addr}{path}"))
                 .header(hyper::header::CONNECTION, "upgrade")
                 .header(hyper::header::UPGRADE, LOG_STREAM_UPGRADE);
@@ -2736,6 +3049,9 @@ pub struct Member {
 #[doc(hidden)]
 pub struct LaneJob {
     pub req: Arc<AppendReq>,
+    /// Pre-framed `[len_le || encode_append(&req)]` shared across every member
+    /// lane of the round so each batch is serialized once instead of N times.
+    pub framed: Option<Arc<Vec<u8>>>,
     /// Submission time, for the lane-wait split in the rtt event.
     pub enqueued: u64,
     /// The request's entry bytes, released from the stream window when the
@@ -3085,7 +3401,7 @@ fn resolve_append(
         .lock()
         .unwrap()
         .append_completed(&member.node, done, done.saturating_sub(started));
-    info!(
+    tracing::debug!(
         event = "log_append_rtt",
         member = member.node,
         entries = job.req.entries.len(),
@@ -3124,7 +3440,7 @@ fn resolve_append(
         window.answered(*index, job.bytes);
         if let Some((_, end)) = &outcome {
             if let Some(watermark) = window.confirmed(*index, *end) {
-                info!(
+                tracing::debug!(
                     event = "log_watermark_advance",
                     watermark,
                     member = member.node,
@@ -3266,7 +3582,7 @@ pub async fn member_lane(
 /// only holds the FIFO slot for the stream's late duplicate answer.
 struct StreamInFlight {
     job: Option<LaneJob>,
-    frame: Vec<u8>,
+    frame: Arc<Vec<u8>>,
     /// When the frame was written — queue residency starts here.
     started: u64,
     /// How long the socket write itself blocked the lane worker. Nonzero
@@ -3520,9 +3836,12 @@ async fn stream_lane(
             }
             // Fall through with the job still to write.
             let write = &mut conn.as_mut().expect("just established").write;
-            let frame = encode_append(&job.req);
+            let frame = job
+                .framed
+                .clone()
+                .unwrap_or_else(|| Arc::new(frame_append(&job.req)));
             let started = mono_ms();
-            if write_frame(write, &frame).await.is_err() {
+            if write_preframed(write, &frame).await.is_err() {
                 retire_connection(&mut conn).await;
                 health.lock().unwrap().append_started(&member.node, started);
                 resolve_append(
@@ -3639,9 +3958,9 @@ async fn stream_lane(
                     } => stopped,
                     event = async {
                         crate::asyncrt::select_biased! {
-                            "a queued append wins a tie with a response to preserve legacy lane order";
-                            job = jobs.recv() => LaneEvent::Job(job),
+                            "a ready follower ack wins a tie with a new job so bursts never starve completions";
                             response = responses.recv() => LaneEvent::Response(response),
+                            job = jobs.recv() => LaneEvent::Job(job),
                         }
                     } => event,
                 }
@@ -3661,9 +3980,12 @@ async fn stream_lane(
             }
             LaneEvent::Job(Some(job)) => {
                 let write = &mut conn.as_mut().expect("connected").write;
-                let frame = encode_append(&job.req);
+                let frame = job
+                    .framed
+                    .clone()
+                    .unwrap_or_else(|| Arc::new(frame_append(&job.req)));
                 let started = mono_ms();
-                let written = write_frame(write, &frame).await;
+                let written = write_preframed(write, &frame).await;
                 let write_ms = mono_ms().saturating_sub(started);
                 match written {
                     Ok(()) => {
@@ -3907,7 +4229,10 @@ async fn stream_lane(
         match dial(member, transport).await {
             Ok(mut conn) => {
                 for entry in inflight.iter() {
-                    if write_frame(&mut conn.write, &entry.frame).await.is_err() {
+                    if write_preframed(&mut conn.write, &entry.frame)
+                        .await
+                        .is_err()
+                    {
                         conn.retire().await;
                         fail_all(member, policy, health, tuning, inflight);
                         return None;
@@ -3983,6 +4308,7 @@ impl FleetShipper {
             .iter()
             .map(|entry| entry.bytes.len() as u64)
             .sum::<u64>();
+        let framed = Arc::new(frame_append(&req));
         let receivers: Vec<tokio::sync::oneshot::Receiver<Option<(String, u64)>>> = self
             .lanes
             .iter()
@@ -3994,6 +4320,7 @@ impl FleetShipper {
                 let (resp, receive) = tokio::sync::oneshot::channel();
                 let _ = lane.send(LaneJob {
                     req: req.clone(),
+                    framed: Some(framed.clone()),
                     enqueued: mono_ms(),
                     bytes: req_bytes,
                     resp,
@@ -5780,6 +6107,7 @@ impl NodeLogManager {
     /// (upstream #250), and without a heartbeat mid-transfer a rival takes
     /// the claim over and the pass fails its later claim check. The
     /// per-chunk progress timeout still bounds a stalled transfer.
+    #[cfg(test)]
     async fn post_tail_with_beats(
         &self,
         dead: &str,
@@ -5788,8 +6116,6 @@ impl NodeLogManager {
         addr: &str,
         req: &TailReq,
     ) -> anyhow::Result<TailReply> {
-        // The seal round trips above already spent some of the TTL: beat
-        // before the first byte, then once per heartbeat while streaming.
         self.beat_claim(dead, beat).await?;
         let mut tail = std::pin::pin!(self.post_tail(member, addr, req));
         loop {
@@ -5832,6 +6158,7 @@ impl NodeLogManager {
             // The only concurrent writer is a rival recoverer, and every
             // recovery step is a CAS or an idempotent upload — a lost CAS
             // re-reads and converges on the rival's outcome.
+            let mut fresh_recovery = false;
             match record.state {
                 LogState::Sealed => return Ok(()),
                 LogState::Open => {
@@ -5852,6 +6179,7 @@ impl NodeLogManager {
                     {
                         continue; // lost the CAS; re-read
                     }
+                    fresh_recovery = true;
                 }
                 LogState::Recovering if log_tier::recovery_claimed_by(&record, &self.node) => {}
                 LogState::Recovering
@@ -5962,192 +6290,229 @@ impl NodeLogManager {
             // published expiry with no grace).
             let grace_ms = (self.ownership.lease_ttl_ms() * 3).max(20_000);
             let dead_long_dead = dead_wire.expires_ms.saturating_add(grace_ms) < now;
-            for member in members.into_iter().flatten() {
-                self.beat_claim(dead, &mut beat).await?;
-                let lease = self.ownership.read_node_lease(member).await;
-                let (lease_live, lease_long_dead, addr) = match lease {
-                    Ok(Some(lease)) => (
-                        lease.expires_ms > now,
-                        lease.expires_ms.saturating_add(grace_ms) < now,
-                        lease.addr,
-                    ),
-                    Ok(None) => {
-                        // A member whose lease object was deleted has no
-                        // address to seal. Keep it inconclusive through the
-                        // dead leader's witness grace so a recreating lease
-                        // can still appear, then treat it as gone so recovery
-                        // declares bounded loss instead of wedging forever
-                        // (upstream #245 / #273).
-                        if dead_long_dead {
-                            warn!(
-                                member,
-                                dead,
-                                epoch = record.epoch,
-                                "ensemble member lease is absent past the witness grace; \
-                                 treating member as gone"
-                            );
-                        } else {
-                            inconclusive += 1;
-                        }
-                        continue;
-                    }
-                    Err(_) => {
-                        inconclusive += 1;
-                        continue;
-                    }
-                };
-                let seal = SealReq {
-                    leader: dead.to_string(),
-                    epoch: record.epoch,
-                };
-                let sealed = match self
-                    .post::<_, SealResp>(member, &addr, "/peer/log/seal", &seal)
-                    .await
-                {
-                    Ok(sealed) => sealed,
-                    Err(error) => {
-                        // A stale-target 409 proves a DIFFERENT session is
-                        // live at the member's address (upstream #273): the
-                        // old member is gone, not merely unreachable, so the
-                        // answer is conclusive by itself. Every other HTTP
-                        // answer still counts: startup serves follower
-                        // requests before it renews the lease, so a
-                        // transient scan failure on an expired member must
-                        // not seal away its intact rows.
-                        if seal_proves_member_gone(&error) {
-                            warn!(
-                                member,
-                                dead,
-                                addr = addr.as_str(),
-                                epoch = record.epoch,
-                                "recovery seal reached a different node session at the member's address; \
-                                 the old member is gone — restart that address with its old id on the \
-                                 same disk to serve the tail, or recovery declares bounded loss past the grace"
-                            );
-                            if lease_live || !lease_long_dead {
-                                inconclusive += 1;
+            enum MemberGather {
+                Complete(Vec<Entry>),
+                Partial {
+                    inconclusive: bool,
+                    entries: Vec<Entry>,
+                },
+            }
+            let record_epoch = record.epoch;
+            let mut member_futs: futures_util::stream::FuturesUnordered<_> = members
+                .into_iter()
+                .flatten()
+                .map(|member| {
+                    let member = member.as_str();
+                    async move {
+                        let lease = self.ownership.read_node_lease(member).await;
+                        let (lease_live, lease_long_dead, addr) = match lease {
+                            Ok(Some(lease)) => (
+                                lease.expires_ms > now,
+                                lease.expires_ms.saturating_add(grace_ms) < now,
+                                lease.addr,
+                            ),
+                            Ok(None) => {
+                                if dead_long_dead {
+                                    warn!(
+                                        member,
+                                        dead,
+                                        epoch = record_epoch,
+                                        "ensemble member lease is absent past the witness grace; \
+                                         treating member as gone"
+                                    );
+                                    return MemberGather::Partial {
+                                        inconclusive: false,
+                                        entries: Vec::new(),
+                                    };
+                                }
+                                return MemberGather::Partial {
+                                    inconclusive: true,
+                                    entries: Vec::new(),
+                                };
                             }
-                            continue;
-                        }
-                        let answered = error.downcast_ref::<PeerHttpError>().is_some()
-                            || error.downcast_ref::<serde_json::Error>().is_some();
-                        if answered || lease_live || !lease_long_dead {
-                            inconclusive += 1;
-                        }
-                        continue;
-                    }
-                };
-                let held_fragment_epoch =
-                    sealed.held_fragment_epoch.unwrap_or(sealed.fragment_epoch);
-                let tail = TailReq {
-                    leader: dead.to_string(),
-                };
-                let mut tail = match self
-                    .post_tail_with_beats(dead, &mut beat, member, &addr, &tail)
-                    .await
-                {
-                    Ok(TailReply::Ranged(tail)) => tail,
-                    Ok(TailReply::Legacy { .. }) => {
-                        // A legacy body has no retained range, even when the
-                        // seal claims an empty or different fragment. Do not
-                        // turn missing evidence into conclusive amnesia through
-                        // the failed-read classifier below.
-                        inconclusive += 1;
-                        warn!(
-                            member,
-                            dead,
-                            epoch = record.epoch,
-                            "recovery received a legacy tail without range evidence"
-                        );
-                        continue;
-                    }
-                    Err(error) => {
-                        // The seal answer and the fragment are TWO requests,
-                        // and only the second carries the data. Counting the
-                        // witness on the first let a fragment this pass never
-                        // read satisfy the certify guard: recovery sealed the
-                        // record as "the bucket is complete" while the acked
-                        // frames sat fsync'd on a member that had just
-                        // answered, and the fragment GC then deleted the last
-                        // copy. A member that sealed has a live disk, so its
-                        // fate is open, not conclusive — it joins the loud
-                        // retry instead.
-                        warn!(
-                            member,
-                            dead,
-                            epoch = record.epoch,
-                            %error,
-                            "recovery could not read a sealed member's tail"
-                        );
-                        if held_fragment_epoch == record.epoch {
-                            inconclusive += 1;
-                        }
-                        continue;
-                    }
-                };
-                tail.entries.sort_by_key(|entry| entry.seq);
-                // A matching fragment epoch identifies the right fragment,
-                // but it does not prove that every retained sequence is still
-                // readable. The seal and tail responses must describe the same
-                // range, and the ranged tail must certify its own complete read.
-                // A legacy response was kept inconclusive above, so it cannot
-                // certify recovery or declare loss.
-                if held_fragment_epoch == record.epoch {
-                    match sealed.base {
-                        Some(base)
-                            if tail.range.fragment_epoch == held_fragment_epoch
-                                && tail.range.base == base
-                                && tail.range.end == sealed.end
-                                && tail.range.complete
-                                && sealed.fragment_epoch == held_fragment_epoch
-                                && tail_covers_sealed_range(base, sealed.end, &tail.entries) =>
+                            Err(_) => {
+                                return MemberGather::Partial {
+                                    inconclusive: true,
+                                    entries: Vec::new(),
+                                };
+                            }
+                        };
+                        let seal = SealReq {
+                            leader: dead.to_string(),
+                            epoch: record_epoch,
+                        };
+                        let sealed = match self
+                            .post::<_, SealResp>(member, &addr, "/peer/log/seal", &seal)
+                            .await
                         {
-                            complete_witnesses += 1;
-                        }
-                        Some(base)
-                            if tail.range.fragment_epoch == held_fragment_epoch
-                                && tail.range.base == base
-                                && tail.range.end == sealed.end
-                                && (!tail.range.complete
-                                    || !tail_covers_sealed_range(
+                            Ok(sealed) => sealed,
+                            Err(error) => {
+                                if seal_proves_member_gone(&error) {
+                                    warn!(
+                                        member,
+                                        dead,
+                                        addr = addr.as_str(),
+                                        epoch = record_epoch,
+                                        "recovery seal reached a different node session at the member's address; \
+                                         the old member is gone — restart that address with its old id on the \
+                                         same disk to serve the tail, or recovery declares bounded loss past the grace"
+                                    );
+                                    return MemberGather::Partial {
+                                        inconclusive: lease_live || !lease_long_dead,
+                                        entries: Vec::new(),
+                                    };
+                                }
+                                let answered = error.downcast_ref::<PeerHttpError>().is_some()
+                                    || error.downcast_ref::<serde_json::Error>().is_some();
+                                return MemberGather::Partial {
+                                    inconclusive: answered || lease_live || !lease_long_dead,
+                                    entries: Vec::new(),
+                                };
+                            }
+                        };
+                        let held_fragment_epoch =
+                            sealed.held_fragment_epoch.unwrap_or(sealed.fragment_epoch);
+                        let tail_req = TailReq {
+                            leader: dead.to_string(),
+                        };
+                        let mut tail = match self.post_tail(member, &addr, &tail_req).await {
+                            Ok(TailReply::Ranged(tail)) => tail,
+                            Ok(TailReply::Legacy { .. }) => {
+                                warn!(
+                                    member,
+                                    dead,
+                                    epoch = record_epoch,
+                                    "recovery received a legacy tail without range evidence"
+                                );
+                                return MemberGather::Partial {
+                                    inconclusive: true,
+                                    entries: Vec::new(),
+                                };
+                            }
+                            Err(error) => {
+                                warn!(
+                                    member,
+                                    dead,
+                                    epoch = record_epoch,
+                                    %error,
+                                    "recovery could not read a sealed member's tail"
+                                );
+                                return MemberGather::Partial {
+                                    inconclusive: held_fragment_epoch == record_epoch,
+                                    entries: Vec::new(),
+                                };
+                            }
+                        };
+                        tail.entries.sort_by_key(|entry| entry.seq);
+                        if held_fragment_epoch == record_epoch {
+                            match sealed.base {
+                                Some(base)
+                                    if tail.range.fragment_epoch == held_fragment_epoch
+                                        && tail.range.base == base
+                                        && tail.range.end == sealed.end
+                                        && tail.range.complete
+                                        && sealed.fragment_epoch == held_fragment_epoch
+                                        && tail_covers_sealed_range(
+                                            base,
+                                            sealed.end,
+                                            &tail.entries,
+                                        ) =>
+                                {
+                                    return MemberGather::Complete(tail.entries);
+                                }
+                                Some(base)
+                                    if tail.range.fragment_epoch == held_fragment_epoch
+                                        && tail.range.base == base
+                                        && tail.range.end == sealed.end
+                                        && (!tail.range.complete
+                                            || !tail_covers_sealed_range(
+                                                base,
+                                                sealed.end,
+                                                &tail.entries,
+                                            )) =>
+                                {
+                                    warn!(
+                                        dead,
+                                        member,
                                         base,
-                                        sealed.end,
-                                        &tail.entries,
-                                    )) =>
-                        {
-                            warn!(
-                                dead,
-                                member,
-                                base,
-                                end = sealed.end,
-                                "sealed follower returned an incomplete tail"
-                            );
+                                        end = sealed.end,
+                                        "sealed follower returned an incomplete tail"
+                                    );
+                                    return MemberGather::Partial {
+                                        inconclusive: false,
+                                        entries: tail.entries,
+                                    };
+                                }
+                                Some(base) => {
+                                    warn!(
+                                        dead,
+                                        member,
+                                        base,
+                                        end = sealed.end,
+                                        tail_epoch = tail.range.fragment_epoch,
+                                        tail_base = tail.range.base,
+                                        tail_end = tail.range.end,
+                                        tail_complete = tail.range.complete,
+                                        "sealed follower returned inconsistent tail metadata"
+                                    );
+                                    return MemberGather::Partial {
+                                        inconclusive: true,
+                                        entries: tail.entries,
+                                    };
+                                }
+                                None => {
+                                    warn!(
+                                        dead,
+                                        member, "sealed follower did not report its retained range"
+                                    );
+                                    return MemberGather::Partial {
+                                        inconclusive: true,
+                                        entries: tail.entries,
+                                    };
+                                }
+                            }
                         }
-                        Some(base) => {
-                            inconclusive += 1;
-                            warn!(
-                                dead,
-                                member,
-                                base,
-                                end = sealed.end,
-                                tail_epoch = tail.range.fragment_epoch,
-                                tail_base = tail.range.base,
-                                tail_end = tail.range.end,
-                                tail_complete = tail.range.complete,
-                                "sealed follower returned inconsistent tail metadata"
-                            );
-                        }
-                        None => {
-                            inconclusive += 1;
-                            warn!(
-                                dead,
-                                member, "sealed follower did not report its retained range"
-                            );
+                        MemberGather::Partial {
+                            inconclusive: false,
+                            entries: tail.entries,
                         }
                     }
-                }
-                for entry in tail.entries {
-                    gathered.insert((entry.cell, entry.cell_epoch, entry.txid), entry.bytes);
+                })
+                .collect();
+            if !member_futs.is_empty() {
+                self.beat_claim(dead, &mut beat).await?;
+            }
+            while !member_futs.is_empty() {
+                let outcome = crate::asyncrt::select_biased! {
+                    "a completed member seal+tail wins a tie with a heartbeat tick";
+                    next = futures_util::StreamExt::next(&mut member_futs) => next,
+                    _ = crate::asyncrt::sleep(RECOVERY_HEARTBEAT) => {
+                        self.beat_claim(dead, &mut beat).await?;
+                        continue;
+                    }
+                };
+                self.beat_claim(dead, &mut beat).await?;
+                match outcome {
+                    Some(MemberGather::Complete(entries)) => {
+                        complete_witnesses += 1;
+                        for entry in entries {
+                            gathered
+                                .insert((entry.cell, entry.cell_epoch, entry.txid), entry.bytes);
+                        }
+                    }
+                    Some(MemberGather::Partial {
+                        inconclusive: inc,
+                        entries,
+                    }) => {
+                        if inc {
+                            inconclusive += 1;
+                        }
+                        for entry in entries {
+                            gathered
+                                .insert((entry.cell, entry.cell_epoch, entry.txid), entry.bytes);
+                        }
+                    }
+                    None => break,
                 }
             }
             let members_ms = mono_ms().saturating_sub(pass_started);
@@ -6314,8 +6679,11 @@ impl NodeLogManager {
                 }
                 let upload_started = mono_ms();
                 if progress.is_none() {
-                    progress =
-                        Some(recovery_progress::Progress::load(self, dead, &mut beat).await?);
+                    progress = Some(if fresh_recovery {
+                        recovery_progress::Progress::fresh(dead)
+                    } else {
+                        recovery_progress::Progress::load(self, dead, &mut beat).await?
+                    });
                 }
                 let loaded = progress
                     .as_mut()
@@ -6966,25 +7334,26 @@ impl NodeLogManager {
         if self.task_stop.is_stopped() {
             return Ok(MaintainOutcome::Other);
         }
+        // Ordered stream transport is the default for steady-state fleet
+        // replication (automatic 404/405/501 fallback keeps mixed fleets and
+        // one-shot test transports working; `CELLO_LOG_TRANSPORT=http` opts out).
+        let stream_transport = crate::env_vars::value("CELLO_LOG_TRANSPORT")
+            .ok()
+            .flatten()
+            .is_none_or(|value| value != "http");
         // The stream window (the stream-window design): a nonzero
         // CELLO_LOG_WINDOW is the appends-per-lane bound and takes over the
-        // ship loop's depth; zero keeps the round pipeline unchanged.
+        // ship loop's depth; default to 8 when ordered streams are active.
         let window = crate::env_vars::optional::<u64>("CELLO_LOG_WINDOW")
             .ok()
             .flatten()
-            .unwrap_or(0);
+            .unwrap_or(if stream_transport { 8 } else { 0 });
         let byte_cap = crate::env_vars::optional::<u64>("CELLO_LOG_WINDOW_BYTES")
             .ok()
             .flatten()
             .unwrap_or(8 * 1024 * 1024);
         let stream = (window > 0)
             .then(|| Arc::new(StreamWindow::new(window, byte_cap.max(1), members.len())));
-        // The ordered stream transport (the ordered-transport design)
-        // ships dark: an unset or "http" value keeps the one-shot lanes.
-        let stream_transport = crate::env_vars::value("CELLO_LOG_TRANSPORT")
-            .ok()
-            .flatten()
-            .is_some_and(|value| value == "stream");
         let pipeline = if window > 0 {
             window as usize
         } else {

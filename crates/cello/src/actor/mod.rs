@@ -233,14 +233,15 @@ impl Ownership {
             }
             _ => crate::ownership_store::forget_claim_ltx_skip(cell),
         }
-        if record.is_some()
-            || bucket.skip_orphan_ltx_check()
-            || minted_at.is_some()
-            || !bucket
-                .ltx_exists(cell)
-                .await
-                .map_err(ownership_read_failed)?
+        if record.is_some() || bucket.skip_orphan_ltx_check() || minted_at.is_some() {
+            return Ok(record);
+        }
+        if !bucket
+            .ltx_exists(cell)
+            .await
+            .map_err(ownership_read_failed)?
         {
+            crate::ownership_store::note_recent_ltx_absent(cell, crate::asyncrt::mono_ms());
             return Ok(record);
         }
         // A claim writes the record before any LTX, and cello never deletes
@@ -364,6 +365,7 @@ impl Ownership {
                 if matches!(guard, CasGuard::Absent)
                     && !bucket.skip_orphan_ltx_check()
                     && !crate::ownership_store::claim_skips_ltx_check(cell)
+                    && !crate::ownership_store::take_recent_ltx_absent(cell)
                     && bucket
                         .ltx_exists(cell)
                         .await
@@ -2523,7 +2525,7 @@ impl Actor {
                 .unwrap_or_else(random_process_generation),
             Ownership::Memory(_) => random_process_generation(),
         };
-        let ttl_ms = crate::env_vars::positive_or("CELLO_TTL_MS", 10_000)?;
+        let ttl_ms = crate::env_vars::positive_or("CELLO_TTL_MS", 5_000)?;
         let operation_deadline_ms = operation_deadline_ms()?;
         let lease_spec = NodeLeaseSpec {
             // Startup has already resolved the environment and CLI settings

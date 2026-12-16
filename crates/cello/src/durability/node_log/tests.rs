@@ -1202,3 +1202,188 @@ mod fragment_gc_tests {
         });
     }
 }
+
+mod wal_segment_tests {
+    use super::super::*;
+    use std::sync::Arc;
+
+    fn test_bucket(dir: &std::path::Path) -> Arc<Bucket> {
+        let database = dir.join("objects.sqlite3");
+        Arc::new(Bucket::open_dev(&database).expect("dev bucket"))
+    }
+
+    async fn open_record(bucket: &Bucket, node: &str, generation: &str, epoch: u64) {
+        let record = log_tier::LogRecord {
+            epoch,
+            ensemble: ["f1".to_string(), node.to_string()].into_iter().collect(),
+            tiered: 0,
+            state: LogState::Open,
+            kind: log_tier::SessionKind::Fleet,
+            claimant: None,
+            claimed_ms: None,
+        };
+        let wire = crate::ownership_store::NodeLeaseWire {
+            node: node.to_string(),
+            expires_ms: crate::ownership_store::now_ms() + 3_600_000,
+            addr: String::new(),
+            probe_public_key: String::new(),
+            peer_protocol: 1,
+            paced_handoff: false,
+            generation: generation.to_string(),
+            serving: None,
+            log: Some(log_to_wire(&record, true)),
+            load: Default::default(),
+        };
+        bucket
+            .put(
+                &lease_key(node),
+                serde_json::to_vec(&wire).expect("lease encodes"),
+            )
+            .await
+            .expect("lease puts");
+    }
+
+    fn entry(seq: u64, payload: &[u8]) -> Entry {
+        Entry {
+            seq,
+            cell: format!("do:c{seq}"),
+            cell_epoch: 1,
+            txid: seq,
+            bytes: payload.to_vec(),
+        }
+    }
+
+    #[test]
+    fn wal_round_trip_restart_stream_and_fail_closed_corruption() {
+        let runtime = crate::asyncrt::shared_test_runtime();
+        runtime.block_on(async {
+            let dir = tempfile::tempdir().expect("temp dir");
+            let bucket = test_bucket(dir.path());
+            open_record(&bucket, "leader", "gen1", 3).await;
+            let leader = "leader/gen1".to_string();
+
+            // 1. Append through serve_log_stream (exercises BytesMut, coalesced
+            // answers, preallocated WAL segment, and fdatasync on blocking pool).
+            let store = Arc::new(FollowerStore::new(dir.path(), Some(bucket.clone()), "f1"));
+            let (mut client, server) = tokio::io::duplex(64 * 1024);
+            let serve = crate::asyncrt::spawn(serve_log_stream(server, store.clone()));
+
+            let req1 = AppendReq {
+                leader: leader.clone(),
+                epoch: 3,
+                entries: vec![entry(1, b"alpha"), entry(2, b"beta")],
+                truncate_to: 0,
+            };
+            let req2 = AppendReq {
+                leader: leader.clone(),
+                epoch: 3,
+                entries: vec![entry(3, b"gamma")],
+                truncate_to: 1,
+            };
+            write_preframed(&mut client, &frame_append(&req1))
+                .await
+                .expect("write frame 1");
+            let resp1: AppendResp = serde_json::from_slice(
+                &read_frame(&mut client)
+                    .await
+                    .expect("read resp 1")
+                    .expect("frame 1"),
+            )
+            .expect("decode resp 1");
+            assert!(resp1.ok && resp1.end == 2);
+
+            write_preframed(&mut client, &frame_append(&req2))
+                .await
+                .expect("write frame 2");
+            let resp2: AppendResp = serde_json::from_slice(
+                &read_frame(&mut client)
+                    .await
+                    .expect("read resp 2")
+                    .expect("frame 2"),
+            )
+            .expect("decode resp 2");
+            assert!(resp2.ok && resp2.end == 3);
+            drop(client);
+            serve.await.expect("serve join").expect("serve ok");
+
+            let seg1 = dir.path().join("peerlog/leader/gen1/seg-00000001.wal");
+            assert!(seg1.is_file(), "preallocated WAL segment created");
+            assert_eq!(
+                std::fs::metadata(&seg1).expect("stat").len(),
+                WAL_SEGMENT_SIZE,
+                "WAL segment is preallocated to fixed size"
+            );
+
+            // 2. Drop and reopen FollowerStore (simulates crash/restart).
+            drop(store);
+            let reopened = FollowerStore::new(dir.path(), Some(bucket.clone()), "f1");
+            let state = reopened.load(&leader).expect("load recovered");
+            assert_eq!(state.fragment_epoch, 3);
+            assert_eq!(state.base, 1);
+            assert_eq!(state.end, 3);
+            let tail = reopened
+                .tail(&TailReq {
+                    leader: leader.clone(),
+                })
+                .await
+                .expect("tail");
+            assert!(tail.range.complete);
+            assert_eq!(tail.entries.len(), 2);
+            assert_eq!(tail.entries[0].seq, 2);
+            assert_eq!(tail.entries[1].seq, 3);
+
+            // 3. Appending after restart opens seg-00000002.wal without overwriting seg-00000001.wal.
+            let resp3 = reopened
+                .append(AppendReq {
+                    leader: leader.clone(),
+                    epoch: 3,
+                    entries: vec![entry(4, b"delta")],
+                    truncate_to: 0,
+                })
+                .await;
+            assert!(resp3.ok && resp3.end == 4);
+            let seg2 = dir.path().join("peerlog/leader/gen1/seg-00000002.wal");
+            assert!(seg2.is_file(), "restart opens a fresh WAL segment");
+
+            let sealed = reopened
+                .seal(&SealReq {
+                    leader: leader.clone(),
+                    epoch: 3,
+                })
+                .await
+                .expect("seal");
+            assert_eq!(sealed.fragment_epoch, 3);
+            assert_eq!(sealed.end, 4);
+
+            // 4. Corrupt non-zero bytes in the zero tail of seg-00000002.wal -> must fail closed!
+            drop(reopened);
+            let mut raw = std::fs::read(&seg2).expect("read seg2");
+            let last_idx = raw.len() - 1;
+            raw[last_idx] = 0xAA;
+            std::fs::write(&seg2, &raw).expect("write corrupt seg2");
+
+            let corrupt = FollowerStore::new(dir.path(), Some(bucket.clone()), "f1");
+            let tail_corrupt = corrupt
+                .tail(&TailReq {
+                    leader: leader.clone(),
+                })
+                .await
+                .expect("tail corrupt");
+            assert!(
+                !tail_corrupt.range.complete,
+                "corrupt WAL tail must fail closed and refuse completeness"
+            );
+            let seal_corrupt = corrupt
+                .seal(&SealReq {
+                    leader: leader.clone(),
+                    epoch: 3,
+                })
+                .await
+                .expect("seal corrupt");
+            assert_eq!(
+                seal_corrupt.fragment_epoch, 0,
+                "corrupt WAL must not certify fragment_epoch"
+            );
+        });
+    }
+}

@@ -426,7 +426,7 @@ ENVIRONMENT:
   CELLO_ASSET_CACHE_BYTES         Asset cache limit
 
 TUNING:
-  CELLO_TTL_MS                    Node lease lifetime (default: 10000)
+  CELLO_TTL_MS                    Node lease lifetime (default: 5000)
   CELLO_OPERATION_DEADLINE_MS     Non-restore operation deadline (default: 15000)
   CELLO_SHUTDOWN_TOTAL_MS         Complete process stop bound (default: {shutdown_total_ms})
                                   Internal shutdown waits scale with this bound
