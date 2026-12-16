@@ -3071,7 +3071,7 @@ pub(crate) async fn dispatch_forwarded_rpc(
 
 #[path = "main/peer_tunnel.rs"]
 mod peer_tunnel;
-#[path = "main/websocket.rs"]
+#[path = "main/websocket/mod.rs"]
 mod websocket;
 use websocket::{handle_websocket, outbound_websocket_task, reply_without_upgrade};
 
