@@ -53,39 +53,9 @@ Cello serves plain HTTP; terminate TLS at your ingress proxy or load balancer. B
 | Domains & TLS | Plain HTTP only; terminate TLS and route custom domains at your reverse proxy. |
 | `ctx.passThroughOnException()` | No-op (Cello has no CDN origin layer). |
 | Workers AI | Not supported (`ai` bindings and `CELLO_AI_*` env vars are rejected). |
+| Python Workers | Not supported (`.py` entry points are rejected at deploy). |
 
 See [Cloudflare compatibility](/reference/cloudflare-compat) for the full runtime matrix.
-
-## Python Workers
-
-Workers whose `main` ends in `.py` run on the [Cloudflare Python Workers API](https://developers.cloudflare.com/workers/languages/python/) via **Pyodide 0.28.3** (CPython 3.13.2, `pyodide_2025_0` wheel ABI). Full source: [`examples/python`](https://github.com/ryuzcorp/cello/tree/main/examples/python).
-
-{/* cello-example: python */}
-
-### Build and deploy requirements
-
-1. Vendor pure-Python packages into `python_modules/` with `uv run pywrangler sync`.
-2. Ensure `esbuild` is on `PATH` (or set `CELLO_ESBUILD`).
-3. Configure `wrangler.jsonc`:
-   - Add `"python_workers"` to `compatibility_flags`.
-   - Set `compatibility_date` between `2026-04-21` and `2026-09-07` (earlier dates require individual legacy Python flags; dates from `2026-09-08` onward require `no_python_workers_314`).
-4. `cello deploy` bundles Pyodide, `python_modules/`, and default module assets (`.py`, `.txt`, `.html`, `.sql`, `.bin`, `.wasm`) mounted at `/session/metadata`. First build caches Pyodide under `~/.cache/cello/pyodide-0.28.3` (override with `CELLO_PYTHON_RUNTIME_DIR` for offline builds).
-
-:::warning[Upgrade all nodes before deploying Python Workers]
-Python deployments require the `python-workers-v1` feature (Cello `0.6.1+`). Upgrade every fleet node first and do not downgrade while a Python Worker is active.
-:::
-
-### Python API support
-
-| Supported | Not supported |
-| --- | --- |
-| `Default(WorkerEntrypoint).fetch` | Python Durable Objects, Workflows, Cron Triggers, or Queue consumers |
-| `workers.Response`, `Response.json`, request bodies & headers | Named entrypoints and Python RPC |
-| `workers.fetch` (outbound HTTP) | Compiled `.so` extensions; `ssl`, `sqlite3`, `lzma`, OpenSSL `hashlib` |
-| `self.env` bindings (tested with KV) & `self.ctx.waitUntil` | `pyodide.ffi.run_sync`, JSPI stack switching, `process.exit()` |
-| Pure-Python packages in `python_modules/` & `from js import ...` | Memory snapshots & `_cloudflare` import patches (e.g., sync FastAPI) |
-
-The Python interpreter initializes lazily on the first request to an isolate; fatal interpreter errors (such as a C stack overflow) trigger isolate replacement on the next request.
 
 ## Operate it
 

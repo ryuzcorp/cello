@@ -279,10 +279,6 @@ pub fn validate() -> anyhow::Result<()> {
         flag(name, false)?;
     }
 
-    // Off by default: only an explicit `1` enables. `flag` rejects anything
-    // else at startup, so the per-flush read never sees garbage.
-    flag("CELLO_BUCKET_BUNDLES", false)?;
-
     for name in [
         "CELLO_ACTIVATIONS",
         "CELLO_C_TRIM_MB",
