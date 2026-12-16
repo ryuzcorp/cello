@@ -6,14 +6,6 @@ edition = "2021"
 rust-version = "1.94.1"
 license = "Apache-2.0"
 
-
-[lib]
-path = "lib.rs"
-
-[[bin]]
-name = "cello"
-path = "main.rs"
-
 [lints.clippy]
 disallowed_macros = "forbid"
 

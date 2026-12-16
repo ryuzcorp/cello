@@ -25,8 +25,9 @@ type BootstrapCache = std::collections::HashMap<&'static str, std::sync::Arc<Vec
 
 macro_rules! static_source {
     ($name:ident, $file:literal) => {
-        static $name: v8::OneByteConst =
-            v8::String::create_external_onebyte_const(include_bytes!($file));
+        static $name: v8::OneByteConst = v8::String::create_external_onebyte_const(include_bytes!(
+            concat!("../shims/web/", $file)
+        ));
     };
 }
 
@@ -129,7 +130,10 @@ static HARNESS_SOURCE: v8::OneByteConst =
 
 /// The harness and the services it shares with the workerd engine, which
 /// each end in a function declaration the harness calls.
-const HARNESS: &str = concat!(include_str!("harness.js"), include_str!("services/kv.js"));
+const HARNESS: &str = concat!(
+    include_str!("../shims/harness.js"),
+    include_str!("../shims/services/kv.js")
+);
 
 fn bootstrap_code_cache() -> &'static std::sync::Mutex<BootstrapCache> {
     static CACHE: std::sync::OnceLock<std::sync::Mutex<BootstrapCache>> =

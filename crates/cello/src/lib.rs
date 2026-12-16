@@ -25,88 +25,55 @@ macro_rules! diagnostic {
     }};
 }
 
-mod tokio_select;
-#[doc(hidden)]
-pub use tokio_select::__asyncrt_select_support;
-
 pub mod actor;
-pub mod assets;
-pub mod asyncrt;
-// The internal test flag alone selects the simulated asyncrt, so an external
-// test harness built with the flag sees the same simulated world the
-// in-crate suites see. `test` must not be part of the gate:
-// a dependency never has it, and the harness binary builds unflagged,
-// so the shipped and harness builds keep the real asyncrt.
-pub mod bucket;
-pub mod cell_cli;
-pub mod cell_dispatch;
-mod cell_host;
-pub mod cell_runtime;
-pub mod clean_reload;
-pub mod cli_options;
-pub mod cli_output;
+pub mod cli;
 pub mod container;
-pub mod control_plane;
-pub mod d1_cli;
-pub mod dead_node_gc;
 pub mod deploy;
-pub mod dev;
-pub mod docker;
-pub mod drain_token;
-pub mod egress;
-pub mod engine_api;
-pub mod env_vars;
-pub(crate) mod facet_streams;
+pub mod durability;
 pub mod fleet;
-pub mod generation;
-pub mod hardening;
-pub mod header_bytes;
-pub mod host_channels;
-pub mod host_services;
-pub mod http_streams;
-pub mod invoke_cli;
-pub mod isolate_pipe;
+pub mod http;
 pub mod js;
-pub mod kv_blob;
-pub mod kv_cli;
-pub(crate) mod local_store;
-pub mod ltx_repl;
-pub mod machine;
-pub mod memory;
-pub mod node_log;
-pub(crate) mod operator_cell;
-pub mod operator_token;
-#[doc(hidden)]
-pub mod otlp;
-pub mod ownership_store;
-pub mod peer_auth;
-pub mod peer_failure;
-pub mod peer_probe;
-pub mod pool;
-pub mod protocol;
-pub(crate) mod queue_batching;
-pub mod queue_cli;
-pub mod queue_policy;
-pub mod r2_cli;
-pub(crate) mod r2_store;
-pub mod replication;
+pub mod ops;
 pub mod runtime;
-pub mod staged_invoke;
-pub mod startup;
-pub mod storage;
-pub mod stub_table;
-pub mod telemetry;
-pub mod tls_roots;
-pub mod upload_table;
-pub mod version;
+pub mod store;
 pub mod wake;
-pub mod wake_entry;
-pub mod wake_format;
-pub(crate) mod wasm_builtins;
-pub mod worker_cache;
-pub mod ws_client;
-pub mod ws_message;
-pub mod ws_registry;
+pub mod ws;
+
+#[doc(hidden)]
+pub use ops::tokio_select::__asyncrt_select_support;
+
+// Re-export leaf modules at the crate root so internal modules, the binary
+// entry point, and integration suites keep concise paths while source files
+// stay grouped by domain.
+pub use cli::cell as cell_cli;
+pub use cli::d1 as d1_cli;
+pub use cli::invoke as invoke_cli;
+pub use cli::kv as kv_cli;
+pub use cli::options as cli_options;
+pub use cli::output as cli_output;
+pub use cli::queue as queue_cli;
+pub use cli::r2 as r2_cli;
+pub use container::docker;
+pub use durability::{drain_token, ltx_repl, node_log, ownership_store, replication};
+pub use fleet::{control_plane, dead_node_gc, peer_auth, peer_failure, peer_probe};
+pub use http::{assets, egress, header_bytes, http_streams, tls_roots, upload_table};
+pub(crate) use ops::operator_cell;
+pub use ops::{
+    asyncrt, clean_reload, dev, env_vars, hardening, machine, memory, operator_token, otlp,
+    protocol, staged_invoke, startup, telemetry, version,
+};
+pub use runtime::{
+    cell_dispatch, cell_runtime, engine_api, generation, host_channels, host_services,
+    isolate_pipe, pool, queue_policy, stub_table, worker_cache,
+};
+pub(crate) use runtime::{cell_host, facet_streams, queue_batching, wasm_builtins};
+pub use store::{bucket, kv_blob, storage};
+pub(crate) use store::{local_store, r2_store};
+pub use wake::entry as wake_entry;
+pub use wake::format as wake_format;
+pub use ws::client as ws_client;
+pub use ws::message as ws_message;
+pub use ws::registry as ws_registry;
 
 /// Completion token for a resident-isolate reservation made by the decision
 /// core. Dropping the queued/running job reports that the cell is idle again;

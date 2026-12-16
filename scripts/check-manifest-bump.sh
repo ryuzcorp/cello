@@ -27,7 +27,7 @@ base=${1:?usage: check-manifest-bump.sh <base> <head>}
 head=${2:?usage: check-manifest-bump.sh <base> <head>}
 
 manifest_path=website/docs/reference/engine-manifest.json
-generator_path=crates/cello/container_engine_manifest.rs
+generator_path=crates/cello/src/container/engine_manifest.rs
 
 have() {
   git cat-file -e "$1:$2" 2>/dev/null

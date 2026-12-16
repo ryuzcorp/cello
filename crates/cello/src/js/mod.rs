@@ -25,6 +25,7 @@ use std::sync::{Arc, LazyLock, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 use v8::{ValueDeserializerHelper, ValueSerializerHelper};
 
+#[path = "ops/input_gate_lifecycle.rs"]
 pub(crate) mod input_gate_lifecycle;
 use input_gate_lifecycle::{CrossEntryGateClaim, CrossEntryGateClaims};
 
@@ -798,7 +799,7 @@ mod tenant_tls_tests {
     use super::tenant_anchor;
 
     fn fixture_ca_der() -> Vec<u8> {
-        const PEM: &str = include_str!("testdata/test-ca-230.pem");
+        const PEM: &str = include_str!("../../testdata/test-ca-230.pem");
         let mut reader = std::io::BufReader::new(PEM.as_bytes());
         let cert = rustls_pemfile::certs(&mut reader)
             .next()
@@ -1026,6 +1027,7 @@ fn fetch_request_error(error: &reqwest::Error, type_error: bool) -> String {
 }
 
 #[doc(hidden)]
+#[path = "ops/websocket.rs"]
 pub mod websocket;
 use crate::host_channels::GateRefusal;
 pub(crate) use websocket::WebSocketService;
@@ -13474,13 +13476,21 @@ fn webcrypto_return_bytes(
     rv.set(view.into());
 }
 
+#[path = "ops/array_buffer_budget.rs"]
 mod array_buffer_budget;
+#[path = "ops/binding_policy.rs"]
 mod binding_policy;
+#[path = "ops/container.rs"]
 mod container;
+#[path = "ops/crypto.rs"]
 mod crypto;
+#[path = "ops/crypto_modern.rs"]
 mod crypto_modern;
+#[path = "ops/html_rewriter.rs"]
 mod html_rewriter;
+#[path = "ops/tcp.rs"]
 mod tcp;
+#[path = "ops/zlib.rs"]
 mod zlib;
 
 fn op_actor_abort(
@@ -13760,8 +13770,11 @@ fn op_heap_over_admission_share(
 // `cello r2` writes an object a binding then reads, so the operator command
 // calls the very functions the ops call rather than a second implementation
 // of the object record.
+#[path = "ops/cache_ops.rs"]
 mod cache_ops;
+#[path = "ops/r2_ops.rs"]
 pub(crate) mod r2_ops;
+#[path = "ops/storage_ops.rs"]
 mod storage_ops;
 use storage_ops::{actor_runtime_state, throw_storage_error};
 
@@ -16438,8 +16451,11 @@ fn op_text_decoder_free(
 // ---- the JS harness: Web API + the DO object model ----
 
 #[doc(hidden)]
+#[path = "ops/bootstrap.rs"]
 pub mod bootstrap;
+#[path = "ops/modules.rs"]
 pub mod modules;
+#[path = "ops/v8_strings.rs"]
 mod v8_strings;
 use bootstrap::{
     adopt_cell, adopt_embedded_cell, begin_event_context, build_env, end_event_context,

@@ -3021,7 +3021,7 @@ mod decoded_stream_tests {
 mod js_tee_budget_pin {
     #[test]
     fn js_tee_repeats_the_host_budget_and_message() {
-        let js = include_str!("js/streams.js");
+        let js = include_str!("../js/shims/web/streams.js");
         assert!(
             js.contains(&format!(
                 "_TEE_MAX_SKEW_BYTES = {};",

@@ -10,6 +10,12 @@
 
 //! Production bucket deployment adapters reused by the clean-sheet host.
 
+pub mod control_plane;
+pub mod dead_node_gc;
+pub mod peer_auth;
+pub mod peer_failure;
+pub mod peer_probe;
+
 use crate::bucket::{Bucket, StorageProbeVerdict};
 use crate::deploy;
 use crate::generation::ServingIdentity;

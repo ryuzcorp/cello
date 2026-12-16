@@ -8,6 +8,9 @@
 //! replication and ownership before it advances a monotone retirement record.
 //! Paginated, repeated LIST passes reclaim older objects, including mutations
 //! whose caller stopped waiting before their remote effect.
+pub mod entry;
+pub mod format;
+
 use crate::bucket::Bucket;
 use crate::ownership_store::BucketOwnership;
 use cello_logic::wake::elected_hint_needed;

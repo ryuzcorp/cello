@@ -220,9 +220,8 @@ jobs:
         with:
           filters: |
             engine:
-              - 'crates/cello/container.rs'
-              - 'crates/cello/docker.rs'
-              - 'crates/cello/deploy.rs'
+              - 'crates/cello/src/container/**'
+              - 'crates/cello/src/deploy/**'
               - '.github/workflows/ci.yml'
               - '.github/workflows/docker.yml'
               - '.github/workflows/podman.yml'
@@ -232,7 +231,7 @@ jobs:
         with:
           filters: |
             manifest:
-              - 'crates/cello/container_engine_manifest.rs'
+              - 'crates/cello/src/container/engine_manifest.rs'
               - 'website/docs/reference/engine-manifest.json'
 
   # The image still has to build: amd64 only, and only when a Docker input
