@@ -668,27 +668,24 @@ impl ObjectStoreClient {
                 host.trim_end_matches('/')
             )
         };
-        let tls = ureq::tls::TlsConfig::builder()
-            .disable_verification(config.skip_verify)
-            .build();
-        // A fault runs on the caller's thread — for the actor's queries the
-        // node's core — so this budget is how long one slow object read can
-        // stall every cell on the node. A normal fault is 65-200 ms; 10 s is
-        // fifty times that, and the single retry below bounds a stall at
-        // about 20 s instead of the 90 s three 30 s attempts allowed.
-        let agent = ureq::Agent::config_builder()
-            .timeout_global(Some(FAULT_TIMEOUT))
-            .http_status_as_error(false)
-            .tls_config(tls)
+        // A fault runs on the caller's thread — which may be a Tokio worker
+        // where `block_on` panics — so range GETs run on a single dedicated
+        // helper thread owning a `current_thread` runtime and one pooled
+        // `reqwest::Client`. A normal fault is 65-200 ms; 10 s bounds one
+        // slow object read.
+        let client = reqwest::Client::builder()
+            .timeout(FAULT_TIMEOUT)
+            .danger_accept_invalid_certs(config.skip_verify)
             .build()
-            .new_agent();
+            .map_err(|e| Error::Other(format!("paged: build http client: {e}").into()))?;
+        let transport = SyncRangeTransport::spawn(client)?;
         Ok(Box::new(S3RangeReader {
             credential: std::sync::RwLock::new(credential),
             provider,
             region,
             base,
             prefix: config.path.clone(),
-            agent,
+            transport,
         }))
     }
 
@@ -1275,6 +1272,99 @@ impl RangeReader for StoreRangeReader {
     }
 }
 
+struct S3RangeRequest {
+    url: String,
+    headers: Vec<(String, String)>,
+    offset: u64,
+    len: u64,
+    reply: std::sync::mpsc::SyncSender<Result<Vec<u8>>>,
+}
+
+/// Dedicated single-thread Tokio driver for synchronous VFS range GETs.
+/// Keeps one pooled `reqwest::Client` alive without touching the caller's
+/// Tokio runtime (if any).
+struct SyncRangeTransport {
+    tx: std::sync::mpsc::Sender<S3RangeRequest>,
+}
+
+impl SyncRangeTransport {
+    fn spawn(client: reqwest::Client) -> Result<Self> {
+        let (tx, rx) = std::sync::mpsc::channel::<S3RangeRequest>();
+        std::thread::Builder::new()
+            .name("cello-ltx-range".to_string())
+            .spawn(move || {
+                let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                else {
+                    return;
+                };
+                while let Ok(req) = rx.recv() {
+                    let result = rt.block_on(async {
+                        let mut builder = client.get(&req.url);
+                        for (name, value) in &req.headers {
+                            builder = builder.header(name.as_str(), value.as_str());
+                        }
+                        let response = builder.send().await.map_err(|e| {
+                            Error::Io(std::io::Error::other(format!("paged get: {e}")))
+                        })?;
+                        let status = response.status();
+                        if status == reqwest::StatusCode::FORBIDDEN {
+                            return Err(Error::Forbidden);
+                        }
+                        if status != reqwest::StatusCode::PARTIAL_CONTENT {
+                            let detail = response.text().await.unwrap_or_default();
+                            let detail: String = detail.chars().take(8192).collect();
+                            return Err(Error::Other(
+                                format!(
+                                    "paged get: {status} for range {}+{} of {}: {detail}",
+                                    req.offset, req.len, req.url
+                                )
+                                .into(),
+                            ));
+                        }
+                        let body = response.bytes().await.map_err(|e| {
+                            Error::Io(std::io::Error::other(format!("paged body: {e}")))
+                        })?;
+                        if body.len() as u64 != req.len {
+                            return Err(Error::Io(std::io::Error::other(format!(
+                                "paged get: short range body {} of {}",
+                                body.len(),
+                                req.len
+                            ))));
+                        }
+                        Ok(body.to_vec())
+                    });
+                    let _ = req.reply.send(result);
+                }
+            })
+            .map_err(|e| Error::Io(std::io::Error::other(format!("paged thread: {e}"))))?;
+        Ok(Self { tx })
+    }
+
+    fn get(
+        &self,
+        url: &str,
+        headers: Vec<(String, String)>,
+        offset: u64,
+        len: u64,
+    ) -> Result<Vec<u8>> {
+        let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+        self.tx
+            .send(S3RangeRequest {
+                url: url.to_string(),
+                headers,
+                offset,
+                len,
+                reply: reply_tx,
+            })
+            .map_err(|_| Error::Io(std::io::Error::other("paged transport closed")))?;
+        reply_rx
+            .recv()
+            .map_err(|_| Error::Io(std::io::Error::other("paged transport disconnected")))?
+    }
+}
+
 pub struct S3RangeReader {
     credential: std::sync::RwLock<Arc<AwsCredential>>,
     /// The store's provider when the credential came from an ambient chain
@@ -1283,7 +1373,7 @@ pub struct S3RangeReader {
     region: String,
     base: String,
     prefix: String,
-    agent: ureq::Agent,
+    transport: SyncRangeTransport,
 }
 
 impl S3RangeReader {
@@ -1296,53 +1386,16 @@ impl S3RangeReader {
             .map_err(|e| Error::Other(format!("paged: build request: {e}").into()))?;
         let credential = self.credential.read().unwrap().clone();
         AwsAuthorizer::new(&credential, "s3", &self.region).authorize(&mut signed, None);
-        let mut request = self.agent.get(url);
+        let mut headers = Vec::with_capacity(signed.headers().len());
         for (name, value) in signed.headers() {
-            // ureq sets Host from the URL itself, identically to the signed
-            // value; setting it again is refused.
             if name != http::header::HOST {
                 let value = value
                     .to_str()
                     .map_err(|e| Error::Other(format!("paged: header: {e}").into()))?;
-                request = request.header(name.as_str(), value);
+                headers.push((name.as_str().to_string(), value.to_string()));
             }
         }
-        let mut response = request
-            .call()
-            .map_err(|e| Error::Io(std::io::Error::other(format!("paged get: {e}"))))?;
-        if response.status() == http::StatusCode::FORBIDDEN {
-            return Err(Error::Forbidden);
-        }
-        if response.status() != http::StatusCode::PARTIAL_CONTENT {
-            // S3's error body names the code and, for a signature mismatch,
-            // the canonical request it computed — the only way to see it.
-            let status = response.status();
-            let detail = response
-                .body_mut()
-                .with_config()
-                .limit(8192)
-                .read_to_string()
-                .unwrap_or_default();
-            // Not transient: the retry below is for transport errors only.
-            return Err(Error::Other(
-                format!("paged get: {status} for range {offset}+{len} of {url}: {detail}").into(),
-            ));
-        }
-        let body = response
-            .body_mut()
-            .with_config()
-            // ureq's limit is exclusive; the length check below is the real
-            // bound.
-            .limit(len + 1)
-            .read_to_vec()
-            .map_err(|e| Error::Io(std::io::Error::other(format!("paged body: {e}"))))?;
-        if body.len() as u64 != len {
-            return Err(Error::Io(std::io::Error::other(format!(
-                "paged get: short range body {} of {len}",
-                body.len()
-            ))));
-        }
-        Ok(body)
+        self.transport.get(url, headers, offset, len)
     }
 }
 
