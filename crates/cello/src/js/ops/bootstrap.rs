@@ -131,7 +131,14 @@ static HARNESS_SOURCE: v8::OneByteConst =
 /// The harness and the services it shares with the workerd engine, which
 /// each end in a function declaration the harness calls.
 const HARNESS: &str = concat!(
-    include_str!("../shims/harness.js"),
+    include_str!("../shims/harness/01_http_body.js"),
+    include_str!("../shims/harness/02_r2_storage.js"),
+    include_str!("../shims/harness/03_containers_do_state.js"),
+    include_str!("../shims/harness/04_rpc_context.js"),
+    include_str!("../shims/harness/05_bindings_cron.js"),
+    include_str!("../shims/harness/06_queues_d1.js"),
+    include_str!("../shims/harness/07_workflows.js"),
+    include_str!("../shims/harness/08_globals_events.js"),
     include_str!("../shims/services/kv.js")
 );
 
