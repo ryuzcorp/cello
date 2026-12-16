@@ -13,9 +13,10 @@ use serde::{Deserialize, Serialize};
 use sha2::Digest;
 use std::collections::BTreeMap;
 
-// One completed upload window per checkpoint amortizes the extra PUT without
-// coupling different sessions or changing the existing upload concurrency.
-const BATCH: usize = super::RECOVERY_UPLOAD_CONCURRENCY;
+// Amortize checkpoint PUTs across large failovers while keeping the read
+// concurrency aligned with recovery uploads.
+const BATCH: usize = 256;
+const READ_CONCURRENCY: usize = super::RECOVERY_UPLOAD_CONCURRENCY;
 const IO_TIMEOUT: std::time::Duration = super::RECOVERY_HEARTBEAT;
 
 #[derive(Serialize, Deserialize)]
@@ -39,6 +40,17 @@ pub(super) struct Progress {
 }
 
 impl Progress {
+    /// Start an empty progress tracker for a fresh `Open -> Recovering`
+    /// transition where no prior recoverer could have written checkpoints yet.
+    pub fn fresh(session: &str) -> Self {
+        Self {
+            prefix: format!("log/{session}/recovered/"),
+            covered: BTreeMap::new(),
+            pending: Vec::new(),
+            writable: true,
+        }
+    }
+
     pub async fn load(
         manager: &super::NodeLogManager,
         session: &str,
@@ -87,7 +99,7 @@ impl Progress {
                 .and_then(|result| result);
             (meta, result)
         });
-        let mut reads = futures_util::stream::iter(reads).buffer_unordered(BATCH);
+        let mut reads = futures_util::stream::iter(reads).buffer_unordered(READ_CONCURRENCY);
         while let Some((meta, result)) = reads.next().await {
             manager.beat_claim(session, beat).await?;
             match result {

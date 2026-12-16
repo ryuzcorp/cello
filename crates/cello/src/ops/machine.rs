@@ -183,7 +183,7 @@ pub const DEFAULT_LOCAL_CACHE_MAX_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 pub const PEER_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
 pub fn lease_ttl_ms_from_environment() -> u64 {
-    crate::env_vars::positive_or("CELLO_TTL_MS", 10_000).expect("validated CELLO_TTL_MS")
+    crate::env_vars::positive_or("CELLO_TTL_MS", 5_000).expect("validated CELLO_TTL_MS")
 }
 
 pub fn ownership_on_evict_from_environment() -> anyhow::Result<OwnershipOnEvict> {
