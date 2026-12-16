@@ -205,6 +205,23 @@ impl Ownership {
         }
     }
 
+    /// Fast-path ownership verification via `HEAD` against the ETag returned by
+    /// `cas_owner`. Returns `Ok(Some(true))` on ETag match, `Ok(None)` when a
+    /// full `read_owner` (`GET`) is required.
+    pub(crate) async fn verify_owner_head(
+        &self,
+        cell: &str,
+        epoch: u64,
+    ) -> Result<Option<bool>, Failure> {
+        match self {
+            Self::Memory(_) => Ok(None),
+            Self::Bucket(bucket) => bucket
+                .verify_owner_head(cell, epoch)
+                .await
+                .map_err(ownership_read_failed),
+        }
+    }
+
     /// Read the record for the core, which claims epoch one as a fresh cell
     /// when the record is missing.
     pub(crate) async fn read_owner_for_claim(
@@ -3966,22 +3983,26 @@ impl Actor {
                 let ownership = self.ownership.clone();
                 let node = self.state.node().to_string();
                 out.spawn_scoped(async move {
-                    let result = match ownership.read_owner(&cell).await {
-                        Ok(Some(record))
-                            if record.node.as_deref() == Some(node.as_str())
-                                && record.epoch == epoch =>
-                        {
-                            Ok(())
-                        }
-                        Ok(record) => {
-                            crate::diagnostic!(
-                                "cello output gate: {cell} epoch {epoch} is no longer ours \
-                                 (record: {record:?}); refusing to acknowledge a write in an \
-                                 orphaned epoch"
-                            );
-                            Err(Failure::Definite)
-                        }
+                    let result = match ownership.verify_owner_head(&cell, epoch).await {
+                        Ok(Some(true)) => Ok(()),
                         Err(failure) => Err(failure),
+                        Ok(_) => match ownership.read_owner(&cell).await {
+                            Ok(Some(record))
+                                if record.node.as_deref() == Some(node.as_str())
+                                    && record.epoch == epoch =>
+                            {
+                                Ok(())
+                            }
+                            Ok(record) => {
+                                crate::diagnostic!(
+                                    "cello output gate: {cell} epoch {epoch} is no longer ours \
+                                     (record: {record:?}); refusing to acknowledge a write in an \
+                                     orphaned epoch"
+                                );
+                                Err(Failure::Definite)
+                            }
+                            Err(failure) => Err(failure),
+                        },
                     };
                     CompletedEffect::plain(Event::OwnershipVerified { op, result })
                 });

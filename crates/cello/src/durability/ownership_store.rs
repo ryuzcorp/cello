@@ -452,6 +452,12 @@ pub struct BucketOwnership {
     /// hit the bucket (zero staleness) while a burst of displaced cells after
     /// a node crash collapses from N S3 GETs to 1.
     in_flight_leases: std::sync::Mutex<InFlightLeaseMap>,
+    /// ETag / generation token returned by `cas_owner` for `(cell, epoch)`.
+    /// Because no other node or takeover ever produces the same token for
+    /// `cells/<cell>/own.json`, matching it via `HEAD` proves ownership
+    /// linearly with zero response body download or JSON parse, and
+    /// `release_owner` can CAS directly in 1 RTT instead of GET + PUT_CAS.
+    claimed_etags: std::sync::Mutex<std::collections::HashMap<(String, u64), String>>,
 }
 
 type InFlightLeaseOutcome = Option<Result<Option<NodeLeaseRecord>, String>>;
@@ -686,6 +692,7 @@ impl BucketOwnership {
             skip_orphan_ltx_check: crate::env_vars::flag("CELLO_SKIP_ORPHAN_LTX_CHECK", false)
                 .unwrap_or(false),
             in_flight_leases: std::sync::Mutex::default(),
+            claimed_etags: std::sync::Mutex::default(),
         }
     }
 
@@ -1137,15 +1144,55 @@ impl BucketOwnership {
     /// cell is someone else's now, and blanking it would strip a live owner's
     /// claim. Rejection is an ordinary outcome, not an error -- the record
     /// keeps naming whoever it names, and nothing was lost.
+    /// Verify `(cell, epoch)` ownership using a lightweight `HEAD` against the
+    /// ETag/generation token returned by our `cas_owner` when available.
+    /// Returns `Ok(Some(true))` when the token still matches (linearizable
+    /// proof that `own.json` has not changed since we claimed `(self.node,
+    /// epoch)`), or `Ok(None)` when the caller should fall back to `read_owner`
+    /// (`GET`) for a full verdict and diagnostic.
+    pub async fn verify_owner_head(&self, cell: &str, epoch: u64) -> anyhow::Result<Option<bool>> {
+        let expected = self
+            .claimed_etags
+            .lock()
+            .unwrap()
+            .get(&(cell.to_string(), epoch))
+            .cloned();
+        let Some(expected) = expected else {
+            return Ok(None);
+        };
+        let key = format!("cells/{cell}/own.json");
+        match self.bucket.head(&key).await? {
+            Some((_, token)) if token == expected => Ok(Some(true)),
+            _ => {
+                self.claimed_etags
+                    .lock()
+                    .unwrap()
+                    .remove(&(cell.to_string(), epoch));
+                Ok(None)
+            }
+        }
+    }
+
     pub async fn release_owner(&self, cell: &str, epoch: u64) -> anyhow::Result<CasOutcome> {
+        let key = format!("cells/{cell}/own.json");
+        let body = serde_json::to_vec(&OwnerWire { node: "", epoch })?;
+        let cached = self
+            .claimed_etags
+            .lock()
+            .unwrap()
+            .remove(&(cell.to_string(), epoch));
+        if let Some(expected) = cached {
+            return match self.bucket.put_cas(&key, body, Some(&expected)).await? {
+                Some(_) => Ok(CasOutcome::Applied),
+                None => Ok(CasOutcome::Rejected),
+            };
+        }
         let Some(current) = self.read_owner(cell).await? else {
             return Ok(CasOutcome::Rejected);
         };
         if current.node.as_deref() != Some(self.node.as_str()) || current.epoch != epoch {
             return Ok(CasOutcome::Rejected);
         }
-        let key = format!("cells/{cell}/own.json");
-        let body = serde_json::to_vec(&OwnerWire { node: "", epoch })?;
         match self.bucket.put_cas(&key, body, Some(&current.etag)).await? {
             Some(_) => Ok(CasOutcome::Applied),
             None => Ok(CasOutcome::Rejected),
@@ -1168,7 +1215,14 @@ impl BucketOwnership {
             CasGuard::Match(etag) => Some(etag.as_str()),
         };
         match self.bucket.put_cas(&key, body, etag).await? {
-            Some(_) => Ok(CasOutcome::Applied),
+            Some(token) => {
+                let mut claimed = self.claimed_etags.lock().unwrap();
+                if claimed.len() >= 131_072 {
+                    claimed.clear();
+                }
+                claimed.insert((cell.to_string(), epoch), token);
+                Ok(CasOutcome::Applied)
+            }
             None => Ok(CasOutcome::Rejected),
         }
     }
@@ -1979,6 +2033,65 @@ mod serving_version_tests {
                 .expect("ok")
                 .expect("present");
             assert_eq!(fresh.generation, "g2");
+        });
+    }
+
+    #[test]
+    fn verify_owner_head_proves_claimed_epoch_and_invalidates_on_takeover() {
+        let runtime = crate::asyncrt::shared_test_runtime();
+        runtime.block_on(async {
+            let bucket = crate::bucket::Bucket::for_test();
+            let n1 = BucketOwnership::new(
+                bucket.clone(),
+                bucket.clone(),
+                "n1".to_string(),
+                "probe1".to_string(),
+            );
+            let n2 = BucketOwnership::new(
+                bucket.clone(),
+                bucket.clone(),
+                "n2".to_string(),
+                "probe2".to_string(),
+            );
+
+            assert_eq!(
+                n1.cas_owner("do:c1", CasGuard::Absent, 1).await.unwrap(),
+                CasOutcome::Applied
+            );
+            assert_eq!(
+                n1.verify_owner_head("do:c1", 1).await.unwrap(),
+                Some(true),
+                "HEAD ETag proves ownership without GET"
+            );
+
+            // n2 takes over epoch 2; n1's cached ETag must no longer match.
+            let current = n2.read_owner("do:c1").await.unwrap().expect("owned");
+            assert_eq!(
+                n2.cas_owner("do:c1", CasGuard::Match(current.etag), 2)
+                    .await
+                    .unwrap(),
+                CasOutcome::Applied
+            );
+            assert_eq!(
+                n1.verify_owner_head("do:c1", 1).await.unwrap(),
+                None,
+                "stale ETag falls back after takeover"
+            );
+            assert_eq!(
+                n2.verify_owner_head("do:c1", 2).await.unwrap(),
+                Some(true),
+                "new owner HEAD ETag proves epoch 2"
+            );
+
+            // 1-RTT release_owner using cached ETag succeeds and clears own.json node.
+            assert_eq!(
+                n2.release_owner("do:c1", 2).await.unwrap(),
+                CasOutcome::Applied
+            );
+            let released = n2.read_owner("do:c1").await.unwrap().expect("released");
+            assert_eq!(released.node, None);
+            assert_eq!(released.epoch, 2);
+            assert_eq!(n2.verify_owner_head("do:c1", 2).await.unwrap(), None);
         });
     }
 }
