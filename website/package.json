@@ -7,7 +7,7 @@
     "dev": "blume dev",
     "build": "blume build",
     "preview": "blume preview",
-    "validate": "node scripts/check-docs.mjs && blume validate"
+    "validate": "node ../scripts/check-docs.mjs && blume validate"
   },
   "dependencies": {
     "@fontsource-variable/geist": "^5.3.0",

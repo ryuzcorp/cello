@@ -158,18 +158,18 @@ jobs:
           node-version: 24
       - name: Install workerd
         if: matrix.suffix == 'amd64'
-        working-directory: scripts/workerd-diff
+        working-directory: tools/workerd-diff
         # No install scripts: the lockfile's @cloudflare/workerd-linux-64
         # carries the binary, so install.js never runs its unchecked fallback
         # download.
         run: npm ci --ignore-scripts --no-audit --no-fund
       - name: Differential conformance (workerd)
         if: matrix.suffix == 'amd64'
-        run: node scripts/workerd-diff/runner.mjs
+        run: node tools/workerd-diff/runner.mjs
         env:
           CELLO_BIN: target/ci/cello
           # The native binary, not the npm shim: --control-fd has to reach it.
-          WORKERD_BIN: scripts/workerd-diff/node_modules/@cloudflare/workerd-linux-64/bin/workerd
+          WORKERD_BIN: tools/workerd-diff/node_modules/@cloudflare/workerd-linux-64/bin/workerd
 
   # What a PR touches: Docker inputs (image build) and anything beyond the
   # docs site (clippy and the suite). A docs-only PR skips the Rust jobs.
@@ -210,14 +210,9 @@ jobs:
           filters: |
             code:
               - '**'
-              - '!docs/**'
+              - '!website/**'
               - '!README.md'
               - '!CONTRIBUTING.md'
-              - '!blume.config.ts'
-              - '!components.ts'
-              - '!components/**'
-              - '!package.json'
-              - '!package-lock.json'
       # The container-engine call surface: a change here without a manifest
       # version bump fails the manifest-drift job.
       - id: engine
@@ -238,7 +233,7 @@ jobs:
           filters: |
             manifest:
               - 'crates/cello/container_engine_manifest.rs'
-              - 'docs/reference/engine-manifest.json'
+              - 'website/docs/reference/engine-manifest.json'
 
   # The image still has to build: amd64 only, and only when a Docker input
   # changed. Always on `main` pushes, so `main` never rots. Pushes nothing.

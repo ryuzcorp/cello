@@ -87,7 +87,7 @@ async function verifyWorkerd() {
     return installed;
   } catch (error) {
     console.error(`workerd install is not the pinned one: ${error.message}`);
-    console.error("run: npm --prefix scripts/workerd-diff ci --ignore-scripts");
+    console.error("run: npm --prefix tools/workerd-diff ci --ignore-scripts");
     process.exit(2);
   }
 }
