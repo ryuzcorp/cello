@@ -21,7 +21,7 @@ const description =
   "Run Cloudflare Workers and Durable Objects on your own Linux fleet. Single-writer SQLite cells backed by S3, R2, GCS, or Azure — no etcd, no Raft, Apache-2.0.";
 const ogImage = `${siteUrl}/og-image.png`;
 const ogImageAlt =
-  "Cello — Durable Objects on your own Linux fleet. ~7 ms p99 read, ~25 ms RPO=0 write, 311/311 workerd-diff, Apache-2.0.";
+  "Cello — Durable Objects on your own Linux fleet. 5,073 DO writes/s, 62 MB idle RSS, ~$0.02/cell-mo, 420/420 workerd-diff, Apache-2.0.";
 
 const structuredData = {
   "@context": "https://schema.org",
@@ -75,7 +75,7 @@ const structuredData = {
       name: "Cello",
       url: canonical,
       description,
-      softwareVersion: "0.5.0",
+      softwareVersion: "0.5.1",
       applicationCategory: "DeveloperApplication",
       applicationSubCategory: "Serverless Runtime",
       operatingSystem: "Linux (amd64, arm64)",

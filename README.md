@@ -11,31 +11,77 @@
 <p align="center">
   <a href="https://cello.ryuzcorp.com">Website &amp; Docs</a> ·
   <a href="https://cello.ryuzcorp.com/quickstart">Quickstart</a> ·
+  <a href="https://cello.ryuzcorp.com/services">Supported Services</a> ·
   <a href="https://cello.ryuzcorp.com/concepts/durability">Durability Contract</a> ·
-  <a href="https://cello.ryuzcorp.com/reference/cloudflare-compat">Compatibility</a> ·
+  <a href="https://cello.ryuzcorp.com/concepts/testing">Benchmarks</a> ·
   <a href="https://discord.gg/WnVTMCTz74">Discord</a>
 </p>
 
 ---
 
-Run the Cloudflare Workers application you already have from your existing `wrangler.json` on any Linux amd64/arm64 fleet: **Workers, Durable Objects (SQLite & KV), Facets, WebSocket Hibernation, D1, KV, R2, Queues, Workflows, Cron Triggers, Cache API, Dynamic Workers, and static assets**.
+Run the Cloudflare Workers application you already have from your existing `wrangler.json` on any Linux amd64/arm64 fleet: **Workers, Durable Objects (SQLite & KV), Facets, WebSocket Hibernation, D1, KV, R2, Queues, Workflows, Cron Triggers, Cache API, Dynamic Workers, Static Assets, service-backed Workers AI, and outbound Email**.
 
 Every Durable Object becomes a **cell**: a single-writer actor with its own SQLite database, served by one node at a time. Long-term state, deployments, and ownership records live in your own **Amazon S3, Cloudflare R2, Tigris, Google Cloud Storage, or Azure Blob Storage** bucket. No Cloudflare account, no separate control plane, and no etcd/ZooKeeper/Raft cluster.
 
 ---
 
-## Measured & Verified
+## Performance, Memory & Cost (`v0.5.1`)
 
-| Property | Number / Guarantee |
+<p align="center">
+  <img src="website/public/cello-0.5.1-benchmarks.png" alt="Cello 0.5.1 speed, memory, and monthly fleet cost benchmarks vs celld 0.6.3, workerd, and Cloudflare Durable Objects" width="100%" />
+</p>
+
+| Property | Measured Result / Guarantee |
 | --- | --- |
-| **Warm local reads** | `~7 ms` p99, zero bucket requests on resident cells |
-| **Fleet durable writes** | `~25 ms` (replicated to follower disks with RPO=0 output gate; bucket upload races behind) |
-| **Cell density & cost** | `~1,000` resident cells per 8 GB node (`~$0.05/cell/month`); inactive cells sit in object storage |
-| **Scale & failover** | 10 small nodes (4 vCPU, 8 GB) held 10,000 cells + 20,000 WebSockets; 2-node loss recovered in `~11 s` tail |
-| **`workerd` parity** | `311 / 311` differential conformance cases passing directly against Cloudflare's `workerd` |
+| **Concurrent SQLite DO writes (`c=16`)** | **`5,073 req/s`** (`2.45 ms` p50, RPO=0 output-gated) — **3.3×** `celld 0.6.3`, **5.0×** `workerd` |
+| **Single-client DO write / cold start** | **`1.40 ms`** p50 warm write (**3.5×** faster vs `celld`) · **`8.66 ms`** p50 cold SQLite cell start (**2.2×** faster vs `celld`) |
+| **Stateless Worker throughput** | **`55,914 req/s`** on 1 thread (**+11%** vs `workerd`), **`128,699 req/s`** on 4 threads (`0.026 ms` p50) |
+| **Serving RSS & cell density** | **`62.1 MB`** idle (**−33%** vs `celld`, leaner than `workerd`); **`~0.38 MB/cell`** at 2,000 SQLite cells (~2,500 cells / 8 GB node) |
+| **Monthly fleet cost** | **`~$0.02/resident cell-month`** ($48 / 8 GB node) — **86× cheaper** at 1k cells, **216× cheaper** at 10k–100k cells vs Cloudflare DO |
+| **Fleet durable writes & failover** | `~25 ms` RPO=0 follower-replicated write; 10 nodes held 10,000 cells + 20,000 WebSockets with `~11 s` tail failover on 2-node loss |
+| **`workerd` parity** | **`420 / 420`** differential conformance cases (0 skips) passing directly against Cloudflare's `workerd 1.20261211.1` |
 | **Protocol verification** | TLA+ specification, millions of deterministic hostile-schedule seeds, and live VM `SIGKILL` chaos lab |
 
-Read the full measurements and test harness in [How Cello is tested](https://cello.ryuzcorp.com/concepts/testing).
+Head-to-head benchmarks run on Linux x86_64 (AMD Ryzen AI MAX+ 395, release binaries, identical `wrangler.json` + SQLite Durable Object over loopback). Read the full methodology and tables in [Testing & benchmarks](https://cello.ryuzcorp.com/concepts/testing).
+
+---
+
+## Supported Cloudflare Services & APIs
+
+Unsupported bindings and flags are refused loudly at deploy time rather than failing silently in production.
+
+### Services
+
+| Cloudflare Service | Support | Scope & Notes |
+| --- | --- | --- |
+| **Workers** | **Full** | V8 isolates, `fetch`/`scheduled`/`queue`, service bindings, RPC stubs/streams, `waitUntil`, `limits.cpu_ms`, `limits.subrequests`, `version_metadata`, `cello secret`. TLS terminates at your ingress proxy. |
+| **Durable Objects (SQLite & KV)** | **Full** | Single-writer actors, `storage.sql`, KV, transactions, `blockConcurrencyWhile()`, alarms, WebSocket Hibernation (tags, attachments, auto-response), RPC. Epoch-fenced with RPO=0 durability. |
+| **Durable Object Facets** | **Full** | Nested child SQLite facets with typed RPC stubs and per-facet props. |
+| **D1** | **Full** | Shared SQLite databases backed by Durable Object cells, prepared statements, `batch()`, and `cello d1` migrations. |
+| **KV** | **Full** | Key-value namespaces with TTLs, expiration, metadata, cursor listing, and `cello kv` CLI. |
+| **R2** | **Full** | S3-style object storage bindings (`get`/`put`/`delete`/`head`/`list`, multipart uploads, range & conditional reads) under your fleet bucket. |
+| **Queues** | **Full** | Durable producer/consumer queues with batching, retries, backoff, and dead-letter queues with redrive. |
+| **Workflows** | **Full** | Multi-step durable execution (`step.do`, `step.sleep`, `step.sleepUntil`, `waitForEvent`). |
+| **Cron Triggers** | **Full** | Cluster-coordinated `scheduled()` triggers that fire once per schedule across the fleet. |
+| **Dynamic Workers (`env.LOADER`)** | **Full** | Load and run isolated Worker modules dynamically (`js`, `cjs`, `text`, `data`, `json` module kinds). |
+| **Static Assets** | **Full** | Static file & SPA serving from the deployment with `ASSETS` binding fallback. |
+| **Cache API** | **Full** | `caches.default` and named caches (`match`/`put`/`delete`). Per-node in memory; no automatic `fetch()` cache integration; purge by URL. |
+| **Workers AI** | **Service-backed** | Workerd-shaped `ai` binding (`run` JSON/SSE/binary, `models`, `toMarkdown`) and `cloudflare:ai` proxied via `POST /ai/<action>` to a deployed cohosted service. |
+| **Email** | **Service-backed** | Outbound `send_email` with local allow-list checks and `cloudflare:email` `EmailMessage` via `POST https://<service>/send`. No inbound `email` handler. |
+| **Containers** | **Experimental** | OCI containers alongside Durable Objects via Docker/Podman with TCP port publishing and nftables/AppArmor fencing. |
+| **Vectorize, Hyperdrive, Browser Rendering, Python Workers** | **Not supported** | Refused at deploy time. |
+
+### Runtime & Web APIs
+
+| API Group | Support | Scope & Notes |
+| --- | --- | --- |
+| **Fetch, Streams, Encoding, `HTMLRewriter`** | **Full** | Streaming bodies, gzip/deflate, `redirect: "error"`, `pipeTo` backward propagation, `CompressionStream`, streaming `HTMLRewriter`, optional `CELLO_EGRESS=public` SSRF filter. |
+| **WebSockets, RPC, TCP Sockets (`connect()`)** | **Full** | Inbound/outbound WebSockets, `WebSocketPair`, hibernation, cross-isolate RPC + `Symbol.dispose` cancellation, outbound TLS/STARTTLS TCP sockets. |
+| **Web Crypto, WebAssembly, `Temporal`, Timers** | **Full** | SubtleCrypto, JWK/DER/SPKI/PKCS8, RSA up to 16384 bits, Ed25519, AES-KW, ML-KEM/ML-DSA/SHA-3 (flag), bundled Wasm, `Temporal`, `EventSource`, `MessageChannel`. |
+| **Node.js compatibility (`nodejs_compat` / `v2`)** | **Partial** | Core modules (`buffer`, `crypto`, `events`, `stream`, `util`, `url`, `path`, `os`, `fs` over `/bundle`+`/tmp`, `async_hooks`, `assert`, `timers`, `process`, `diagnostics_channel`, `zlib`, `string_decoder`, etc.) gated by `workerd` flags & dates. |
+| **`BroadcastChannel`** | **Not supported** | Not implemented. |
+
+See the full API-by-API matrix in [Supported Services](https://cello.ryuzcorp.com/services) and [Cloudflare compatibility](https://cello.ryuzcorp.com/reference/cloudflare-compat).
 
 ---
 
@@ -75,9 +121,18 @@ Walk through a counter Durable Object on `cello dev` and a two-node failover fle
 
 ---
 
-## Origin
+## Workspace & Origin
 
-Cello builds on the Apache-2.0 foundation of [celld](https://github.com/denoland/celld) by Deno Land Inc. and adds the Workers Cache API, fail-closed binding and socket isolation, Landlock-confined deploys, staged activation with `cello invoke`, OTLP telemetry, per-invocation CPU limits, S3 request-cost optimizations, and a `workerd` differential conformance suite. See [Cloudflare compatibility](https://cello.ryuzcorp.com/reference/cloudflare-compat) and the [Changelog](https://cello.ryuzcorp.com/changelog).
+Cello is organized as a layered 6-crate Rust workspace:
+
+- `crates/logic` — Sans-I/O coordination & epoch-fencing state machine (TLA+ & simulation target)
+- `crates/ltx` — LTX page-log encoding, decoding, and compaction
+- `crates/security` — Linux Landlock confinement, operator token auth, Wasm builtin inspection
+- `crates/net` — TLS root trust, header-bytes, egress filtering (`CELLO_EGRESS=public`), WebSocket client
+- `crates/cache` — Per-node / deployment-scoped Workers Cache API store
+- `crates/cello` — V8 isolate engine, SQLite cell runtime, Durable Objects / D1 / KV / R2 / Queues / Workflows / AI / Email bindings, fleet RPC, and CLI
+
+Cello builds on the Apache-2.0 foundation of [celld](https://github.com/denoland/celld) by Deno Land Inc. and adds major performance and memory-density improvements, the Workers Cache API, service-backed Workers AI and outbound Email, deploy-time secrets, fail-closed binding and socket isolation, Landlock-confined deploys, staged activation with `cello invoke`, OTLP telemetry, per-invocation CPU and subrequest limits, S3 request-cost optimizations, and a 420-case `workerd` differential conformance suite. See [Cloudflare compatibility](https://cello.ryuzcorp.com/reference/cloudflare-compat) and the [Changelog](https://cello.ryuzcorp.com/changelog).
 
 ---
 
@@ -87,8 +142,9 @@ Cello builds on the Apache-2.0 foundation of [celld](https://github.com/denoland
 [Install](https://cello.ryuzcorp.com/install) ·
 [Quickstart](https://cello.ryuzcorp.com/quickstart) ·
 [Run a fleet](https://cello.ryuzcorp.com/guides/run-fleet) ·
-[Services](https://cello.ryuzcorp.com/services/workers) ·
+[Supported Services](https://cello.ryuzcorp.com/services) ·
 [Durability](https://cello.ryuzcorp.com/concepts/durability) ·
+[Testing & Benchmarks](https://cello.ryuzcorp.com/concepts/testing) ·
 [Known limits](https://cello.ryuzcorp.com/reference/limits) ·
 [Changelog](https://cello.ryuzcorp.com/changelog)
 

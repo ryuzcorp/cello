@@ -14,18 +14,28 @@ import { join, s, sx } from "./styles";
   <div class={sx(s.wrap)}>
     <div class={sx(s.sectionTopRow)}>
       <div>
-        <p class={sx(s.kicker)}>Tail latency &amp; verification</p>
+        <p class={sx(s.kicker)}>Benchmarks, cost &amp; verification</p>
         <h2 id="cl-ledger-title" class={sx(s.h2)}>
-          Measured at p99. Tested by killing live nodes.
+          3.3× faster DO writes. 86×–216× cheaper at scale.
         </h2>
         <p class={sx(s.lede)}>
-          Numbers from Cello's release fleet lab against real object storage —
-          no synthetic best-case medians.
+          Measured head-to-head against <code>celld 0.6.3</code> and Cloudflare's{" "}
+          <code>workerd</code> on Linux x86_64, plus continuous fleet chaos lab
+          testing with live node kills.
         </p>
       </div>
       <a href="/concepts/testing" class={sx(s.link)}>
         Read testing &amp; benchmarks →
       </a>
+    </div>
+
+    <div class={sx(s.benchChartWrap)}>
+      <img
+        src="/cello-0.5.1-benchmarks.svg"
+        alt="Cello 0.5.1 speed, serving RSS memory, and monthly fleet cost compared against celld 0.6.3, workerd, and Cloudflare Durable Objects"
+        class={sx(s.benchChartImg)}
+        loading="lazy"
+      />
     </div>
 
     <div class={sx(s.benchSplit)}>

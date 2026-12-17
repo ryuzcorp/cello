@@ -268,7 +268,7 @@ export default defineConfig({
   agents: {
     llmsTxt: {
       details:
-        "Cello is an Apache-2.0 self-hosted runtime for Cloudflare Workers and Durable Objects (continuation of denoland/celld with 136 patches). Each Durable Object is a single-writer cell with its own SQLite database; long-term state, deployments, and ownership records live in an S3-compatible, Google Cloud Storage, or Azure Blob Storage bucket with no separate control plane or consensus cluster. Start with /install, /quickstart, /guides/run-fleet, /concepts/durability, and /reference/cloudflare-compat.",
+        "Cello is an Apache-2.0 self-hosted runtime for Cloudflare Workers and Durable Objects (actively maintained continuation of denoland/celld with 420/420 workerd-diff parity). Each Durable Object is a single-writer cell with its own SQLite database; long-term state, deployments, and ownership records live in an S3-compatible, Google Cloud Storage, or Azure Blob Storage bucket with no separate control plane or consensus cluster. Start with /install, /quickstart, /guides/run-fleet, /concepts/durability, and /reference/cloudflare-compat.",
     },
   },
   seo: {
