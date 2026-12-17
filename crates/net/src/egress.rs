@@ -626,14 +626,27 @@ fn denied_reason_v4(addr: Ipv4Addr, mapped: bool) -> Option<&'static str> {
     }
 }
 
+type ContainerEndpointCheck = fn(IpAddr, u16) -> bool;
+type ContainerIpCheck = fn(IpAddr) -> bool;
+
+static CONTAINER_CHECKS: OnceLock<(ContainerEndpointCheck, ContainerIpCheck)> = OnceLock::new();
+
+/// Register host callbacks that identify local Worker container endpoints/IPs
+/// exempt from private-range egress blocks. Called once by the container engine
+/// upon initialization.
+pub fn register_container_checks(endpoint: ContainerEndpointCheck, ip: ContainerIpCheck) {
+    let _ = CONTAINER_CHECKS.set((endpoint, ip));
+}
+
 /// Whether `(ip, port)` is a container endpoint this node published to
 /// Workers. The engine knows every cell container of this fleet and no
 /// other fleet's, so the exemption preserves exactly the reachability
 /// the nft gateway's ownership check used to grant: own containers pass,
 /// everything else in the denied ranges does not.
 fn is_container_endpoint(ip: IpAddr, port: u16) -> bool {
-    crate::container::engine_if_ready()
-        .is_some_and(|engine| engine.is_worker_container_endpoint(ip, port))
+    CONTAINER_CHECKS
+        .get()
+        .is_some_and(|(check, _)| check(ip, port))
 }
 
 /// Whether `ip` names one of this node's containers without regard to
@@ -642,7 +655,7 @@ fn is_container_endpoint(ip: IpAddr, port: u16) -> bool {
 /// mapped port) cannot be verified without the port, so port-less
 /// checks fail closed on it.
 fn is_container_ip(ip: IpAddr) -> bool {
-    crate::container::engine_if_ready().is_some_and(|engine| engine.is_worker_container_ip(ip))
+    CONTAINER_CHECKS.get().is_some_and(|(_, check)| check(ip))
 }
 
 impl EgressPolicy {

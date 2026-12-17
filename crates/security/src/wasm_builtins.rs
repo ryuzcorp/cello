@@ -10,7 +10,7 @@
 /// Returns the first `wasm:*` import module named by the Wasm binary, or
 /// `None` when the bytes have no such import (or are malformed, which V8's
 /// compiler reports instead).
-pub(crate) fn builtin_import(bytes: &[u8]) -> Option<String> {
+pub fn builtin_import(bytes: &[u8]) -> Option<String> {
     const HEADER: [u8; 8] = [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
     if !bytes.starts_with(&HEADER) {
         return None;
@@ -117,7 +117,6 @@ fn skip_limits(bytes: &[u8], pos: &mut usize) -> Option<()> {
     Some(())
 }
 
-#[cfg(test)]
 fn encode_uleb(mut value: u64, out: &mut Vec<u8>) {
     loop {
         let mut byte = (value & 0x7f) as u8;
@@ -132,7 +131,6 @@ fn encode_uleb(mut value: u64, out: &mut Vec<u8>) {
     }
 }
 
-#[cfg(test)]
 fn put_name(name: &str, out: &mut Vec<u8>) {
     encode_uleb(name.len() as u64, out);
     out.extend_from_slice(name.as_bytes());
@@ -156,8 +154,8 @@ fn wasm_with_imports(imports: &[(&str, &str, u8, &[u8])]) -> Vec<u8> {
 }
 
 /// A valid minimal Wasm module whose only import is from `wasm:js-string`.
-#[cfg(test)]
-pub(crate) fn wasm_importing_builtin() -> Vec<u8> {
+#[doc(hidden)]
+pub fn wasm_importing_builtin() -> Vec<u8> {
     let mut out = vec![
         0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, // header
         0x01, 0x04, 0x01, 0x60, 0x00, 0x00, // type: () -> ()

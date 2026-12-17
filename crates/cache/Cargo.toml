@@ -1,0 +1,17 @@
+[package]
+name = "cello-cache"
+version = "0.5.1"
+edition = "2021"
+rust-version = "1.94.1"
+license = "Apache-2.0"
+description = "Process-local Cloudflare Workers Cache API store (LRU, freshness, conditional requests, ranges, deployment scopes) for Cello."
+publish = false
+
+[lints.clippy]
+disallowed_macros = "forbid"
+
+[dependencies]
+chrono.workspace = true
+httpdate.workspace = true
+rand.workspace = true
+url.workspace = true

@@ -1114,10 +1114,22 @@ pub fn cache_delete(
     )
 }
 
+static RNG_FILL: OnceLock<fn(&'static str, &mut [u8])> = OnceLock::new();
+
+/// Register a host RNG callback (for deterministic simulation domains). Defaults
+/// to `rand::rngs::OsRng` when unregistered.
+pub fn register_rng_fill(fill: fn(&'static str, &mut [u8])) {
+    let _ = RNG_FILL.set(fill);
+}
+
 fn multipart_boundary() -> String {
     use rand::RngCore as _;
     let mut bytes = [0_u8; 16];
-    crate::asyncrt::rng("cache-multipart").fill_bytes(&mut bytes);
+    if let Some(fill) = RNG_FILL.get() {
+        fill("cache-multipart", &mut bytes);
+    } else {
+        rand::rngs::OsRng.fill_bytes(&mut bytes);
+    }
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 

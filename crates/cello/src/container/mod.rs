@@ -1388,6 +1388,12 @@ pub async fn engine() -> anyhow::Result<Arc<ContainerEngine>> {
                      Podman daemon on this node"
                 )
             })?;
+            crate::egress::register_container_checks(
+                |ip, port| {
+                    engine_if_ready().is_some_and(|e| e.is_worker_container_endpoint(ip, port))
+                },
+                |ip| engine_if_ready().is_some_and(|e| e.is_worker_container_ip(ip)),
+            );
             Ok(Arc::new(
                 ContainerEngine::connect(docker, node, bucket, runtime, dns, data_dir).await?,
             ))

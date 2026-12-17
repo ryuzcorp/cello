@@ -24,8 +24,8 @@ pub mod pool;
 pub(crate) mod queue_batching;
 pub mod queue_policy;
 pub mod stub_table;
-pub(crate) mod wasm_builtins;
-pub mod worker_cache;
+pub use cello_cache as worker_cache;
+pub(crate) use cello_security::wasm_builtins;
 
 use crate::asyncrt;
 pub(crate) use crate::engine_api::StopMode;
@@ -755,6 +755,10 @@ impl std::ops::Deref for RuntimeManager {
 
 /// The engine's part of `Generation::build`: V8 starts once per process.
 pub(crate) fn init_engine() {
+    cello_cache::register_rng_fill(|label, buf| {
+        use rand::RngCore as _;
+        crate::asyncrt::rng(label).fill_bytes(buf);
+    });
     init_v8();
 }
 

@@ -120,8 +120,11 @@ async-trait = "0.1"
 axum = { version = "0.7", features = ["multipart"] }
 base64 = "0.22"
 bytes = "1"
+cello-cache = { path = "crates/cache" }
 cello-logic = { path = "crates/logic" }
 cello-ltx = { path = "crates/ltx", default-features = false }
+cello-net = { path = "crates/net" }
+cello-security = { path = "crates/security" }
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 ed25519-dalek = { version = "2", features = ["pkcs8"] }
 encoding_rs = "0.8"
