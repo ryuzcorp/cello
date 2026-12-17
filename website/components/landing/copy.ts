@@ -176,18 +176,18 @@ export const DIRECTORY_GROUPS: DirectoryGroup[] = [
 export const TAIL_LEDGER: TailLedgerRow[] = [
   {
     measurement: "Concurrent DO SQLite writes (c=16)",
-    result: "5,073 req/s",
-    condition: "2.45 ms p50 RPO=0 output-gated (3.3× celld 0.6.3, 5.0× workerd; Linux x86_64)",
+    result: "5,073 / s · 8.7 ms p99",
+    condition: "RPO=0 output-gated (3.3× throughput & 2.3× lower p99 vs celld; 5.0× & 2.9× vs workerd)",
   },
   {
-    measurement: "Single-client DO write / cold start",
-    result: "1.40 / 8.66 ms",
-    condition: "p50 warm write (3.5× vs celld) & cold SQLite cell activation (2.2× vs celld)",
+    measurement: "Single-client DO write / cold start (p99)",
+    result: "4.16 / 23.0 ms",
+    condition: "p99 warm write (2.2× lower vs celld) & cold SQLite cell start (−20% p99 vs celld)",
   },
   {
     measurement: "Stateless Worker throughput",
-    result: "128.7k req/s",
-    condition: "4 threads (55.9k req/s on 1t, +11% vs workerd; 0.026 ms p50)",
+    result: "128.7k / s · 0.09 ms p99",
+    condition: "4 threads (55.9k req/s on 1t, +11% vs workerd; 0.090 ms c=1 p99)",
   },
   {
     measurement: "Serving RSS & cell density",

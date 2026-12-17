@@ -33,9 +33,9 @@ Every Durable Object becomes a **cell**: a single-writer actor with its own SQLi
 
 | Property | Measured Result / Guarantee |
 | --- | --- |
-| **Concurrent SQLite DO writes (`c=16`)** | **`5,073 req/s`** (`2.45 ms` p50, RPO=0 output-gated) — **3.3×** `celld 0.6.3`, **5.0×** `workerd` |
-| **Single-client DO write / cold start** | **`1.40 ms`** p50 warm write (**3.5×** faster vs `celld`) · **`8.66 ms`** p50 cold SQLite cell start (**2.2×** faster vs `celld`) |
-| **Stateless Worker throughput** | **`55,914 req/s`** on 1 thread (**+11%** vs `workerd`), **`128,699 req/s`** on 4 threads (`0.026 ms` p50) |
+| **Concurrent SQLite DO writes (`c=16`)** | **`5,073 req/s`** (`8.70 ms` p99, RPO=0 output-gated) — **3.3×** throughput & **2.3×** lower p99 vs `celld 0.6.3`, **5.0×** throughput & **2.9×** lower p99 vs `workerd` |
+| **Single-client DO write / cold start (p99)** | **`4.16 ms`** p99 warm write (**2.2×** lower p99 vs `celld`) · **`23.0 ms`** p99 cold SQLite cell start (**−20%** p99 vs `celld`) |
+| **Stateless Worker throughput** | **`55,914 req/s`** on 1 thread (**+11%** vs `workerd`), **`128,699 req/s`** on 4 threads (`0.090 ms` c=1 p99) |
 | **Serving RSS & cell density** | **`62.1 MB`** idle (**−33%** vs `celld`, leaner than `workerd`); **`~0.38 MB/cell`** at 2,000 SQLite cells (~2,500 cells / 8 GB node) |
 | **Monthly fleet cost** | **`~$0.02/resident cell-month`** ($48 / 8 GB node) — **86× cheaper** at 1k cells, **216× cheaper** at 10k–100k cells vs Cloudflare DO |
 | **Fleet durable writes & failover** | `~25 ms` RPO=0 follower-replicated write; 10 nodes held 10,000 cells + 20,000 WebSockets with `~11 s` tail failover on 2-node loss |
