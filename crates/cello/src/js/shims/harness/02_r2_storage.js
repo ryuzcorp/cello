@@ -904,6 +904,7 @@ const __hibernationTimeout = (value) => {
 // from nowhere else, so neither the prototype nor the class object publishes
 // it (#251).
 let __storageAssertActive;
+const __dirtyPutScopes = Object.create(null);
 class DurableObjectStorage {
   static {
     __storageAssertActive = (storage, operation) =>
@@ -993,10 +994,9 @@ class DurableObjectStorage {
     // transaction. Its promise completes without flushing a later scope.
     if (DurableObjectStorage.#transactionStatus(self)) return false;
     if (self._state && self._state._aborted) return false;
-    const dirty = __cello.__dirtyPutScopes;
-    if (dirty !== undefined && !dirty.has(self._scope)) return true;
+    if (!__dirtyPutScopes[self._scope]) return true;
     __storage_flush_pending_puts(self._scope);
-    if (dirty !== undefined) dirty.delete(self._scope);
+    delete __dirtyPutScopes[self._scope];
     return true;
   }
   async get(k, options) {
@@ -1054,7 +1054,7 @@ class DurableObjectStorage {
       __storage_queue_put_serialized(this._scope, key,
                                      __storedBytes(val, error));
     }
-    (__cello.__dirtyPutScopes ??= new Set()).add(this._scope);
+    __dirtyPutScopes[this._scope] = true;
     await Promise.resolve();
     DurableObjectStorage.#flushPendingPuts(this);
   }
@@ -1101,7 +1101,7 @@ class DurableObjectStorage {
       for (const [key, bytes] of encoded)
         __storage_queue_put_serialized(self._scope, key, bytes);
     }
-    (__cello.__dirtyPutScopes ??= new Set()).add(self._scope);
+    __dirtyPutScopes[self._scope] = true;
   }
   async delete(k, options) {
     DurableObjectStorage.#assertTransactionActive(this, "delete");
