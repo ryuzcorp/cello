@@ -3645,3 +3645,89 @@ fn load_sampled_prunes_settled_inactive_cells_and_keeps_alarmed_cells() {
     );
     shell.state.validate().expect("state invariant");
 }
+
+/// Capacity shedding under `OwnershipOnEvict::Release` sets `evict_rebalance`
+/// before proving durability, and a cancelled queued activation leaves
+/// `queued_generation` behind if `set_phase` does not clear it. Both settled
+/// `Inactive` cells must be pruned on `LoadSampled`.
+#[test]
+fn load_sampled_prunes_capacity_shed_and_cancelled_queued_cells() {
+    // 1. Capacity shedding with OwnershipOnEvict::Release (`evict_rebalance = true`).
+    let mut cfg = config(1);
+    cfg.max_activations = 1;
+    let mut shell =
+        Shell::with_config(|effect| matches!(effect, Effect::AdoptReleased { .. }), cfg);
+    shell.start();
+    shell.serve(1, "victim");
+    // A second cell forces capacity shedding of "victim" with `rebalance = true`.
+    shell.serve(2, "winner");
+    let held = std::mem::take(&mut shell.held);
+    for effect in held {
+        if let Effect::AdoptReleased { op, .. } = effect {
+            shell.send(Event::SuccessorAdopted {
+                op,
+                result: Err(Failure::Definite),
+            });
+        }
+    }
+    assert_eq!(
+        shell.state.phase("victim"),
+        Some(&cello_logic::Phase::Inactive)
+    );
+    shell.send(Event::LoadSampled {
+        load: pressure::Load {
+            resident_cells: 1,
+            rss_bytes: 0,
+            in_use_bytes: 0,
+            cgroup_working_set_bytes: None,
+            cgroup_current_bytes: None,
+            container_reserved_bytes: 0,
+        },
+        now_mono_ms: MONO_MS + 10_000,
+    });
+    assert!(
+        !shell.state.has_tracked_cell("victim"),
+        "capacity-shed cell must not be retained by stale evict_rebalance"
+    );
+
+    // 2. Cancelled queued activation (`queued_generation`).
+    let mut cfg = config(2);
+    cfg.max_activations = 1;
+    let mut shell = Shell::with_config(|effect| matches!(effect, Effect::ReadOwner { .. }), cfg);
+    shell.start();
+    shell.send(Event::RequestAt {
+        request: 10,
+        cell: "activating".into(),
+        now_mono_ms: MONO_MS,
+    });
+    shell.send(Event::RequestAt {
+        request: 11,
+        cell: "queued-then-cancelled".into(),
+        now_mono_ms: MONO_MS,
+    });
+    assert_eq!(
+        shell.state.phase("queued-then-cancelled"),
+        Some(&cello_logic::Phase::WaitingActivation)
+    );
+    shell.send(Event::Cancel { request: 11 });
+    assert_eq!(
+        shell.state.phase("queued-then-cancelled"),
+        Some(&cello_logic::Phase::Inactive)
+    );
+    shell.send(Event::LoadSampled {
+        load: pressure::Load {
+            resident_cells: 0,
+            rss_bytes: 0,
+            in_use_bytes: 0,
+            cgroup_working_set_bytes: None,
+            cgroup_current_bytes: None,
+            container_reserved_bytes: 0,
+        },
+        now_mono_ms: MONO_MS + 10_000,
+    });
+    assert!(
+        !shell.state.has_tracked_cell("queued-then-cancelled"),
+        "cancelled queued activation must not be retained by stale queued_generation"
+    );
+    shell.state.validate().expect("state invariant");
+}

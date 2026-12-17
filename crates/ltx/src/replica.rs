@@ -975,14 +975,76 @@ fn slice_max_txid(infos: &[FileInfo]) -> TXID {
 /// (decoder.go:236-254). Every input is fully decoded and checksum-verified, so
 /// a corrupt download is caught here.
 fn build_database_image(files: Vec<Vec<u8>>) -> Result<Vec<u8>> {
+    if files.is_empty() {
+        return Err(Error::Other(
+            "cannot build a database from no LTX files".into(),
+        ));
+    }
+
+    // Pass 1: validate every input file's header, page frames, trailer, and
+    // checksum using a single page-sized scratch buffer BEFORE allocating any
+    // commit-sized database image. A truncated or corrupt header claiming an
+    // arbitrary `commit` (e.g. 1,000,000 pages in a header-only object) is
+    // rejected here without attempting a multi-GiB allocation.
     let mut page_size: Option<u32> = None;
-    let mut commit: Option<u32> = None;
-    let mut image: Vec<u8> = Vec::new();
-    // Dense bitset tracking which 1-based page numbers have been written into
-    // `image`, replacing `HashMap<u32, Vec<u8>>` + intermediate `Vec<(u32, Vec<u8>)>`
-    // to cut peak restore RAM from ~2.5–3× DB size down to ~1× DB size.
-    let mut present: Vec<u64> = Vec::new();
+    let mut final_commit: u32 = 0;
+    let mut cumulative_decoded_pages: u64 = 0;
     let mut page_buf: Vec<u8> = Vec::new();
+    for data in &files {
+        let mut decoder = crate::codec::Decoder::new(std::io::Cursor::new(data.as_slice()));
+        decoder.decode_header()?;
+        let header = decoder.header;
+        match page_size {
+            Some(expected) if header.page_size != expected => {
+                return Err(Error::Other(
+                    format!(
+                        "input files have mismatched page sizes: {} != {}",
+                        expected, header.page_size
+                    )
+                    .into(),
+                ));
+            }
+            Some(_) => {}
+            None => {
+                page_size = Some(header.page_size);
+                page_buf.resize(header.page_size as usize, 0);
+            }
+        }
+        while let Some(page_hdr) = decoder.decode_page(&mut page_buf)? {
+            if page_hdr.pgno == 0 || page_hdr.pgno > header.commit {
+                return Err(Error::LTXCorrupted);
+            }
+            cumulative_decoded_pages = cumulative_decoded_pages.saturating_add(1);
+        }
+        decoder.close()?;
+        // Every page in `1..=header.commit` (except possibly `lock_pgno`) must
+        // have appeared in at least one file up to this point, so a claimed
+        // commit larger than `cumulative_decoded_pages + 1` is provably missing
+        // pages and must be rejected before sizing the image or bitset.
+        if u64::from(header.commit) > cumulative_decoded_pages.saturating_add(1) {
+            return Err(Error::Other(
+                format!(
+                    "missing newly committed pages in LTX transaction {} (commit {} exceeds decoded page count {})",
+                    header.max_txid, header.commit, cumulative_decoded_pages,
+                )
+                .into(),
+            ));
+        }
+        final_commit = header.commit;
+    }
+
+    let page_size = page_size.expect("non-empty files verified above");
+    let page_size_usize = page_size as usize;
+    let final_len = (final_commit as usize)
+        .checked_mul(page_size_usize)
+        .ok_or(Error::LTXCorrupted)?;
+
+    // Pass 2: stream-decode directly into the exact final image buffer,
+    // dropping each input LTX `Vec<u8>` as soon as it is applied so peak
+    // restore RAM stays close to ~1× DB size.
+    let mut image = vec![0u8; final_len];
+    let mut present: Vec<u64> = Vec::new();
+    let mut commit: Option<u32> = None;
 
     let set_present = |bits: &mut Vec<u64>, pgno: u32| {
         let idx = pgno as usize;
@@ -1002,39 +1064,12 @@ fn build_database_image(files: Vec<Vec<u8>>) -> Result<Vec<u8>> {
         let mut decoder = crate::codec::Decoder::new(std::io::Cursor::new(data.as_slice()));
         decoder.decode_header()?;
         let header = decoder.header;
-        let ps = match page_size {
-            Some(expected) if header.page_size != expected => {
-                return Err(Error::Other(
-                    format!(
-                        "input files have mismatched page sizes: {} != {}",
-                        expected, header.page_size
-                    )
-                    .into(),
-                ));
-            }
-            Some(expected) => expected as usize,
-            None => {
-                page_size = Some(header.page_size);
-                page_buf.resize(header.page_size as usize, 0);
-                header.page_size as usize
-            }
-        };
-        let target_len = (header.commit as usize)
-            .checked_mul(ps)
-            .ok_or(Error::LTXCorrupted)?;
-        if image.len() < target_len {
-            image.resize(target_len, 0);
-        }
         while let Some(page_hdr) = decoder.decode_page(&mut page_buf)? {
             let pgno = page_hdr.pgno;
-            if pgno == 0 {
-                return Err(Error::LTXCorrupted);
+            if pgno <= final_commit {
+                let end = (pgno as usize) * page_size_usize;
+                image[end - page_size_usize..end].copy_from_slice(&page_buf);
             }
-            let end = (pgno as usize).checked_mul(ps).ok_or(Error::LTXCorrupted)?;
-            if image.len() < end {
-                image.resize(end, 0);
-            }
-            image[end - ps..end].copy_from_slice(&page_buf);
             set_present(&mut present, pgno);
         }
         decoder.close()?;
@@ -1058,24 +1093,12 @@ fn build_database_image(files: Vec<Vec<u8>>) -> Result<Vec<u8>> {
         commit = Some(header.commit);
     }
 
-    let (Some(page_size), Some(commit)) = (page_size, commit) else {
-        return Err(Error::Other(
-            "cannot build a database from no LTX files".into(),
-        ));
-    };
-    let page_size_usize = page_size as usize;
-    let final_len = (commit as usize)
-        .checked_mul(page_size_usize)
-        .ok_or(Error::LTXCorrupted)?;
-    image.truncate(final_len);
-    image.shrink_to_fit();
-
     let lock = ltx::lock_pgno(page_size);
-    if lock >= 1 && lock <= commit {
+    if lock >= 1 && lock <= final_commit {
         let start = (lock as usize - 1) * page_size_usize;
         image[start..start + page_size_usize].fill(0);
     }
-    for pgno in 1..=commit {
+    for pgno in 1..=final_commit {
         if pgno != lock && !is_present(&present, pgno) {
             return Err(Error::Other(
                 format!("missing page {pgno} in restore plan (incomplete backup)").into(),
@@ -1139,5 +1162,27 @@ pub mod internal {
 
     pub fn build_database_image(files: &[Vec<u8>]) -> Result<Vec<u8>> {
         super::build_database_image(files.to_vec())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn truncated_huge_commit_header_fails_before_allocating_image() {
+        let header = crate::ltx::Header {
+            version: 1,
+            page_size: 4096,
+            commit: 1_000_000, // Would be 4 GiB if allocated before validation
+            min_txid: TXID(1),
+            max_txid: TXID(1),
+            timestamp: 1,
+            ..Default::default()
+        };
+        let header_only = header.marshal().to_vec();
+        let err = build_database_image(vec![header_only])
+            .expect_err("truncated header-only object must fail without 4 GiB allocation");
+        let _ = err;
     }
 }

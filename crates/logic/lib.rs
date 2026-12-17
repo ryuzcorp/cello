@@ -8191,6 +8191,12 @@ fn set_phase(occupied: &mut usize, cell: &mut Cell, phase: Phase) {
     ) {
         cell.parked_waking = false;
     }
+    if !matches!(&phase, Phase::WaitingActivation | Phase::WaitingCapacity) {
+        cell.queued_generation = None;
+    }
+    if !matches!(&phase, Phase::EnsuringDurability { .. }) {
+        cell.evict_rebalance = false;
+    }
     // Ownership follows the confirmed phases and survives the transient
     // wake phases between them; a phase that names another owner, no owner,
     // or a released record ends it.

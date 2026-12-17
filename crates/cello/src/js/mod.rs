@@ -16723,38 +16723,33 @@ fn op_btoa(
 /// yet.
 ///
 /// Dropping the isolate drops the table, so a decoder abandoned by a cell
-/// that goes away needs no finalizer to run. Bounded per isolate so a guest
-/// that creates streaming decoders without finishing them cannot grow native
-/// heap without bound.
+/// that goes away needs no finalizer to run. Bounded per isolate by refusing
+/// admission past `MAX_TEXT_DECODERS` so a guest cannot leak unbounded native
+/// decoders without corrupting already-active streaming decoders.
 #[derive(Default)]
 struct TextDecoders {
     map: HashMap<u64, encoding_rs::Decoder>,
-    order: std::collections::VecDeque<u64>,
 }
 
 const MAX_TEXT_DECODERS: usize = 4096;
 
 impl TextDecoders {
-    fn insert(&mut self, id: u64, dec: encoding_rs::Decoder) {
-        if self.map.insert(id, dec).is_none() {
-            self.order.push_back(id);
+    fn try_admit(&mut self, id: u64, dec: encoding_rs::Decoder) -> bool {
+        if self.map.len() >= MAX_TEXT_DECODERS && !self.map.contains_key(&id) {
+            return false;
         }
-        while self.map.len() > MAX_TEXT_DECODERS {
-            let Some(oldest) = self.order.pop_front() else {
-                break;
-            };
-            self.map.remove(&oldest);
-        }
+        self.map.insert(id, dec);
+        true
+    }
+
+    fn reinsert(&mut self, id: u64, dec: encoding_rs::Decoder) {
+        self.map.insert(id, dec);
     }
 
     fn remove(&mut self, id: u64) -> Option<encoding_rs::Decoder> {
         let removed = self.map.remove(&id);
-        while self
-            .order
-            .front()
-            .is_some_and(|k| !self.map.contains_key(k))
-        {
-            self.order.pop_front();
+        if self.map.is_empty() && self.map.capacity() > 256 {
+            self.map.shrink_to(64);
         }
         removed
     }
@@ -16799,7 +16794,16 @@ fn op_text_decoder_new(
         enc.new_decoder_with_bom_removal()
     };
     let id = TEXT_DECODER_NEXT.fetch_add(1, Ordering::Relaxed);
-    text_decoders(scope).insert(id, dec);
+    if !text_decoders(scope).try_admit(id, dec) {
+        let msg = v8::String::new(
+            scope,
+            "TextDecoder: too many concurrent active streaming decoders in isolate",
+        )
+        .unwrap();
+        let err = v8::Exception::range_error(scope, msg);
+        scope.throw_exception(err);
+        return;
+    }
     rv.set(v8::Number::new(scope, id as f64).into());
 }
 
@@ -16832,7 +16836,7 @@ fn op_text_decoder_decode(
         return;
     };
     if !last {
-        text_decoders(scope).insert(id, dec);
+        text_decoders(scope).reinsert(id, dec);
     }
     rv.set(v8::String::new(scope, &out).unwrap().into());
 }
@@ -18293,5 +18297,27 @@ export function meta() {
         assert!(!signals.contains_key(&retired_signal));
         assert!(signals.contains_key(&survivor_signal));
         signals.remove(&survivor_signal);
+    }
+
+    #[test]
+    fn text_decoders_refuse_admission_past_cap_without_evicting_active_streams() {
+        let mut decoders = super::TextDecoders::default();
+        for id in 1..=(super::MAX_TEXT_DECODERS as u64) {
+            assert!(decoders.try_admit(id, encoding_rs::UTF_8.new_decoder()));
+        }
+        // Admission past the cap is refused and does NOT evict decoder #1.
+        assert!(!decoders.try_admit(
+            (super::MAX_TEXT_DECODERS as u64) + 1,
+            encoding_rs::UTF_8.new_decoder()
+        ));
+        assert!(
+            decoders.remove(1).is_some(),
+            "existing active streaming decoder #1 must remain intact"
+        );
+        // After freeing one slot, a new decoder is admitted cleanly.
+        assert!(decoders.try_admit(
+            (super::MAX_TEXT_DECODERS as u64) + 1,
+            encoding_rs::UTF_8.new_decoder()
+        ));
     }
 }

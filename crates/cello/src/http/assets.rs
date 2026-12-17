@@ -708,12 +708,21 @@ impl AssetResolver {
         if blob.meta.size != entry.bytes {
             return Err(anyhow!("asset {resolved_path} has the wrong bucket size"));
         }
+        struct TempFileGuard(Option<PathBuf>);
+        impl Drop for TempFileGuard {
+            fn drop(&mut self) {
+                if let Some(path) = self.0.take() {
+                    let _ = std::fs::remove_file(path);
+                }
+            }
+        }
         let mut file = tokio::fs::OpenOptions::new()
             .create_new(true)
             .write(true)
             .open(&temporary)
             .await
             .with_context(|| format!("create asset cache file {}", temporary.display()))?;
+        let mut temp_guard = TempFileGuard(Some(temporary.clone()));
         let mut body = blob.body;
         let write = async {
             let mut hasher = Sha256::new();
@@ -734,24 +743,16 @@ impl AssetResolver {
             anyhow::Ok(format!("{:x}", hasher.finalize()))
         }
         .await;
-        let actual = match write {
-            Ok(actual) => actual,
-            Err(error) => {
-                drop(file);
-                let _ = tokio::fs::remove_file(&temporary).await;
-                return Err(error);
-            }
-        };
         drop(file);
+        let actual = write?;
         if actual != entry.sha256 {
-            let _ = tokio::fs::remove_file(&temporary).await;
             return Err(anyhow!(
                 "asset {resolved_path} checksum mismatch: expected {}, got {actual}",
                 entry.sha256
             ));
         }
         if valid_cached_file(&cache_path, entry.bytes).await?.is_some() {
-            let _ = tokio::fs::remove_file(&temporary).await;
+            // `temp_guard` removes `temporary` when dropped.
         } else {
             tokio::fs::rename(&temporary, &cache_path)
                 .await
@@ -762,7 +763,9 @@ impl AssetResolver {
                         cache_path.display()
                     )
                 })?;
+            temp_guard.0 = None;
         }
+        drop(temp_guard);
         let file = tokio::fs::File::open(&cache_path)
             .await
             .with_context(|| format!("open asset cache file {}", cache_path.display()))?;

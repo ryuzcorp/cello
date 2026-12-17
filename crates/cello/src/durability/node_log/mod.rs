@@ -2816,8 +2816,8 @@ impl FollowerStore {
                         ..state
                     },
                 );
+                self.evict_closed_session_caches(&leader, &guard);
                 drop(_held);
-                self.evict_closed_session_caches(&leader);
                 continue;
             }
             let _ = self.remove_entries_below(&leader, u64::MAX);
@@ -2838,21 +2838,27 @@ impl FollowerStore {
                     epoch = state.fragment_epoch,
                     "fragment GC: closed epoch's fragments removed"
                 );
-                drop(_held);
-                self.evict_closed_session_caches(&leader);
+                self.evict_closed_session_caches(&leader, &guard);
             }
+            drop(_held);
         }
     }
 
     /// Release in-memory WAL writer, namespace, and unreferenced guard/state
     /// entries for a session whose fragments are closed and sealed empty.
-    fn evict_closed_session_caches(&self, leader: &str) {
+    ///
+    /// MUST be called while the caller holds the per-leader lock (`guard.lock().await`)
+    /// so no concurrent append on a newer epoch can obtain a WAL writer and have
+    /// its repair state discarded. Under `self.guards`, a strong count of `2`
+    /// (`self.guards` + caller's `guard`) proves no other caller holds or awaits
+    /// this leader's lock, allowing atomic removal from `guards` and `logs`.
+    fn evict_closed_session_caches(&self, leader: &str, held_guard: &Arc<tokio::sync::Mutex<()>>) {
         self.wal_writers.lock().unwrap().remove(leader);
         self.synced_namespaces.lock().unwrap().remove(leader);
         let mut guards = self.guards.lock().unwrap();
         if guards
             .get(leader)
-            .is_some_and(|guard| Arc::strong_count(guard) == 1)
+            .is_some_and(|slot| Arc::ptr_eq(slot, held_guard) && Arc::strong_count(slot) == 2)
         {
             guards.remove(leader);
             self.logs.lock().unwrap().remove(leader);
