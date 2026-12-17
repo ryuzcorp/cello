@@ -1707,3 +1707,660 @@ __cello.__readResponse = (r) => {
     workerSocketId,
   };
 };
+
+// ---- Workers AI, EmailMessage and version metadata bindings ----------------
+// Binding implementations for the `ai`, `send_email` and `version_metadata`
+// config keys. The AI class follows workerd's Workers AI JavaScript surface
+// (InferenceUpstreamError, AiInternalError, ToMarkdownService); `env.AI` uses
+// the cohosted Noite proxy wire (`POST /ai/<action>`) through a service
+// binding while `new Ai(fetcher)` from `cloudflare:ai` keeps the native
+// fetcher protocol for differential tests.
+(() => {
+  const bytesToBase64 = (bytes) => {
+    let binary = "";
+    const chunk = 0x8000;
+    for (let i = 0; i < bytes.length; i += chunk) {
+      binary += String.fromCharCode.apply(
+        null,
+        bytes.subarray(i, Math.min(i + chunk, bytes.length)),
+      );
+    }
+    return btoa(binary);
+  };
+  const blobToBase64 = async (blob) =>
+    bytesToBase64(new Uint8Array(await blob.arrayBuffer()));
+  const readContentType = (response) =>
+    (response.headers.get("content-type") || "").toLowerCase();
+  const aiLimitError = async (response) => {
+    let body = null;
+    try {
+      body = await response.clone().json();
+    } catch {}
+    const error = new Error(
+      (body && typeof body.message === "string" && body.message) ||
+        "AI usage limit exceeded",
+    );
+    error.name = "UsageLimit";
+    error.code = "usage_limit";
+    error.status = 429;
+    if (body && typeof body === "object") {
+      if (body.resource !== undefined) error.resource = body.resource;
+      if (body.reason !== undefined) error.reason = body.reason;
+      if (body.retryAt !== undefined) error.retryAt = body.retryAt;
+    }
+    return error;
+  };
+
+  class InferenceUpstreamError extends Error {
+    constructor(message, name = "InferenceUpstreamError") {
+      super(message);
+      this.name = name;
+    }
+  }
+  class AiInternalError extends Error {
+    constructor(message, name = "AiInternalError") {
+      super(message);
+      this.name = name;
+    }
+  }
+
+  const isReadableStream = (obj) => obj instanceof ReadableStream;
+  const isFormData = (obj) => typeof FormData !== "undefined" && obj instanceof FormData;
+  const findReadableStreamKeys = (inputs) => {
+    const keys = [];
+    for (const [key, value] of Object.entries(inputs)) {
+      const hasReadableStreamBody =
+        value &&
+        typeof value === "object" &&
+        "body" in value &&
+        (isReadableStream(value.body) || isFormData(value.body));
+      if (hasReadableStreamBody || isReadableStream(value) || isFormData(value)) {
+        keys.push(key);
+      }
+    }
+    return keys;
+  };
+
+  const noiteAiBindings = new __primWeakSet();
+  const AI_ENDPOINT = "https://workers-binding.ai";
+  const noiteEnv = () => __cello.__cell.env || {};
+
+  class Ai {
+    #fetcher;
+    #noite = null;
+    #options = {};
+    lastRequestId = null;
+    aiGatewayLogId = null;
+    lastRequestHttpStatusCode = null;
+    lastRequestInternalStatusCode = null;
+
+    constructor(fetcher) {
+      if (__weakSetHas(noiteAiBindings, fetcher)) {
+        this.#noite = fetcher;
+        this.#fetcher = fetcher.fetcher;
+      } else {
+        this.#fetcher = fetcher;
+      }
+    }
+
+    fetch(input, init) {
+      return this.#fetcher.fetch(input, init);
+    }
+
+    async #noiteSend(action, payload, signal) {
+      const env = noiteEnv();
+      const body = {
+        action,
+        ...payload,
+        projectId: env.__PROJECT_ID,
+        aiToken: env.__VOID_PROXY_TOKEN,
+      };
+      const service = this.#noite.service;
+      return this.#noite.fetcher.fetch(`https://${service}/ai/${action}`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(body),
+        ...(signal ? { signal } : {}),
+      });
+    }
+
+    async #parseError(res) {
+      const content = await res.text();
+      try {
+        const parsedContent = JSON.parse(content);
+        if (parsedContent.internalCode) {
+          this.lastRequestInternalStatusCode = parsedContent.internalCode;
+          return new InferenceUpstreamError(
+            `${parsedContent.internalCode}: ${parsedContent.description}`,
+            parsedContent.name,
+          );
+        } else if (
+          parsedContent.errors &&
+          parsedContent.errors.length > 0 &&
+          parsedContent.errors[0]
+        ) {
+          return new InferenceUpstreamError(
+            `${parsedContent.errors[0].code}: ${parsedContent.errors[0].message}`,
+          );
+        } else {
+          return new InferenceUpstreamError(content);
+        }
+      } catch {
+        return new InferenceUpstreamError(content);
+      }
+    }
+
+    async #nativeFetch(inputs, cleanedOptions, model) {
+      const body = JSON.stringify({
+        inputs,
+        options: cleanedOptions,
+      });
+      const fetchOptions = {
+        method: "POST",
+        body,
+        headers: {
+          ...this.#options.sessionOptions?.extraHeaders,
+          ...this.#options.extraHeaders,
+          "content-type": "application/json",
+          "cf-consn-sdk-version": "2.0.0",
+          "cf-consn-model-id": `${this.#options.prefix ? `${this.#options.prefix}:` : ""}${model}`,
+        },
+      };
+      if (this.#options.signal) fetchOptions.signal = this.#options.signal;
+      let endpointUrl = `${AI_ENDPOINT}/run?version=3`;
+      if (cleanedOptions.gateway?.id) {
+        endpointUrl = `${AI_ENDPOINT}/ai-gateway/run?version=3`;
+      }
+      return await this.#fetcher.fetch(endpointUrl, fetchOptions);
+    }
+
+    async #nativeStreamFetch(inputs, cleanedOptions, model, streamKeys) {
+      const streamKey = streamKeys[0] ?? "";
+      const stream = streamKey ? inputs[streamKey] : null;
+      const contentType = stream.contentType;
+      const fetchOptions = {
+        method: "POST",
+        body: stream.body,
+        headers: {
+          ...this.#options.sessionOptions?.extraHeaders,
+          ...this.#options.extraHeaders,
+          "content-type": contentType,
+          "cf-consn-sdk-version": "2.0.0",
+          "cf-consn-model-id": `${this.#options.prefix ? `${this.#options.prefix}:` : ""}${model}`,
+        },
+      };
+      if (this.#options.signal) fetchOptions.signal = this.#options.signal;
+      const { [streamKey]: streamInput, ...userInputs } = inputs;
+      const query = {
+        ...cleanedOptions,
+        version: "3",
+        userInputs: JSON.stringify({ ...userInputs }),
+      };
+      const aiEndpoint = new URL(`${AI_ENDPOINT}/run`);
+      for (const [key, value] of Object.entries(query)) {
+        aiEndpoint.searchParams.set(key, value);
+      }
+      return await this.#fetcher.fetch(aiEndpoint, fetchOptions);
+    }
+
+    async #nativeWebsocketFetch(inputs, cleanedOptions, model) {
+      const body = JSON.stringify({
+        inputs,
+        options: cleanedOptions,
+      });
+      const fetchOptions = {
+        headers: {
+          ...this.#options.sessionOptions?.extraHeaders,
+          ...this.#options.extraHeaders,
+          "cf-consn-sdk-version": "2.0.0",
+          "cf-consn-model-id": `${this.#options.prefix ? `${this.#options.prefix}:` : ""}${model}`,
+          Upgrade: "websocket",
+        },
+      };
+      if (this.#options.signal) fetchOptions.signal = this.#options.signal;
+      const aiEndpoint = new URL(`${AI_ENDPOINT}/run`);
+      aiEndpoint.searchParams.set("version", "3");
+      aiEndpoint.searchParams.set("body", body);
+      return await this.#fetcher.fetch(aiEndpoint, fetchOptions);
+    }
+
+    async run(model, inputs, options = {}) {
+      this.#options = options;
+      this.lastRequestId = "";
+      const cleanedOptions = (({
+        prefix,
+        extraHeaders,
+        sessionOptions,
+        signal,
+        ...object
+      }) => object)(this.#options);
+      let res;
+      if (this.#noite) {
+        const streamKeys = findReadableStreamKeys(inputs);
+        if (streamKeys.length > 1) {
+          throw new AiInternalError(
+            `Multiple ReadableStreams are not supported. Found streams in keys: [${streamKeys.join(", ")}]`,
+          );
+        }
+        if (streamKeys.length === 1) {
+          const stream = inputs[streamKeys[0]];
+          if (cleanedOptions.gateway?.id) {
+            throw new AiInternalError(
+              "AI Gateway does not support ReadableStreams yet.",
+            );
+          }
+          if (!stream || !stream.contentType) {
+            throw new AiInternalError(
+              "Content-Type is required with ReadableStream inputs",
+            );
+          }
+        }
+        const {
+          returnRawResponse = false,
+          signal,
+          ...rest
+        } = this.#options || {};
+        res = await this.#noiteSend(
+          "run",
+          { model, inputs, options: rest },
+          signal,
+        );
+        this.lastRequestId = res.headers.get("cf-ai-req-id");
+        this.aiGatewayLogId = res.headers.get("cf-aig-log-id");
+        this.lastRequestHttpStatusCode = res.status;
+        if (returnRawResponse) return res;
+        if (res.status === 429) throw await aiLimitError(res);
+        if (!res.ok) throw await this.#parseError(res);
+        if (inputs && typeof inputs === "object" && inputs.stream === true) {
+          return res.body;
+        }
+        const type = readContentType(res);
+        if (type.includes("json")) return res.json();
+        return res.blob();
+      }
+      if (this.#options.websocket) {
+        res = await this.#nativeWebsocketFetch(inputs, cleanedOptions, model);
+      } else {
+        const streamKeys = findReadableStreamKeys(inputs);
+        if (streamKeys.length === 0) {
+          res = await this.#nativeFetch(inputs, cleanedOptions, model);
+        } else if (streamKeys.length > 1) {
+          throw new AiInternalError(
+            `Multiple ReadableStreams are not supported. Found streams in keys: [${streamKeys.join(", ")}]`,
+          );
+        } else {
+          const stream = inputs[streamKeys[0]];
+          if (cleanedOptions.gateway?.id) {
+            throw new AiInternalError(
+              "AI Gateway does not support ReadableStreams yet.",
+            );
+          }
+          if (!stream || !stream.contentType) {
+            throw new AiInternalError(
+              "Content-Type is required with ReadableStream inputs",
+            );
+          }
+          res = await this.#nativeStreamFetch(
+            inputs,
+            cleanedOptions,
+            model,
+            streamKeys,
+          );
+        }
+      }
+      this.lastRequestId = res.headers.get("cf-ai-req-id");
+      this.aiGatewayLogId = res.headers.get("cf-aig-log-id");
+      this.lastRequestHttpStatusCode = res.status;
+      if (this.#options.returnRawResponse || this.#options.websocket) {
+        return res;
+      }
+      if (!res.ok || !res.body) {
+        throw await this.#parseError(res);
+      }
+      const contentType = res.headers.get("content-type");
+      if (contentType === "application/json") {
+        return await res.json();
+      }
+      return res.body;
+    }
+
+    async models(params = {}) {
+      const query = new URLSearchParams();
+      for (const [key, value] of Object.entries(params)) {
+        query.set(key, value.toString());
+      }
+      if (!this.#noite) {
+        const url = new URL(`${AI_ENDPOINT}/ai-api/models/search`);
+        for (const [key, value] of query) {
+          url.searchParams.set(key, value);
+        }
+        const res = await this.#fetcher.fetch(url, { method: "GET" });
+        switch (res.status) {
+          case 200: {
+            const data = await res.json();
+            return data.result;
+          }
+          default: {
+            const data = await res.json();
+            throw new AiInternalError(data.errors[0]?.message || "Internal Error");
+          }
+        }
+      }
+      const res = await this.#noiteSend("models", { inputs: params });
+      if (res.status === 429) throw await aiLimitError(res);
+      if (!res.ok) {
+        let content = null;
+        try {
+          content = await res.json();
+        } catch {}
+        throw new AiInternalError(
+          content?.errors?.[0]?.message ||
+            (typeof content?.message === "string" && content.message) ||
+            "Internal Error",
+        );
+      }
+      const data = await res.json();
+      return Array.isArray(data)
+        ? data
+        : data && Array.isArray(data.result)
+          ? data.result
+          : data;
+    }
+
+    toMarkdown(files, options) {
+      const service = new ToMarkdownService(this.#noite || this.#fetcher);
+      if (arguments.length < 1 || !files) return service;
+      return service.transform(files, options);
+    }
+
+    gateway() {
+      throw new Error(
+        "AI binding gateway() is not supported on this platform.",
+      );
+    }
+
+    autorag() {
+      throw new Error(
+        "AI binding autorag() is not supported on this platform.",
+      );
+    }
+
+    getLogs() {
+      return [];
+    }
+  }
+
+  class ToMarkdownService {
+    #fetcher;
+    #noite = null;
+
+    constructor(fetcher) {
+      if (__weakSetHas(noiteAiBindings, fetcher)) {
+        this.#noite = fetcher;
+        this.#fetcher = fetcher.fetcher;
+      } else {
+        this.#fetcher = fetcher;
+      }
+    }
+
+    async transform(files, options) {
+      const input = Array.isArray(files) ? files : [files];
+      const processedFiles = [];
+      for (const file of input) {
+        processedFiles.push({
+          name: file.name,
+          mimeType: file.blob.type,
+          data: await blobToBase64(file.blob),
+        });
+      }
+      if (this.#noite) {
+        const env = noiteEnv();
+        const inputs = processedFiles.map((file) => ({
+          name: file.name,
+          mimeType: file.mimeType,
+          blob: {
+            __voidFile: true,
+            data: file.data,
+            type: file.mimeType,
+          },
+        }));
+        const response = await this.#noite.fetcher.fetch(
+          `https://${this.#noite.service}/ai/toMarkdown`,
+          {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+              action: "toMarkdown",
+              inputs,
+              options,
+              projectId: env.__PROJECT_ID,
+              aiToken: env.__VOID_PROXY_TOKEN,
+            }),
+          },
+        );
+        if (response.status === 429) throw await aiLimitError(response);
+        if (!response.ok) {
+          let content = null;
+          try {
+            content = await response.json();
+          } catch {}
+          throw new AiInternalError(
+            content?.errors?.at?.(0)?.message ||
+              (typeof content?.message === "string" && content.message) ||
+              "Internal Error",
+          );
+        }
+        const data = await response.json();
+        let result;
+        if (Array.isArray(data)) result = data;
+        else if (data && Array.isArray(data.result)) result = data.result;
+        else if (!Array.isArray(files) && data && typeof data === "object") {
+          return data;
+        } else result = null;
+        if (result === null) {
+          throw new AiInternalError(
+            "Internal Error Converting files into Markdown",
+          );
+        }
+        if (Array.isArray(files)) return result;
+        if (result.length === 0) {
+          throw new AiInternalError(
+            "Internal Error Converting files into Markdown",
+          );
+        }
+        const obj = result.at(0);
+        if (!obj) {
+          throw new AiInternalError(
+            "Internal Error Converting files into Markdown",
+          );
+        }
+        return obj;
+      }
+      const fetchOptions = {
+        method: "POST",
+        body: JSON.stringify({
+          files: processedFiles,
+          options: options,
+        }),
+        headers: {
+          ...options?.extraHeaders,
+          "content-type": "application/json",
+        },
+      };
+      const res = await this.#fetcher.fetch(
+        `${AI_ENDPOINT}/to-everything/markdown/transformer`,
+        fetchOptions,
+      );
+      if (!res.ok) {
+        const content = await res.json();
+        throw new AiInternalError(
+          content.errors.at(0)?.message || "Internal Error",
+        );
+      }
+      const data = await res.json();
+      if (Array.isArray(files)) return data.result;
+      if (data.result.length === 0) {
+        throw new AiInternalError(
+          "Internal Error Converting files into Markdown",
+        );
+      }
+      const obj = data.result.at(0);
+      if (!obj) {
+        throw new AiInternalError(
+          "Internal Error Converting files into Markdown",
+        );
+      }
+      return obj;
+    }
+
+    async supported() {
+      if (this.#noite) return [];
+      const fetchOptions = {
+        method: "GET",
+        headers: {
+          "content-type": "application/json",
+        },
+      };
+      const res = await this.#fetcher.fetch(
+        `${AI_ENDPOINT}/to-everything/markdown/supported`,
+        fetchOptions,
+      );
+      const { result: extensions } = await res.json();
+      return extensions;
+    }
+  }
+
+  __cello.__makeAiBinding = (service) => {
+    const transport = {
+      service,
+      fetcher: __makeServiceBinding(service),
+    };
+    __weakSetAdd(noiteAiBindings, transport);
+    return new Ai(transport);
+  };
+  __cello.__cfAi = { InferenceUpstreamError, Ai, ToMarkdownService };
+
+  class EmailMessage {
+    #from;
+    #to;
+    #raw;
+
+    constructor(from, to, raw) {
+      if (arguments.length < 3) {
+        throw new TypeError(
+          `Failed to construct 'EmailMessage': 3 arguments required, but only ${arguments.length} present.`,
+        );
+      }
+      this.#from = `${from}`;
+      this.#to = `${to}`;
+      if (raw instanceof ReadableStream) {
+        this.#raw = raw;
+      } else if (raw !== null && typeof raw === "object") {
+        throw new TypeError(
+          "Failed to construct 'EmailMessage': The provided value is not of type 'ReadableStream or string'.",
+        );
+      } else {
+        this.#raw = new Blob([`${raw}`]).stream();
+      }
+    }
+
+    get from() {
+      return this.#from;
+    }
+    get to() {
+      return this.#to;
+    }
+    get raw() {
+      return this.#raw;
+    }
+  }
+  __webidlPrototype(EmailMessage);
+  __webidlTag(EmailMessage, "EmailMessage");
+  __cello.__cfEmail = { EmailMessage };
+
+  __cello.__makeSendEmailBinding = (config) => {
+    const fetcher = __makeServiceBinding(config.service);
+    return {
+      async send(message) {
+        if (
+          message === null ||
+          typeof message !== "object" ||
+          !("from" in message) ||
+          !("to" in message) ||
+          !("raw" in message)
+        ) {
+          throw new TypeError("send() expects an EmailMessage");
+        }
+        const from = `${message.from}`;
+        const to = `${message.to}`;
+        if (
+          config.allowedSenderAddresses != null &&
+          !config.allowedSenderAddresses.includes(from)
+        ) {
+          throw new Error(`email from ${from} not allowed`);
+        }
+        if (
+          config.destinationAddress != null &&
+          to !== config.destinationAddress
+        ) {
+          throw new Error(`email to ${to} not allowed`);
+        }
+        if (
+          config.allowedDestinationAddresses != null &&
+          !config.allowedDestinationAddresses.includes(to)
+        ) {
+          throw new Error(`email to ${to} not allowed`);
+        }
+        const rawBytes = new Uint8Array(
+          await new Response(message.raw).arrayBuffer(),
+        );
+        const response = await fetcher.fetch(
+          `https://${config.service}/send`,
+          {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+              from,
+              to: [to],
+              raw: bytesToBase64(rawBytes),
+            }),
+          },
+        );
+        const text = await response.text();
+        if (response.status >= 200 && response.status < 300) {
+          if (!text) return undefined;
+          try {
+            return JSON.parse(text);
+          } catch {
+            return undefined;
+          }
+        }
+        let body = null;
+        try {
+          body = text ? JSON.parse(text) : null;
+        } catch {}
+        const error = new Error(
+          (body && typeof body.message === "string" && body.message) ||
+            (body && typeof body.error === "string" && body.error) ||
+            text ||
+            `email send failed with status ${response.status}`,
+        );
+        if (body && typeof body === "object") {
+          if (body.error !== undefined) {
+            error.code = body.error;
+            error.error = body.error;
+          }
+          if (body.message !== undefined) error.message = `${body.message}`;
+        }
+        error.status = response.status;
+        throw error;
+      },
+    };
+  };
+
+  __cello.__makeVersionMetadataBinding = (config) => ({
+    id: config.id,
+    tag: config.tag,
+    timestamp: config.timestamp,
+  });
+})();

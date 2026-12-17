@@ -1,0 +1,80 @@
+---
+title: Email
+description: Send outbound mail from Workers with send_email and cloudflare:email EmailMessage.
+---
+
+Cello implements the outbound `send_email` binding and the
+`cloudflare:email` module's `EmailMessage` class. Delivery goes to a named
+service binding; Cello enforces the address allow-lists locally and does not
+receive inbound email.
+
+## Configuration
+
+```jsonc
+// wrangler.jsonc
+{
+  "send_email": [
+    {
+      "name": "EMAIL",
+      "destination_address": "verified@example.com",
+      "allowed_sender_addresses": ["noreply@example.com"],
+      "service": "mailer"
+    }
+  ]
+}
+```
+
+Each entry has:
+
+- `name` — the `env` binding name.
+- `service` — the deployed script that accepts the delivery request. It is
+  co-hosted automatically.
+- `destination_address` — optional single allowed recipient.
+- `allowed_destination_addresses` — optional array of allowed recipients;
+  mutually exclusive with `destination_address` in Wrangler configs, though
+  both are checked if present.
+- `allowed_sender_addresses` — optional array of allowed envelope senders.
+
+## Minimal example
+
+```js
+import { EmailMessage } from "cloudflare:email";
+
+export default {
+  async fetch(request, env) {
+    const message = new EmailMessage(
+      "noreply@example.com",
+      "verified@example.com",
+      "Subject: Hello\r\n\r\nSent from Cello.",
+    );
+    const result = await env.EMAIL.send(message);
+    return Response.json(result);
+  },
+};
+```
+
+## Behavior
+
+- **`new EmailMessage(from, to, raw)`** requires three arguments and converts
+  `from`/`to` to strings. `raw` may be a string (wrapped as a UTF-8
+  `ReadableStream`) or a `ReadableStream`; the object exposes read-only
+  `from`, `to`, and `raw` properties.
+- **`env.<NAME>.send(message)`** checks `allowed_sender_addresses` first,
+  then `destination_address` and `allowed_destination_addresses`, throwing
+  workerd's `email from <address> not allowed` or
+  `email to <address> not allowed` errors before reading the message.
+- **Delivery wire:** `POST https://<service>/send` with JSON
+  `{ "from": string, "to": [string], "raw": base64(MIME) }`. A 2xx response
+  resolves with the parsed JSON body (or `undefined` when the body is empty
+  or not JSON).
+- **Delivery errors:** a non-2xx response rejects with an `Error` whose
+  `message` is the response body's `message` (or `error`), `code` (and
+  `error`) is the response body's `error`, and `status` is the HTTP status.
+
+## Differences from Cloudflare
+
+| Area | Cello behavior |
+| --- | --- |
+| Delivery backend | The configured service performs the actual SMTP/provider submission; Cello only enforces local checks and forwards the wire request. |
+| Inbound email | No `email` handler or inbound routing; Cello only sends outbound mail. |
+| Message builder | `send(EmailMessage)` is supported; `EmailMessageBuilder` is not modeled. |

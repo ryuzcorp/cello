@@ -767,6 +767,8 @@ fn eager_module_global(spec: &str) -> Option<&'static str> {
         // default-imports to `globalThis.process`, and a named `env`
         // import reads the same live object (upstream #296).
         "process" | "node:process" => "__processGlobal",
+        "cloudflare:email" => "__cfEmail",
+        "cloudflare:ai" => "__cfAi",
         _ => return None,
     })
 }

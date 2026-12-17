@@ -18,9 +18,10 @@ use crate::note;
 use crate::protocol::{
     asset_blob_key, AssetConfig, AssetEntry, AssetIndex, AssetManifestRef, ComponentRef,
     DeployPointer, Manifest, ModuleKind, ModuleRef, QueueConsumerAttachment, QueueConsumerConfig,
-    QueueConsumerDeployment, Rollout, RunWorkerFirst, FEATURE_ASSETS_V1, FEATURE_CONTAINERS_V1,
-    FEATURE_CRON_V1, FEATURE_D1_V1, FEATURE_KV_V1, FEATURE_QUEUES_V1, FEATURE_R2_V1,
-    FEATURE_SECRET_TEXT_V1, FEATURE_SQLITE_VEC_V1, FEATURE_WASM_V1, FEATURE_WORKFLOWS_V1,
+    QueueConsumerDeployment, Rollout, RunWorkerFirst, FEATURE_AI_V1, FEATURE_ASSETS_V1,
+    FEATURE_CONTAINERS_V1, FEATURE_CRON_V1, FEATURE_D1_V1, FEATURE_KV_V1, FEATURE_QUEUES_V1,
+    FEATURE_R2_V1, FEATURE_SECRET_TEXT_V1, FEATURE_SEND_EMAIL_V1, FEATURE_SQLITE_VEC_V1,
+    FEATURE_SUBREQUESTS_V1, FEATURE_VERSION_METADATA_V1, FEATURE_WASM_V1, FEATURE_WORKFLOWS_V1,
     QUEUE_CONSUMER_ATTACHMENT_SCHEMA_VERSION,
 };
 use anyhow::{anyhow, bail, Context};
@@ -50,6 +51,9 @@ const SUPPORTED_KEYS: &[&str] = &[
     "migrations",
     "assets",
     "services",
+    "ai",
+    "send_email",
+    "version_metadata",
     "triggers",
     "vars",
     "d1_databases",
@@ -2098,15 +2102,18 @@ fn build_inner_with_snapshot(
         // partially deserializing the manifest and failing at worker load.
         required_features: {
             let mut features = Vec::new();
-            let has_secrets = project
-                .metadata
-                .get("bindings")
-                .and_then(Value::as_array)
-                .is_some_and(|bindings| {
-                    bindings.iter().any(|binding| {
-                        binding.get("type").and_then(Value::as_str) == Some("secret_text")
+            let has_binding_kind = |kind: &str| {
+                project
+                    .metadata
+                    .get("bindings")
+                    .and_then(Value::as_array)
+                    .is_some_and(|bindings| {
+                        bindings.iter().any(|binding| {
+                            binding.get("type").and_then(Value::as_str) == Some(kind)
+                        })
                     })
-                });
+            };
+            let has_secrets = has_binding_kind("secret_text");
             if built_assets.is_some() {
                 features.push(FEATURE_ASSETS_V1.to_string());
             }
@@ -2139,6 +2146,23 @@ fn build_inner_with_snapshot(
             }
             if has_secrets {
                 features.push(FEATURE_SECRET_TEXT_V1.to_string());
+            }
+            if has_binding_kind("ai") {
+                features.push(FEATURE_AI_V1.to_string());
+            }
+            if has_binding_kind("send_email") {
+                features.push(FEATURE_SEND_EMAIL_V1.to_string());
+            }
+            if has_binding_kind("version_metadata") {
+                features.push(FEATURE_VERSION_METADATA_V1.to_string());
+            }
+            if project
+                .metadata
+                .get("limits")
+                .and_then(|limits| limits.get("subrequests"))
+                .is_some()
+            {
+                features.push(FEATURE_SUBREQUESTS_V1.to_string());
             }
             features
         },
@@ -4595,6 +4619,171 @@ fn read_project_source(
         bindings.push(encoded);
         service_count += 1;
     }
+    // Workers AI binding. Every call is an HTTP request to the named service
+    // over a service binding; the binding itself holds no model credentials.
+    let has_ai = match object.get("ai") {
+        None => false,
+        Some(Value::Object(ai)) => {
+            if let Some(key) = ai
+                .keys()
+                .find(|key| !matches!(key.as_str(), "binding" | "service"))
+            {
+                bail!("config `ai` declares `{key}`, which cello does not model");
+            }
+            let binding = ai
+                .get("binding")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow!("config `ai` has no `binding`"))?;
+            if !valid_binding(binding) {
+                bail!("invalid ai binding name: {binding:?}");
+            }
+            let target = ai
+                .get("service")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow!("config `ai` binding {binding} has no `service`"))?;
+            if !valid_script_name(target) {
+                bail!(
+                    "config `ai` binding {binding} `service` must contain 1 to {MAX_SCRIPT_NAME_BYTES} bytes of lowercase \
+                     ASCII letters, digits, or internal hyphens: {target:?}"
+                );
+            }
+            bindings.push(json!({
+                "type": "ai",
+                "name": binding,
+                "service": target,
+            }));
+            true
+        }
+        Some(_) => bail!("config `ai` must be an object"),
+    };
+    // Send Email bindings. Delivery is delegated to the named service; the
+    // allow-lists are enforced locally by the binding with workerd's errors.
+    let send_email = match object.get("send_email") {
+        None => &[][..],
+        Some(Value::Array(entries)) => entries.as_slice(),
+        Some(_) => bail!("config `send_email` must be an array"),
+    };
+    let mut has_send_email = false;
+    for (index, entry) in send_email.iter().enumerate() {
+        let entry = entry
+            .as_object()
+            .ok_or_else(|| anyhow!("config `send_email[{index}]` must be an object"))?;
+        if let Some(key) = entry.keys().find(|key| {
+            !matches!(
+                key.as_str(),
+                "name"
+                    | "destination_address"
+                    | "allowed_destination_addresses"
+                    | "allowed_sender_addresses"
+                    | "service"
+            )
+        }) {
+            bail!("config `send_email[{index}]` declares `{key}`, which cello does not model");
+        }
+        let name = entry
+            .get("name")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow!("config `send_email[{index}]` has no `name`"))?;
+        if !valid_binding(name) {
+            bail!("invalid send_email binding name: {name:?}");
+        }
+        let target = entry
+            .get("service")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow!("send_email binding {name} has no `service`"))?;
+        if !valid_script_name(target) {
+            bail!(
+                "send_email binding {name} `service` must contain 1 to {MAX_SCRIPT_NAME_BYTES} bytes of lowercase \
+                 ASCII letters, digits, or internal hyphens: {target:?}"
+            );
+        }
+        let mut encoded = json!({
+            "type": "send_email",
+            "name": name,
+            "service": target,
+        });
+        if let Some(value) = entry.get("destination_address") {
+            let address = value
+                .as_str()
+                .filter(|address| !address.trim().is_empty())
+                .ok_or_else(|| {
+                    anyhow!(
+                        "send_email binding {name} `destination_address` must be a non-empty string"
+                    )
+                })?;
+            encoded["destination_address"] = json!(address);
+        }
+        for field in ["allowed_destination_addresses", "allowed_sender_addresses"] {
+            let Some(value) = entry.get(field) else {
+                continue;
+            };
+            let list = value.as_array().ok_or_else(|| {
+                anyhow!("send_email binding {name} `{field}` must be an array of strings")
+            })?;
+            let mut addresses = Vec::with_capacity(list.len());
+            for item in list {
+                let address = item
+                    .as_str()
+                    .filter(|address| !address.trim().is_empty())
+                    .ok_or_else(|| {
+                        anyhow!(
+                            "send_email binding {name} `{field}` must contain non-empty strings"
+                        )
+                    })?;
+                addresses.push(address);
+            }
+            encoded[field] = json!(addresses);
+        }
+        bindings.push(encoded);
+        has_send_email = true;
+    }
+    // Version metadata binding. The host supplies the version values here;
+    // the binding exposes exactly `{id, tag, timestamp}` to the Worker.
+    let has_version_metadata = match object.get("version_metadata") {
+        None => false,
+        Some(Value::Object(meta)) => {
+            if let Some(key) = meta
+                .keys()
+                .find(|key| !matches!(key.as_str(), "binding" | "id" | "tag" | "timestamp"))
+            {
+                bail!("config `version_metadata` declares `{key}`, which cello does not model");
+            }
+            let binding = meta
+                .get("binding")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow!("config `version_metadata` has no `binding`"))?;
+            if !valid_binding(binding) {
+                bail!("invalid version_metadata binding name: {binding:?}");
+            }
+            let id = meta
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+                .ok_or_else(|| {
+                    anyhow!("config `version_metadata` `id` must be a non-empty string")
+                })?;
+            let tag = meta
+                .get("tag")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow!("config `version_metadata` `tag` must be a string"))?;
+            let timestamp = meta
+                .get("timestamp")
+                .and_then(Value::as_str)
+                .filter(|timestamp| !timestamp.is_empty())
+                .ok_or_else(|| {
+                    anyhow!("config `version_metadata` `timestamp` must be a non-empty string")
+                })?;
+            bindings.push(json!({
+                "type": "version_metadata",
+                "name": binding,
+                "id": id,
+                "tag": tag,
+                "timestamp": timestamp,
+            }));
+            true
+        }
+        Some(_) => bail!("config `version_metadata` must be an object"),
+    };
     let d1_databases = match object.get("d1_databases") {
         None => &[][..],
         Some(Value::Array(databases)) => databases.as_slice(),
@@ -5176,6 +5365,9 @@ fn read_project_source(
         && (!do_classes.is_empty()
             || !sqlite_classes.is_empty()
             || service_count > 0
+            || has_ai
+            || has_send_email
+            || has_version_metadata
             || !r2_binding_names.is_empty()
             || !worker_loaders.is_empty())
     {
@@ -5243,17 +5435,16 @@ fn read_project_source(
         let limits = limits
             .as_object()
             .ok_or_else(|| anyhow!("config `limits` must be an object"))?;
-        // `cpu_ms` is the only limit cello enforces. Anything else is a typo
-        // or a limit the node would silently ignore, so refuse it the way
-        // unknown top-level keys are refused above.
+        // Anything else is a typo or a limit the node would silently ignore,
+        // so refuse it the way unknown top-level keys are refused above.
         let unsupported = limits
             .keys()
-            .filter(|key| *key != "cpu_ms")
+            .filter(|key| !matches!(key.as_str(), "cpu_ms" | "subrequests"))
             .cloned()
             .collect::<Vec<_>>();
         if !unsupported.is_empty() {
             bail!(
-                "config `limits` sets unsupported keys: {}. cello enforces `cpu_ms` only",
+                "config `limits` sets unsupported keys: {}. cello enforces `cpu_ms` and `subrequests`",
                 unsupported.join(", ")
             );
         }
@@ -5266,6 +5457,15 @@ fn read_project_source(
                     "config `limits.cpu_ms` must be between 1 and {} (workerd's 5 minute ceiling)",
                     crate::js::MAX_CPU_LIMIT_MS
                 );
+            }
+        }
+        if let Some(subrequests) = limits.get("subrequests") {
+            let subrequests = subrequests
+                .as_u64()
+                .filter(|value| *value >= 1 && *value <= u64::from(u32::MAX))
+                .ok_or_else(|| anyhow!("config `limits.subrequests` must be a positive integer"))?;
+            if subrequests != subrequests as u32 as u64 {
+                bail!("config `limits.subrequests` is too large: {subrequests}");
             }
         }
         metadata.insert("limits".into(), Value::Object(limits.clone()));

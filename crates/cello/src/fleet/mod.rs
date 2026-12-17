@@ -1377,11 +1377,14 @@ async fn load_worker_at_pointer(
     }
     crate::protocol::validate_required_features(&manifest.required_features)?;
     crate::protocol::validate_queue_manifest(&manifest)?;
-    // Old managed uploads can contain AI metadata without a required-feature
-    // gate. Refuse it before loading code, rather than serve a missing binding.
+    // The AI binding is backed by a named service; an old managed upload
+    // carrying AI metadata without one cannot be served faithfully.
     anyhow::ensure!(
-        bindings(&manifest, "ai").next().is_none(),
-        "AI bindings are not supported; call the provider from application code"
+        bindings(&manifest, "ai").all(|binding| binding
+            .get("service")
+            .and_then(serde_json::Value::as_str)
+            .is_some()),
+        "AI bindings require a `service` backend"
     );
     let prefix = &pointer.prefix;
     let mut fetched =
@@ -1491,6 +1494,46 @@ async fn load_worker_at_pointer(
             })
         })
         .collect();
+    let ai_binding = bindings(&manifest, "ai").find_map(|binding| {
+        Some((
+            binding.get("name")?.as_str()?.to_string(),
+            binding.get("service")?.as_str()?.to_string(),
+        ))
+    });
+    let send_email_bindings = bindings(&manifest, "send_email")
+        .filter_map(|binding| {
+            let string_list = |field: &str| {
+                binding
+                    .get(field)
+                    .and_then(serde_json::Value::as_array)
+                    .map(|values| {
+                        values
+                            .iter()
+                            .filter_map(serde_json::Value::as_str)
+                            .map(str::to_string)
+                            .collect()
+                    })
+            };
+            Some(crate::js::SendEmailBinding {
+                environment: binding.get("name")?.as_str()?.to_string(),
+                service: binding.get("service")?.as_str()?.to_string(),
+                destination_address: binding
+                    .get("destination_address")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_string),
+                allowed_destination_addresses: string_list("allowed_destination_addresses"),
+                allowed_sender_addresses: string_list("allowed_sender_addresses"),
+            })
+        })
+        .collect();
+    let version_metadata = bindings(&manifest, "version_metadata").find_map(|binding| {
+        Some(crate::js::VersionMetadataBinding {
+            environment: binding.get("name")?.as_str()?.to_string(),
+            id: binding.get("id")?.as_str()?.to_string(),
+            tag: binding.get("tag")?.as_str()?.to_string(),
+            timestamp: binding.get("timestamp")?.as_str()?.to_string(),
+        })
+    });
     // The `worker_loaders` key of the deployed config. Every entry becomes a
     // binding of its own, because each loader caches the Workers it loaded.
     let loader_bindings = bindings(&manifest, "worker_loader")
@@ -1544,6 +1587,8 @@ async fn load_worker_at_pointer(
     let containers = manifest.containers.clone();
     let fence_image = manifest.fence_image.clone();
     let cpu_ms = crate::js::deployment_cpu_limit_ms(&manifest.raw_metadata, &manifest.script_name);
+    let subrequests =
+        crate::js::deployment_subrequests(&manifest.raw_metadata, &manifest.script_name);
     Ok(LoadedDeployment {
         options: WorkerConfigOptions {
             src,
@@ -1556,6 +1601,13 @@ async fn load_worker_at_pointer(
             queue_bindings,
             queue_consumers: manifest.queue_consumers,
             workflow_bindings,
+            ai_binding,
+            send_email_bindings,
+            version_metadata,
+            invocation_limits: Some(crate::WorkerInvocationLimits {
+                cpu_ms: Some(cpu_ms),
+                sub_requests: subrequests,
+            }),
             vars,
             node,
             modules,
@@ -1617,7 +1669,7 @@ fn bindings<'a>(
 }
 
 fn service_bindings(manifest: &Manifest) -> Vec<(String, String, Option<String>)> {
-    bindings(manifest, "service")
+    let mut services: Vec<_> = bindings(manifest, "service")
         .filter_map(|binding| {
             Some((
                 binding.get("name")?.as_str()?.to_string(),
@@ -1628,7 +1680,16 @@ fn service_bindings(manifest: &Manifest) -> Vec<(String, String, Option<String>)
                     .map(str::to_string),
             ))
         })
-        .collect()
+        .collect();
+    // An `ai` or `send_email` backend is a service target the runtime must
+    // co-host, even though no `env` binding exposes it directly. An empty
+    // binding name marks such an internal target for the environment builder.
+    for binding in bindings(manifest, "ai").chain(bindings(manifest, "send_email")) {
+        if let Some(service) = binding.get("service").and_then(serde_json::Value::as_str) {
+            services.push((String::new(), service.to_string(), None));
+        }
+    }
+    services
 }
 
 fn worker_vars(manifest: &Manifest) -> Vec<(String, String)> {

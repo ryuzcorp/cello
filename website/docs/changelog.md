@@ -3,6 +3,22 @@ title: Changelog
 description: What shipped in each Cello release, from v0.6.3-ryuzcorp.4 to v0.4.3.
 ---
 
+## Unreleased
+
+- **Workers AI, Email, version metadata and subrequest limits.**
+  Wrangler config accepts `ai: { binding, service }` with a workerd-shaped
+  `AI` binding (`run` with JSON, SSE streaming and binary responses,
+  `models`, `toMarkdown`) over the cohosted proxy wire
+  `POST /ai/<action>`; `send_email` entries with local workerd allow-list
+  errors, `cloudflare:email` `EmailMessage`, and
+  `POST https://<service>/send` delivery; `version_metadata:
+  { binding, id, tag, timestamp }`; and `limits.subrequests` as the
+  per-invocation cap (`Worker exceeded subrequest limit of N`). New
+  deployments use the `ai-v1`, `send-email-v1`, `version-metadata-v1` and
+  `subrequests-v1` node features; AI and email target services are
+  co-hosted automatically. `cloudflare:ai` and `cloudflare:email` load as
+  builtin modules.
+
 ## v0.4.3
 
 0.4.3 closes the workerd compatibility and fleet-safety gaps in #397, #399, #401/#402 and #403, and stabilizes runtime starts and conformance waits under CPU contention. JWK exports and RSA import policy match workerd, deploy-time secrets and `cello secret` commands land on immutable version manifests with pointer CAS, the new module registry and Node compatibility matrix follow workerd's flags and dates, WebSocket closing handshakes and hibernation delivery match workerd, and runtime starts no longer fail on the short store-operation deadline. Existing deployment version ids are unchanged; deployments carrying secrets require `secret-text-v1` nodes (Cello 0.4.3+), so upgrade every fleet node before deploying secrets.

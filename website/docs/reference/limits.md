@@ -248,6 +248,18 @@ services, APIs, and Wrangler configuration.
 - Time spent awaiting I/O or timers is not charged: only CPU time counts
   against the limit.
 
+## Cap subrequests per invocation
+
+- Set wrangler `limits.subrequests` (a positive integer) to cap outgoing
+  subrequests for each invocation. Global `fetch()`, service-binding calls,
+  AI binding calls, and other host subrequest operations count; the attempt
+  that crosses the cap counts too.
+- Past the cap the operation fails with `Worker exceeded subrequest limit of
+  N` and the isolate keeps serving. The cap is per invocation: a new request,
+  alarm, or queue batch starts its count at zero. Worker Loader invocations
+  can set the same cap through `limits.subRequests` on `WorkerCode` or
+  `getEntrypoint()`.
+
 ## Run on Linux or Apple Silicon
 
 The installer supplies binaries for Linux x86-64, Linux ARM64, and Apple

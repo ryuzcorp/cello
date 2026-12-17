@@ -814,7 +814,42 @@ pub(super) fn build_env(scope: &mut v8::PinScope, config: &WorkerConfig) -> Resu
                 binding.environment, binding.workflow
             ));
         }
+        if let Some((binding, service)) = &config.ai_binding {
+            lines.push_str(&format!(
+                "e[{:?}] = __cello.__makeAiBinding({:?});\n",
+                binding, service
+            ));
+        }
+        for binding in &config.send_email_bindings {
+            let options = serde_json::json!({
+                "service": binding.service,
+                "destinationAddress": binding.destination_address,
+                "allowedDestinationAddresses": binding.allowed_destination_addresses,
+                "allowedSenderAddresses": binding.allowed_sender_addresses,
+            });
+            lines.push_str(&format!(
+                "e[{:?}] = __cello.__makeSendEmailBinding({});\n",
+                binding.environment, options
+            ));
+        }
+        if let Some(meta) = &config.version_metadata {
+            let options = serde_json::json!({
+                "id": meta.id,
+                "tag": meta.tag,
+                "timestamp": meta.timestamp,
+            });
+            lines.push_str(&format!(
+                "e[{:?}] = __cello.__makeVersionMetadataBinding({});\n",
+                meta.environment, options
+            ));
+        }
         for (binding, script, entrypoint) in services {
+            // Empty binding names are internal service targets (an `ai` or
+            // `send_email` backend) that the runtime co-hosts but does not
+            // expose as an `env` binding.
+            if binding.is_empty() {
+                continue;
+            }
             let entrypoint = match entrypoint {
                 Some(name) => format!("{name:?}"),
                 None => "null".to_string(),

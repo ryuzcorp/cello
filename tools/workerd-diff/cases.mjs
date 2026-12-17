@@ -637,4 +637,9 @@ export const cases = [
   { name: "do-offpeak-hint-allowed", fixture: "misc-gaps-offpeak", path: "/" },
   { name: "ed25519-spec-verify", fixture: "crypto-ed25519-spec", path: "/" },
   { name: "ed25519-legacy-verify", fixture: "crypto-ed25519-legacy", path: "/" },
+  // Workers AI binding: workerd's cloudflare-internal:ai-api wrapped over a
+  // self service binding vs Cello's config `ai` binding over its service.
+  { name: "ai-validation", fixture: "ai-binding", path: "/validation" },
+  { name: "ai-responses", fixture: "ai-binding", path: "/responses" },
+  { name: "ai-errors", fixture: "ai-binding", path: "/errors" },
 ];

@@ -122,6 +122,10 @@ pub const SUPPORTED_DEPLOYMENT_FEATURES: &[&str] = &[
     FEATURE_WASM_V1,
     FEATURE_WORKFLOWS_V1,
     FEATURE_SECRET_TEXT_V1,
+    FEATURE_AI_V1,
+    FEATURE_SEND_EMAIL_V1,
+    FEATURE_VERSION_METADATA_V1,
+    FEATURE_SUBREQUESTS_V1,
 ];
 
 pub const FEATURE_ASSETS_V1: &str = "assets-v1";
@@ -168,6 +172,23 @@ pub const FEATURE_SECRET_TEXT_V1: &str = "secret-text-v1";
 /// A deployment with a Queue producer or consumer. A node without the broker
 /// would otherwise omit a producer binding or silently stop consuming.
 pub const FEATURE_QUEUES_V1: &str = "queues-v1";
+
+/// A deployment with an `ai` binding. Required because an older node would
+/// omit the binding from `env` and fail only when the application first calls
+/// `env.AI.run()`.
+pub const FEATURE_AI_V1: &str = "ai-v1";
+
+/// A deployment with `send_email` bindings. Required because an older node
+/// would omit the binding and fail only when the application first sends.
+pub const FEATURE_SEND_EMAIL_V1: &str = "send-email-v1";
+
+/// A deployment with a `version_metadata` binding. Required because an older
+/// node would omit the binding and fail only on the first version read.
+pub const FEATURE_VERSION_METADATA_V1: &str = "version-metadata-v1";
+
+/// A deployment with `limits.subrequests`. Required because an older node
+/// would ignore the key and serve with no subrequest cap.
+pub const FEATURE_SUBREQUESTS_V1: &str = "subrequests-v1";
 
 pub const QUEUE_CONSUMER_ATTACHMENT_SCHEMA_VERSION: u32 = 1;
 

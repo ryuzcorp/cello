@@ -17,6 +17,9 @@ Cello implements the core Cloudflare Workers platform APIs from a single binary 
   <Card title="Containers" icon="box" href="/services/containers">
     Run OCI containers alongside Durable Objects with TCP port publishing.
   </Card>
+  <Card title="Workers AI" icon="sparkles" href="/services/workers-ai">
+    Workerd-shaped `ai` binding backed by a service: `run`, `models`, and `toMarkdown`.
+  </Card>
 </CardGroup>
 
 ## State & storage
@@ -61,6 +64,9 @@ Cello implements the core Cloudflare Workers platform APIs from a single binary 
 <CardGroup cols={2}>
   <Card title="Static Assets" icon="file-code" href="/services/static-assets">
     Serve HTML, JS, CSS, and SPAs directly from the deployment with `ASSETS` binding fallback.
+  </Card>
+  <Card title="Email" icon="mail" href="/services/email">
+    Send outbound mail from Workers with `send_email` and `cloudflare:email`.
   </Card>
   <Card title="Cloudflare compatibility" icon="check-circle" href="/reference/cloudflare-compat">
     Full API-by-API matrix and `workerd-diff` verification coverage (311/311 tests).

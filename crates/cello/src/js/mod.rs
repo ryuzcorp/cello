@@ -67,6 +67,8 @@ pub use crate::engine_api::RequestBody;
 pub use crate::engine_api::RequestId;
 pub use crate::engine_api::RpcData;
 pub use crate::engine_api::RpcOutcome;
+pub use crate::engine_api::SendEmailBinding;
+pub use crate::engine_api::VersionMetadataBinding;
 pub use crate::engine_api::WorkerConfigOptions;
 pub use crate::engine_api::WorkflowBinding;
 pub use crate::engine_api::WsTarget;
@@ -2556,6 +2558,35 @@ pub(crate) fn deployment_cpu_limit_ms(raw_metadata: &serde_json::Value, script_n
     }
 }
 
+/// The deployment's subrequest cap: wrangler `limits.subrequests` from the
+/// manifest's raw metadata when it carries a usable positive integer. Lenient
+/// on load for the same reason as `cpu_ms`; `cello deploy` validates shape.
+pub(crate) fn deployment_subrequests(
+    raw_metadata: &serde_json::Value,
+    script_name: &str,
+) -> Option<u32> {
+    let raw = raw_metadata
+        .get("limits")
+        .and_then(|limits| limits.get("subrequests"));
+    let usable = raw.as_ref().and_then(|value| {
+        value
+            .as_u64()
+            .filter(|value| (1..=u64::from(u32::MAX)).contains(value))
+            .map(|value| value as u32)
+    });
+    if usable.is_some() {
+        return usable;
+    }
+    if let Some(rejected) = raw {
+        tracing::warn!(
+            script = script_name,
+            rejected = %rejected,
+            "deployment carries an unusable limits.subrequests; serving without a subrequest cap"
+        );
+    }
+    None
+}
+
 #[cfg(test)]
 mod deployment_cpu_limit_tests {
     use super::{deployment_cpu_limit_ms, DEFAULT_CPU_LIMIT_MS};
@@ -2679,6 +2710,11 @@ pub struct WorkerConfig {
     /// `fetch` and provide only `queue`.
     declares_queue_consumer: bool,
     workflow_bindings: Vec<WorkflowBinding>,
+    /// `ai`: (environment name, service binding name).
+    ai_binding: Option<(String, String)>,
+    /// `send_email`: delivery service and local address allow-lists.
+    send_email_bindings: Vec<SendEmailBinding>,
+    version_metadata: Option<VersionMetadataBinding>,
     vars: Vec<(String, String)>,
     node: String,
     /// The worker's non-main modules, so the main module can import siblings.
@@ -2810,6 +2846,10 @@ impl WorkerConfig {
             queue_bindings,
             queue_consumers,
             workflow_bindings,
+            ai_binding,
+            send_email_bindings,
+            version_metadata,
+            invocation_limits,
             vars,
             node,
             modules,
@@ -2860,6 +2900,9 @@ impl WorkerConfig {
             queue_consumers,
             declares_queue_consumer,
             workflow_bindings,
+            ai_binding,
+            send_email_bindings,
+            version_metadata,
             vars,
             node,
             modules,
@@ -2869,7 +2912,7 @@ impl WorkerConfig {
             loader_bindings: Vec::new(),
             egress: EgressPolicy::Allow,
             loader_env: None,
-            resource_limits: None,
+            resource_limits: invocation_limits,
             tail_reporting: false,
             crons: Vec::new(),
             containers: Vec::new(),
@@ -2991,9 +3034,10 @@ impl WorkerConfig {
     /// the deployment overrides it. Deployments declare no subrequest cap,
     /// so only the CPU half is set.
     pub(crate) fn with_cpu_limit(mut self, cpu_ms: u32) -> Self {
+        let sub_requests = self.resource_limits.and_then(|limits| limits.sub_requests);
         self.resource_limits = Some(ResourceLimits {
             cpu_ms: Some(cpu_ms),
-            sub_requests: None,
+            sub_requests,
         });
         self
     }
@@ -9571,6 +9615,10 @@ fn op_loader_load(
             queue_bindings: Vec::new(),
             queue_consumers: Vec::new(),
             workflow_bindings: Vec::new(),
+            ai_binding: None,
+            send_email_bindings: Vec::new(),
+            version_metadata: None,
+            invocation_limits: None,
             vars: Vec::new(),
             node: String::new(),
             modules,
@@ -16697,6 +16745,10 @@ mod bundle_tree_tests {
             queue_bindings: Vec::new(),
             queue_consumers: Vec::new(),
             workflow_bindings: Vec::new(),
+            ai_binding: None,
+            send_email_bindings: Vec::new(),
+            version_metadata: None,
+            invocation_limits: None,
             vars: Vec::new(),
             node: String::new(),
             modules: vec![(
@@ -17002,6 +17054,10 @@ mod code_generation_tests {
             queue_bindings: Vec::new(),
             queue_consumers: Vec::new(),
             workflow_bindings: Vec::new(),
+            ai_binding: None,
+            send_email_bindings: Vec::new(),
+            version_metadata: None,
+            invocation_limits: None,
             vars: Vec::new(),
             node: String::new(),
             modules,
@@ -17625,6 +17681,10 @@ export function meta() {
                     queue_bindings: Vec::new(),
                     queue_consumers: Vec::new(),
                     workflow_bindings: Vec::new(),
+                    ai_binding: None,
+                    send_email_bindings: Vec::new(),
+                    version_metadata: None,
+                    invocation_limits: None,
                     vars: Vec::new(),
                     node: String::new(),
                     modules: Vec::new(),
@@ -17664,6 +17724,10 @@ export function meta() {
                 queue_bindings: Vec::new(),
                 queue_consumers: Vec::new(),
                 workflow_bindings: Vec::new(),
+                ai_binding: None,
+                send_email_bindings: Vec::new(),
+                version_metadata: None,
+                invocation_limits: None,
                 vars: Vec::new(),
                 node: String::new(),
                 modules: Vec::new(),
@@ -17693,6 +17757,10 @@ export function meta() {
                 queue_bindings: Vec::new(),
                 queue_consumers: Vec::new(),
                 workflow_bindings: Vec::new(),
+                ai_binding: None,
+                send_email_bindings: Vec::new(),
+                version_metadata: None,
+                invocation_limits: None,
                 vars: Vec::new(),
                 node: String::new(),
                 modules: Vec::new(),
@@ -17722,6 +17790,10 @@ export function meta() {
                 queue_bindings: Vec::new(),
                 queue_consumers: Vec::new(),
                 workflow_bindings: Vec::new(),
+                ai_binding: None,
+                send_email_bindings: Vec::new(),
+                version_metadata: None,
+                invocation_limits: None,
                 vars: Vec::new(),
                 node: String::new(),
                 modules,

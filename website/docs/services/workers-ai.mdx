@@ -1,0 +1,75 @@
+---
+title: Workers AI
+description: Call an AI backend through a workerd-shaped ai binding backed by a Cello service binding.
+---
+
+Cello's `ai` binding exposes the Workers AI surface (`run`, `models`, and
+`toMarkdown`) and sends every call to a named service binding over HTTP. Cello
+itself holds no model credentials; the service implements the wire contract.
+
+## Configuration
+
+```jsonc
+// wrangler.jsonc
+{
+  "ai": { "binding": "AI", "service": "ai-proxy" }
+}
+```
+
+`binding` is the `env` name of the binding; `service` names the deployed
+script that serves the AI wire protocol. The target script is co-hosted
+automatically even without a `services` entry.
+
+## Minimal example
+
+```js
+export default {
+  async fetch(request, env) {
+    const result = await env.AI.run("@cf/meta/llama-3-8b-instruct", {
+      messages: [{ role: "user", content: "Hello" }],
+    });
+    return Response.json(result);
+  },
+};
+```
+
+## API
+
+- **`run(model, inputs, options?)`** sends `POST https://<service>/ai/run`
+  with JSON `{ "action": "run", "model", "inputs", "options" }` (plus
+  `projectId` and `aiToken` when the deployment has `__PROJECT_ID` and
+  `__VOID_PROXY_TOKEN` vars). JSON responses parse to an object;
+  `inputs.stream === true` resolves to the response `ReadableStream` (SSE);
+  other non-JSON responses resolve to a `Blob`. `options.returnRawResponse`
+  resolves to the raw `Response`; `options.signal` aborts the service call.
+  `options.gateway`, `tags`, `prefix`, `extraHeaders`, and other non-control
+  options travel in the JSON `options` object.
+- **`models(params?)`** sends `POST https://<service>/ai/models` with
+  `{ "action": "models", "inputs": params }` and resolves to the JSON array.
+- **`toMarkdown(files, options?)`** encodes each `{ name, blob }` file as a
+  base64 `__voidFile` JSON transport entry and sends
+  `POST https://<service>/ai/toMarkdown` with
+  `{ "action": "toMarkdown", "inputs", "options" }`. A single file returns one
+  conversion object; an array returns the array. Calling `toMarkdown()` with
+  no files returns a `ToMarkdownService` whose `supported()` resolves `[]`.
+- **Errors.** Non-2xx `run` responses follow workerd's `InferenceUpstreamError`
+  shapes (`internalCode`/`errors[0]`/raw text); `models` and `toMarkdown`
+  failures throw `AiInternalError`. A `429` throws an `Error` named
+  `UsageLimit` with `code: "usage_limit"`, `status: 429`, and any
+  `resource`/`reason`/`retryAt` fields from the response body.
+- Argument validation matches workerd: `run` requires an object `inputs` and
+  refuses multiple `ReadableStream` inputs, a missing `contentType` on a
+  stream input, and stream inputs combined with `gateway`; `models` rejects
+  null parameters; `toMarkdown` validates each file's `name` and
+  `blob.arrayBuffer()`.
+
+`import { Ai, InferenceUpstreamError, ToMarkdownService } from "cloudflare:ai"`
+is also available; `new Ai(fetcher)` uses workerd's native fetcher protocol.
+
+## Differences from Cloudflare
+
+| Area | Cello behavior |
+| --- | --- |
+| Backend | All calls go to the configured service binding; Cello runs no gateway or model host. |
+| Gateway/AutoRAG | `gateway()` and `autorag()` throw the platform-unsupported errors. |
+| Streaming request bodies | Validation matches workerd; only JSON inputs are sent on the Cello proxy wire. |

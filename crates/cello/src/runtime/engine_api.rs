@@ -637,6 +637,26 @@ pub struct QueueBinding {
     pub delivery_delay: u32,
 }
 
+/// One `send_email` binding: delivery goes to a named service, while the
+/// address allow-lists are enforced locally by the binding.
+#[derive(Clone)]
+pub struct SendEmailBinding {
+    pub environment: String,
+    pub service: String,
+    pub destination_address: Option<String>,
+    pub allowed_destination_addresses: Option<Vec<String>>,
+    pub allowed_sender_addresses: Option<Vec<String>>,
+}
+
+/// One `version_metadata` binding: the deployed version's identity.
+#[derive(Clone)]
+pub struct VersionMetadataBinding {
+    pub environment: String,
+    pub id: String,
+    pub tag: String,
+    pub timestamp: String,
+}
+
 pub struct WorkerConfigOptions {
     pub src: String,
     pub script_name: String,
@@ -648,6 +668,13 @@ pub struct WorkerConfigOptions {
     pub queue_bindings: Vec<QueueBinding>,
     pub queue_consumers: Vec<crate::protocol::QueueConsumerConfig>,
     pub workflow_bindings: Vec<WorkflowBinding>,
+    /// `ai`: environment name and the service binding that carries calls.
+    pub ai_binding: Option<(String, String)>,
+    /// `send_email`: one entry per allowed From address.
+    pub send_email_bindings: Vec<SendEmailBinding>,
+    pub version_metadata: Option<VersionMetadataBinding>,
+    /// `limits`: `cpu_ms` and `subrequests` from the deployed config.
+    pub invocation_limits: Option<crate::WorkerInvocationLimits>,
     pub vars: Vec<(String, String)>,
     pub node: String,
     pub modules: Vec<(String, ModuleSource)>,

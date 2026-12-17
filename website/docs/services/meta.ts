@@ -17,5 +17,7 @@ export default defineMeta({
     "workflows",
     "cron-triggers",
     "static-assets",
+    "workers-ai",
+    "email",
   ],
 });

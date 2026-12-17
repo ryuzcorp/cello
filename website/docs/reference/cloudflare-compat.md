@@ -19,7 +19,7 @@ use. An unsupported feature that stays silent is a defect.
 
 | Service | Status | Differences |
 | --- | --- | --- |
-| [Workers](../services/workers.md) | **Yes** | No custom domains or TLS termination; `passThroughOnException()` has no effect; no Workers AI binding |
+| [Workers](../services/workers.md) | **Yes** | No custom domains or TLS termination; `passThroughOnException()` has no effect |
 | [Durable Objects](../services/durable-objects.md) | **Yes** | See the service page |
 | [Durable Object Facets](../services/durable-object-facets.md) | **Yes** | See the service page |
 | [Containers](../services/containers.md) | **Experimental** | See the service page |
@@ -32,11 +32,11 @@ use. An unsupported feature that stays silent is a defect.
 | [Workflows](../services/workflows.md) | **Yes** | See the service page |
 | [R2](../services/r2.md) | **Yes** | See the service page |
 | [Cache](../services/cache.md) | **Yes** | Per-node and in-memory; no `fetch()` integration; purge by URL, not by tag |
-| Workers AI | **No** | Not implemented |
+| [Workers AI](../services/workers-ai.md) | **Yes** | Service-backed `ai` binding; calls use the proxy wire `POST /ai/<action>` |
 | Vectorize | **No** | Not implemented |
 | Hyperdrive | **No** | Not implemented |
 | Browser Rendering | **No** | Not implemented |
-| Email Workers | **No** | Not implemented |
+| [Email](../services/email.md) | **Yes** | Outbound `send_email` through a service backend; no inbound `email` handler |
 | Python Workers | **No** | Not implemented (`.py` entry points are refused at deploy) |
 
 ## Runtime APIs
@@ -267,6 +267,10 @@ Known reflection-only differences:
 ### [Bindings](https://developers.cloudflare.com/workers/runtime-apis/bindings/)
 
 Only the binding types in the [services table](#services) are available.
+The `ai` binding (`run`, `models`, `toMarkdown`), the `send_email` binding
+with `cloudflare:email`'s `EmailMessage`, and the `version_metadata` binding
+are configured in Wrangler JSON; see [Workers AI](../services/workers-ai.md),
+[Email](../services/email.md), and the [configuration section](#wrangler-configuration).
 
 Every binding method converts its options argument the way workerd does: an
 absent or `null` argument means no options, any object is read for its
@@ -1259,6 +1263,7 @@ The accepted top-level keys:
 - `compatibility_date` and `compatibility_flags`
 - `durable_objects` and `migrations`
 - `assets`, `services`, `triggers`, and `vars`
+- `ai`, `send_email`, and `version_metadata`
 - `d1_databases`, `kv_namespaces`, `queues`, `workflows`, and
   `r2_buckets`
 - `worker_loaders` and `containers`
@@ -1267,10 +1272,33 @@ The accepted top-level keys:
 
 Any other top-level key, including `routes`, stops the deployment.
 
-`limits` holds one key, `cpu_ms`: the per-invocation CPU limit in whole
-milliseconds, from 1 to 300000 (workerd's 5 minute ceiling), defaulting to
-30000. Unknown `limits` sub-keys stop the deployment. See
-[Limitations](limits.md) for what happens past the limit.
+`limits` holds two keys:
+
+- `cpu_ms`: the per-invocation CPU limit in whole milliseconds, from 1 to
+  300000 (workerd's 5 minute ceiling), defaulting to 30000. Past it the event
+  fails with `Worker exceeded CPU limit of N ms`.
+- `subrequests`: the per-invocation cap on outgoing subrequests (global
+  `fetch()`, service-binding calls, and other host subrequest operations),
+  a positive integer up to 4294967295. The failed attempt counts too, and
+  past it the operation throws `Worker exceeded subrequest limit of N`.
+
+Unknown `limits` sub-keys stop the deployment. See [Limitations](limits.md)
+for what happens past the limit.
+
+`ai` is an object: `{ "binding": "AI", "service": "<script name>" }`. The
+service must be a deployed script; the binding calls it over HTTP on
+`https://<service>/ai/<action>` (`run`, `models`, `toMarkdown`) with JSON
+`{ "action", "model"?, "inputs", "options"?, "projectId"?, "aiToken"? }`,
+taking `projectId` and `aiToken` from the deployment's `__PROJECT_ID` and
+`__VOID_PROXY_TOKEN` vars when present. `send_email` is an array of
+`{ "name", "destination_address"?, "allowed_destination_addresses"?,
+"allowed_sender_addresses"?, "service" }` objects: the binding enforces the
+allow-lists locally with workerd's `email from ... not allowed` / `email to
+... not allowed` errors and delivers with `POST https://<service>/send` and
+JSON `{ "from", "to": [string], "raw": base64 }`; non-2xx rejects with the
+response's `error`/`message` (as `code`/`message`). `version_metadata` is
+`{ "binding", "id", "tag", "timestamp" }` and exposes `{ id, tag, timestamp }`
+on that binding name.
 
 `define` and `rules` go to the esbuild run. Each `define` value is a
 JavaScript expression, as in Wrangler. A rule `type` must be `Text`,

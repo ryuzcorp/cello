@@ -52,7 +52,7 @@ Cello serves plain HTTP; terminate TLS at your ingress proxy or load balancer. B
 | --- | --- |
 | Domains & TLS | Plain HTTP only; terminate TLS and route custom domains at your reverse proxy. |
 | `ctx.passThroughOnException()` | No-op (Cello has no CDN origin layer). |
-| Workers AI | Not supported (`ai` bindings and `CELLO_AI_*` env vars are rejected). |
+| Workers AI | Service-backed `ai` binding; see [Workers AI](/services/workers-ai). `CELLO_AI_*` env vars are rejected in favor of the config binding. |
 | Python Workers | Not supported (`.py` entry points are rejected at deploy). |
 
 See [Cloudflare compatibility](/reference/cloudflare-compat) for the full runtime matrix.
