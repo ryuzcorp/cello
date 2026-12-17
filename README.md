@@ -25,27 +25,6 @@ Every Durable Object becomes a **cell**: a single-writer actor with its own SQLi
 
 ---
 
-## Performance, Memory & Cost (`v0.5.1`)
-
-<p align="center">
-  <img src="website/public/cello-0.5.1-benchmarks.png" alt="Cello 0.5.1 speed, memory, and monthly fleet cost benchmarks vs celld 0.6.3, workerd, and Cloudflare Durable Objects" width="100%" />
-</p>
-
-| Property | Measured Result / Guarantee |
-| --- | --- |
-| **Concurrent SQLite DO writes (`c=16`)** | **`5,073 req/s`** (`8.70 ms` p99, RPO=0 output-gated) — **3.3×** throughput & **2.3×** lower p99 vs `celld 0.6.3`, **5.0×** throughput & **2.9×** lower p99 vs `workerd` |
-| **Single-client DO write / cold start (p99)** | **`4.16 ms`** p99 warm write (**2.2×** lower p99 vs `celld`) · **`23.0 ms`** p99 cold SQLite cell start (**−20%** p99 vs `celld`) |
-| **Stateless Worker throughput** | **`55,914 req/s`** on 1 thread (**+11%** vs `workerd`), **`128,699 req/s`** on 4 threads (`0.090 ms` c=1 p99) |
-| **Serving RSS & cell density** | **`62.1 MB`** idle (**−33%** vs `celld`, leaner than `workerd`); **`~0.38 MB/cell`** at 2,000 SQLite cells (~2,500 cells / 8 GB node) |
-| **Monthly fleet cost** | **`~$0.02/resident cell-month`** ($48 / 8 GB node) — **86× cheaper** at 1k cells, **216× cheaper** at 10k–100k cells vs Cloudflare DO |
-| **Fleet durable writes & failover** | `~25 ms` RPO=0 follower-replicated write; 10 nodes held 10,000 cells + 20,000 WebSockets with `~11 s` tail failover on 2-node loss |
-| **`workerd` parity** | **`420 / 420`** differential conformance cases (0 skips) passing directly against Cloudflare's `workerd 1.20261211.1` |
-| **Protocol verification** | TLA+ specification, millions of deterministic hostile-schedule seeds, and live VM `SIGKILL` chaos lab |
-
-Head-to-head benchmarks run on Linux x86_64 (AMD Ryzen AI MAX+ 395, release binaries, identical `wrangler.json` + SQLite Durable Object over loopback). Read the full methodology and tables in [Testing & benchmarks](https://cello.ryuzcorp.com/concepts/testing).
-
----
-
 ## Supported Cloudflare Services & APIs
 
 Unsupported bindings and flags are refused loudly at deploy time rather than failing silently in production.
@@ -82,6 +61,27 @@ Unsupported bindings and flags are refused loudly at deploy time rather than fai
 | **`BroadcastChannel`** | **Not supported** | Not implemented. |
 
 See the full API-by-API matrix in [Supported Services](https://cello.ryuzcorp.com/services) and [Cloudflare compatibility](https://cello.ryuzcorp.com/reference/cloudflare-compat).
+
+---
+
+## Performance, Memory & Cost (`v0.5.1`)
+
+<p align="center">
+  <img src="website/public/cello-0.5.1-benchmarks.png" alt="Cello 0.5.1 speed, memory, and monthly fleet cost benchmarks vs celld 0.6.3, workerd, and Cloudflare Durable Objects" width="100%" />
+</p>
+
+| Property | Measured Result / Guarantee |
+| --- | --- |
+| **Concurrent SQLite DO writes (`c=16`)** | **`5,073 req/s`** (`8.70 ms` p99, RPO=0 output-gated) — **3.3×** throughput & **2.3×** lower p99 vs `celld 0.6.3`, **5.0×** throughput & **2.9×** lower p99 vs `workerd` |
+| **Single-client DO write / cold start (p99)** | **`4.16 ms`** p99 warm write (**2.2×** lower p99 vs `celld`) · **`23.0 ms`** p99 cold SQLite cell start (**−20%** p99 vs `celld`) |
+| **Stateless Worker throughput** | **`55,914 req/s`** on 1 thread (**+11%** vs `workerd`), **`128,699 req/s`** on 4 threads (`0.090 ms` c=1 p99) |
+| **Serving RSS & cell density** | **`62.1 MB`** idle (**−33%** vs `celld`, leaner than `workerd`); **`~0.38 MB/cell`** at 2,000 SQLite cells (~2,500 cells / 8 GB node) |
+| **Monthly fleet cost** | **`~$0.02/resident cell-month`** ($48 / 8 GB node) — **86× cheaper** at 1k cells, **216× cheaper** at 10k–100k cells vs Cloudflare DO |
+| **Fleet durable writes & failover** | `~25 ms` RPO=0 follower-replicated write; 10 nodes held 10,000 cells + 20,000 WebSockets with `~11 s` tail failover on 2-node loss |
+| **`workerd` parity** | **`420 / 420`** differential conformance cases (0 skips) passing directly against Cloudflare's `workerd 1.20261211.1` |
+| **Protocol verification** | TLA+ specification, millions of deterministic hostile-schedule seeds, and live VM `SIGKILL` chaos lab |
+
+Head-to-head benchmarks run on Linux x86_64 (AMD Ryzen AI MAX+ 395, release binaries, identical `wrangler.json` + SQLite Durable Object over loopback). Read the full methodology and tables in [Testing & benchmarks](https://cello.ryuzcorp.com/concepts/testing).
 
 ---
 
