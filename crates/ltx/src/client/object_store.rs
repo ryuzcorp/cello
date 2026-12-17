@@ -990,57 +990,112 @@ impl ReplicaClient for ObjectStoreClient {
                 attributes,
                 ..Default::default()
             };
-            let mut upload = store
+            let upload = store
                 .put_multipart_opts(&key, options)
                 .await
                 .map_err(|e| Error::Other(format!("replica: upload to {key}: {e}").into()))?;
-            // Keep every fallible step inside one result. Otherwise, a new
-            // early return can leave completed parts in the storage service.
-            let upload_result: Result<()> = async {
-                let step = part_size.max(MULTIPART_THRESHOLD);
-                let mut offset = 0usize;
-                let mut inflight = futures_util::stream::FuturesUnordered::new();
-                let mut first_error: Option<Error> = None;
-                while offset < data.len() {
-                    let end = (offset + step).min(data.len());
-                    let chunk = data.slice(offset..end);
-                    offset = end;
-                    inflight.push(upload.put_part(PutPayload::from(chunk)));
-                    if inflight.len() >= 4 {
-                        if let Some(Err(e)) = inflight.next().await {
-                            first_error = Some(Error::Other(
-                                format!("replica: upload part to {key}: {e}").into(),
-                            ));
-                            break;
+            // Own the upload and in-flight part futures inside a Drop guard so
+            // cancellation (e.g. a final-sync deadline) or any part error
+            // always drains already-submitted parts and aborts the multipart
+            // upload in an owned task that outlives the caller.
+            struct MultipartCleanup {
+                state: Option<(
+                    Box<dyn object_store::MultipartUpload>,
+                    futures_util::stream::FuturesUnordered<object_store::UploadPart>,
+                    ObjPath,
+                )>,
+            }
+            impl MultipartCleanup {
+                async fn drain_and_abort(
+                    mut upload: Box<dyn object_store::MultipartUpload>,
+                    mut inflight: futures_util::stream::FuturesUnordered<object_store::UploadPart>,
+                    key: ObjPath,
+                ) {
+                    while inflight.next().await.is_some() {}
+                    if let Err(abort_error) = upload.abort().await {
+                        tracing::warn!(
+                            %abort_error,
+                            key = %key,
+                            "failed LTX multipart upload could not be aborted"
+                        );
+                    }
+                }
+
+                async fn abort_owned(
+                    upload: Box<dyn object_store::MultipartUpload>,
+                    inflight: futures_util::stream::FuturesUnordered<object_store::UploadPart>,
+                    key: ObjPath,
+                ) {
+                    #[allow(clippy::disallowed_methods)]
+                    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                        let task = handle.spawn(Self::drain_and_abort(upload, inflight, key));
+                        let _ = task.await;
+                    } else {
+                        Self::drain_and_abort(upload, inflight, key).await;
+                    }
+                }
+            }
+            impl Drop for MultipartCleanup {
+                fn drop(&mut self) {
+                    if let Some((upload, inflight, key)) = self.state.take() {
+                        #[allow(clippy::disallowed_methods)]
+                        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                            handle.spawn(Self::drain_and_abort(upload, inflight, key));
                         }
                     }
                 }
+            }
+            let mut guard = MultipartCleanup {
+                state: Some((
+                    upload,
+                    futures_util::stream::FuturesUnordered::new(),
+                    key.clone(),
+                )),
+            };
+            let step = part_size.max(MULTIPART_THRESHOLD);
+            let mut offset = 0usize;
+            let mut first_error: Option<Error> = None;
+            while offset < data.len() {
+                let end = (offset + step).min(data.len());
+                let chunk = data.slice(offset..end);
+                offset = end;
+                let (upload, inflight, _) = guard.state.as_mut().expect("multipart active");
+                inflight.push(upload.put_part(PutPayload::from(chunk)));
+                if inflight.len() >= 4 {
+                    if let Some(Err(e)) = inflight.next().await {
+                        first_error = Some(Error::Other(
+                            format!("replica: upload part to {key}: {e}").into(),
+                        ));
+                        break;
+                    }
+                }
+            }
+            if first_error.is_none() {
+                let (_, inflight, _) = guard.state.as_mut().expect("multipart active");
                 while let Some(res) = inflight.next().await {
                     if let Err(e) = res {
-                        if first_error.is_none() {
-                            first_error = Some(Error::Other(
-                                format!("replica: upload part to {key}: {e}").into(),
-                            ));
-                        }
+                        first_error = Some(Error::Other(
+                            format!("replica: upload part to {key}: {e}").into(),
+                        ));
+                        break;
                     }
                 }
-                if let Some(error) = first_error {
-                    return Err(error);
-                }
-                upload.complete().await.map_err(|e| {
-                    Error::Other(format!("replica: complete upload to {key}: {e}").into())
-                })?;
-                Ok(())
             }
-            .await;
-            if let Err(upload_error) = upload_result {
-                if let Err(abort_error) = upload.abort().await {
-                    tracing::warn!(
-                        %abort_error,
-                        key = %key,
-                        "failed LTX multipart upload could not be aborted"
-                    );
-                }
+            if let Some(error) = first_error {
+                let (upload, inflight, key) = guard.state.take().expect("multipart active");
+                MultipartCleanup::abort_owned(upload, inflight, key).await;
+                return Err(error);
+            }
+            let (mut upload, _empty, key) = guard.state.take().expect("multipart active");
+            if let Err(e) = upload.complete().await {
+                let upload_error =
+                    Error::Other(format!("replica: complete upload to {key}: {e}").into());
+                MultipartCleanup::abort_owned(
+                    upload,
+                    futures_util::stream::FuturesUnordered::new(),
+                    key,
+                )
+                .await;
                 return Err(upload_error);
             }
         }
@@ -1690,5 +1745,174 @@ mod tests {
             "sibling prefix foo2 must not match foo"
         );
         assert_eq!(foo_levels[0][0].min_txid, TXID(1));
+    }
+
+    #[tokio::test]
+    #[allow(clippy::disallowed_methods)]
+    async fn write_ltx_bytes_drains_and_aborts_multipart_even_when_caller_times_out() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        #[derive(Debug)]
+        struct StallingMultipart {
+            part_idx: AtomicUsize,
+            part3_gate: Arc<tokio::sync::Notify>,
+            part3_settled: Arc<AtomicBool>,
+            aborted: Arc<AtomicBool>,
+            aborted_notify: Arc<tokio::sync::Notify>,
+        }
+
+        #[async_trait::async_trait]
+        impl object_store::MultipartUpload for StallingMultipart {
+            fn put_part(&mut self, _data: PutPayload) -> object_store::UploadPart {
+                let idx = self.part_idx.fetch_add(1, Ordering::SeqCst);
+                let gate = self.part3_gate.clone();
+                let settled = self.part3_settled.clone();
+                Box::pin(async move {
+                    match idx {
+                        0 => Ok(()),
+                        1 => Err(object_store::Error::Generic {
+                            store: "test",
+                            source: "part 2 failed".into(),
+                        }),
+                        _ => {
+                            gate.notified().await;
+                            settled.store(true, Ordering::SeqCst);
+                            Ok(())
+                        }
+                    }
+                })
+            }
+
+            async fn complete(&mut self) -> object_store::Result<object_store::PutResult> {
+                Err(object_store::Error::Generic {
+                    store: "test",
+                    source: "unexpected complete".into(),
+                })
+            }
+
+            async fn abort(&mut self) -> object_store::Result<()> {
+                self.aborted.store(true, Ordering::SeqCst);
+                self.aborted_notify.notify_waiters();
+                Ok(())
+            }
+        }
+
+        #[derive(Debug)]
+        struct StallingMultipartStore {
+            part3_gate: Arc<tokio::sync::Notify>,
+            part3_settled: Arc<AtomicBool>,
+            aborted: Arc<AtomicBool>,
+            aborted_notify: Arc<tokio::sync::Notify>,
+        }
+
+        impl std::fmt::Display for StallingMultipartStore {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "StallingMultipartStore")
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl ObjectStore for StallingMultipartStore {
+            async fn put_opts(
+                &self,
+                _location: &ObjPath,
+                _payload: PutPayload,
+                _opts: PutOptions,
+            ) -> object_store::Result<object_store::PutResult> {
+                unimplemented!()
+            }
+            async fn put_multipart_opts(
+                &self,
+                _location: &ObjPath,
+                _opts: PutMultipartOptions,
+            ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+                Ok(Box::new(StallingMultipart {
+                    part_idx: AtomicUsize::new(0),
+                    part3_gate: self.part3_gate.clone(),
+                    part3_settled: self.part3_settled.clone(),
+                    aborted: self.aborted.clone(),
+                    aborted_notify: self.aborted_notify.clone(),
+                }))
+            }
+            async fn get_opts(
+                &self,
+                _location: &ObjPath,
+                _options: GetOptions,
+            ) -> object_store::Result<object_store::GetResult> {
+                unimplemented!()
+            }
+            async fn delete(&self, _location: &ObjPath) -> object_store::Result<()> {
+                unimplemented!()
+            }
+            fn list(
+                &self,
+                _prefix: Option<&ObjPath>,
+            ) -> futures_util::stream::BoxStream<
+                'static,
+                object_store::Result<object_store::ObjectMeta>,
+            > {
+                unimplemented!()
+            }
+            async fn list_with_delimiter(
+                &self,
+                _prefix: Option<&ObjPath>,
+            ) -> object_store::Result<object_store::ListResult> {
+                unimplemented!()
+            }
+            async fn copy(&self, _from: &ObjPath, _to: &ObjPath) -> object_store::Result<()> {
+                unimplemented!()
+            }
+            async fn copy_if_not_exists(
+                &self,
+                _from: &ObjPath,
+                _to: &ObjPath,
+            ) -> object_store::Result<()> {
+                unimplemented!()
+            }
+        }
+
+        let part3_gate = Arc::new(tokio::sync::Notify::new());
+        let part3_settled = Arc::new(AtomicBool::new(false));
+        let aborted = Arc::new(AtomicBool::new(false));
+        let aborted_notify = Arc::new(tokio::sync::Notify::new());
+        let store: Arc<dyn ObjectStore> = Arc::new(StallingMultipartStore {
+            part3_gate: part3_gate.clone(),
+            part3_settled: part3_settled.clone(),
+            aborted: aborted.clone(),
+            aborted_notify: aborted_notify.clone(),
+        });
+        let client = ObjectStoreClient::with_store(
+            ObjectStoreConfig {
+                bucket: "b".into(),
+                path: "p".into(),
+                part_size: MULTIPART_THRESHOLD as u64,
+                ..Default::default()
+            },
+            store,
+        );
+        // 15 MiB payload = 3 parts (5 MiB each).
+        let mut payload = vec![0u8; MULTIPART_THRESHOLD * 3];
+        let header = sample_ltx_bytes(1, 1);
+        payload[..header.len()].copy_from_slice(&header);
+
+        // Caller times out while part 3 is still pending.
+        let timed_out = tokio::time::timeout(
+            std::time::Duration::from_millis(50),
+            client.write_ltx_bytes(0, TXID(1), TXID(1), bytes::Bytes::from(payload)),
+        )
+        .await;
+        assert!(timed_out.is_err(), "caller must time out on stalled part 3");
+        assert!(
+            !aborted.load(Ordering::SeqCst),
+            "abort must wait until pending part 3 settles"
+        );
+
+        // Release part 3: owned cleanup task must finish draining and call abort().
+        part3_gate.notify_waiters();
+        tokio::time::timeout(std::time::Duration::from_secs(2), aborted_notify.notified())
+            .await
+            .expect("owned cleanup task must abort after part 3 settles");
+        assert!(part3_settled.load(Ordering::SeqCst));
+        assert!(aborted.load(Ordering::SeqCst));
     }
 }

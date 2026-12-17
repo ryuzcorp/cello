@@ -1299,7 +1299,7 @@ impl Bucket {
             attributes: default_content_type_attributes(&key),
             ..PutMultipartOptions::default()
         };
-        let mut upload = this
+        let upload = this
             .store
             .put_multipart_opts(&Path::from(key.as_str()), options)
             .await
@@ -1310,9 +1310,36 @@ impl Bucket {
                     this.name
                 )
             })?;
-        let mut inflight = futures_util::stream::FuturesUnordered::new();
+        struct BucketMultipartCleanup {
+            state: Option<(
+                Box<dyn object_store::MultipartUpload>,
+                futures_util::stream::FuturesUnordered<object_store::UploadPart>,
+            )>,
+        }
+        impl BucketMultipartCleanup {
+            fn spawn_abort(
+                mut upload: Box<dyn object_store::MultipartUpload>,
+                mut inflight: futures_util::stream::FuturesUnordered<object_store::UploadPart>,
+            ) -> crate::asyncrt::TaskHandle<()> {
+                crate::asyncrt::spawn(async move {
+                    while inflight.next().await.is_some() {}
+                    let _ = upload.abort().await;
+                })
+            }
+        }
+        impl Drop for BucketMultipartCleanup {
+            fn drop(&mut self) {
+                if let Some((upload, inflight)) = self.state.take() {
+                    Self::spawn_abort(upload, inflight).detach();
+                }
+            }
+        }
+        let mut guard = BucketMultipartCleanup {
+            state: Some((upload, futures_util::stream::FuturesUnordered::new())),
+        };
         let mut first_error: Option<anyhow::Error> = None;
         for chunk in body.chunks(MULTIPART_PART_BYTES) {
+            let (upload, inflight) = guard.state.as_mut().expect("multipart active");
             inflight.push(upload.put_part(chunk.to_vec().into()));
             if inflight.len() >= 4 {
                 if let Some(Err(error)) = inflight.next().await {
@@ -1325,21 +1352,25 @@ impl Bucket {
                 }
             }
         }
-        while let Some(res) = inflight.next().await {
-            if let Err(error) = res {
-                if first_error.is_none() {
+        if first_error.is_none() {
+            let (_, inflight) = guard.state.as_mut().expect("multipart active");
+            while let Some(res) = inflight.next().await {
+                if let Err(error) = res {
                     first_error = Some(anyhow!(error).context(format!(
                         "write part {}://{}/{key}",
                         this.scheme(),
                         this.name
                     )));
+                    break;
                 }
             }
         }
         if let Some(error) = first_error {
-            let _ = upload.abort().await;
+            let (upload, inflight) = guard.state.take().expect("multipart active");
+            let _ = BucketMultipartCleanup::spawn_abort(upload, inflight).await;
             return Err(error);
         }
+        let (mut upload, _empty) = guard.state.take().expect("multipart active");
         if let Err(error) = upload.complete().await.with_context(|| {
             format!(
                 "complete multipart upload {}://{}/{key}",
@@ -1349,7 +1380,11 @@ impl Bucket {
         }) {
             // Best effort: the upload already failed; do not leave its
             // parts behind.
-            let _ = upload.abort().await;
+            let _ = BucketMultipartCleanup::spawn_abort(
+                upload,
+                futures_util::stream::FuturesUnordered::new(),
+            )
+            .await;
             return Err(error);
         }
         Ok(())

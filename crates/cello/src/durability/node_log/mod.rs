@@ -1485,23 +1485,36 @@ fn wal_segment_id(name: &str) -> Option<u64> {
         .ok()
 }
 
+enum WalSegmentScan {
+    Clean(u64),
+    Corrupt,
+    ReadError,
+}
+
 /// Inspect a closed WAL segment to determine its highest committed sequence
-/// number. Returns `None` if the file cannot be read or contains any torn or
-/// corrupt bytes so incomplete evidence is never reclaimed.
-fn wal_segment_max_seq(filesystem: &dyn cello_ltx::FileSystem, path: &Path) -> Option<u64> {
-    let bytes = filesystem.read(path).ok()?;
+/// number. Distinguishes transient read errors (retryable on the next GC pass)
+/// from corrupt/torn bytes (retained on disk as incomplete evidence without
+/// rescanning).
+fn wal_segment_max_seq(filesystem: &dyn cello_ltx::FileSystem, path: &Path) -> WalSegmentScan {
+    let bytes = match filesystem.read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return WalSegmentScan::Clean(0);
+        }
+        Err(_) => return WalSegmentScan::ReadError,
+    };
     let mut offset = 0_usize;
     let mut max_seq = 0_u64;
     while offset + 8 <= bytes.len() {
         let magic = &bytes[offset..offset + 4];
         if magic == [0, 0, 0, 0] {
             if bytes[offset..].iter().any(|&b| b != 0) {
-                return None;
+                return WalSegmentScan::Corrupt;
             }
-            return Some(max_seq);
+            return WalSegmentScan::Clean(max_seq);
         }
         if magic != WAL_SEGMENT_MAGIC {
-            return None;
+            return WalSegmentScan::Corrupt;
         }
         let len = u32::from_le_bytes([
             bytes[offset + 4],
@@ -1511,18 +1524,20 @@ fn wal_segment_max_seq(filesystem: &dyn cello_ltx::FileSystem, path: &Path) -> O
         ]) as usize;
         let end = offset.saturating_add(8).saturating_add(len);
         if len == 0 || end > bytes.len() {
-            return None;
+            return WalSegmentScan::Corrupt;
         }
-        let batch = decode_committed_batch(&bytes[offset + 8..end]).ok()?;
+        let Ok(batch) = decode_committed_batch(&bytes[offset + 8..end]) else {
+            return WalSegmentScan::Corrupt;
+        };
         if let Some(last) = batch.entries.last() {
             max_seq = max_seq.max(last.seq);
         }
         offset = end;
     }
     if bytes[offset..].iter().any(|&b| b != 0) {
-        return None;
+        return WalSegmentScan::Corrupt;
     }
-    Some(max_seq)
+    WalSegmentScan::Clean(max_seq)
 }
 
 fn sync_directory_chain(
@@ -2147,6 +2162,7 @@ impl FollowerStore {
                     Err(error) => return Err(error.into()),
                 };
                 let mut any_legacy_left = false;
+                let mut any_read_error = false;
                 for item in read {
                     let Some(name) = item.file_name.to_str() else {
                         continue;
@@ -2158,11 +2174,17 @@ impl FollowerStore {
                         {
                             continue;
                         }
-                        if let Some(max_seq) =
-                            wal_segment_max_seq(self.filesystem.as_ref(), &item.path)
-                        {
-                            if max_seq > seq || !removed(&item.path) {
-                                wal.sealed.push((item.path, max_seq));
+                        match wal_segment_max_seq(self.filesystem.as_ref(), &item.path) {
+                            WalSegmentScan::Clean(max_seq) => {
+                                if max_seq > seq || !removed(&item.path) {
+                                    wal.sealed.push((item.path, max_seq));
+                                }
+                            }
+                            WalSegmentScan::Corrupt => {
+                                // Retain corrupt segments on disk without deleting them.
+                            }
+                            WalSegmentScan::ReadError => {
+                                any_read_error = true;
                             }
                         }
                     } else if let Some(stem) = name.strip_suffix(".entry") {
@@ -2183,7 +2205,7 @@ impl FollowerStore {
                         }
                     }
                 }
-                wal.scanned_for_gc = true;
+                wal.scanned_for_gc = !any_read_error;
                 wal.has_legacy_files = any_legacy_left;
                 return Ok(());
             }
