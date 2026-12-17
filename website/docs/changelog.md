@@ -1,7 +1,33 @@
 ---
 title: Changelog
-description: What shipped in each Cello release, from v0.6.3-ryuzcorp.4 to v0.5.0.
+description: What shipped in each Cello release, from v0.6.3-ryuzcorp.4 to v0.5.1.
 ---
+
+## v0.5.1
+
+0.5.1 delivers end-to-end runtime performance (#405), node/fleet memory-footprint reductions (#406), workspace crate modularization, and 420/420 `workerd-diff` conformance parity with zero skips. No breaking configuration, storage format, or wire protocol changes.
+
+### Performance & latency (#405)
+
+- **Durable write & replication path.** Preallocated follower WAL writes, default framed stream transport, lease-renewal coalescing, HEAD ETag verification on bucket reads, parallel failover recovery, and 1-RTT `release_owner` handoffs cut end-to-end write and failover latency while preserving RPO=0 output gating and monotonic epoch fencing.
+- **V8 isolate & hot crate optimization.** Pre-baked V8 startup snapshot, shared V8 bytecode caching, zero-copy host-to-JS buffer boundaries, and `opt-level = 3` on hot runtime and storage crates (`cello-logic`, `cello-ltx`, SQLite/V8 bindings) speed up both warm requests and cold cell activation.
+- **Head-to-head release benchmarks (Linux x86_64, AMD Ryzen AI MAX+ 395, loopback):**
+  - Concurrent SQLite Durable Object writes (`c=16`, RPO=0 output-gated): **5,073 req/s** (`2.45 ms` p50) — **3.3×** `celld 0.6.3` (`1,519 req/s`) and **5.0×** `workerd` (`1,016 req/s`).
+  - Single-client SQLite DO write (`c=1`): **1.40 ms** p50 (**3.5×** faster than `celld 0.6.3`'s `4.89 ms`).
+  - Cold SQLite cell activation (50 fresh DOs): **8.66 ms** p50 (**2.2×** faster than `celld 0.6.3`'s `19.21 ms`).
+  - Stateless Worker throughput: **55,914 req/s** on 1 thread (`+11%` vs `workerd`'s `50,356 req/s`), **128,699 req/s** on 4 threads (`0.026 ms` p50).
+  - Warm DO SQLite read (`c=1`): **0.095 ms** p50 (**1.37×** faster than `workerd`'s `0.130 ms`).
+
+### Memory & fleet density (#406)
+
+- **Node & allocator memory bounds.** Bounded allocator arenas with immediate dirty-page purge (`jemalloc` / glibc), cgroup-aware worker-thread and pool sizing, and idle cohosted service scale-to-zero drop idle serving RSS to **62.1 MB** (**−33%** vs `celld 0.6.3`'s `92.7 MB`, and leaner than `workerd`'s `66.7 MB`).
+- **Isolate, SQLite & LTX footprint.** 4-bit snapshot page deduplication, shared external ASCII module strings, byte-capped V8 code cache, immediate cell-isolate and generation reaping, compact `PageMap` and bitset `HydratedSet`, streaming restore, and bounded durability maps with `State::cells` pruning reduce serving RSS by **11%–21%** across 100–500 resident SQLite cells vs `celld 0.6.3` and hold **~0.38 MB/cell** at 2,000 resident SQLite cells (~2,500 resident cells per 8 GB node, `~$0.02/resident cell-month`).
+
+### Architecture & verification
+
+- **Workspace crate modularization.** Extracted three decoupled crates (~6,000 LOC) out of `crates/cello`: `crates/security` (`cello-security`: Linux Landlock hardening, operator token auth, Wasm builtin inspection), `crates/net` (`cello-net`: TLS roots, header-bytes, egress filtering, WebSocket client), and `crates/cache` (`cello-cache`: Workers Cache API store).
+- **`workerd-diff` conformance.** **420 / 420** differential test cases passing with zero skips against pinned `workerd 1.20261211.1`.
+- **Engine manifest.** Re-stamped `website/docs/reference/engine-manifest.json` to `cello_version: "0.5.1"` (no manifest schema changes).
 
 ## v0.5.0
 

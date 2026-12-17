@@ -1,16 +1,16 @@
 ---
 title: Testing & benchmarks
-description: How Cello verifies Cloudflare API compatibility, formally model-checks coordination, runs deterministic fault simulation, and measures tail latency.
+description: How Cello verifies Cloudflare API compatibility, formally model-checks coordination, runs deterministic fault simulation, and benchmarks speed, memory, and fleet cost.
 ---
 
-Cello verifies its three core promises—**RPO=0 durability**, **single-writer cell ownership**, and **Cloudflare Workers compatibility**—across four independent layers of testing.
+Cello verifies its three core promises—**RPO=0 durability**, **single-writer cell ownership**, and **Cloudflare Workers compatibility**—across four independent layers of testing, plus head-to-head release benchmarks against `celld` and Cloudflare's `workerd`.
 
 ## 1. Dual-runtime conformance (`workerd-diff`)
 
-Cello runs the same Workers and Durable Objects test programs against both **Cloudflare's `workerd`** and **Cello**, asserting identical outputs. Because `workerd` is the reference oracle, expectations never drift toward Cello's implementation.
+Cello runs the same Workers and Durable Objects test programs against both **Cloudflare's `workerd`** (pinned to `1.20261211.1`) and **Cello**, asserting identical outputs. Because `workerd` is the reference oracle, expectations never drift toward Cello's implementation.
 
 The suite covers:
-- **311 / 311** `workerd-diff` compatibility tests across Workers, Durable Objects, SQL, KV, streams, alarms, WebSockets, and web globals
+- **420 / 420** `workerd-diff` compatibility tests (zero skips) across Workers, Durable Objects, SQL, KV, streams, alarms, WebSockets, Web Crypto, Fetch, RPC, Worker Loader, and web globals
 - Ported `workerd` Durable Objects contract tests and Web Platform Tests
 - Full-binary release replay across storage, SQL, alarms, streams, WebSockets, and lifecycle transitions
 
@@ -50,11 +50,47 @@ Simulation cannot catch real S3 tail latency, kernel page behavior, or V8 memory
 
 Every verification sweep records zero body faults, zero status faults, and zero lost acknowledged messages.
 
-## Measured tail performance
+## 0.5.1 head-to-head benchmarks (`Cello 0.5.1` vs `celld 0.6.3` vs `workerd`)
+
+![Cello 0.5.1 speed, memory, and fleet cost benchmarks](/cello-0.5.1-benchmarks.svg)
+
+Measured head-to-head on Linux x86_64 (AMD Ryzen AI MAX+ 395, release binaries, identical `wrangler.json` + SQLite Durable Object app over HTTP/1.1 keep-alive loopback; `workerd 2026-12-11` / `v8 16.0.141.12`, `celld 0.6.3`, `Cello 0.5.1`):
+
+### Throughput & latency
+
+| Benchmark | Cello 0.5.1 | celld 0.6.3 | workerd (2026-12-11) | Cello vs peers |
+| --- | --- | --- | --- | --- |
+| **Concurrent SQLite DO writes (`c=16`, 1t)** | **5,073 req/s** (`2.45 ms` p50 / `8.70 ms` p99) | 1,519 req/s (`9.76 ms` p50 / `20.0 ms` p99) | 1,016 req/s (`15.1 ms` p50 / `25.2 ms` p99) | **3.3×** vs `celld`, **5.0×** vs `workerd` |
+| **Single-client SQLite DO write (`c=1`, 1t)** | **1.40 ms** p50 (`4.16 ms` p99) | 4.89 ms p50 (`9.35 ms` p99) | 1.09 ms p50 (`1.63 ms` p99) | **3.5× faster** p50 vs `celld` |
+| **Cold SQLite cell start (50 fresh DOs, 1t)** | **8.66 ms** p50 (`22.96 ms` p99) | 19.21 ms p50 (`28.58 ms` p99) | 7.40 ms p50 (`19.50 ms` p99) | **2.2× faster** p50 vs `celld` |
+| **Warm DO SQLite read (`c=1`, 1t)** | **0.095 ms** p50 (`0.339 ms` p99) | 0.076 ms p50 | 0.130 ms p50 | **1.37× faster** p50 vs `workerd` |
+| **Stateless Worker (`c=32`, 1t / 4t)** | **55,914** / **128,699 req/s** (`0.026 ms` p50) | 73,101 / 161,519 req/s | 50,356 req/s (1t) | **+11%** vs `workerd` (1t) |
+
+### Serving process RSS (`VmRSS`, 4-thread serving process)
+
+| Resident SQLite cells | Cello 0.5.1 | celld 0.6.3 | workerd (single-node, no LTX) | Cello vs `celld 0.6.3` |
+| --- | --- | --- | --- | --- |
+| **Idle (0 cells)** | **62.1 MB** | 92.7 MB | 66.7 MB | **−33%** (leaner than `workerd`) |
+| **100 resident cells** | **159.1 MB** | 195.6 MB | 99.5 MB | **−19%** |
+| **250 resident cells** | **188.9 MB** | 240.1 MB | 132.7 MB | **−21%** |
+| **500 resident cells** | **291.4 MB** | 328.0 MB | 170.7 MB | **−11%** |
+| **2,000 resident cells** | **831.3 MB** (`~0.38 MB/cell`) | 758.1 MB | 320.8 MB | Conservative ~2,500 cells / 8 GB node |
+
+### Base monthly fleet cost vs Cloudflare Durable Objects
+
+Comparing $48 / 8 GB commodity Linux nodes capped at a conservative **2,500 resident cells/node** (`~$0.02/resident cell-month`; inactive cells sit in object storage at `~0` bucket ops) against Cloudflare Workers Paid (`$5/mo` + `$4.15/resident cell-month`), excluding application traffic/write fees:
+
+| Resident fleet size | Cello 0.5.1 ($48 / 8 GB nodes) | Cloudflare Durable Objects | Savings |
+| --- | --- | --- | --- |
+| **1,000 cells** | **$48 / mo** (1 node) | $4,155 / mo | **86× cheaper** |
+| **10,000 cells** | **$192 / mo** (4 nodes) | $41,505 / mo | **216× cheaper** |
+| **100,000 cells** | **$1,920 / mo** (40 nodes) | $415,005 / mo | **216× cheaper** |
+
+## Fleet lab tail performance
 
 | Metric | Measurement | Notes |
 | --- | --- | --- |
-| **Warm resident read** | `~7 ms` p99 | Local execution with zero bucket I/O (fixed-host benchmark). |
+| **Warm resident read** | `~7 ms` p99 | Local execution with zero bucket I/O (fixed-host fleet benchmark). |
 | **RPO=0 fleet write** | `~25 ms` p99 | Replicated to peer follower disk in a 2+ node lab fleet. |
 | **RPO=0 bucket write** | `~600 ms` | Direct single-node object store round trip; concurrent cell writes share one upload. |
 | **Contended epoch claims** | `0` violations | 500 concurrent claimants, 5,500 claim attempts on the same cells. |

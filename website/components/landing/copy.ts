@@ -55,68 +55,89 @@ export const PIPELINE_STAGES: PipelineStage[] = [
 
 export const DIRECTORY_GROUPS: DirectoryGroup[] = [
   {
-    title: "Compute & Actors",
+    title: "Compute, AI & Actors",
     items: [
       {
         name: "Durable Objects (SQLite & KV)",
         desc: "Single-writer actors with SQL, KV, alarms, transactions, and blockConcurrencyWhile().",
         href: "/services/durable-objects",
+        badge: "Full",
       },
       {
-        name: "Workers & Cross-Isolate RPC",
-        desc: "V8 isolates, RPC stubs/streams, limits.cpu_ms, HTMLRewriter, TCP sockets, Wasm.",
+        name: "Workers, RPC & Web APIs",
+        desc: "V8 isolates, RPC stubs/streams, Fetch, Streams, Web Crypto, HTMLRewriter, TCP sockets, Wasm.",
         href: "/services/workers",
+        badge: "Full",
       },
       {
         name: "WebSocket Hibernation",
         desc: "Hold thousands of idle sockets per node; pre-accept attachments survive deploys.",
         href: "/services/durable-objects",
+        badge: "Full",
       },
       {
         name: "Dynamic Workers & Facets",
         desc: "Load Worker bundles dynamically via env.LOADER and nest Durable Object Facets.",
         href: "/services/dynamic-workers",
+        badge: "Full",
       },
       {
-        name: "Containers & Python Workers",
-        desc: "OCI containers (experimental) and Pyodide fetch handlers (partial).",
+        name: "Workers AI & Outbound Email",
+        desc: "Workerd-shaped ai binding (run, models, toMarkdown) and send_email via cohosted proxy services.",
+        href: "/services/workers-ai",
+        badge: "Service-backed",
+      },
+      {
+        name: "Containers",
+        desc: "Run OCI containers alongside Durable Objects via Docker/Podman with network fencing.",
         href: "/services/containers",
-        badge: "partial",
+        badge: "Experimental",
       },
     ],
   },
   {
-    title: "Storage & Messaging",
+    title: "Storage, Messaging & Node",
     items: [
       {
         name: "D1 Databases",
         desc: "Shared SQLite databases with prepared statements, batches, and Wrangler-matched CLI.",
         href: "/services/d1",
+        badge: "Full",
       },
       {
         name: "KV Namespaces",
         desc: "Dedicated runtime cells with expiration, metadata, and cursor listings.",
         href: "/services/kv",
+        badge: "Full",
       },
       {
         name: "R2 Object Storage",
         desc: "S3-compatible object binding with multipart uploads, range reads, and opaque cursors.",
         href: "/services/r2",
+        badge: "Full",
       },
       {
         name: "Queues, Workflows & Cron",
         desc: "Batch consumers, dead-letter queues with redrive, multi-step workflows, and cron.",
         href: "/services/queues",
+        badge: "Full",
       },
       {
         name: "Cache API & Static Assets",
-        desc: "Per-node or deployment-scoped caches.default plus static file serving.",
+        desc: "Per-node in-memory caches.default / named caches plus static file & SPA serving.",
         href: "/services/cache",
+        badge: "Full",
+      },
+      {
+        name: "Node.js Compatibility",
+        desc: "nodejs_compat / v2 core modules (crypto, buffer, stream, fs /bundle+/tmp, events, zlib, util).",
+        href: "/reference/cloudflare-compat#nodejs-compatibility",
+        badge: "Partial",
       },
     ],
   },
   {
-    title: "Fleet & Hardening (+136 patches)",
+    title: "Fleet, Speed & Hardening",
     items: [
       {
         name: "Zero-control-plane clustering",
@@ -124,24 +145,29 @@ export const DIRECTORY_GROUPS: DirectoryGroup[] = [
         href: "/guides/run-fleet",
       },
       {
-        name: "Staged activation & cello invoke",
-        desc: "Upload with --no-activate, run migrations against live bindings, flip atomically.",
+        name: "Staged activation & secrets",
+        desc: "Upload with --no-activate, run cello invoke against live bindings, manage cello secret.",
         href: "/guides/staged-versions",
       },
       {
         name: "Fail-closed isolation",
-        desc: "Declared-binding enforcement, socket ownership tokens, non-dumpable serving process.",
+        desc: "Declared-binding enforcement, Landlock deploys, CELLO_EGRESS=public, operator tokens.",
         href: "/concepts/security-boundary",
       },
       {
-        name: "Landlock deploys & egress policy",
-        desc: "Confined esbuild reads, CELLO_EGRESS=public filtering, operator bearer token.",
-        href: "/guides/security",
+        name: "0.5.1 speed & memory density",
+        desc: "5,073 DO writes/s (3.3× celld), 62 MB idle RSS, ~0.38 MB/cell (~$0.02/cell-month).",
+        href: "/concepts/testing",
       },
       {
         name: "OTLP telemetry & S3 cost cuts",
         desc: "OpenTelemetry traces/logs, same-epoch dormant resume, lazy L0 handoffs, s3bench.",
         href: "/guides/telemetry",
+      },
+      {
+        name: "CPU & subrequest limits",
+        desc: "Per-invocation limits.cpu_ms watchdog, limits.subrequests cap, version_metadata.",
+        href: "/reference/limits",
       },
     ],
   },
@@ -149,54 +175,54 @@ export const DIRECTORY_GROUPS: DirectoryGroup[] = [
 
 export const TAIL_LEDGER: TailLedgerRow[] = [
   {
-    measurement: "Warm resident read (p99)",
-    result: "~7 ms",
-    condition: "Local SQLite on resident cell, 0 bucket calls (fixed-host measurement)",
+    measurement: "Concurrent DO SQLite writes (c=16)",
+    result: "5,073 req/s",
+    condition: "2.45 ms p50 RPO=0 output-gated (3.3× celld 0.6.3, 5.0× workerd; Linux x86_64)",
+  },
+  {
+    measurement: "Single-client DO write / cold start",
+    result: "1.40 / 8.66 ms",
+    condition: "p50 warm write (3.5× vs celld) & cold SQLite cell activation (2.2× vs celld)",
+  },
+  {
+    measurement: "Stateless Worker throughput",
+    result: "128.7k req/s",
+    condition: "4 threads (55.9k req/s on 1t, +11% vs workerd; 0.026 ms p50)",
+  },
+  {
+    measurement: "Serving RSS & cell density",
+    result: "62 MB / 0.38 MB",
+    condition: "62.1 MB idle (−33% vs celld, leaner than workerd); ~2,500 cells / 8 GB (~$0.02/cell-mo)",
   },
   {
     measurement: "Fleet durable write (RPO=0)",
     result: "~25 ms",
-    condition: "2+ nodes replicating to follower disks; bucket upload races behind",
+    condition: "2+ nodes replicating to follower disks; bucket LTX upload races behind",
   },
   {
-    measurement: "Single-node durable write",
-    result: "~600 ms",
-    condition: "1-node fallback proving each write directly against object storage",
-  },
-  {
-    measurement: "Tail failover recovery",
-    result: "~11 s",
-    condition: "2 of 10 nodes (4 vCPU, 8 GB) stopped under 10,000 cells + 20,000 WebSockets",
-  },
-  {
-    measurement: "Resident density & cost",
-    result: "~1,000 / 8 GB",
-    condition: "~$0.05/cell/month on commodity VMs; inactive cells sit in object storage",
-  },
-  {
-    measurement: "Epoch contention stress",
-    result: "0 violations",
-    condition: "500 concurrent claimants, 5,500 ownership attempts on the same cells",
+    measurement: "Tail failover & epoch stress",
+    result: "~11 s / 0 faults",
+    condition: "2 of 10 nodes killed under 10k cells + 20k WebSockets; 5,500 contended claims",
   },
 ];
 
 export const VERIFY_STACK = [
   {
-    title: "311 / 311 workerd differential tests",
-    desc: "Identical Workers and Durable Objects programs run on Cloudflare's workerd and Cello. Bodies, headers, streams, and edge errors must agree.",
-    href: "/concepts/testing#run-the-same-program-on-two-runtimes",
+    title: "420 / 420 workerd differential tests",
+    desc: "Identical Workers and Durable Objects programs run on Cloudflare's workerd (1.20261211.1) and Cello with zero skips. Bodies, headers, streams, and edge errors must agree.",
+    href: "/concepts/testing#1-dual-runtime-conformance-workerd-diff",
     link: "Differential suite",
   },
   {
     title: "TLA+ & hostile-schedule simulation",
     desc: "The sans-I/O coordination protocol is model-checked in TLA+ and driven across millions of seeded schedules with clock drift, CAS races, and mid-await crashes.",
-    href: "/concepts/testing#drive-the-protocol-with-hostile-schedules",
+    href: "/concepts/testing#2-formal-verification-tla",
     link: "Protocol verification",
   },
   {
     title: "Live VM chaos lab",
     desc: "Every release faces SIGKILL mid-write with local disks deleted, frozen owners, bucket 429 throttling, and full host stops — zero lost acknowledged writes.",
-    href: "/concepts/testing#break-live-fleets",
+    href: "/concepts/testing#4-live-fleet-chaos-lab",
     link: "Chaos test scenarios",
   },
 ];
@@ -208,7 +234,7 @@ export const FAQ_ITEMS: Array<[string, string]> = [
   ],
   [
     "How is Cello different from upstream denoland/celld?",
-    "Cello is an actively maintained continuation of denoland/celld carrying 136 patches: Workers Cache API, fail-closed binding and socket isolation, Landlock-confined deploys, staged activation with cello invoke, OTLP telemetry, per-invocation CPU limits, S3 request-cost cuts, same-epoch dormant resume, and 311 workerd-diff conformance cases.",
+    "Cello is an actively maintained continuation of denoland/celld delivering 3.3× faster concurrent SQLite Durable Object writes, 33% lower idle serving RSS, Workers Cache API, service-backed Workers AI and outbound Email, deploy-time secrets, fail-closed binding and socket isolation, Landlock-confined deploys, staged activation with cello invoke, OTLP telemetry, per-invocation CPU and subrequest limits, and 420/420 workerd-diff conformance cases.",
   ],
   [
     "Which object stores work — and which do not?",

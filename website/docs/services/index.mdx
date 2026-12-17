@@ -1,11 +1,61 @@
 ---
 title: Services
-description: Supported Cloudflare Workers APIs and bindings in Cello, organized by capability.
+description: Supported Cloudflare Workers APIs and bindings in Cello, organized by capability and support level.
 ---
 
-Cello implements the core Cloudflare Workers platform APIs from a single binary and a single object storage bucket. Every service page below includes a runnable `wrangler.jsonc` example and notes every difference from Cloudflare.
+Cello implements the core Cloudflare Workers platform APIs from a single binary and a single object storage bucket. Every service page below includes a runnable `wrangler.jsonc` example and documents every difference from Cloudflare. Unsupported bindings or flags are refused loudly at deploy time.
 
-## Compute
+## Supported Cloudflare services
+
+Support levels:
+- **Full** — Implemented with Cloudflare/Wrangler-compatible APIs and verified against `workerd` (`420/420` `workerd-diff` cases); any bounded self-hosted differences are documented on the service page.
+- **Service-backed** — Implemented with workerd-shaped bindings routed through a cohosted Worker service you deploy (no Cloudflare cloud dependency).
+- **Partial** — Core subset implemented; unsupported modules or sub-features fail explicitly.
+- **Experimental** — Working implementation whose config or host interface may evolve.
+- **Not supported** — Refused loudly at deploy time or first use.
+
+| Cloudflare service | Support | What is covered & key differences |
+| --- | --- | --- |
+| [Workers](/services/workers) | **Full** | V8 isolates, `fetch()` / `scheduled()` / `queue()` handlers, service bindings, cross-isolate RPC stubs & streams, `waitUntil`, `limits.cpu_ms`, `limits.subrequests`, `version_metadata`, secrets. TLS terminates at your ingress proxy. |
+| [Durable Objects](/services/durable-objects) | **Full** | Single-writer SQLite & KV storage, `storage.sql` / `storage.transaction()`, `blockConcurrencyWhile()`, alarms, WebSocket Hibernation (tags, attachments, auto-response), RPC methods. Epoch-fenced via your bucket with RPO=0 durability. |
+| [Durable Object Facets](/services/durable-object-facets) | **Full** | Nested child SQLite facets with typed RPC stubs and per-facet props. |
+| [D1](/services/d1) | **Full** | Shared SQLite databases backed by Durable Object cells, prepared statements, `batch()`, and Wrangler-matched `cello d1` migration CLI. |
+| [KV](/services/kv) | **Full** | Key-value namespaces with TTLs, expiration, metadata, cursor listing, and `cello kv` CLI. |
+| [R2](/services/r2) | **Full** | Object storage bindings (`get`, `put`, `delete`, `head`, `list`, multipart uploads, range & conditional reads) stored under your fleet bucket or external prefix. |
+| [Queues](/services/queues) | **Full** | Durable producer/consumer queues with batching, retries, backoff, and dead-letter queues with redrive. |
+| [Workflows](/services/workflows) | **Full** | Multi-step durable execution with `step.do`, `step.sleep`, `step.sleepUntil`, and `waitForEvent`. |
+| [Cron Triggers](/services/cron-triggers) | **Full** | Cluster-coordinated `scheduled()` triggers that fire once per schedule across the fleet. |
+| [Dynamic Workers](/services/dynamic-workers) | **Full** | Load and run isolated Worker modules dynamically via `env.LOADER` (`js`, `cjs`, `text`, `data`, `json` module kinds). |
+| [Static Assets](/services/static-assets) | **Full** | Serve static files and SPAs from the deployment with `ASSETS` binding fallback. |
+| [Cache API](/services/cache) | **Full** | `caches.default` and named caches (`match`, `put`, `delete`). Scoped per node in memory; no automatic `fetch()` cache integration; purge by URL. |
+| [Workers AI](/services/workers-ai) | **Service-backed** | Workerd-shaped `ai` binding (`run` with JSON/SSE/binary, `models`, `toMarkdown`) and `cloudflare:ai` proxied via `POST /ai/<action>` to a deployed cohosted service. |
+| [Email](/services/email) | **Service-backed** | Outbound `send_email` binding with local allow-list enforcement and `cloudflare:email` `EmailMessage` delivered via `POST https://<service>/send`. No inbound `email` handler. |
+| [Containers](/services/containers) | **Experimental** | OCI containers alongside Durable Objects via Docker/Podman with TCP port publishing and nftables/AppArmor fencing. |
+| Vectorize | **Not supported** | Refused at deploy. |
+| Hyperdrive | **Not supported** | Refused at deploy. |
+| Browser Rendering | **Not supported** | Refused at deploy. |
+| Python Workers | **Not supported** | Refused at deploy (`.py` entry points rejected). |
+
+## Supported runtime & Web APIs
+
+| Runtime API | Support | Coverage & notes |
+| --- | --- | --- |
+| Fetch, `Request`, `Response`, `Headers` | **Full** | Streaming bodies, gzip/deflate, redirect modes (`follow`/`manual`/`error`), `workerd`-matched errors, optional `CELLO_EGRESS=public` SSRF filter. |
+| RPC, `WorkerEntrypoint`, Service Bindings | **Full** | Cross-isolate RPC stubs, streaming arguments/returns, `Symbol.dispose` call cancellation (`rpc_dispose_cancels_call`). |
+| WebSockets & Hibernation | **Full** | Inbound, outbound (`new WebSocket`), `WebSocketPair`, auto/manual close reply flags, DO hibernation handlers. |
+| Web Crypto | **Full** | SubtleCrypto, symmetric & asymmetric JWK/DER/SPKI/PKCS8, RSA up to 16384 bits, Ed25519, AES-KW, plus modern ML-KEM / ML-DSA / SHA-3 behind flag. |
+| Streams, Encoding, `HTMLRewriter` | **Full** | WHATWG Readable/Writable/Transform streams (including `pipeTo` backward propagation), `TextEncoder`/`Decoder`, `CompressionStream`, streaming `HTMLRewriter`. |
+| WebAssembly | **Full** | Bundled `.wasm` imports and `WebAssembly.instantiate` / `Module` (refuses unsupported `wasm:*` ESM builtins). |
+| TCP Sockets (`cloudflare:sockets`) | **Full** | Outbound `connect()` with TLS/STARTTLS; respects egress policy and subrequest limits. |
+| Web Standards, `Temporal`, Timers | **Full** | `URL`/`URLPattern`, `FormData`, `Blob`, `EventSource`, `MessageChannel`, `AbortSignal.timeout`, User Timing, `Temporal` (I/O-frozen clock). |
+| Node.js compatibility (`nodejs_compat` / `v2`) | **Partial** | Core modules (`buffer`, `crypto`, `events`, `stream`, `util`, `url`, `path`, `os`, `fs` over `/bundle` + writable `/tmp`, `async_hooks`, `assert`, `timers`, `process`, `diagnostics_channel`, `zlib`, `string_decoder`, etc.) gated by `workerd` flags and compatibility dates. |
+| `BroadcastChannel` | **Not supported** | Not implemented. |
+
+See [Cloudflare compatibility](/reference/cloudflare-compat) for the complete API-by-API specification and exact edge-case notes.
+
+## Browse by capability
+
+### Compute
 
 <CardGroup cols={3}>
   <Card title="Workers" icon="cpu" href="/services/workers">
@@ -22,7 +72,7 @@ Cello implements the core Cloudflare Workers platform APIs from a single binary 
   </Card>
 </CardGroup>
 
-## State & storage
+### State & storage
 
 <CardGroup cols={3}>
   <Card title="Durable Objects" icon="database" href="/services/durable-objects">
@@ -45,7 +95,7 @@ Cello implements the core Cloudflare Workers platform APIs from a single binary 
   </Card>
 </CardGroup>
 
-## Async & scheduling
+### Async & scheduling
 
 <CardGroup cols={3}>
   <Card title="Queues" icon="list-ordered" href="/services/queues">
@@ -59,9 +109,9 @@ Cello implements the core Cloudflare Workers platform APIs from a single binary 
   </Card>
 </CardGroup>
 
-## Delivery
+### Delivery & compatibility
 
-<CardGroup cols={2}>
+<CardGroup cols={3}>
   <Card title="Static Assets" icon="file-code" href="/services/static-assets">
     Serve HTML, JS, CSS, and SPAs directly from the deployment with `ASSETS` binding fallback.
   </Card>
@@ -69,6 +119,6 @@ Cello implements the core Cloudflare Workers platform APIs from a single binary 
     Send outbound mail from Workers with `send_email` and `cloudflare:email`.
   </Card>
   <Card title="Cloudflare compatibility" icon="check-circle" href="/reference/cloudflare-compat">
-    Full API-by-API matrix and `workerd-diff` verification coverage (311/311 tests).
+    Full API-by-API matrix and `workerd-diff` verification coverage (420/420 tests).
   </Card>
 </CardGroup>

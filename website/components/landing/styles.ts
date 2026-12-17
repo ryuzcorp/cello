@@ -759,6 +759,22 @@ export const s = stylex.create({
   },
 
   /* Tail Ledger + Verification Stack */
+  benchChartWrap: {
+    backgroundColor: "#fafaf8",
+    borderColor: clTokens.border,
+    borderRadius: radii.xl,
+    borderStyle: "solid",
+    borderWidth: 1,
+    marginBottom: "1.5rem",
+    overflow: "hidden",
+  },
+
+  benchChartImg: {
+    display: "block",
+    height: "auto",
+    width: "100%",
+  },
+
   benchSplit: {
     alignItems: "start",
     display: "grid",

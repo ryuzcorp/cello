@@ -8,12 +8,13 @@ import { join, s, sx } from "./styles";
   <div class={sx(s.wrap)}>
     <div class={sx(s.sectionTopRow)}>
       <div>
-        <p class={sx(s.kicker)}>What ships in one binary</p>
+        <p class={sx(s.kicker)}>Supported Cloudflare services &amp; APIs</p>
         <h2 id="cl-stack-title" class={sx(s.h2)}>
-          Full Workers surface, plus 136 production patches past celld.
+          Full Workers platform surface — clearly scoped per API.
         </h2>
         <p class={sx(s.lede)}>
-          Every difference from Cloudflare is documented per API. Unsupported
+          Every Cloudflare service and runtime API is labeled by exact support
+          level (Full, Service-backed, Partial, or Experimental). Unsupported
           bindings are refused loudly at deploy time instead of failing silently
           in production.
         </p>
@@ -55,13 +56,17 @@ import { join, s, sx } from "./styles";
     </div>
 
     <div class={sx(s.unsupportedBar)}>
-      <strong>Not implemented (refused at deploy):</strong> Workers AI ·
-      Vectorize · Hyperdrive · Browser Rendering · Email Workers · Python
-      Workers · BroadcastChannel. See{" "}
+      <strong>Not implemented (refused at deploy):</strong> Vectorize ·
+      Hyperdrive · Browser Rendering · Python Workers · BroadcastChannel.
+      Outbound Email has no inbound <code>email</code> handler. See{" "}
+      <a href="/services" class={sx(s.link)}>
+        Supported services
+      </a>
+      ,{" "}
       <a href="/reference/cloudflare-compat" class={sx(s.link)}>
         Cloudflare compatibility
-      </a>{" "}
-      and{" "}
+      </a>
+      , and{" "}
       <a href="/reference/limits" class={sx(s.link)}>
         known operational limits
       </a>
