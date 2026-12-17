@@ -1000,23 +1000,32 @@ impl ReplicaClient for ObjectStoreClient {
                 let step = part_size.max(MULTIPART_THRESHOLD);
                 let mut offset = 0usize;
                 let mut inflight = futures_util::stream::FuturesUnordered::new();
+                let mut first_error: Option<Error> = None;
                 while offset < data.len() {
                     let end = (offset + step).min(data.len());
                     let chunk = data.slice(offset..end);
                     offset = end;
                     inflight.push(upload.put_part(PutPayload::from(chunk)));
                     if inflight.len() >= 4 {
-                        if let Some(res) = inflight.next().await {
-                            res.map_err(|e| {
-                                Error::Other(format!("replica: upload part to {key}: {e}").into())
-                            })?;
+                        if let Some(Err(e)) = inflight.next().await {
+                            first_error = Some(Error::Other(
+                                format!("replica: upload part to {key}: {e}").into(),
+                            ));
+                            break;
                         }
                     }
                 }
                 while let Some(res) = inflight.next().await {
-                    res.map_err(|e| {
-                        Error::Other(format!("replica: upload part to {key}: {e}").into())
-                    })?;
+                    if let Err(e) = res {
+                        if first_error.is_none() {
+                            first_error = Some(Error::Other(
+                                format!("replica: upload part to {key}: {e}").into(),
+                            ));
+                        }
+                    }
+                }
+                if let Some(error) = first_error {
+                    return Err(error);
                 }
                 upload.complete().await.map_err(|e| {
                     Error::Other(format!("replica: complete upload to {key}: {e}").into())
@@ -1376,37 +1385,47 @@ struct SyncRangeTransport {
 
 impl SyncRangeTransport {
     fn shared(skip_verify: bool) -> Result<Self> {
-        static VERIFIED: std::sync::OnceLock<std::result::Result<SyncRangeTransport, String>> =
-            std::sync::OnceLock::new();
-        static INSECURE: std::sync::OnceLock<std::result::Result<SyncRangeTransport, String>> =
-            std::sync::OnceLock::new();
+        static VERIFIED: std::sync::Mutex<Option<SyncRangeTransport>> = std::sync::Mutex::new(None);
+        static INSECURE: std::sync::Mutex<Option<SyncRangeTransport>> = std::sync::Mutex::new(None);
         let slot = if skip_verify { &INSECURE } else { &VERIFIED };
-        slot.get_or_init(|| {
-            let client = reqwest::Client::builder()
-                .timeout(FAULT_TIMEOUT)
-                .tcp_nodelay(true)
-                .pool_max_idle_per_host(64)
-                .pool_idle_timeout(std::time::Duration::from_secs(60))
-                .danger_accept_invalid_certs(skip_verify)
-                .build()
-                .map_err(|e| format!("paged: build http client: {e}"))?;
-            Self::spawn(client).map_err(|e| e.to_string())
-        })
-        .clone()
-        .map_err(|e| Error::Other(e.into()))
+        let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = guard.as_ref() {
+            if !existing.tx.is_closed() {
+                return Ok(existing.clone());
+            }
+            *guard = None;
+        }
+        let client = reqwest::Client::builder()
+            .timeout(FAULT_TIMEOUT)
+            .tcp_nodelay(true)
+            .pool_max_idle_per_host(64)
+            .pool_idle_timeout(std::time::Duration::from_secs(60))
+            .danger_accept_invalid_certs(skip_verify)
+            .build()
+            .map_err(|e| Error::Other(format!("paged: build http client: {e}").into()))?;
+        let transport = Self::spawn(client)?;
+        *guard = Some(transport.clone());
+        Ok(transport)
     }
 
     fn spawn(client: reqwest::Client) -> Result<Self> {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<S3RangeRequest>();
+        let (ready_tx, ready_rx) =
+            std::sync::mpsc::sync_channel::<std::result::Result<(), String>>(1);
         std::thread::Builder::new()
             .name("cello-ltx-range".to_string())
             .spawn(move || {
-                let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                let rt = match tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
-                else {
-                    return;
+                {
+                    Ok(rt) => rt,
+                    Err(e) => {
+                        let _ = ready_tx.send(Err(format!("paged runtime: {e}")));
+                        return;
+                    }
                 };
+                let _ = ready_tx.send(Ok(()));
                 rt.block_on(async move {
                     while let Some(req) = rx.recv().await {
                         let client = client.clone();
@@ -1455,7 +1474,13 @@ impl SyncRangeTransport {
                 });
             })
             .map_err(|e| Error::Io(std::io::Error::other(format!("paged thread: {e}"))))?;
-        Ok(Self { tx })
+        match ready_rx.recv() {
+            Ok(Ok(())) => Ok(Self { tx }),
+            Ok(Err(msg)) => Err(Error::Io(std::io::Error::other(msg))),
+            Err(_) => Err(Error::Io(std::io::Error::other(
+                "paged transport thread exited before ready",
+            ))),
+        }
     }
 
     fn get(&self, url: &str, headers: http::HeaderMap, offset: u64, len: u64) -> Result<Vec<u8>> {

@@ -1052,6 +1052,14 @@ struct Cell {
     is_queue_cell: bool,
     /// Intrusive dirty-queue bit for `ship_loop` (avoids O(N) map scans).
     ship_queued: AtomicBool,
+    /// Once set by a final durability / close barrier (`sync_wait`, `evict`,
+    /// `close_replica*`), detached deferred checkpoints must not run on this
+    /// cell so a stale background TRUNCATE cannot advance local TXID past
+    /// remote coverage.
+    deferred_checkpoint_closed: AtomicBool,
+    /// Serializes deferred checkpoints against final durability barriers.
+    /// Lock order: `deferred_checkpoint_lock` -> `replica`.
+    deferred_checkpoint_lock: tokio::sync::Mutex<()>,
     req_seq: AtomicU64,
     synced_seq: AtomicU64,
     /// Highest ticket whose write is fsync'd on every ensemble member —
@@ -3251,6 +3259,8 @@ impl LtxRepl {
                 .split_once(':')
                 .is_some_and(|(class, _)| class == crate::deploy::QUEUE_CLASS),
             ship_queued: AtomicBool::new(false),
+            deferred_checkpoint_closed: AtomicBool::new(false),
+            deferred_checkpoint_lock: tokio::sync::Mutex::new(()),
             req_seq: AtomicU64::new(0),
             synced_seq: AtomicU64::new(0),
             shipped_seq: AtomicU64::new(0),
@@ -3752,7 +3762,17 @@ impl LtxRepl {
         else {
             return SyncWait::Unsupported;
         };
-        match asyncrt::timeout(timeout, sync_cell(handle.clone(), false)).await {
+        // Block any new deferred checkpoints and settle any in-flight deferred
+        // checkpoint before the final capture/upload barrier so a stale
+        // background TRUNCATE can never advance local TXID past remote coverage.
+        handle
+            .deferred_checkpoint_closed
+            .store(true, Ordering::Release);
+        let fut = async {
+            let _ckpt_guard = handle.deferred_checkpoint_lock.lock().await;
+            sync_cell(handle.clone(), false).await
+        };
+        match asyncrt::timeout(timeout, fut).await {
             Ok(Some(true)) => SyncWait::Durable,
             Ok(Some(false)) | Err(_) => SyncWait::Failed,
             Ok(None) => SyncWait::Unsupported,
@@ -4076,6 +4096,10 @@ impl LtxRepl {
                 // Neither `ensure_wal_exists` nor `sync_before_close` runs on
                 // the skip path.
                 let local_covered = if skip_snapshot {
+                    handle
+                        .deferred_checkpoint_closed
+                        .store(true, Ordering::Release);
+                    let _ckpt_guard = handle.deferred_checkpoint_lock.lock().await;
                     let handle_ = handle.clone();
                     let percell = percell_coverage(&handle);
                     asyncrt::blocking(move || {
@@ -5516,51 +5540,57 @@ async fn sync_cell(handle: CellHandle, defer_checkpoint: bool) -> Option<bool> {
     // If a TRUNCATE checkpoint stages a boundary L0 at N+1, upload it right
     // away so local TXID never runs ahead of remote coverage.
     if let Some((orig_wal_size, new_wal_size)) = deferred_ckpt {
-        let uploaded_through = last.unwrap_or_else(|| percell_coverage(&handle));
-        let handle_ = handle.clone();
-        let boundary_rows: Vec<(u64, Vec<u8>)> = asyncrt::blocking(move || {
-            let mut replica = handle_.replica.lock().unwrap();
-            let Some(db) = managed_db_mut(&mut replica) else {
-                return Vec::new();
-            };
-            if let Err(error) = db.run_deferred_checkpoint(orig_wal_size, new_wal_size, true) {
-                warn!(%error, "deferred ltx checkpoint failed");
-                return Vec::new();
-            }
-            let Ok(after_pos) = db.pos() else {
-                return Vec::new();
-            };
-            let mut extra = Vec::new();
-            let mut t = uploaded_through.saturating_add(1);
-            while t <= after_pos.txid.0 {
-                if let Some(bytes) = db.take_last_l0_bytes(TXID(t)) {
-                    extra.push((t, bytes));
-                } else if let Ok(bytes) = db.read_ltx_file(0, TXID(t), TXID(t)) {
-                    extra.push((t, bytes));
-                } else {
+        let _ckpt_guard = handle.deferred_checkpoint_lock.lock().await;
+        if !handle.deferred_checkpoint_closed.load(Ordering::Acquire) {
+            let uploaded_through = last.unwrap_or_else(|| percell_coverage(&handle));
+            let handle_ = handle.clone();
+            let boundary_rows: Vec<(u64, Vec<u8>)> = asyncrt::blocking(move || {
+                if handle_.deferred_checkpoint_closed.load(Ordering::Acquire) {
+                    return Vec::new();
+                }
+                let mut replica = handle_.replica.lock().unwrap();
+                let Some(db) = managed_db_mut(&mut replica) else {
+                    return Vec::new();
+                };
+                if let Err(error) = db.run_deferred_checkpoint(orig_wal_size, new_wal_size, true) {
+                    warn!(%error, "deferred ltx checkpoint failed");
+                    return Vec::new();
+                }
+                let Ok(after_pos) = db.pos() else {
+                    return Vec::new();
+                };
+                let mut extra = Vec::new();
+                let mut t = uploaded_through.saturating_add(1);
+                while t <= after_pos.txid.0 {
+                    if let Some(bytes) = db.take_last_l0_bytes(TXID(t)) {
+                        extra.push((t, bytes));
+                    } else if let Ok(bytes) = db.read_ltx_file(0, TXID(t), TXID(t)) {
+                        extra.push((t, bytes));
+                    } else {
+                        break;
+                    }
+                    t = t.saturating_add(1);
+                }
+                extra
+            })
+            .await
+            .unwrap_or_default();
+            for (txid, bytes) in boundary_rows {
+                if let Err(error) = handle
+                    .client
+                    .write_ltx_bytes(0, TXID(txid), TXID(txid), bytes::Bytes::from(bytes))
+                    .await
+                {
+                    warn!(%error, txid, "deferred checkpoint boundary l0 upload failed");
                     break;
                 }
-                t = t.saturating_add(1);
+                note_epoch_upload(&handle, 0, txid, txid);
+                handle.uploaded_epoch_objects.store(true, Ordering::SeqCst);
+                if let Some(replica) = handle.replica.lock().unwrap().as_mut() {
+                    replica.seed_pos(Pos::new(TXID(txid), 0));
+                }
+                credit_percell_upload(&handle, txid);
             }
-            extra
-        })
-        .await
-        .unwrap_or_default();
-        for (txid, bytes) in boundary_rows {
-            if let Err(error) = handle
-                .client
-                .write_ltx_bytes(0, TXID(txid), TXID(txid), bytes::Bytes::from(bytes))
-                .await
-            {
-                warn!(%error, txid, "deferred checkpoint boundary l0 upload failed");
-                break;
-            }
-            note_epoch_upload(&handle, 0, txid, txid);
-            handle.uploaded_epoch_objects.store(true, Ordering::SeqCst);
-            if let Some(replica) = handle.replica.lock().unwrap().as_mut() {
-                replica.seed_pos(Pos::new(TXID(txid), 0));
-            }
-            credit_percell_upload(&handle, txid);
         }
     }
     Some(true)
@@ -6401,6 +6431,7 @@ async fn ship_loop(
     let (mut group_us, mut capture_us, mut submit_us) = (0_u64, 0_u64, 0_u64);
     let mut loop_rounds = 0_u64;
     let mut ledger_emit = asyncrt::mono_us();
+    let mut capture_backoff_ms = 0_u64;
     'shipping: loop {
         if asyncrt::mono_us().saturating_sub(ledger_emit) >= 1_000_000 {
             info!(
@@ -6548,6 +6579,8 @@ async fn ship_loop(
         }
         type Credits = Vec<(CellHandle, u64, u64)>;
         type DeferredCkpt = Vec<(CellHandle, i64, i64)>;
+        type RetryCells = Vec<((String, u64), CellHandle)>;
+        let chunk_fallbacks: Vec<RetryCells> = chunks.clone();
         let spawned = asyncrt::mono_us();
         let mut capture_fut = Box::pin(futures_util::future::join_all(chunks.into_iter().map(
             |chunk| {
@@ -6556,6 +6589,7 @@ async fn ship_loop(
                     let mut entries = Vec::new();
                     let mut credits = Vec::new();
                     let mut deferred_ckpts: DeferredCkpt = Vec::new();
+                    let mut retry: RetryCells = Vec::new();
                     let mut sync_us = 0_u64;
                     let mut lock_us = 0_u64;
                     let mut read_us = 0_u64;
@@ -6605,9 +6639,15 @@ async fn ship_loop(
                         read_kinds[cell_timing.wal_read_kind.min(3) as usize] += 1;
                         read_bytes += cell_timing.wal_read_bytes;
                         let Ok((orig_wal_size, new_wal_size, did_sync)) = synced else {
+                            drop(replica);
+                            retry.push(((cell, epoch), handle));
                             continue;
                         };
-                        let Ok(pos) = db.pos() else { continue };
+                        let Ok(pos) = db.pos() else {
+                            drop(replica);
+                            retry.push(((cell, epoch), handle));
+                            continue;
+                        };
                         let from = handle.submitted_txid.load(Ordering::SeqCst) + 1;
                         let mut complete = true;
                         let read_started = asyncrt::mono_us();
@@ -6642,8 +6682,11 @@ async fn ship_loop(
                         }
                         read_us += asyncrt::mono_us().saturating_sub(read_started);
                         // Check if this cell crossed its checkpoint threshold;
-                        // run it AFTER the fleet batch is on the wire.
+                        // run it AFTER the fleet batch is on the wire, unless
+                        // a close/reload barrier has already closed deferred
+                        // checkpoints for this cell.
                         let needs_ckpt = did_sync
+                            && !handle.deferred_checkpoint_closed.load(Ordering::Acquire)
                             && ((db.truncate_page_n > 0
                                 && orig_wal_size
                                     >= 32 + (db.truncate_page_n as i64) * (4096 + 24))
@@ -6655,12 +6698,15 @@ async fn ship_loop(
                         }
                         if complete {
                             credits.push((handle, tickets, pos.txid.0));
+                        } else {
+                            retry.push(((cell, epoch), handle));
                         }
                     }
                     (
                         entries,
                         credits,
                         deferred_ckpts,
+                        retry,
                         sync_us,
                         lock_us,
                         read_us,
@@ -6715,6 +6761,7 @@ async fn ship_loop(
         let mut entries: Vec<ShipEntry> = Vec::new();
         let mut credits: Credits = Vec::new();
         let mut deferred_ckpts: DeferredCkpt = Vec::new();
+        let mut retry_cells: RetryCells = Vec::new();
         let mut sync_us_total = 0_u64;
         let mut lock_us_total = 0_u64;
         let mut read_us_total = 0_u64;
@@ -6724,11 +6771,12 @@ async fn ship_loop(
         let mut read_kind_totals = [0_u32; 4];
         let mut read_bytes_total = 0_u64;
         let mut probe_us_max = 0_u64;
-        for capture in captures {
-            let (
+        for (capture, fallback) in captures.into_iter().zip(chunk_fallbacks) {
+            let Ok((
                 chunk_entries,
                 chunk_credits,
                 chunk_ckpts,
+                chunk_retry,
                 chunk_sync_us,
                 chunk_lock_us,
                 chunk_read_us,
@@ -6738,10 +6786,15 @@ async fn ship_loop(
                 chunk_read_kinds,
                 chunk_read_bytes,
                 chunk_probe_us,
-            ) = capture.unwrap_or_default();
+            )) = capture
+            else {
+                retry_cells.extend(fallback);
+                continue;
+            };
             entries.extend(chunk_entries);
             credits.extend(chunk_credits);
             deferred_ckpts.extend(chunk_ckpts);
+            retry_cells.extend(chunk_retry);
             sync_us_total += chunk_sync_us;
             lock_us_total += chunk_lock_us;
             read_us_total += chunk_read_us;
@@ -6774,6 +6827,46 @@ async fn ship_loop(
             }
             read_bytes_total += chunk_read_bytes;
             probe_us_max = probe_us_max.max(chunk_probe_us);
+        }
+        if !retry_cells.is_empty() {
+            let requeued = {
+                let live_keys = cells.lock().unwrap();
+                let mut requeued = false;
+                for ((cell, epoch), handle) in retry_cells {
+                    if live_keys
+                        .get(&(cell.clone(), epoch))
+                        .is_some_and(|current| Arc::ptr_eq(current, &handle))
+                    {
+                        enqueue_dirty_for_ship(
+                            &cell,
+                            epoch,
+                            &handle,
+                            &dirty_ship_cells,
+                            &dirty_queue_cells,
+                        );
+                        requeued = true;
+                    }
+                }
+                requeued
+            };
+            if requeued && credits.is_empty() {
+                capture_backoff_ms = if capture_backoff_ms == 0 {
+                    25
+                } else {
+                    (capture_backoff_ms * 2).min(250)
+                };
+                asyncrt::select_biased! {
+                    "a stop signal that ties capture-retry backoff ends the ship loop first";
+                    _ = stop.stopped() => break 'shipping,
+                    _ = asyncrt::sleep(Duration::from_millis(capture_backoff_ms)) => {},
+                }
+                dirty_ship.notify_one();
+            } else if requeued {
+                capture_backoff_ms = 0;
+                dirty_ship.notify_one();
+            }
+        } else {
+            capture_backoff_ms = 0;
         }
         if credits.is_empty() {
             continue;
@@ -6830,18 +6923,31 @@ async fn ship_loop(
         submit_us += lap_us(&mut lap);
         loop_rounds += 1;
         // Run any deferred SQLite checkpoints asynchronously now that the
-        // fleet batch is already on the wire to followers.
+        // fleet batch is already on the wire to followers. Each cell's
+        // `deferred_checkpoint_lock` + `deferred_checkpoint_closed` excludes
+        // this worker from running after a close/reload durability barrier.
         if !deferred_ckpts.is_empty() {
             asyncrt::spawn(async move {
-                let _ = asyncrt::blocking(move || {
-                    for (handle, orig_wal_size, new_wal_size) in deferred_ckpts {
-                        let mut replica = handle.replica.lock().unwrap();
+                for (handle, orig_wal_size, new_wal_size) in deferred_ckpts {
+                    if handle.deferred_checkpoint_closed.load(Ordering::Acquire) {
+                        continue;
+                    }
+                    let _ckpt_guard = handle.deferred_checkpoint_lock.lock().await;
+                    if handle.deferred_checkpoint_closed.load(Ordering::Acquire) {
+                        continue;
+                    }
+                    let handle_ = handle.clone();
+                    let _ = asyncrt::blocking(move || {
+                        if handle_.deferred_checkpoint_closed.load(Ordering::Acquire) {
+                            return;
+                        }
+                        let mut replica = handle_.replica.lock().unwrap();
                         if let Some(db) = managed_db_mut(&mut replica) {
                             let _ = db.run_deferred_checkpoint(orig_wal_size, new_wal_size, true);
                         }
-                    }
-                })
-                .await;
+                    })
+                    .await;
+                }
             });
         }
     }
@@ -7025,8 +7131,10 @@ fn clear_dirty_for_ship(
     let drained = std::mem::take(&mut *dirty_ship_cells.lock().unwrap());
     for (_, handle) in drained {
         handle.ship_queued.store(false, Ordering::SeqCst);
+        if handle.is_queue_cell {
+            dirty_queue_cells.fetch_sub(1, Ordering::AcqRel);
+        }
     }
-    dirty_queue_cells.store(0, Ordering::Release);
 }
 
 fn drain_dirty_for_ship(
@@ -7208,6 +7316,9 @@ fn close_replica(handle: &CellHandle) -> anyhow::Result<()> {
 /// ship a later position from this handle. A failed close still returns the
 /// position, because no capture can reach the database after the take.
 fn close_replica_staged(handle: &CellHandle) -> (Option<u64>, anyhow::Result<()>) {
+    handle
+        .deferred_checkpoint_closed
+        .store(true, Ordering::Release);
     cancel_compaction(handle);
     let replica = handle.replica.lock().unwrap().take();
     let Some(mut db) = replica.and_then(Replica::into_db) else {
