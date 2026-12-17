@@ -4,11 +4,11 @@ pub mod asyncrt;
 pub mod clean_reload;
 pub mod dev;
 pub mod env_vars;
-pub mod hardening;
+pub use cello_security::hardening;
 pub mod machine;
 pub mod memory;
 pub(crate) mod operator_cell;
-pub mod operator_token;
+pub use cello_security::operator_token;
 #[doc(hidden)]
 pub mod otlp;
 pub mod protocol;

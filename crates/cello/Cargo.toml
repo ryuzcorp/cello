@@ -1,7 +1,7 @@
 # Modified by Ryuz Corp (Cello): node:crypto scrypt; C-trim threshold 8 MiB with CELLO_C_TRIM_MB knob.
 [package]
 name = "cello"
-version = "0.5.0"
+version = "0.5.1"
 edition = "2021"
 rust-version = "1.94.1"
 license = "Apache-2.0"
@@ -27,8 +27,11 @@ anyhow.workspace = true
 axum.workspace = true
 base64.workspace = true
 bytes.workspace = true
+cello-cache.workspace = true
 cello-logic.workspace = true
 cello-ltx = { workspace = true, default-features = false }
+cello-net.workspace = true
+cello-security.workspace = true
 encoding_rs.workspace = true
 ed25519-dalek.workspace = true
 fastwebsockets.workspace = true

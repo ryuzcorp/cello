@@ -1,0 +1,24 @@
+[package]
+name = "cello-security"
+version = "0.5.1"
+edition = "2021"
+rust-version = "1.94.1"
+license = "Apache-2.0"
+description = "Linux process/Landlock hardening, operator bearer tokens, and Wasm builtin import scanning for Cello."
+publish = false
+
+[lints.clippy]
+disallowed_macros = "forbid"
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+reqwest = { workspace = true, features = ["rustls-tls"] }
+subtle.workspace = true
+tracing.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -374,7 +374,7 @@ dependencies = [
 
 [[package]]
 name = "cello"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "adler2",
  "aes",
@@ -386,8 +386,11 @@ dependencies = [
  "brotli",
  "bytes",
  "cbc",
+ "cello-cache",
  "cello-logic",
  "cello-ltx",
+ "cello-net",
+ "cello-security",
  "chacha20poly1305",
  "chrono",
  "crc",
@@ -467,12 +470,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "cello-cache"
+version = "0.5.1"
+dependencies = [
+ "chrono",
+ "httpdate",
+ "rand 0.8.7",
+ "url",
+]
+
+[[package]]
 name = "cello-logic"
-version = "0.5.0"
+version = "0.5.1"
 
 [[package]]
 name = "cello-ltx"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "async-trait",
  "bytes",
@@ -488,6 +501,46 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.19",
  "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "cello-net"
+version = "0.5.1"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "bytes",
+ "fastwebsockets",
+ "futures-util",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "reqwest",
+ "rustls",
+ "rustls-native-certs",
+ "rustls-pemfile",
+ "rustls-webpki",
+ "serde",
+ "sha1",
+ "tempfile",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
+ "url",
+ "webpki-roots",
+]
+
+[[package]]
+name = "cello-security"
+version = "0.5.1"
+dependencies = [
+ "anyhow",
+ "axum",
+ "libc",
+ "reqwest",
+ "subtle",
+ "tempfile",
  "tracing",
 ]
 

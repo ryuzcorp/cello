@@ -68,7 +68,7 @@ mod tests {
 
     /// A self-signed CA fixture: `SSL_CERT_FILE` pointed here must surface
     /// its DER through the loader, which is the whole of the private-CA fix.
-    const TEST_CA_PEM: &str = include_str!("../../testdata/test-ca-230.pem");
+    const TEST_CA_PEM: &str = include_str!("../../cello/testdata/test-ca-230.pem");
 
     fn test_ca_der() -> Vec<u8> {
         let mut reader = std::io::BufReader::new(TEST_CA_PEM.as_bytes());
@@ -83,7 +83,7 @@ mod tests {
     /// fixture path from its own (parent-supplied) environment, and reports
     /// whether the loader surfaced the anchor.
     const CHILD_ENV: &str = "CELLO_TLS_ROOTS_TEST_CHILD";
-    const TEST: &str = "http::tls_roots::tests::native_loader_honors_ssl_cert_file";
+    const TEST: &str = "tls_roots::tests::native_loader_honors_ssl_cert_file";
 
     #[test]
     fn native_loader_honors_ssl_cert_file() {

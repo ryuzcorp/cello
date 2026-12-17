@@ -1,0 +1,36 @@
+[package]
+name = "cello-net"
+version = "0.5.1"
+edition = "2021"
+rust-version = "1.94.1"
+license = "Apache-2.0"
+description = "Shared TLS roots, HTTP header wire validation, SSRF-safe tenant egress policy, and outbound WebSocket dialer for Cello."
+publish = false
+
+[lints.clippy]
+disallowed_macros = "forbid"
+
+[dependencies]
+anyhow.workspace = true
+base64.workspace = true
+bytes.workspace = true
+fastwebsockets.workspace = true
+futures-util.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+reqwest = { workspace = true, features = ["rustls-tls", "stream", "json"] }
+rustls.workspace = true
+rustls-native-certs.workspace = true
+rustls-webpki.workspace = true
+serde.workspace = true
+sha1.workspace = true
+tokio = { workspace = true, features = ["io-util", "net", "sync", "time"] }
+tokio-rustls.workspace = true
+tracing.workspace = true
+url.workspace = true
+webpki-roots.workspace = true
+
+[dev-dependencies]
+rustls-pemfile = "2.2"
+tempfile.workspace = true
