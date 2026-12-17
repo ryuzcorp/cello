@@ -1026,13 +1026,8 @@ impl Bucket {
                     builder = builder
                         .with_endpoint(endpoint)
                         .with_virtual_hosted_style_request(false);
-                    if endpoint.starts_with("https://") {
-                        builder = builder.with_unsigned_payload(true);
-                    }
                 } else {
-                    builder = builder
-                        .with_virtual_hosted_style_request(true)
-                        .with_unsigned_payload(true);
+                    builder = builder.with_virtual_hosted_style_request(true);
                 }
                 if let Some(credentials) = credentials {
                     // Replace the whole credential chain, including the

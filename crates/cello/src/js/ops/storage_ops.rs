@@ -565,13 +565,25 @@ pub(super) fn op_sql_cursor_start(
                 } else {
                     out.push(rusqlite::types::Value::Integer(i64::from(b)));
                 }
-            } else if let Some(i) = value.int32_value(scope).filter(|_| value.is_int32()) {
-                out.push(rusqlite::types::Value::Integer(i64::from(i)));
+            } else if value.is_int32() {
+                if let Some(i) = value.int32_value(scope) {
+                    out.push(rusqlite::types::Value::Integer(i64::from(i)));
+                } else {
+                    out.push(rusqlite::types::Value::Null);
+                }
             } else if value.is_number() {
                 let n = value.number_value(scope).unwrap_or(f64::NAN);
                 if !n.is_finite() {
                     out.push(rusqlite::types::Value::Null);
-                } else if n.fract() == 0.0 && n.abs() <= 9_007_199_254_740_991.0 {
+                } else if n.abs() > 9_007_199_254_740_991.0 {
+                    // Large numbers (e.g. 2**53 = 9007199254740992) must keep
+                    // the exact JSON-derived SQLite INTEGER/REAL encoding and
+                    // decimal-rounding semantics of `json_to_sql`.
+                    let json_val: serde_json::Value = v8::json::stringify(scope, value)
+                        .and_then(|s| serde_json::from_str(&s.to_rust_string_lossy(scope)).ok())
+                        .unwrap_or(serde_json::Value::Null);
+                    out.push(storage::json_to_sql(&json_val, boolean_text));
+                } else if n.fract() == 0.0 {
                     out.push(rusqlite::types::Value::Integer(n as i64));
                 } else {
                     out.push(rusqlite::types::Value::Real(n));

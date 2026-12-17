@@ -370,11 +370,6 @@ impl ObjectStoreConfig {
             .with_connect_timeout(std::time::Duration::from_secs(3))
             .with_timeout(std::time::Duration::from_secs(15));
         builder = builder.with_client_options(client_options);
-        if !allow_http {
-            // Over HTTPS, TLS + LTX CRC64 already protect payload integrity;
-            // skipping full-body SHA-256 saves CPU on every PUT.
-            builder = builder.with_unsigned_payload(true);
-        }
 
         if !self.endpoint.is_empty() {
             builder = builder.with_endpoint(&self.endpoint);
@@ -793,20 +788,29 @@ impl ReplicaClient for ObjectStoreClient {
         let store = self.store().await?;
         let root_prefix = self.root_prefix();
         let prefix = ObjPath::from(root_prefix.as_str());
+        let prefix_parts: Vec<_> = prefix.parts().collect();
         let num_levels = (crate::compaction_level::SNAPSHOT_LEVEL + 1) as usize;
         let mut levels: Vec<Vec<FileInfo>> = (0..num_levels).map(|_| Vec::new()).collect();
         let mut listed = store.list(Some(&prefix));
         while let Some(meta) = listed.try_next().await.map_err(map_os_error)? {
-            let loc = meta.location.as_ref();
-            let Some(rest) = loc.strip_prefix(&root_prefix) else {
-                continue;
-            };
-            let Some((level_str, name)) = rest.split_once('/') else {
-                continue;
-            };
-            if name.contains('/') {
+            let mut loc_parts = meta.location.parts();
+            let mut matched = true;
+            for expected in &prefix_parts {
+                if loc_parts.next().as_ref() != Some(expected) {
+                    matched = false;
+                    break;
+                }
+            }
+            if !matched {
                 continue;
             }
+            let (Some(level_part), Some(name_part), None) =
+                (loc_parts.next(), loc_parts.next(), loc_parts.next())
+            else {
+                continue;
+            };
+            let level_str = level_part.as_ref();
+            let name = name_part.as_ref();
             let Ok(level) = i32::from_str_radix(level_str, 16) else {
                 continue;
             };
@@ -1557,4 +1561,109 @@ pub fn refresh_aws_credential(
     .join()
     .ok()
     .flatten()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use object_store::memory::InMemory;
+
+    fn sample_ltx_bytes(min_txid: u64, max_txid: u64) -> Vec<u8> {
+        let mut header = ltx::Header {
+            version: ltx::VERSION,
+            flags: 0,
+            page_size: 4096,
+            commit: 1,
+            min_txid: TXID(min_txid),
+            max_txid: TXID(max_txid),
+            timestamp: 1_700_000_000_000,
+            pre_apply_checksum: 0,
+            wal_offset: 0,
+            wal_size: 0,
+            wal_salt1: 0,
+            wal_salt2: 0,
+            node_id: 0,
+        };
+        if min_txid > 1 {
+            header.pre_apply_checksum = 1;
+        }
+        header.marshal().to_vec()
+    }
+
+    #[tokio::test]
+    async fn list_all_levels_matches_canonical_prefix_and_isolates_siblings() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let ltx_bytes = sample_ltx_bytes(1, 1);
+
+        // Root-dot prefix ("." encodes to "%2E" in ObjPath)
+        let dot_client = ObjectStoreClient::with_store(
+            ObjectStoreConfig {
+                bucket: "b".into(),
+                path: ".".into(),
+                ..Default::default()
+            },
+            store.clone(),
+        );
+        dot_client
+            .write_ltx_file(0, TXID(1), TXID(1), &ltx_bytes)
+            .await
+            .expect("write dot ltx");
+        let dot_levels = dot_client.list_all_levels().await.expect("list dot levels");
+        assert_eq!(dot_levels[0].len(), 1, "'.' prefix must match %2E segment");
+        assert_eq!(dot_levels[0][0].min_txid, TXID(1));
+
+        // Empty prefix ("")
+        let empty_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let empty_client = ObjectStoreClient::with_store(
+            ObjectStoreConfig {
+                bucket: "b".into(),
+                path: String::new(),
+                ..Default::default()
+            },
+            empty_store,
+        );
+        empty_client
+            .write_ltx_file(1, TXID(1), TXID(1), &ltx_bytes)
+            .await
+            .expect("write empty-root ltx");
+        let empty_levels = empty_client
+            .list_all_levels()
+            .await
+            .expect("list empty-root levels");
+        assert_eq!(empty_levels[1].len(), 1, "empty root must match top-level");
+
+        // Sibling prefix isolation ("foo" vs "foo2") and trailing slash ("foo/")
+        let shared: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let foo_client = ObjectStoreClient::with_store(
+            ObjectStoreConfig {
+                bucket: "b".into(),
+                path: "foo/".into(),
+                ..Default::default()
+            },
+            shared.clone(),
+        );
+        let foo2_client = ObjectStoreClient::with_store(
+            ObjectStoreConfig {
+                bucket: "b".into(),
+                path: "foo2".into(),
+                ..Default::default()
+            },
+            shared,
+        );
+        foo_client
+            .write_ltx_file(0, TXID(1), TXID(1), &ltx_bytes)
+            .await
+            .expect("write foo");
+        foo2_client
+            .write_ltx_file(0, TXID(2), TXID(2), &sample_ltx_bytes(2, 2))
+            .await
+            .expect("write foo2");
+        let foo_levels = foo_client.list_all_levels().await.expect("list foo");
+        assert_eq!(
+            foo_levels[0].len(),
+            1,
+            "sibling prefix foo2 must not match foo"
+        );
+        assert_eq!(foo_levels[0][0].min_txid, TXID(1));
+    }
 }

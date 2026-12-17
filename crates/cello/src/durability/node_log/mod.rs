@@ -1425,6 +1425,16 @@ struct LeaderWal {
     next_seg_id: u64,
     active: Option<ActiveWalSegment>,
     sealed: Vec<(PathBuf, u64)>,
+    /// A segment whose previous write or sync failed and whose tail could not
+    /// yet be truncated back to `offset`. All subsequent commits fail closed
+    /// until `set_len(offset)` + `sync_all()` succeeds.
+    broken_segment: Option<(PathBuf, cello_ltx::HostFile, u64, u64)>,
+    /// Whether this process has scanned the leader directory once on watermark
+    /// advance to discover pre-restart WAL segments and legacy `.batch` files.
+    scanned_for_gc: bool,
+    /// Whether any legacy `.batch`/`.entry`/`.entries` files remained after
+    /// the last GC scan.
+    has_legacy_files: bool,
     unsupported: bool,
 }
 
@@ -1433,6 +1443,46 @@ fn wal_segment_id(name: &str) -> Option<u64> {
         .strip_suffix(".wal")?
         .parse()
         .ok()
+}
+
+/// Inspect a closed WAL segment to determine its highest committed sequence
+/// number. Returns `None` if the file cannot be read or contains any torn or
+/// corrupt bytes so incomplete evidence is never reclaimed.
+fn wal_segment_max_seq(filesystem: &dyn cello_ltx::FileSystem, path: &Path) -> Option<u64> {
+    let bytes = filesystem.read(path).ok()?;
+    let mut offset = 0_usize;
+    let mut max_seq = 0_u64;
+    while offset + 8 <= bytes.len() {
+        let magic = &bytes[offset..offset + 4];
+        if magic == [0, 0, 0, 0] {
+            if bytes[offset..].iter().any(|&b| b != 0) {
+                return None;
+            }
+            return Some(max_seq);
+        }
+        if magic != WAL_SEGMENT_MAGIC {
+            return None;
+        }
+        let len = u32::from_le_bytes([
+            bytes[offset + 4],
+            bytes[offset + 5],
+            bytes[offset + 6],
+            bytes[offset + 7],
+        ]) as usize;
+        let end = offset.saturating_add(8).saturating_add(len);
+        if len == 0 || end > bytes.len() {
+            return None;
+        }
+        let batch = decode_committed_batch(&bytes[offset + 8..end]).ok()?;
+        if let Some(last) = batch.entries.last() {
+            max_seq = max_seq.max(last.seq);
+        }
+        offset = end;
+    }
+    if bytes[offset..].iter().any(|&b| b != 0) {
+        return None;
+    }
+    Some(max_seq)
 }
 
 fn sync_directory_chain(
@@ -1478,6 +1528,7 @@ fn sync_directory_chain(
 /// persists the seal mark before it sends the response, so the mark survives a
 /// follower restart. The store also reads the former flat layout during an
 /// upgrade.
+#[derive(Clone)]
 pub struct FollowerStore {
     root: PathBuf,
     filesystem: Arc<dyn cello_ltx::FileSystem>,
@@ -1486,12 +1537,12 @@ pub struct FollowerStore {
     /// A fresh process can recover a smaller end after it finds a damaged
     /// batch or a gap between valid batches. Keep that evidence beside the
     /// recovered state, so an empty recovered range cannot certify completeness.
-    logs: Mutex<HashMap<String, LoadedFollowerState>>,
+    logs: Arc<Mutex<HashMap<String, LoadedFollowerState>>>,
     /// Per-leader mutual exclusion over the whole read-modify-write of a
     /// fragment. Without it, an append that loaded state before a seal
     /// persists writes the stale `sealed_to` back afterwards — the seal
     /// mark is atomic in the model and must be atomic here.
-    guards: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    guards: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
     /// Leaders whose directory chain this process has already fsynced to
     /// the data root. Ancestor directory entries only change when the
     /// leader directory is created, so re-syncing them on every state
@@ -1502,7 +1553,7 @@ pub struct FollowerStore {
     /// Preallocated append-only WAL segments per leader. Steady-state commits
     /// pay one `write_all_at` + one `sync_data` (`fdatasync`) with no file
     /// creation or directory fsync.
-    wal_writers: Mutex<HashMap<String, Arc<Mutex<LeaderWal>>>>,
+    wal_writers: Arc<Mutex<HashMap<String, Arc<Mutex<LeaderWal>>>>>,
 }
 
 impl FollowerStore {
@@ -1513,10 +1564,10 @@ impl FollowerStore {
             filesystem,
             bucket,
             node: node.to_string(),
-            logs: Mutex::new(HashMap::new()),
-            guards: Mutex::new(HashMap::new()),
+            logs: Arc::new(Mutex::new(HashMap::new())),
+            guards: Arc::new(Mutex::new(HashMap::new())),
             synced_namespaces: Arc::new(Mutex::new(std::collections::BTreeSet::new())),
-            wal_writers: Mutex::new(HashMap::new()),
+            wal_writers: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -2001,14 +2052,18 @@ impl FollowerStore {
     }
 
     fn remove_entries_below(&self, leader: &str, seq: u64) -> anyhow::Result<()> {
+        let dir = self.dir(leader);
         if seq == u64::MAX {
             if let Some(wal) = self.wal_writers.lock().unwrap().get(leader).cloned() {
                 let mut wal = wal.lock().unwrap();
                 wal.active = None;
                 wal.sealed.clear();
+                wal.broken_segment = None;
+                wal.scanned_for_gc = false;
+                wal.has_legacy_files = false;
             }
-        } else if let Some(wal) = self.wal_writers.lock().unwrap().get(leader).cloned() {
-            let mut wal = wal.lock().unwrap();
+        } else if let Some(wal_arc) = self.wal_writers.lock().unwrap().get(leader).cloned() {
+            let mut wal = wal_arc.lock().unwrap();
             let mut i = 0;
             while i < wal.sealed.len() {
                 if wal.sealed[i].1 <= seq {
@@ -2018,11 +2073,71 @@ impl FollowerStore {
                     i += 1;
                 }
             }
+            if !wal.unsupported && wal.scanned_for_gc && !wal.has_legacy_files {
+                return Ok(());
+            }
             if !wal.unsupported {
+                let active_path = wal.active.as_ref().map(|seg| seg.path.clone());
+                let broken_path = wal.broken_segment.as_ref().map(|(p, _, _, _)| p.clone());
+                let read = match self.filesystem.read_dir(&dir) {
+                    Ok(read) => read,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        wal.scanned_for_gc = true;
+                        wal.has_legacy_files = false;
+                        return Ok(());
+                    }
+                    Err(error) => return Err(error.into()),
+                };
+                let mut any_legacy_left = false;
+                for item in read {
+                    let Some(name) = item.file_name.to_str() else {
+                        continue;
+                    };
+                    if wal_segment_id(name).is_some() {
+                        if active_path.as_deref() == Some(item.path.as_path())
+                            || broken_path.as_deref() == Some(item.path.as_path())
+                            || wal.sealed.iter().any(|(p, _)| p == &item.path)
+                        {
+                            continue;
+                        }
+                        if let Some(max_seq) =
+                            wal_segment_max_seq(self.filesystem.as_ref(), &item.path)
+                        {
+                            if max_seq <= seq {
+                                let _ = self.filesystem.remove_file(&item.path);
+                            } else {
+                                wal.sealed.push((item.path, max_seq));
+                            }
+                        }
+                    } else if let Some(stem) = name.strip_suffix(".entry") {
+                        if stem.parse::<u64>().is_ok_and(|s| s <= seq) {
+                            let _ = self.filesystem.remove_file(&item.path);
+                        } else {
+                            any_legacy_left = true;
+                        }
+                    } else if let Some(stem) = name.strip_suffix(".entries") {
+                        if stem
+                            .split_once('-')
+                            .and_then(|(_, last)| last.parse::<u64>().ok())
+                            .is_some_and(|last| last <= seq)
+                        {
+                            let _ = self.filesystem.remove_file(&item.path);
+                        } else {
+                            any_legacy_left = true;
+                        }
+                    } else if let Some((_, last)) = follower_batch_range(name, ".batch") {
+                        if last <= seq {
+                            let _ = self.filesystem.remove_file(&item.path);
+                        } else {
+                            any_legacy_left = true;
+                        }
+                    }
+                }
+                wal.scanned_for_gc = true;
+                wal.has_legacy_files = any_legacy_left;
                 return Ok(());
             }
         }
-        let dir = self.dir(leader);
         let read = match self.filesystem.read_dir(&dir) {
             Ok(read) => read,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -2068,13 +2183,19 @@ impl FollowerStore {
     /// Commit a batch of consecutive frames of one fragment as ONE
     /// durability chain and answer every frame from the committed end.
     ///
-    /// Each frame's answer is its own: confirmed when the committed end
-    /// reaches its last sequence, refused otherwise — exactly what it
-    /// would have received alone, because the contiguity rule accepts the
-    /// batch's entries in the order the frames arrived and a refusal stops
-    /// the batch where a lone frame would have been refused. The cost this
-    /// removes is one fsync chain per frame; see `serve_log_stream`.
+    /// Runs inside an owned spawned task so an HTTP client disconnect (which
+    /// drops the request future mid-`fdatasync`) cannot release the per-leader
+    /// guard early or skip `cache_state` after the blocking WAL commit lands.
     pub async fn append_batch(&self, batch: AppendBatch) -> Vec<AppendResp> {
+        let store = self.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        crate::asyncrt::spawn(async move {
+            let _ = tx.send(store.append_batch_inner(batch).await);
+        });
+        rx.await.unwrap_or_default()
+    }
+
+    async fn append_batch_inner(&self, batch: AppendBatch) -> Vec<AppendResp> {
         fn refusals(count: usize, state: FollowerState) -> Vec<AppendResp> {
             (0..count)
                 .map(|_| AppendResp {
@@ -2255,6 +2376,20 @@ impl FollowerStore {
             let persisted = crate::asyncrt::blocking(move || -> anyhow::Result<(u64, u64, u64)> {
                 let mut wal = wal_writer.lock().unwrap();
                 if !wal.unsupported {
+                    // If a prior write/sync failed and could not yet truncate
+                    // its partial tail back to the confirmed offset, repair it
+                    // before admitting any new commit.
+                    if let Some((path, mut file, offset, max_seq)) = wal.broken_segment.take() {
+                        if let Err(error) = file.set_len(offset).and_then(|()| file.sync_all()) {
+                            wal.broken_segment = Some((path, file, offset, max_seq));
+                            return Err(anyhow!("failed to repair damaged WAL segment: {error}"));
+                        }
+                        if offset == 0 {
+                            let _ = filesystem.remove_file(&path);
+                        } else {
+                            wal.sealed.push((path, max_seq));
+                        }
+                    }
                     let record_len = 8_u64 + encoded.len() as u64;
                     let need_new_seg = wal
                         .active
@@ -2267,32 +2402,44 @@ impl FollowerStore {
                         }
                         if wal.next_seg_id == 0 {
                             let mut max_id = 0_u64;
-                            if let Ok(entries) = filesystem.read_dir(&dir_owned) {
-                                for item in entries {
-                                    if let Some(id) =
-                                        item.file_name.to_str().and_then(wal_segment_id)
-                                    {
-                                        max_id = max_id.max(id);
-                                    }
+                            let entries = match filesystem.read_dir(&dir_owned) {
+                                Ok(entries) => entries,
+                                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                                    Vec::new()
+                                }
+                                Err(error) => return Err(error.into()),
+                            };
+                            for item in entries {
+                                if let Some(id) = item.file_name.to_str().and_then(wal_segment_id) {
+                                    max_id = max_id.max(id);
                                 }
                             }
                             wal.next_seg_id = max_id + 1;
                         }
                         let seg_id = wal.next_seg_id;
                         let seg_path = dir_owned.join(format!("seg-{seg_id:08}.wal"));
-                        match filesystem.open_rw(&seg_path) {
+                        match filesystem.create_new_rw(&seg_path) {
                             Ok(mut file) => {
                                 let capacity = WAL_SEGMENT_SIZE.max(record_len);
-                                file.set_len(capacity)?;
-                                file.sync_all()?;
+                                if let Err(error) =
+                                    file.set_len(capacity).and_then(|()| file.sync_all())
+                                {
+                                    drop(file);
+                                    let _ = filesystem.remove_file(&seg_path);
+                                    return Err(error.into());
+                                }
                                 let dir_started = mono_us();
-                                sync_directory_chain(
+                                if let Err(error) = sync_directory_chain(
                                     filesystem.as_ref(),
                                     &root,
                                     &synced_namespaces,
                                     &leader_owned,
                                     &dir_owned,
-                                )?;
+                                ) {
+                                    drop(file);
+                                    let _ = filesystem.remove_file(&seg_path);
+                                    return Err(error);
+                                }
                                 dir_us = mono_us().saturating_sub(dir_started);
                                 wal.next_seg_id = seg_id + 1;
                                 wal.active = Some(ActiveWalSegment {
@@ -2315,11 +2462,34 @@ impl FollowerStore {
                         record.extend_from_slice(&u32::try_from(encoded.len())?.to_le_bytes());
                         record.extend_from_slice(&encoded);
                         let write_started = mono_us();
-                        seg.file.write_all_at(seg.offset, &record)?;
+                        let write_res = seg.file.write_all_at(seg.offset, &record);
                         let write_us = mono_us().saturating_sub(write_started);
                         let fsync_started = mono_us();
-                        seg.file.sync_data()?;
+                        let commit_res = write_res.and_then(|()| seg.file.sync_data());
                         let fsync_us = mono_us().saturating_sub(fsync_started);
+                        if let Err(error) = commit_res {
+                            // Truncate away any partial bytes written past the
+                            // last confirmed offset and retire the segment so a
+                            // shorter replay cannot leave trailing garbage that
+                            // breaks fragment certification.
+                            let mut failed = wal.active.take().expect("active segment just failed");
+                            if failed
+                                .file
+                                .set_len(failed.offset)
+                                .and_then(|()| failed.file.sync_all())
+                                .is_ok()
+                            {
+                                if failed.offset == 0 {
+                                    let _ = filesystem.remove_file(&failed.path);
+                                } else {
+                                    wal.sealed.push((failed.path, failed.max_seq));
+                                }
+                            } else {
+                                wal.broken_segment =
+                                    Some((failed.path, failed.file, failed.offset, failed.max_seq));
+                            }
+                            return Err(error.into());
+                        }
                         seg.offset += record.len() as u64;
                         seg.max_seq = seg.max_seq.max(last);
                         return Ok((write_us, fsync_us, dir_us));
@@ -3790,6 +3960,114 @@ async fn stream_lane(
         }
     }
 
+    let io_deadline = std::time::Duration::from_millis(policy.backstop_ms + 100);
+
+    enum DialOutcome {
+        Connected(StreamConnection),
+        Failed(anyhow::Error),
+        Stopped,
+    }
+
+    async fn dial_bounded(
+        member: &Member,
+        transport: &Arc<dyn LogTransport>,
+        deadline: std::time::Duration,
+        stop: &crate::ltx_repl::StopToken,
+    ) -> DialOutcome {
+        crate::asyncrt::select_biased! {
+            "a stop signal that ties a stream dial ends the lane before opening a socket";
+            _ = stop.stopped() => DialOutcome::Stopped,
+            result = crate::asyncrt::timeout(deadline, dial(member, transport)) => match result {
+                Ok(Ok(conn)) => DialOutcome::Connected(conn),
+                Ok(Err(error)) => DialOutcome::Failed(error),
+                Err(_) => DialOutcome::Failed(anyhow::anyhow!(
+                    "append stream upgrade timed out after {deadline:?}"
+                )),
+            },
+        }
+    }
+
+    enum WriteOutcome {
+        Written,
+        Failed,
+        Stopped,
+    }
+
+    async fn write_bounded(
+        write: &mut tokio::io::WriteHalf<LogStreamIo>,
+        frame: &[u8],
+        deadline: std::time::Duration,
+        stop: &crate::ltx_repl::StopToken,
+    ) -> WriteOutcome {
+        crate::asyncrt::select_biased! {
+            "a stop signal that ties a stream write ends the lane immediately";
+            _ = stop.stopped() => WriteOutcome::Stopped,
+            result = crate::asyncrt::timeout(deadline, write_preframed(write, frame)) => match result {
+                Ok(Ok(())) => WriteOutcome::Written,
+                Ok(Err(_)) | Err(_) => WriteOutcome::Failed,
+            },
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn drain_inflight_before_oversized(
+        conn: &mut Option<StreamConnection>,
+        member: &Member,
+        policy: &cello_logic::log_evict::EvictionPolicy,
+        health: &Arc<Mutex<cello_logic::log_evict::FollowerHealth>>,
+        tuning: &LaneTuning,
+        inflight: &mut std::collections::VecDeque<StreamInFlight>,
+        deadline: std::time::Duration,
+        stop: &crate::ltx_repl::StopToken,
+    ) -> bool {
+        while !inflight.is_empty() {
+            let Some(active) = conn.as_mut() else {
+                fail_all(member, policy, health, tuning, inflight);
+                return false;
+            };
+            let next = crate::asyncrt::select_biased! {
+                "a stop signal that ties draining inflight ends the lane";
+                _ = stop.stopped() => {
+                    fail_all(member, policy, health, tuning, inflight);
+                    retire_connection(conn).await;
+                    return true;
+                }
+                res = crate::asyncrt::timeout(deadline, active.responses.recv()) => res,
+            };
+            match next {
+                Ok(Some(payload)) => {
+                    active.record_matched_response();
+                    if let Some(mut entry) = inflight.pop_front() {
+                        if let Some(job) = entry.job.take() {
+                            let service_started = entry.head_started.unwrap_or(entry.started);
+                            let send = match serde_json::from_slice::<AppendResp>(&payload) {
+                                Ok(resp) => AppendSend::Answered(resp),
+                                Err(error) => AppendSend::Failed(error.into()),
+                            };
+                            resolve_append(
+                                member,
+                                policy,
+                                health,
+                                tuning,
+                                job,
+                                service_started,
+                                entry.write_ms,
+                                send,
+                            );
+                        }
+                        arm_head(member, health, inflight);
+                    }
+                }
+                Ok(None) | Err(_) => {
+                    fail_all(member, policy, health, tuning, inflight);
+                    retire_connection(conn).await;
+                    return false;
+                }
+            }
+        }
+        false
+    }
+
     loop {
         // Disconnected: wait for work, then establish.
         if conn.is_none() {
@@ -3799,9 +4077,39 @@ async fn stream_lane(
                 job = jobs.recv() => job,
             };
             let Some(job) = job else { return };
-            match dial(member, transport).await {
-                Ok(established) => conn = Some(established),
-                Err(error) => {
+            let frame = job
+                .framed
+                .clone()
+                .unwrap_or_else(|| Arc::new(frame_append(&job.req)));
+            if frame.len().saturating_sub(4) > STREAM_FRAME_CAP {
+                // Larger than the stream frame cap (64 MiB): deliver via the
+                // one-shot HTTP route which allows larger bodies.
+                let work = http_append_job(member, transport, policy, health, tuning, job);
+                tokio::pin!(work);
+                crate::asyncrt::select_biased! {
+                    "a stop signal ends an oversized one-shot append";
+                    _ = stop.stopped() => return,
+                    _ = &mut work => {},
+                }
+                continue;
+            }
+            match dial_bounded(member, transport, io_deadline, stop).await {
+                DialOutcome::Connected(established) => conn = Some(established),
+                DialOutcome::Stopped => {
+                    let started = mono_ms();
+                    resolve_append(
+                        member,
+                        policy,
+                        health,
+                        tuning,
+                        job,
+                        started,
+                        0,
+                        AppendSend::Failed(anyhow::anyhow!("append lane stopped")),
+                    );
+                    return;
+                }
+                DialOutcome::Failed(error) => {
                     let incapable = error
                         .downcast_ref::<PeerHttpError>()
                         .is_some_and(|http| matches!(http.status.as_u16(), 404 | 405 | 501));
@@ -3813,11 +4121,29 @@ async fn stream_lane(
                             member = member.node,
                             "follower has no stream route; lane falls back to one-shot appends"
                         );
-                        http_append_job(member, transport, policy, health, tuning, job).await;
-                        while let Some(job) = jobs.recv().await {
-                            http_append_job(member, transport, policy, health, tuning, job).await;
+                        let work = http_append_job(member, transport, policy, health, tuning, job);
+                        tokio::pin!(work);
+                        crate::asyncrt::select_biased! {
+                            "a stop signal ends a fallback one-shot append";
+                            _ = stop.stopped() => return,
+                            _ = &mut work => {},
                         }
-                        return;
+                        loop {
+                            let next = crate::asyncrt::select_biased! {
+                                "a stop signal ends the fallback HTTP loop";
+                                _ = stop.stopped() => None,
+                                job = jobs.recv() => job,
+                            };
+                            let Some(job) = next else { return };
+                            let work =
+                                http_append_job(member, transport, policy, health, tuning, job);
+                            tokio::pin!(work);
+                            crate::asyncrt::select_biased! {
+                                "a stop signal ends a fallback one-shot append";
+                                _ = stop.stopped() => return,
+                                _ = &mut work => {},
+                            }
+                        }
                     }
                     let started = mono_ms();
                     health.lock().unwrap().append_started(&member.node, started);
@@ -3836,25 +4162,38 @@ async fn stream_lane(
             }
             // Fall through with the job still to write.
             let write = &mut conn.as_mut().expect("just established").write;
-            let frame = job
-                .framed
-                .clone()
-                .unwrap_or_else(|| Arc::new(frame_append(&job.req)));
             let started = mono_ms();
-            if write_preframed(write, &frame).await.is_err() {
-                retire_connection(&mut conn).await;
-                health.lock().unwrap().append_started(&member.node, started);
-                resolve_append(
-                    member,
-                    policy,
-                    health,
-                    tuning,
-                    job,
-                    started,
-                    mono_ms().saturating_sub(started),
-                    AppendSend::Failed(anyhow::anyhow!("append stream write failed")),
-                );
-                continue;
+            match write_bounded(write, &frame, io_deadline, stop).await {
+                WriteOutcome::Written => {}
+                WriteOutcome::Stopped => {
+                    retire_connection(&mut conn).await;
+                    resolve_append(
+                        member,
+                        policy,
+                        health,
+                        tuning,
+                        job,
+                        started,
+                        mono_ms().saturating_sub(started),
+                        AppendSend::Failed(anyhow::anyhow!("append lane stopped")),
+                    );
+                    return;
+                }
+                WriteOutcome::Failed => {
+                    retire_connection(&mut conn).await;
+                    health.lock().unwrap().append_started(&member.node, started);
+                    resolve_append(
+                        member,
+                        policy,
+                        health,
+                        tuning,
+                        job,
+                        started,
+                        mono_ms().saturating_sub(started),
+                        AppendSend::Failed(anyhow::anyhow!("append stream write failed")),
+                    );
+                    continue;
+                }
             }
             inflight.push_back(StreamInFlight {
                 job: Some(job),
@@ -3979,16 +4318,55 @@ async fn stream_lane(
                 return;
             }
             LaneEvent::Job(Some(job)) => {
-                let write = &mut conn.as_mut().expect("connected").write;
                 let frame = job
                     .framed
                     .clone()
                     .unwrap_or_else(|| Arc::new(frame_append(&job.req)));
+                if frame.len().saturating_sub(4) > STREAM_FRAME_CAP {
+                    // Preserve strict FIFO ordering: finish all prior inflight
+                    // stream frames before sending the >64 MiB batch via HTTP.
+                    if drain_inflight_before_oversized(
+                        &mut conn,
+                        member,
+                        policy,
+                        health,
+                        tuning,
+                        &mut inflight,
+                        io_deadline,
+                        stop,
+                    )
+                    .await
+                    {
+                        resolve_append(
+                            member,
+                            policy,
+                            health,
+                            tuning,
+                            job,
+                            mono_ms(),
+                            0,
+                            AppendSend::Failed(anyhow::anyhow!("append lane stopped")),
+                        );
+                        return;
+                    }
+                    let work = http_append_job(member, transport, policy, health, tuning, job);
+                    tokio::pin!(work);
+                    crate::asyncrt::select_biased! {
+                        "a stop signal ends an oversized one-shot append";
+                        _ = stop.stopped() => {
+                            retire_connection(&mut conn).await;
+                            return;
+                        }
+                        _ = &mut work => {},
+                    }
+                    continue;
+                }
+                let write = &mut conn.as_mut().expect("connected").write;
                 let started = mono_ms();
-                let written = write_preframed(write, &frame).await;
+                let written = write_bounded(write, &frame, io_deadline, stop).await;
                 let write_ms = mono_ms().saturating_sub(started);
                 match written {
-                    Ok(()) => {
+                    WriteOutcome::Written => {
                         inflight.push_back(StreamInFlight {
                             job: Some(job),
                             frame,
@@ -4000,7 +4378,21 @@ async fn stream_lane(
                         });
                         arm_head(member, health, &mut inflight);
                     }
-                    Err(_) => {
+                    WriteOutcome::Stopped => {
+                        inflight.push_back(StreamInFlight {
+                            job: Some(job),
+                            frame,
+                            started,
+                            write_ms,
+                            stall_reported: false,
+                            head_started: None,
+                            hedged: false,
+                        });
+                        fail_all(member, policy, health, tuning, &mut inflight);
+                        retire_connection(&mut conn).await;
+                        return;
+                    }
+                    WriteOutcome::Failed => {
                         inflight.push_back(StreamInFlight {
                             job: Some(job),
                             frame,
@@ -4018,6 +4410,8 @@ async fn stream_lane(
                             health,
                             tuning,
                             &mut inflight,
+                            io_deadline,
+                            stop,
                         )
                         .await;
                     }
@@ -4035,6 +4429,8 @@ async fn stream_lane(
                         health,
                         tuning,
                         &mut inflight,
+                        io_deadline,
+                        stop,
                     )
                     .await;
                     continue;
@@ -4080,6 +4476,8 @@ async fn stream_lane(
                             health,
                             tuning,
                             &mut inflight,
+                            io_deadline,
+                            stop,
                         )
                         .await;
                     }
@@ -4094,6 +4492,8 @@ async fn stream_lane(
                     health,
                     tuning,
                     &mut inflight,
+                    io_deadline,
+                    stop,
                 )
                 .await;
             }
@@ -4179,6 +4579,8 @@ async fn stream_lane(
                         health,
                         tuning,
                         &mut inflight,
+                        io_deadline,
+                        stop,
                     )
                     .await;
                 } else {
@@ -4193,6 +4595,7 @@ async fn stream_lane(
     /// a persisted range refuses with a covering end, which reads as the
     /// ack. A break with no answer since the last dial fails everything
     /// instead of looping.
+    #[allow(clippy::too_many_arguments)]
     async fn reconnect(
         established: StreamConnection,
         member: &Member,
@@ -4201,11 +4604,17 @@ async fn stream_lane(
         health: &Arc<Mutex<cello_logic::log_evict::FollowerHealth>>,
         tuning: &LaneTuning,
         inflight: &mut std::collections::VecDeque<StreamInFlight>,
+        deadline: std::time::Duration,
+        stop: &crate::ltx_repl::StopToken,
     ) -> Option<StreamConnection> {
         let retired = established.retire().await;
-        redial_after_retire(retired, member, transport, policy, health, tuning, inflight).await
+        redial_after_retire(
+            retired, member, transport, policy, health, tuning, inflight, deadline, stop,
+        )
+        .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn redial_after_retire(
         retired: RetiredStream,
         member: &Member,
@@ -4214,6 +4623,8 @@ async fn stream_lane(
         health: &Arc<Mutex<cello_logic::log_evict::FollowerHealth>>,
         tuning: &LaneTuning,
         inflight: &mut std::collections::VecDeque<StreamInFlight>,
+        deadline: std::time::Duration,
+        stop: &crate::ltx_repl::StopToken,
     ) -> Option<StreamConnection> {
         if !retired.permits_replay() {
             fail_all(member, policy, health, tuning, inflight);
@@ -4226,13 +4637,13 @@ async fn stream_lane(
         for entry in inflight.iter_mut() {
             entry.head_started = None;
         }
-        match dial(member, transport).await {
-            Ok(mut conn) => {
+        match dial_bounded(member, transport, deadline, stop).await {
+            DialOutcome::Connected(mut conn) => {
                 for entry in inflight.iter() {
-                    if write_preframed(&mut conn.write, &entry.frame)
-                        .await
-                        .is_err()
-                    {
+                    if !matches!(
+                        write_bounded(&mut conn.write, &entry.frame, deadline, stop).await,
+                        WriteOutcome::Written
+                    ) {
                         conn.retire().await;
                         fail_all(member, policy, health, tuning, inflight);
                         return None;
@@ -4241,7 +4652,7 @@ async fn stream_lane(
                 arm_head(member, health, inflight);
                 Some(conn)
             }
-            Err(_) => {
+            DialOutcome::Failed(_) | DialOutcome::Stopped => {
                 fail_all(member, policy, health, tuning, inflight);
                 None
             }

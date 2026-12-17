@@ -1944,32 +1944,31 @@ fn resolve_res(tc: &mut v8::PinScope, id: u64, res: Result<asyncrt::OpOut, Strin
             let obj = v8::Object::new(tc);
             let k_status = v8::String::new(tc, "status").unwrap();
             let v_status = v8::Integer::new(tc, i32::from(resp.status));
-            obj.set(tc, k_status.into(), v_status.into());
-            let hdrs = v8::Array::new(tc, resp.headers.len() as i32);
-            for (idx, (k, v)) in resp.headers.into_iter().enumerate() {
-                let pair = v8::Array::new(tc, 2);
+            obj.create_data_property(tc, k_status.into(), v_status.into());
+            let mut hdr_pairs: Vec<v8::Local<v8::Value>> = Vec::with_capacity(resp.headers.len());
+            for (k, v) in resp.headers {
                 let ks = v8::String::new(tc, &k).unwrap();
                 let vs = v8::String::new(tc, &v).unwrap();
-                pair.set_index(tc, 0, ks.into());
-                pair.set_index(tc, 1, vs.into());
-                hdrs.set_index(tc, idx as u32, pair.into());
+                let pair = v8::Array::new_with_elements(tc, &[ks.into(), vs.into()]);
+                hdr_pairs.push(pair.into());
             }
+            let hdrs = v8::Array::new_with_elements(tc, &hdr_pairs);
             let k_headers = v8::String::new(tc, "headers").unwrap();
-            obj.set(tc, k_headers.into(), hdrs.into());
+            obj.create_data_property(tc, k_headers.into(), hdrs.into());
             if let Some(body) = body_val {
                 let k_body = v8::String::new(tc, "bodyBytes").unwrap();
-                obj.set(tc, k_body.into(), body);
+                obj.create_data_property(tc, k_body.into(), body);
             }
             if let Some(stream_id) = resp.stream_id {
                 let k_sid = v8::String::new(tc, "streamId").unwrap();
                 let v_sid = v8::Number::new(tc, stream_id as f64);
-                obj.set(tc, k_sid.into(), v_sid.into());
+                obj.create_data_property(tc, k_sid.into(), v_sid.into());
             }
             if let Some(ws_json) = resp.ws_target_json {
                 if let Some(ws_str) = v8::String::new(tc, &ws_json) {
                     if let Some(ws_val) = v8::json::parse(tc, ws_str) {
                         let k_ws = v8::String::new(tc, "wsTarget").unwrap();
-                        obj.set(tc, k_ws.into(), ws_val);
+                        obj.create_data_property(tc, k_ws.into(), ws_val);
                     }
                 }
             }

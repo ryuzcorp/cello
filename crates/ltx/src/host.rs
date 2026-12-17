@@ -128,6 +128,14 @@ pub trait FileSystem: Send + Sync {
             "the filesystem does not support read/write open",
         ))
     }
+    /// Creates a brand-new file exclusively (`O_CREAT | O_EXCL`) for read/write
+    /// positional appends, failing with `AlreadyExists` if the path exists.
+    fn create_new_rw(&self, _path: &Path) -> io::Result<HostFile> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "the filesystem does not support exclusive read/write create",
+        ))
+    }
     fn write(&self, path: &Path, bytes: &[u8]) -> io::Result<()>;
     fn sync_all(&self, path: &Path) -> io::Result<()>;
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()>;
@@ -257,6 +265,15 @@ impl FileSystem for DirectFileSystem {
             .write(true)
             .create(true)
             .truncate(false)
+            .open(path)?;
+        Ok(HostFile::from_io(DirectFile { file }))
+    }
+
+    fn create_new_rw(&self, path: &Path) -> io::Result<HostFile> {
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
             .open(path)?;
         Ok(HostFile::from_io(DirectFile { file }))
     }
