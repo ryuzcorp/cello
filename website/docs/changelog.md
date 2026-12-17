@@ -1,9 +1,9 @@
 ---
 title: Changelog
-description: What shipped in each Cello release, from v0.6.3-ryuzcorp.4 to v0.4.3.
+description: What shipped in each Cello release, from v0.6.3-ryuzcorp.4 to v0.5.0.
 ---
 
-## Unreleased
+## v0.5.0
 
 - **Workers AI, Email, version metadata and subrequest limits.**
   Wrangler config accepts `ai: { binding, service }` with a workerd-shaped
@@ -18,6 +18,12 @@ description: What shipped in each Cello release, from v0.6.3-ryuzcorp.4 to v0.4.
   `subrequests-v1` node features; AI and email target services are
   co-hosted automatically. `cloudflare:ai` and `cloudflare:email` load as
   builtin modules.
+
+**Behavior changes.** No configuration key or stored manifest field is removed. Review these changes before upgrading:
+
+- **The `ai`, `send_email`, `version_metadata` and `limits.subrequests` config keys now deploy, and each requires a matching node feature.** A deployment that sets any of them carries `ai-v1`, `send-email-v1`, `version-metadata-v1` or `subrequests-v1` and needs Cello 0.5.0+ nodes; upgrade every fleet node before deploying one. Deployments that do not use the new keys keep their manifest and version ids unchanged.
+- **`limits.subrequests` caps outgoing subrequests per invocation.** Global `fetch()`, service-binding calls (including the same-script fast path and service-backed AI/email bindings), Durable Object stub `fetch()`/RPC calls and `connect()` count, and the attempt that crosses the cap counts too. Past the cap the operation fails with `Worker exceeded subrequest limit of N` while the isolate keeps serving; each invocation starts its count at zero. Without `limits.subrequests` there is no subrequest cap, as before.
+- **Workers AI and outbound Email run through a deployed service binding, not Cloudflare.** `ai.service` and each `send_email[].service` must name a deployed script (co-hosted automatically without a `services` entry). AI calls use `POST https://<service>/ai/<action>` and email delivery uses `POST https://<service>/send`; the `send_email` allow-lists are enforced locally, `version_metadata` exposes the host-supplied `{ id, tag, timestamp }`, and there is no inbound `email` handler. `cloudflare:ai` and `cloudflare:email` now load as builtin modules.
 
 ## v0.4.3
 
