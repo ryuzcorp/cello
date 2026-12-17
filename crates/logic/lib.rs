@@ -602,6 +602,43 @@ struct Cell {
     local_request_count: u64,
 }
 
+impl Cell {
+    /// True when this cell holds no active residency, ownership, alarm, or
+    /// in-flight work and is indistinguishable from an absent entry in
+    /// `State::cells`. Pruning these on `LoadSampled` prevents unbounded
+    /// growth across high-churn nodes (~50–60 MiB / 100k historical cells).
+    /// True when this `Phase::Inactive` entry holds no pending work, alarm,
+    /// retry, or index membership and can be dropped from `State::cells`.
+    /// Per-residency metadata (`proven_position`, `alarm_source`,
+    /// `eviction_refused_mono_ms`) is already inert once `held_epoch` is
+    /// `None` and is reset on the next residency.
+    fn is_prunable(&self) -> bool {
+        matches!(self.phase, Phase::Inactive)
+            && self.owner_log_recovery_attempts == 0
+            && !self.quiescing
+            && self.requests.is_empty()
+            && self.websockets.is_empty()
+            && self.waiting_for.is_none()
+            && self.waiting_activation.is_none()
+            && self.releasing.is_none()
+            && !self.evict_rebalance
+            && self.held_epoch.is_none()
+            && !self.handoff
+            && self.alarm.is_none()
+            && !self.alarm_wake
+            && !self.resume_demand
+            && !self.restore_failed
+            && !self.local_resumable
+            && !self.dormant_resuming
+            && !self.parked_waking
+            && !self.confirming
+            && self.isolate.is_none()
+            && !self.swapping
+            && !self.restart
+            && self.queued_generation.is_none()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum AlarmState {
     Armed {
@@ -6135,6 +6172,11 @@ impl State {
         self.cells.get(id).map(|cell| cell.generation)
     }
 
+    /// Whether `id` currently has a `Cell` entry in the state map.
+    pub fn has_tracked_cell(&self, id: &str) -> bool {
+        self.cells.contains_key(id)
+    }
+
     /// The generation the node serves, as last announced.
     pub fn current_generation(&self) -> u64 {
         self.current_generation
@@ -7127,6 +7169,7 @@ impl State {
     /// until every configured low watermark clears, so the node walks down to
     /// its target instead of oscillating around its ceiling.
     fn load_sampled(&mut self, load: pressure::Load, now_mono_ms: u64, effects: &mut Vec<Effect>) {
+        self.cells.retain(|_, cell| !cell.is_prunable());
         self.memory_headroom = self.config.pressure.has_headroom(load);
         // Both latches are folded, and the reason names the more serious of the
         // two. The latches are state of their own: derived from the reason

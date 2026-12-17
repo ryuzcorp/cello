@@ -1341,46 +1341,105 @@ pub(super) fn inject_storage_compatibility_with<'s>(
     internals: v8::Local<'s, v8::Object>,
     compat: Compat,
 ) -> Result<()> {
-    let source = format!(
-        "const c = __cello.__cell;\n\
-         c.deleteAllDeletesAlarm = {};\n\
-         c.compat.jsRpc = {};\n\
-         c.compat.fetcherGetPutDelete = {};\n\
-         c.compat.websocketStandardBinaryType = {};\n\
-         c.compat.websocketStandardUrlAndExtensions = {};\n\
-         c.compat.websocketAutoReplyToClose = {};\n\
-         c.compat.queueJsonMessages = {};\n\
-         c.compat.nodejsProcessEnv = {};\n\
-         c.compat.pipeToBackwardPropagation = {};\n\
-         c.compat.fetchRedirectError = {};\n\
-         c.compat.rpcDisposeCancelsCall = {};\n\
-         c.compat.serviceBindingExtraHandlers = {};\n\
-         c.compat.offpeakLocationHint = {};\n\
-         c.compat.webcryptoEd25519SpecVerify = {};\n\
-         c.wsMaxMessageBytes = {};",
+    let cell_key = v8::String::new(scope, "__cell").unwrap();
+    let cell = internals
+        .get(scope, cell_key.into())
+        .and_then(|value| value.to_object(scope))
+        .ok_or_else(|| anyhow!("compatibility install failed: missing __cell"))?;
+    let compat_key = v8::String::new(scope, "compat").unwrap();
+    let compat_obj = cell
+        .get(scope, compat_key.into())
+        .and_then(|value| value.to_object(scope))
+        .ok_or_else(|| anyhow!("compatibility install failed: missing __cell.compat"))?;
+    let set_bool =
+        |scope: &mut v8::PinScope, obj: v8::Local<v8::Object>, name: &str, value: bool| {
+            let key = v8::String::new(scope, name).unwrap();
+            let val = v8::Boolean::new(scope, value);
+            obj.set(scope, key.into(), val.into());
+        };
+    set_bool(
+        scope,
+        cell,
+        "deleteAllDeletesAlarm",
         compat.delete_all_deletes_alarm,
-        compat.js_rpc,
-        compat.fetcher_get_put_delete,
-        compat.websocket_standard_binary_type,
-        compat.websocket_standard_url_and_extensions,
-        compat.websocket_auto_reply_to_close,
-        compat.queue_json_messages,
-        compat.nodejs_process_env,
-        compat.pipe_to_backward_propagation,
-        compat.fetch_redirect_error,
-        compat.rpc_dispose_cancels_call,
-        compat.service_binding_extra_handlers,
-        compat.offpeak_location_hint,
-        compat.webcrypto_ed25519_spec_verify,
-        crate::ws_message::WS_MAX_MESSAGE_BYTES,
     );
-    let code = v8::String::new(scope, &source).ok_or_else(|| anyhow!("compatibility source"))?;
-    let arguments = InternalArguments {
-        names: vec![v8_strings::key(scope, &v8_strings::INTERNALS)],
-        values: vec![internals.into()],
-    };
-    run_internal_script(scope, None, code, &arguments)
-        .map_err(|_| anyhow!("compatibility install failed"))?;
+    let ws_max_key = v8::String::new(scope, "wsMaxMessageBytes").unwrap();
+    let ws_max_val = v8::Number::new(scope, crate::ws_message::WS_MAX_MESSAGE_BYTES as f64);
+    cell.set(scope, ws_max_key.into(), ws_max_val.into());
+
+    set_bool(scope, compat_obj, "jsRpc", compat.js_rpc);
+    set_bool(
+        scope,
+        compat_obj,
+        "fetcherGetPutDelete",
+        compat.fetcher_get_put_delete,
+    );
+    set_bool(
+        scope,
+        compat_obj,
+        "websocketStandardBinaryType",
+        compat.websocket_standard_binary_type,
+    );
+    set_bool(
+        scope,
+        compat_obj,
+        "websocketStandardUrlAndExtensions",
+        compat.websocket_standard_url_and_extensions,
+    );
+    set_bool(
+        scope,
+        compat_obj,
+        "websocketAutoReplyToClose",
+        compat.websocket_auto_reply_to_close,
+    );
+    set_bool(
+        scope,
+        compat_obj,
+        "queueJsonMessages",
+        compat.queue_json_messages,
+    );
+    set_bool(
+        scope,
+        compat_obj,
+        "nodejsProcessEnv",
+        compat.nodejs_process_env,
+    );
+    set_bool(
+        scope,
+        compat_obj,
+        "pipeToBackwardPropagation",
+        compat.pipe_to_backward_propagation,
+    );
+    set_bool(
+        scope,
+        compat_obj,
+        "fetchRedirectError",
+        compat.fetch_redirect_error,
+    );
+    set_bool(
+        scope,
+        compat_obj,
+        "rpcDisposeCancelsCall",
+        compat.rpc_dispose_cancels_call,
+    );
+    set_bool(
+        scope,
+        compat_obj,
+        "serviceBindingExtraHandlers",
+        compat.service_binding_extra_handlers,
+    );
+    set_bool(
+        scope,
+        compat_obj,
+        "offpeakLocationHint",
+        compat.offpeak_location_hint,
+    );
+    set_bool(
+        scope,
+        compat_obj,
+        "webcryptoEd25519SpecVerify",
+        compat.webcrypto_ed25519_spec_verify,
+    );
     Ok(())
 }
 

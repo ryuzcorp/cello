@@ -1596,7 +1596,9 @@ where
             return 0;
         };
         let mut read = self.teardown.read.clone();
-        let mut buf = [0u8; 16 * 1024];
+        // Heap-allocate lazily after acquiring the permit instead of embedding
+        // a 16 KiB array inline in every sleeping/hibernated WebSocket future.
+        let mut buf = vec![0u8; 16 * 1024];
         let mut discarded = 0usize;
         loop {
             let step = cello::asyncrt::select! {

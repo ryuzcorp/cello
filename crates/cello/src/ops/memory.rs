@@ -563,14 +563,13 @@ mod retention_tests {
     }
 }
 
-/// Ask jemalloc to give freed pages back on a timer. Its 10-second decay runs
-/// only when a thread next calls the allocator, which a node that just shed its
-/// working set does not do. This repairs what RSS reports, not the decision.
+/// Ask jemalloc to give freed pages back promptly on a timer, keep arena count
+/// and decay tight, and cap glibc's arena count (used by V8's C++ allocations
+/// and bundled SQLite) so multi-core nodes do not accumulate multi-hundred-MiB
+/// per-arena fragmentation.
 ///
 /// macOS has no background thread, so the failure is expected there and is
-/// logged rather than raised. It matters to an operator: without the thread,
-/// retention is never purged, and the absolute cap in `PressureConfig` is the
-/// only thing between the process and a kill by the operating system.
+/// logged rather than raised.
 pub fn tune_allocator() {
     if let Err(error) = tikv_jemalloc_ctl::background_thread::write(true) {
         tracing::warn!(
@@ -579,6 +578,77 @@ pub fn tune_allocator() {
              return only when a thread allocates again"
         );
     }
+    // Tight dirty/muzzy decay (2 s dirty, 0 ms muzzy -> immediate MADV_DONTNEED
+    // instead of MADV_FREE phantom RSS) even in binaries that do not link
+    // `main.rs`'s `malloc_conf` symbol.
+    unsafe {
+        let _ = tikv_jemalloc_ctl::raw::write::<isize>(b"arenas.dirty_decay_ms\0", 2_000);
+        let _ = tikv_jemalloc_ctl::raw::write::<isize>(b"arenas.muzzy_decay_ms\0", 0);
+    }
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    unsafe {
+        // Cap glibc malloc arenas (V8 C++ + SQLite) to 2 instead of 8 * ncpus.
+        libc::mallopt(libc::M_ARENA_MAX, 2);
+    }
+}
+
+/// Immediately return all unused jemalloc dirty/muzzy pages and glibc C-heap
+/// free-list pages to the kernel. Invoked when entering memory pressure so
+/// allocator slack is reclaimed before shedding resident cells.
+pub fn purge_allocators_now() {
+    // MALLCTL_ARENAS_ALL = 4096 purges every jemalloc arena.
+    unsafe {
+        let _ = tikv_jemalloc_ctl::raw::write::<()>(b"arena.4096.purge\0", ());
+    }
+    trim_c_heap();
+    if let Some(stats) = libc_malloc_stats() {
+        C_HEAP_FREE_AT_TRIM.store(stats.free_bytes, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Effective CPU parallelism for this process, respecting Linux cgroup v2
+/// (`cpu.max`) and v1 (`cpu.cfs_quota_us` / `cpu.cfs_period_us`) quotas so a
+/// small container on a large host does not spawn dozens of Tokio worker
+/// threads and idle stateless V8 isolates.
+pub fn effective_parallelism() -> usize {
+    let host = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
+    cgroup_cpu_limit().map_or(host, |quota| quota.clamp(1, host))
+}
+
+#[cfg(target_os = "linux")]
+#[allow(clippy::disallowed_methods)] // One-time startup probe of /sys/fs/cgroup.
+fn cgroup_cpu_limit() -> Option<usize> {
+    if let Ok(text) = std::fs::read_to_string("/sys/fs/cgroup/cpu.max") {
+        let mut parts = text.split_whitespace();
+        if let (Some(quota_str), Some(period_str)) = (parts.next(), parts.next()) {
+            if let (Ok(quota), Ok(period)) = (quota_str.parse::<u64>(), period_str.parse::<u64>()) {
+                if quota > 0 && period > 0 {
+                    return Some(quota.div_ceil(period) as usize);
+                }
+            }
+        }
+    }
+    if let (Ok(quota_str), Ok(period_str)) = (
+        std::fs::read_to_string("/sys/fs/cgroup/cpu/cpu.cfs_quota_us"),
+        std::fs::read_to_string("/sys/fs/cgroup/cpu/cpu.cfs_period_us"),
+    ) {
+        if let (Ok(quota), Ok(period)) = (
+            quota_str.trim().parse::<i64>(),
+            period_str.trim().parse::<i64>(),
+        ) {
+            if quota > 0 && period > 0 {
+                return Some((quota as u64).div_ceil(period as u64) as usize);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(not(target_os = "linux"))]
+fn cgroup_cpu_limit() -> Option<usize> {
+    None
 }
 
 #[cfg(all(test, target_os = "linux"))]

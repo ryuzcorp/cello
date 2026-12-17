@@ -341,6 +341,15 @@ impl RemoteRequestRegistry {
                 self.states.remove(&request);
             }
         }
+        if self.states.len() <= 256 && self.states.capacity() > 4096 {
+            self.states.shrink_to(1024);
+        }
+        if self.pending.len() <= 256 && self.pending.capacity() > 4096 {
+            self.pending.shrink_to(1024);
+        }
+        if self.completed.len() <= 256 && self.completed.capacity() > 4096 {
+            self.completed.shrink_to(1024);
+        }
     }
 
     fn pending_abort(&mut self, request: js::RequestId) {
@@ -402,22 +411,44 @@ impl RemoteRequestRegistry {
 #[derive(Default)]
 struct AlarmRequestRegistry {
     states: BTreeMap<(String, cello_logic::OpId), AlarmRequestState>,
+    pending_aborts: VecDeque<(Instant, (String, cello_logic::OpId))>,
     completed: VecDeque<(String, cello_logic::OpId)>,
 }
 
 #[derive(Clone, Copy)]
 enum AlarmRequestState {
-    PendingAbort,
+    PendingAbort(Instant),
     Active(js::RequestId),
     Completed,
 }
 
 impl AlarmRequestRegistry {
+    fn prune_pending_aborts(&mut self) {
+        while self.pending_aborts.len() > MAX_REMOTE_PENDING_ABORTS
+            || self
+                .pending_aborts
+                .front()
+                .is_some_and(|(created, _)| created.elapsed() >= REMOTE_ABORT_TTL)
+        {
+            let (created, key) = self
+                .pending_aborts
+                .pop_front()
+                .expect("checked pending alarm abort");
+            if matches!(
+                self.states.get(&key),
+                Some(AlarmRequestState::PendingAbort(current)) if *current == created
+            ) {
+                self.states.remove(&key);
+            }
+        }
+    }
+
     fn begin(&mut self, cell: String, op: cello_logic::OpId, request: js::RequestId) -> bool {
+        self.prune_pending_aborts();
         let key = (cell, op);
         let cancel = matches!(
             self.states.remove(&key),
-            Some(AlarmRequestState::PendingAbort)
+            Some(AlarmRequestState::PendingAbort(_))
         );
         assert!(
             self.states
@@ -447,15 +478,20 @@ impl AlarmRequestRegistry {
                 self.states.remove(&completed);
             }
         }
+        self.prune_pending_aborts();
     }
 
     fn aborting(&mut self, cell: &str, op: cello_logic::OpId) -> Option<js::RequestId> {
+        self.prune_pending_aborts();
         let key = (cell.to_string(), op);
         match self.states.get(&key).copied() {
             Some(AlarmRequestState::Active(request)) => Some(request),
-            Some(AlarmRequestState::PendingAbort | AlarmRequestState::Completed) => None,
+            Some(AlarmRequestState::PendingAbort(_) | AlarmRequestState::Completed) => None,
             None => {
-                self.states.insert(key, AlarmRequestState::PendingAbort);
+                let created = Instant::now();
+                self.states
+                    .insert(key.clone(), AlarmRequestState::PendingAbort(created));
+                self.pending_aborts.push_back((created, key));
                 None
             }
         }
@@ -486,13 +522,12 @@ fn pool_limits_from(lookup: &dyn Fn(&str) -> Option<String>) -> cello_logic::iso
     const GROW_AT: usize = 2;
     const SHRINK_UNDER: usize = 1;
     const DEFAULT_CELLS_PER_ISOLATE: usize = 32;
-    let cores = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4);
     let positive = |name: &str| {
         crate::env_vars::parse_positive::<usize>(name, lookup(name))
             .expect("validated positive runtime limit")
     };
+    let cores =
+        positive("CELLO_TOKIO_THREADS").unwrap_or_else(crate::memory::effective_parallelism);
     cello_logic::isolate::PoolLimits {
         // These thresholds form one hysteresis policy, so they are constants
         // rather than two independently configurable values.
@@ -724,11 +759,15 @@ pub(crate) fn init_engine() {
 }
 
 /// The isolates a script's cells live in, built from the script's config.
-pub(crate) fn cell_pool(config: Arc<WorkerConfig>) -> Arc<crate::pool::Pool> {
-    Arc::new(crate::pool::Pool::new(
+pub(crate) fn cell_pool(
+    config: Arc<WorkerConfig>,
+    reclaim: Arc<tokio::sync::Notify>,
+) -> Arc<crate::pool::Pool> {
+    Arc::new(crate::pool::Pool::new_with_reclaim(
         pool_limits(),
         admission_wait(),
         Box::new(move || load_cell_isolate(config.clone())),
+        reclaim,
     ))
 }
 
@@ -905,6 +944,7 @@ impl RuntimeManager {
             return;
         };
         let reaping = Arc::downgrade(generation);
+        let reclaim = generation.reclaim_bell();
         let generations = self.generations.clone();
         handle.spawn(async move {
             let mut tick = tokio::time::interval_at(
@@ -913,11 +953,25 @@ impl RuntimeManager {
             );
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
-                tick.tick().await;
-                let Some(generation) = reaping.upgrade() else {
+                crate::asyncrt::select_biased! {
+                    "periodic generation reap wins a tie with an immediate cell reclaim bell";
+                    _ = tick.tick() => {}
+                    _ = reclaim.notified() => {}
+                }
+                let Some(mut generation) = reaping.upgrade() else {
                     return;
                 };
-                generation.reap_cell_pools();
+                if !generation.reap_cell_pools() {
+                    // A cell start temporarily held a pool's maintenance lock;
+                    // retry once shortly instead of waiting 30 s.
+                    drop(generation);
+                    crate::asyncrt::sleep(RECLAIM_RETRY).await;
+                    let Some(again) = reaping.upgrade() else {
+                        return;
+                    };
+                    generation = again;
+                    let _ = generation.reap_cell_pools();
+                }
                 if !generation.is_drained() {
                     continue;
                 }
@@ -1350,6 +1404,10 @@ impl RuntimeManager {
                 residents.remove(cell);
             }
         }
+        drop(cells);
+        if let Some(replication) = &self.replication {
+            replication.ltx().shrink_cell_memory(cell, epoch);
+        }
         Ok(())
     }
 
@@ -1391,6 +1449,10 @@ impl RuntimeManager {
             {
                 residents.remove(cell);
             }
+        }
+        drop(cells);
+        if let Some(replication) = &self.replication {
+            replication.ltx().shrink_cell_memory(cell, epoch);
         }
         Ok(())
     }
@@ -3353,6 +3415,28 @@ impl StatelessRuntime {
         node: Arc<str>,
         region: Arc<str>,
     ) -> anyhow::Result<Self> {
+        Self::start_with_min_live(config, node, region, 1)
+    }
+
+    /// Start a cohosted secondary service pool: eagerly validates the script
+    /// at boot/adoption so broken scripts fail before flipping generations,
+    /// then allows the reaper to scale the pool down to zero isolates when
+    /// idle (`min_live = 0`) so unused helper services hold no permanent V8
+    /// heap.
+    pub(crate) fn start_cohosted(
+        config: Arc<WorkerConfig>,
+        node: Arc<str>,
+        region: Arc<str>,
+    ) -> anyhow::Result<Self> {
+        Self::start_with_min_live(config, node, region, 0)
+    }
+
+    fn start_with_min_live(
+        config: Arc<WorkerConfig>,
+        node: Arc<str>,
+        region: Arc<str>,
+        min_live: usize,
+    ) -> anyhow::Result<Self> {
         let build = {
             let config = config.clone();
             move || Worker::load_config(config.clone())
@@ -3395,7 +3479,7 @@ impl StatelessRuntime {
                         return;
                     };
                     if reap {
-                        pool.reap();
+                        pool.reap_with_min_live(min_live);
                         continue;
                     }
                     // A condemned isolate is freed as soon as it drains, not
@@ -4406,6 +4490,7 @@ export default { fetch() { return new Response('ok'); } };
             services: HashMap::new(),
             cell_configs,
             cell_isolates,
+            cell_reclaim: Arc::new(tokio::sync::Notify::new()),
             default_do_class: None,
             assets: HashMap::new(),
             containers: Vec::new(),

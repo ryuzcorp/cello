@@ -48,7 +48,7 @@ use crate::{Pos, TXID};
 use futures_util::stream;
 use futures_util::StreamExt;
 use futures_util::TryStreamExt;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
@@ -673,7 +673,7 @@ async fn restore_from_plan_inner<C: ReplicaClient>(
     let output_owned = output_path.to_path_buf();
     let host_for_apply = host.clone();
     host.run_blocking(move || {
-        let image = build_database_image(&files)?;
+        let image = build_database_image(files)?;
         if let Some(parent) = output_owned.parent() {
             if !parent.as_os_str().is_empty() {
                 host_for_apply.create_dir_all(parent)?;
@@ -974,16 +974,36 @@ fn slice_max_txid(infos: &[FileInfo]) -> TXID {
 /// `DecodeDatabaseTo` then writes pages `1..=Commit`, zero-filling the lock page
 /// (decoder.go:236-254). Every input is fully decoded and checksum-verified, so
 /// a corrupt download is caught here.
-fn build_database_image(files: &[Vec<u8>]) -> Result<Vec<u8>> {
-    let mut page_size = None;
-    let mut commit = None;
-    let mut merged: HashMap<u32, Vec<u8>> = HashMap::new();
+fn build_database_image(files: Vec<Vec<u8>>) -> Result<Vec<u8>> {
+    let mut page_size: Option<u32> = None;
+    let mut commit: Option<u32> = None;
+    let mut image: Vec<u8> = Vec::new();
+    // Dense bitset tracking which 1-based page numbers have been written into
+    // `image`, replacing `HashMap<u32, Vec<u8>>` + intermediate `Vec<(u32, Vec<u8>)>`
+    // to cut peak restore RAM from ~2.5–3× DB size down to ~1× DB size.
+    let mut present: Vec<u64> = Vec::new();
+    let mut page_buf: Vec<u8> = Vec::new();
+
+    let set_present = |bits: &mut Vec<u64>, pgno: u32| {
+        let idx = pgno as usize;
+        let word = idx >> 6;
+        if word >= bits.len() {
+            bits.resize(word + 1, 0);
+        }
+        bits[word] |= 1u64 << (idx & 63);
+    };
+    let is_present = |bits: &[u64], pgno: u32| -> bool {
+        let idx = pgno as usize;
+        bits.get(idx >> 6)
+            .is_some_and(|w| (w & (1u64 << (idx & 63))) != 0)
+    };
 
     for data in files {
-        let (decoded, pages) = ltx::decode_file_with_pages(data)?;
-        let header = decoded.header;
-        if let Some(expected) = page_size {
-            if header.page_size != expected {
+        let mut decoder = crate::codec::Decoder::new(std::io::Cursor::new(data.as_slice()));
+        decoder.decode_header()?;
+        let header = decoder.header;
+        let ps = match page_size {
+            Some(expected) if header.page_size != expected => {
                 return Err(Error::Other(
                     format!(
                         "input files have mismatched page sizes: {} != {}",
@@ -992,15 +1012,39 @@ fn build_database_image(files: &[Vec<u8>]) -> Result<Vec<u8>> {
                     .into(),
                 ));
             }
-        } else {
-            page_size = Some(header.page_size);
+            Some(expected) => expected as usize,
+            None => {
+                page_size = Some(header.page_size);
+                page_buf.resize(header.page_size as usize, 0);
+                header.page_size as usize
+            }
+        };
+        let target_len = (header.commit as usize)
+            .checked_mul(ps)
+            .ok_or(Error::LTXCorrupted)?;
+        if image.len() < target_len {
+            image.resize(target_len, 0);
         }
+        while let Some(page_hdr) = decoder.decode_page(&mut page_buf)? {
+            let pgno = page_hdr.pgno;
+            if pgno == 0 {
+                return Err(Error::LTXCorrupted);
+            }
+            let end = (pgno as usize).checked_mul(ps).ok_or(Error::LTXCorrupted)?;
+            if image.len() < end {
+                image.resize(end, 0);
+            }
+            image[end - ps..end].copy_from_slice(&page_buf);
+            set_present(&mut present, pgno);
+        }
+        decoder.close()?;
+        drop(data);
+
         let previous_commit = commit.unwrap_or(0);
         if header.commit > previous_commit {
-            let present: HashSet<u32> = pages.iter().map(|(pgno, _)| *pgno).collect();
             let lock = ltx::lock_pgno(header.page_size);
             for pgno in (previous_commit + 1)..=header.commit {
-                if pgno != lock && !present.contains(&pgno) && !merged.contains_key(&pgno) {
+                if pgno != lock && !is_present(&present, pgno) {
                     return Err(Error::Other(
                         format!(
                             "missing newly committed page {pgno} in LTX transaction {} (database grew from {previous_commit} to {} pages)",
@@ -1011,12 +1055,6 @@ fn build_database_image(files: &[Vec<u8>]) -> Result<Vec<u8>> {
                 }
             }
         }
-
-        // Inputs arrive oldest to newest, so moving each page into the map makes
-        // the latest input win without a second staging collection or clone.
-        for (pgno, data) in pages {
-            merged.insert(pgno, data);
-        }
         commit = Some(header.commit);
     }
 
@@ -1025,28 +1063,23 @@ fn build_database_image(files: &[Vec<u8>]) -> Result<Vec<u8>> {
             "cannot build a database from no LTX files".into(),
         ));
     };
-    merged.retain(|pgno, _| *pgno <= commit);
-
     let page_size_usize = page_size as usize;
-    let lock = ltx::lock_pgno(page_size);
+    let final_len = (commit as usize)
+        .checked_mul(page_size_usize)
+        .ok_or(Error::LTXCorrupted)?;
+    image.truncate(final_len);
+    image.shrink_to_fit();
 
-    // Reconstruct the database image: pages 1..=commit, lock page zero-filled
-    // (decoder.go:236-254). A non-lock page missing from the merge means the
-    // backup chain is incomplete.
-    let mut image = Vec::with_capacity(commit as usize * page_size_usize);
-    let zero_page = vec![0u8; page_size_usize];
+    let lock = ltx::lock_pgno(page_size);
+    if lock >= 1 && lock <= commit {
+        let start = (lock as usize - 1) * page_size_usize;
+        image[start..start + page_size_usize].fill(0);
+    }
     for pgno in 1..=commit {
-        if pgno == lock {
-            image.extend_from_slice(&zero_page);
-            continue;
-        }
-        match merged.get(&pgno) {
-            Some(data) => image.extend_from_slice(data),
-            None => {
-                return Err(Error::Other(
-                    format!("missing page {pgno} in restore plan (incomplete backup)").into(),
-                ));
-            }
+        if pgno != lock && !is_present(&present, pgno) {
+            return Err(Error::Other(
+                format!("missing page {pgno} in restore plan (incomplete backup)").into(),
+            ));
         }
     }
 
@@ -1105,6 +1138,6 @@ pub mod internal {
     }
 
     pub fn build_database_image(files: &[Vec<u8>]) -> Result<Vec<u8>> {
-        super::build_database_image(files)
+        super::build_database_image(files.to_vec())
     }
 }

@@ -474,7 +474,15 @@ impl Drop for Residency {
         if self.adopted {
             self.slot.adopted_cells.fetch_sub(1, Ordering::Relaxed);
         }
-        self.slot.cells.fetch_sub(1, Ordering::Relaxed);
+        let prev = self.slot.cells.fetch_sub(1, Ordering::AcqRel);
+        if prev == 1 {
+            // The last cell left this isolate: wake the generation reaper so
+            // the empty V8 heap frees right away instead of sitting until the
+            // next 30 s tick.
+            if let Some(reclaim) = &self.slot.reclaim {
+                reclaim.notify_one();
+            }
+        }
     }
 }
 
@@ -527,12 +535,26 @@ pub struct Pool {
 
 impl Pool {
     pub fn new(limits: PoolLimits, admission_wait: std::time::Duration, build: Build) -> Self {
+        Self::new_with_reclaim(
+            limits,
+            admission_wait,
+            build,
+            Arc::new(tokio::sync::Notify::new()),
+        )
+    }
+
+    pub(crate) fn new_with_reclaim(
+        limits: PoolLimits,
+        admission_wait: std::time::Duration,
+        build: Build,
+        reclaim: Arc<tokio::sync::Notify>,
+    ) -> Self {
         Pool {
             slots: RwLock::new(Vec::new()),
             limits,
             build,
             freed: Arc::new(tokio::sync::Notify::new()),
-            reclaim: Arc::new(tokio::sync::Notify::new()),
+            reclaim,
             admission_wait,
             retired: AtomicBool::new(false),
             maintenance: RwLock::new(()),
@@ -727,12 +749,16 @@ impl Pool {
     /// which is the whole reason `cello_logic::isolate::retire` exists —
     /// and, until this existed, the reason it was dead code hiding a leak.
     ///
-    /// Retire at most one isolate, and never the last live one (`retire`'s
-    /// `keep_live`) -- unless the node is shedding. Stateless pools use this
-    /// paced maintenance so a quiet interval does not discard every warm
-    /// compiled Worker; a node over a memory ceiling is the exception, where
-    /// the heap is worth more than the load a later request pays.
+    /// Retire at most one isolate, and never fewer than `min_live` live ones
+    /// -- unless the node is shedding. Primary stateless pools pass `1` so a
+    /// quiet interval does not discard the warm compiled Worker; cohosted
+    /// secondary service pools pass `0` so unused helper scripts free their
+    /// entire V8 heap once idle.
     pub fn reap(&self) {
+        self.reap_with_min_live(1);
+    }
+
+    pub(crate) fn reap_with_min_live(&self, min_live: usize) {
         // Maintenance runs on a Tokio worker. Skip this pass when a blocking
         // cell start is compiling an isolate instead of blocking the worker.
         let Ok(_maintenance) = self.maintenance.try_write() else {
@@ -740,7 +766,11 @@ impl Pool {
         };
         // The latch admission reads, so retirement and admission agree on
         // whether this node is giving resources back.
-        let keep_live = usize::from(!crate::ownership_store::node_is_shedding());
+        let keep_live = if crate::ownership_store::node_is_shedding() {
+            0
+        } else {
+            min_live
+        };
         self.retire_one(keep_live);
         self.free_retired();
     }
@@ -769,16 +799,18 @@ impl Pool {
 
     /// Retire every empty isolate. Cell pools use this after eviction because
     /// an empty cell heap carries no warm request capacity worth preserving.
-    pub fn reap_empty(&self) {
+    /// Returns `false` if a cell start currently holds the maintenance lock.
+    pub fn reap_empty(&self) -> bool {
         let Ok(_maintenance) = self.maintenance.try_write() else {
             tracing::debug!(
                 event = "isolate_reap_skipped",
                 "a cell start holds the pool; empty isolates wait for the next pass"
             );
-            return;
+            return false;
         };
         while self.retire_one(0) {}
         self.free_retired();
+        true
     }
 
     /// Retire every isolate, housed or not: the pool belongs to a superseded
@@ -795,6 +827,7 @@ impl Pool {
             }
         }
         self.free_retired();
+        self.reclaim.notify_one();
     }
 
     /// Whether every isolate this pool ever built has been freed. True for a
@@ -909,6 +942,7 @@ impl Pool {
 /// are non-blocking (unbounded channel, reply dropped); ids stay out of
 /// the log.
 fn release_retired_heap_holds(heap: HeapId) {
+    crate::js::release_rpc_signals_for_heap(heap);
     crate::upload_table::terminate_upload_owner(heap);
     crate::upload_table::terminate_upload_receiver(heap);
     let orphaned = crate::stub_table::release_stub_holder(heap);
@@ -1061,6 +1095,25 @@ mod tests {
             assert_eq!(pool.live(), 0, "shedding: the last isolate goes back");
             load.pressured
                 .store(false, std::sync::atomic::Ordering::Relaxed);
+        });
+    }
+
+    #[test]
+    fn cohosted_reap_with_zero_min_live_frees_idle_isolate() {
+        let _latch = SHED_LATCH
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let runtime = crate::asyncrt::shared_test_runtime();
+        crate::runtime::init_engine();
+        runtime.block_on(async {
+            let pool = idle_pool(1);
+            assert_eq!(pool.live(), 1);
+            pool.reap_with_min_live(0);
+            assert_eq!(
+                pool.live(),
+                0,
+                "min_live = 0 frees an idle cohosted isolate"
+            );
         });
     }
 }
