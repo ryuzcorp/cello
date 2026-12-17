@@ -137,13 +137,74 @@ impl CompactPageLoc {
 /// page, plus the page size and the database's page count at the cut. Built
 /// once from a plan and never updated in place, so a faulted page always comes
 /// from the pinned cut even as newer objects land.
+/// Maximum number of pages stored in the dense `Vec<CompactPageLoc>` table
+/// (1M pages * 16 B = 16 MiB, covering up to 4 GiB databases at 4 KiB pages).
+/// Databases larger than this — or corrupt headers whose claimed `commit`
+/// exceeds the physical page capacity implied by the restore plan's object
+/// sizes — fall back to a sparse map that allocates only for indexed pages.
+const MAX_DENSE_PAGES: u32 = 1_048_576;
+
+/// Dense 16-byte/page locator table for normal databases, or sparse map when
+/// `header.commit` exceeds the dense budget or object-byte upper bound so a
+/// corrupt header claiming e.g. `commit = 0xffff_fffe` cannot OOM the node.
+#[derive(Debug)]
+enum PageLocTable {
+    Dense(Vec<CompactPageLoc>),
+    Sparse(std::collections::HashMap<u32, CompactPageLoc>),
+}
+
+impl PageLocTable {
+    fn for_plan(commit: u32, plan: &[FileInfo]) -> Self {
+        let total_plan_bytes: u64 = plan.iter().fold(0u64, |acc, info| {
+            acc.saturating_add(info.size.max(0) as u64)
+        });
+        // Every page frame in LTX carries at least a 4-byte pgno + 4-byte size
+        // header, so `total_plan_bytes / 8` is a strict upper bound on real
+        // indexed pages. Allow a small 4096-page floor (64 KiB) for tests
+        // whose synthetic `FileInfo` omits `size`.
+        let max_plausible = (total_plan_bytes / 8).max(4096);
+        if commit <= MAX_DENSE_PAGES && u64::from(commit) <= max_plausible {
+            Self::Dense(vec![CompactPageLoc::ABSENT; commit as usize])
+        } else {
+            Self::Sparse(std::collections::HashMap::new())
+        }
+    }
+
+    #[inline]
+    fn set(&mut self, pgno: u32, loc: CompactPageLoc) {
+        match self {
+            Self::Dense(pages) => {
+                if let Some(slot) = pages.get_mut((pgno - 1) as usize) {
+                    *slot = loc;
+                }
+            }
+            Self::Sparse(pages) => {
+                pages.insert(pgno, loc);
+            }
+        }
+    }
+
+    #[inline]
+    fn get(&self, pgno: u32) -> Option<CompactPageLoc> {
+        if pgno == 0 {
+            return None;
+        }
+        match self {
+            Self::Dense(pages) => pages
+                .get((pgno - 1) as usize)
+                .copied()
+                .filter(|loc| loc.is_present()),
+            Self::Sparse(pages) => pages.get(&pgno).copied(),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct PageMap {
     pub page_size: u32,
     pub commit: u32,
     files: Vec<FileInfo>,
-    /// Dense table indexed by `pgno - 1` (`1..=commit`).
-    pages: Vec<CompactPageLoc>,
+    pages: PageLocTable,
 }
 
 /// Builds a page map over a restore `plan` (as [`crate::replica::calc_restore_plan`]
@@ -170,7 +231,7 @@ pub async fn build_page_map<C: ReplicaClient>(client: &C, plan: &[FileInfo]) -> 
         .await?;
     let header = Header::parse(&header_bytes)?;
     let files: Vec<FileInfo> = plan.to_vec();
-    let mut pages = vec![CompactPageLoc::ABSENT; header.commit as usize];
+    let mut pages = PageLocTable::for_plan(header.commit, &files);
     let fetches: Vec<_> = plan
         .iter()
         .map(|info| fetch_page_index(client, info))
@@ -186,11 +247,14 @@ pub async fn build_page_map<C: ReplicaClient>(client: &C, plan: &[FileInfo]) -> 
             .filter(|(p, _, _)| *p >= 1 && *p <= header.commit)
         {
             let size = u32::try_from(size).map_err(|_| Error::LTXCorrupted)?;
-            pages[(pgno - 1) as usize] = CompactPageLoc {
-                file_idx,
-                size,
-                offset,
-            };
+            pages.set(
+                pgno,
+                CompactPageLoc {
+                    file_idx,
+                    size,
+                    offset,
+                },
+            );
         }
         file_idx += 1;
     }
@@ -205,13 +269,7 @@ pub async fn build_page_map<C: ReplicaClient>(client: &C, plan: &[FileInfo]) -> 
 impl PageMap {
     #[inline]
     fn get_loc(&self, pgno: u32) -> Option<CompactPageLoc> {
-        if pgno == 0 {
-            return None;
-        }
-        self.pages
-            .get((pgno - 1) as usize)
-            .copied()
-            .filter(|loc| loc.is_present())
+        self.pages.get(pgno)
     }
 
     /// Serves one page: range-reads its frame from the object the map points to
@@ -279,7 +337,7 @@ impl PageMap {
             return Err(Error::LTXCorrupted);
         }
         for pgno_ in pgno..=last {
-            let size = self.pages[(pgno_ - 1) as usize].size as usize;
+            let size = self.get_loc(pgno_).ok_or(Error::LTXCorrupted)?.size as usize;
             let page = decode_page_frame_of(&bytes[at..at + size], self.page_size as usize, pgno_)?;
             run.push((pgno_, page));
             at += size;
@@ -589,7 +647,7 @@ mod tests {
             page_size: 4096,
             commit: 4,
             files: Vec::new(),
-            pages: vec![
+            pages: PageLocTable::Dense(vec![
                 CompactPageLoc {
                     file_idx: 0,
                     size: 50,
@@ -606,7 +664,7 @@ mod tests {
                     size: 50,
                     offset: 110,
                 },
-            ],
+            ]),
         };
         assert!(map.get_loc(0).is_none());
         assert_eq!(map.get_loc(1).unwrap().offset, 10);
@@ -614,5 +672,33 @@ mod tests {
         assert!(map.get_loc(3).is_none(), "hole page reports None");
         assert_eq!(map.get_loc(4).unwrap().offset, 110);
         assert!(map.get_loc(5).is_none(), "past commit reports None");
+    }
+
+    #[test]
+    fn corrupt_huge_commit_falls_back_to_sparse_without_oom() {
+        let tiny_plan = vec![FileInfo {
+            level: 0,
+            min_txid: TXID(1),
+            max_txid: TXID(1),
+            size: 1024,
+            created_at: None,
+            pre_apply_checksum: 0,
+            post_apply_checksum: 0,
+        }];
+        let mut table = PageLocTable::for_plan(0xffff_fffe, &tiny_plan);
+        assert!(
+            matches!(table, PageLocTable::Sparse(_)),
+            "corrupt 64 GiB commit must not allocate a dense Vec"
+        );
+        table.set(
+            1,
+            CompactPageLoc {
+                file_idx: 0,
+                size: 64,
+                offset: 100,
+            },
+        );
+        assert_eq!(table.get(1).unwrap().offset, 100);
+        assert!(table.get(2).is_none());
     }
 }

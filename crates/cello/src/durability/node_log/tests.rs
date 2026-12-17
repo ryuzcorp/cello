@@ -1560,4 +1560,50 @@ mod wal_segment_tests {
             WalSegmentScan::Corrupt
         ));
     }
+
+    #[test]
+    fn evict_closed_session_caches_reclaims_writers_guards_and_logs_while_locked() {
+        let rt = crate::asyncrt::shared_test_runtime();
+        rt.block_on(async {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let store = FollowerStore::new(dir.path(), None, "n0");
+            let leader = "node-closed/gen-1";
+            // Populate guard, wal_writer, synced_namespaces, and logs cache.
+            let guard = store.guard(leader);
+            let _held = guard.lock().await;
+            let _writer = store.wal_writer(leader);
+            store
+                .synced_namespaces
+                .lock()
+                .unwrap()
+                .insert(leader.to_string());
+            store.logs.lock().unwrap().insert(
+                leader.to_string(),
+                LoadedFollowerState {
+                    state: FollowerState {
+                        fragment_epoch: 1,
+                        base: 5,
+                        end: 5,
+                        sealed_to: 1,
+                    },
+                    disk_recovery_gap: None,
+                },
+            );
+            // If another caller holds a clone of `guard`, guards/logs stay intact.
+            let peer_ref = store.guard(leader);
+            store.evict_closed_session_caches(leader, &guard);
+            assert!(!store.wal_writers.lock().unwrap().contains_key(leader));
+            assert!(!store.synced_namespaces.lock().unwrap().contains(leader));
+            assert!(store.guards.lock().unwrap().contains_key(leader));
+            assert!(store.logs.lock().unwrap().contains_key(leader));
+            drop(peer_ref);
+
+            // Once no other caller references `guard`, calling while holding
+            // `_held` evicts guards and logs too (strong count == 2).
+            store.evict_closed_session_caches(leader, &guard);
+            assert!(!store.guards.lock().unwrap().contains_key(leader));
+            assert!(!store.logs.lock().unwrap().contains_key(leader));
+            drop(_held);
+        });
+    }
 }

@@ -509,12 +509,14 @@ impl MintedUniqueIds {
 
     fn insert(&mut self, hex_id: String, now_mono_ms: u64) {
         self.prune_expired(now_mono_ms);
-        if let Some(ts) = self.entries.get_mut(&hex_id) {
-            *ts = now_mono_ms;
-            self.order.push_back((hex_id, now_mono_ms));
-            return;
-        }
-        while self.entries.len() >= MINTED_UNIQUE_ID_CAP {
+        // Bound BOTH `entries` and `order` before appending (including on
+        // refreshes) so a single unconsumed fresh ID at the front of `order`
+        // cannot let burst traffic grow `order` past `MINTED_UNIQUE_ID_CAP`
+        // during the 5-second TTL window.
+        let is_refresh = self.entries.contains_key(&hex_id);
+        while self.order.len() >= MINTED_UNIQUE_ID_CAP
+            || (!is_refresh && self.entries.len() >= MINTED_UNIQUE_ID_CAP)
+        {
             if let Some((oldest, ts)) = self.order.pop_front() {
                 if self.entries.get(&oldest) == Some(&ts) {
                     self.entries.remove(&oldest);
@@ -2231,5 +2233,20 @@ mod serving_version_tests {
         minted.prune_expired(now + 10_000);
         assert!(minted.entries.is_empty());
         assert!(minted.order.is_empty());
+
+        // Pin one fresh unconsumed ID at the front and churn past the cap
+        // (including refreshes) within the 5-second TTL: `order` must stay
+        // strictly bounded at `MINTED_UNIQUE_ID_CAP`.
+        minted.insert("pinned-fresh".to_string(), 100);
+        for i in 0..(MINTED_UNIQUE_ID_CAP + 500) {
+            let id = format!("burst-{i}");
+            minted.insert(id.clone(), 100);
+            assert!(minted.take(&id, 100).is_some());
+        }
+        assert!(
+            minted.order.len() <= MINTED_UNIQUE_ID_CAP,
+            "order queue exceeded cap: {}",
+            minted.order.len()
+        );
     }
 }

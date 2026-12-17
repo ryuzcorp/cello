@@ -592,13 +592,47 @@ pub fn tune_allocator() {
     }
 }
 
+/// Purge all jemalloc arenas (`MALLCTL_ARENAS_ALL = 4096`) via a no-argument
+/// `mallctl` call with NULL `oldp`/`newp` pointers. `tikv_jemalloc_ctl::raw::write::<()>`
+/// passes a non-null dangling `newp`, which jemalloc's `arena_i_purge_ctl` rejects
+/// with `EPERM`.
+#[cfg(not(target_env = "msvc"))]
+fn purge_jemalloc_all_arenas() -> Result<(), i32> {
+    extern "C" {
+        #[link_name = "_rjem_mallctl"]
+        fn rjem_mallctl(
+            name: *const std::ffi::c_char,
+            oldp: *mut std::ffi::c_void,
+            oldlenp: *mut usize,
+            newp: *mut std::ffi::c_void,
+            newlen: usize,
+        ) -> i32;
+    }
+    // SAFETY: `arena.4096.purge` is a write-less command that expects NULL
+    // control pointers and zero length.
+    let rc = unsafe {
+        rjem_mallctl(
+            c"arena.4096.purge".as_ptr(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(rc)
+    }
+}
+
 /// Immediately return all unused jemalloc dirty/muzzy pages and glibc C-heap
 /// free-list pages to the kernel. Invoked when entering memory pressure so
 /// allocator slack is reclaimed before shedding resident cells.
 pub fn purge_allocators_now() {
-    // MALLCTL_ARENAS_ALL = 4096 purges every jemalloc arena.
-    unsafe {
-        let _ = tikv_jemalloc_ctl::raw::write::<()>(b"arena.4096.purge\0", ());
+    #[cfg(not(target_env = "msvc"))]
+    if let Err(rc) = purge_jemalloc_all_arenas() {
+        tracing::warn!(rc, "jemalloc arena.4096.purge failed");
     }
     trim_c_heap();
     if let Some(stats) = libc_malloc_stats() {
@@ -830,5 +864,12 @@ mod scope_tests {
             ),
             Some(8_000_000)
         );
+    }
+
+    #[cfg(not(target_env = "msvc"))]
+    #[test]
+    fn purge_jemalloc_all_arenas_succeeds_with_null_control_args() {
+        super::purge_jemalloc_all_arenas()
+            .expect("arena.4096.purge mallctl must succeed with NULL pointers (not EPERM)");
     }
 }
