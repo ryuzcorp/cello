@@ -1917,6 +1917,9 @@ const __makeServiceBinding = __cello.__makeServiceBinding =
       // the caller's. Cross-script targets still need their own isolate.
       if (script === __cell.script && entrypoint !== null &&
           propsSc === undefined) {
+        // The same-isolate fast path never reaches __svc_call, so it spends
+        // the subrequest budget here before any dispatch.
+        __charge_subrequest();
         // Mirror __dispatchTo: the target sees a fresh incoming signal,
         // aborted with "The client has disconnected" when the caller
         // abandons the call or cancels the response body; the caller's
@@ -1945,6 +1948,7 @@ const __makeServiceBinding = __cello.__makeServiceBinding =
       }
       if (script === __cell.script && entrypoint === null &&
           typeof __cell.selfFetch === "function") {
+        __charge_subrequest();
         if (__cell.svcDepth >= 8)
           throw new Error(
             "Service binding recursion limit exceeded (8)");

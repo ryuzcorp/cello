@@ -15,6 +15,17 @@ use serde_json::{json, Value};
 
 const WORKER: &str = r#"
 import { EmailMessage } from "cloudflare:email";
+import { DurableObject } from "cloudflare:workers";
+import { connect } from "cloudflare:sockets";
+
+export class Counter extends DurableObject {
+  async fetch() {
+    return new Response("do-ok");
+  }
+  async ping() {
+    return "pong";
+  }
+}
 
 const capture = async (fn) => {
   try {
@@ -123,6 +134,71 @@ export default {
       }
       return Response.json(out);
     }
+    if (path === "/service-cap") {
+      const out = [];
+      for (let i = 0; i < 3; i++) {
+        out.push(
+          await capture(async () => {
+            const response = await env.OUTBOUND.fetch(
+              "https://bindings/helper",
+            );
+            return { status: response.status, body: await response.json() };
+          }),
+        );
+      }
+      return Response.json(out);
+    }
+    if (path === "/ai-cap") {
+      const out = [];
+      for (let i = 0; i < 3; i++) {
+        out.push(
+          await capture(async () => {
+            const result = await env.AI.run("echo", { prompt: "x" });
+            return { action: result.received.action };
+          }),
+        );
+      }
+      return Response.json(out);
+    }
+    if (path === "/do-fetch") {
+      const stub = env.OBJECT.get(env.OBJECT.idFromName("counter"));
+      const out = [];
+      for (let i = 0; i < 3; i++) {
+        out.push(
+          await capture(async () => {
+            const response = await stub.fetch("https://do.test/");
+            return { status: response.status, body: await response.text() };
+          }),
+        );
+      }
+      return Response.json(out);
+    }
+    if (path === "/do-rpc") {
+      const stub = env.OBJECT.get(env.OBJECT.idFromName("counter"));
+      const out = [];
+      for (let i = 0; i < 3; i++) {
+        out.push(await capture(() => stub.ping()));
+      }
+      return Response.json(out);
+    }
+    if (path === "/connect") {
+      const port = Number(new URL(env.HELPER).port);
+      const out = [];
+      for (let i = 0; i < 3; i++) {
+        out.push(
+          await capture(async () => {
+            const socket = connect({ hostname: "127.0.0.1", port });
+            try {
+              await socket.opened;
+              return { connected: true };
+            } finally {
+              await socket.close();
+            }
+          }),
+        );
+      }
+      return Response.json(out);
+    }
     return new Response("not found", { status: 404 });
   },
 };
@@ -192,6 +268,11 @@ fn ai_email_metadata_and_subrequest_bindings() {
             "tag": "tag-1",
             "timestamp": "2026-12-17T00:00:00Z"
         },
+        "durable_objects": {
+            "bindings": [{ "name": "OBJECT", "class_name": "Counter" }]
+        },
+        "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Counter"] }],
+        "services": [{ "binding": "OUTBOUND", "service": "bindings" }],
         "vars": { "HELPER": format!("http://127.0.0.1:{port}/") },
         "limits": { "subrequests": 2 }
     });
@@ -270,14 +351,28 @@ fn ai_email_metadata_and_subrequest_bindings() {
         })
     );
 
-    let subrequests = get_json(&server, "/subrequests");
-    let results = subrequests.as_array().expect("array");
-    assert_eq!(results.len(), 3);
-    assert_eq!(results[0]["ok"], true);
-    assert_eq!(results[1]["ok"], true);
-    assert_eq!(results[2]["ok"], false);
-    assert_eq!(
-        results[2]["message"],
-        "Worker exceeded subrequest limit of 2"
-    );
+    for path in ["/subrequests", "/service-cap", "/connect"] {
+        let results = get_json(&server, path);
+        let results = results.as_array().expect("array");
+        assert_eq!(results.len(), 3, "{path}");
+        assert_eq!(results[0]["ok"], true, "{path}");
+        assert_eq!(results[1]["ok"], true, "{path}");
+        assert_eq!(results[2]["ok"], false, "{path}");
+        assert_eq!(
+            results[2]["message"], "Worker exceeded subrequest limit of 2",
+            "{path}"
+        );
+    }
+    for path in ["/ai-cap", "/do-fetch", "/do-rpc"] {
+        let results = get_json(&server, path);
+        let results = results.as_array().expect("array");
+        assert_eq!(results.len(), 3, "{path}");
+        assert_eq!(results[0]["ok"], true, "{path}");
+        assert_eq!(results[1]["ok"], true, "{path}");
+        assert_eq!(results[2]["ok"], false, "{path}");
+        assert_eq!(
+            results[2]["message"], "Worker exceeded subrequest limit of 2",
+            "{path}"
+        );
+    }
 }

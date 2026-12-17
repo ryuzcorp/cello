@@ -8568,6 +8568,7 @@ ops! { OP_NAMES, install_op_functions,
         "__sc_decode" => storage_ops::op_sc_decode,
         "__structured_clone" => storage_ops::op_structured_clone,
         "__op_fetch" => op_fetch,
+        "__charge_subrequest" => op_charge_subrequest,
         "__r2_head" => r2_ops::op_r2_head,
         "__r2_get" => r2_ops::op_r2_get,
         "__r2_put" => r2_ops::op_r2_put,
@@ -10765,6 +10766,23 @@ fn op_loader_drop(
     }
 }
 
+/// `__charge_subrequest()` spends one subrequest from the running
+/// invocation's budget. It is the host op for harness fast paths that
+/// dispatch without crossing a host subrequest op (same-script service
+/// bindings and entrypoint calls).
+fn op_charge_subrequest(
+    scope: &mut v8::PinScope,
+    _args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    let Some(context) = event_context(scope) else {
+        return retired_event_throw(scope);
+    };
+    if let Err(error) = context.charge_subrequest() {
+        loader_throw(scope, &error);
+    }
+}
+
 fn op_do_call(
     scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
@@ -10893,6 +10911,9 @@ fn op_do_call_impl(
     let Some(event) = event_context(scope) else {
         return retired_event_throw(scope);
     };
+    if let Err(error) = event.charge_subrequest() {
+        return loader_throw(scope, &error);
+    }
     // The caller owns this call's cancellation: if a disconnect retires
     // the caller while the callee still runs, the teardown fires it.
     event.record_child_cancel(request_id);
@@ -11515,6 +11536,11 @@ fn enqueue_cell_rpc(
     let Some(event) = event_context(scope) else {
         return retired_event_throw(scope);
     };
+    if !trusted {
+        if let Err(error) = event.charge_subrequest() {
+            return loader_throw(scope, &error);
+        }
+    }
     let gate = egress_gate_request(&event, cello_logic::Channel::CellRpc);
     let request = RpcCallReq {
         scope: cell,
@@ -11581,6 +11607,9 @@ fn op_stub_call(
     let Some(event) = event_context(scope) else {
         return retired_event_throw(scope);
     };
+    if let Err(error) = event.charge_subrequest() {
+        return loader_throw(scope, &error);
+    }
     let gate = egress_gate_request(&event, cello_logic::Channel::CellRpc);
     let caller = crate::pool::current_slot().map(|slot| slot.heap_id());
     let request = RpcStubReq {

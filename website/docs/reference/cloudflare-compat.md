@@ -1278,9 +1278,10 @@ Any other top-level key, including `routes`, stops the deployment.
   300000 (workerd's 5 minute ceiling), defaulting to 30000. Past it the event
   fails with `Worker exceeded CPU limit of N ms`.
 - `subrequests`: the per-invocation cap on outgoing subrequests (global
-  `fetch()`, service-binding calls, and other host subrequest operations),
-  a positive integer up to 4294967295. The failed attempt counts too, and
-  past it the operation throws `Worker exceeded subrequest limit of N`.
+  `fetch()`, service-binding calls including same-script AI/email backends,
+  Durable Object stub `fetch()`/RPC calls, and `connect()`), a positive
+  integer up to 4294967295. The failed attempt counts too, and past it the
+  operation throws `Worker exceeded subrequest limit of N`.
 
 Unknown `limits` sub-keys stop the deployment. See [Limitations](limits.md)
 for what happens past the limit.

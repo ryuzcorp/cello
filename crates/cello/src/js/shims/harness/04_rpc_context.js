@@ -2055,8 +2055,11 @@ const __stubSession = (meta) => meta.entry.host !== undefined
     };
 const __entrypointSession = (name, local, script, makeInst, propsSc) => ({
   get: (path) => local
-    ? (async () => __rpcDes(
-        await __entrypointOp(name, path, null, true, makeInst)))()
+    ? (async () => {
+        __charge_subrequest();
+        return __rpcDes(
+          await __entrypointOp(name, path, null, true, makeInst));
+      })()
     : (async () => __rpcDes(
         await __svc_rpc(
           script, name, JSON.stringify(path), null, propsSc)))()
@@ -2064,6 +2067,7 @@ const __entrypointSession = (name, local, script, makeInst, propsSc) => ({
   call: (path, args) => {
     const argsSc = __rpcOut(args, local ? true : "do");
     if (local) {
+      __charge_subrequest();
       let cancelLocal = null;
       const raw = (async () => __rpcDes(await __entrypointOp(
         name, path, argsSc, true, makeInst, undefined,

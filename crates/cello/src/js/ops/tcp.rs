@@ -167,6 +167,9 @@ pub(super) fn op_tcp_connect(
     let Some(event) = event_context(scope) else {
         return retired_event_throw(scope);
     };
+    if let Err(error) = event.charge_subrequest() {
+        return loader_throw(scope, &error);
+    }
     // The id exists before the connection does, so the request context
     // can own the socket even if the event ends mid-connect.
     let id = next_id();

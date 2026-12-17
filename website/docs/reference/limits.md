@@ -251,9 +251,10 @@ services, APIs, and Wrangler configuration.
 ## Cap subrequests per invocation
 
 - Set wrangler `limits.subrequests` (a positive integer) to cap outgoing
-  subrequests for each invocation. Global `fetch()`, service-binding calls,
-  AI binding calls, and other host subrequest operations count; the attempt
-  that crosses the cap counts too.
+  subrequests for each invocation. Global `fetch()`, service-binding calls
+  (including the same-script fast path and service-backed AI/email
+  bindings), Durable Object stub `fetch()`/RPC calls, and `connect()` count;
+  the attempt that crosses the cap counts too.
 - Past the cap the operation fails with `Worker exceeded subrequest limit of
   N` and the isolate keeps serving. The cap is per invocation: a new request,
   alarm, or queue batch starts its count at zero. Worker Loader invocations
