@@ -516,29 +516,6 @@ impl MintedUniqueIds {
 static CLAIM_LTX_SKIPS: std::sync::LazyLock<Mutex<std::collections::BTreeMap<String, u64>>> =
     std::sync::LazyLock::new(|| Mutex::new(std::collections::BTreeMap::new()));
 
-/// Maximum lifetime (in monotonic ms) a recent `!ltx_exists(cell)` check from
-/// `read_owner_for_claim` stays valid for the immediate `cas_owner(Absent)`.
-/// Eliminates the back-to-back duplicate S3 LIST on every cold `idFromName`
-/// create while still re-listing if a claim stalls or queues.
-const RECENT_LTX_ABSENT_TTL_MS: u64 = 500;
-
-static RECENT_LTX_ABSENT: std::sync::LazyLock<Mutex<std::collections::BTreeMap<String, u64>>> =
-    std::sync::LazyLock::new(|| Mutex::new(std::collections::BTreeMap::new()));
-
-pub(crate) fn note_recent_ltx_absent(cell: &str, observed_at: u64) {
-    let mut map = RECENT_LTX_ABSENT.lock().unwrap();
-    map.retain(|_, at| observed_at.saturating_sub(*at) <= RECENT_LTX_ABSENT_TTL_MS);
-    map.insert(cell.to_string(), observed_at);
-}
-
-pub(crate) fn take_recent_ltx_absent(cell: &str) -> bool {
-    let now = crate::asyncrt::mono_ms();
-    let Some(observed_at) = RECENT_LTX_ABSENT.lock().unwrap().remove(cell) else {
-        return false;
-    };
-    now.saturating_sub(observed_at) <= RECENT_LTX_ABSENT_TTL_MS
-}
-
 /// Record that `cell`'s pending claim rests on a fresh minted-ID proof.
 pub(crate) fn note_claim_ltx_skip(cell: &str, minted_at: u64) {
     let now = crate::asyncrt::mono_ms();

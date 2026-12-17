@@ -173,6 +173,46 @@ where
     Ok(())
 }
 
+/// Maximum HTTP peer append body size (`DEFAULT_MAX_REQUEST_BODY_BYTES + 1 MiB`),
+/// matching `MAX_PEER_FORWARD_BODY_BYTES` in the HTTP router.
+const HTTP_APPEND_BODY_CAP: usize = crate::actor::DEFAULT_MAX_REQUEST_BODY_BYTES + (1 << 20);
+
+/// Exact wire byte length of `encode_append` for a fleet round, or `None` if
+/// any field or aggregate length cannot be represented on the wire.
+fn encoded_append_size(leader: &str, batch: &[ShipEntry]) -> Option<usize> {
+    if leader.len() > u16::MAX as usize || batch.len() > u32::MAX as usize {
+        return None;
+    }
+    let mut total = 26_usize.checked_add(leader.len())?;
+    for entry in batch {
+        if entry.cell.len() > u16::MAX as usize || entry.bytes.len() > u32::MAX as usize {
+            return None;
+        }
+        total = total
+            .checked_add(34)?
+            .checked_add(entry.cell.len())?
+            .checked_add(entry.bytes.len())?;
+    }
+    Some(total)
+}
+
+fn encoded_append_req_size(req: &AppendReq) -> Option<usize> {
+    if req.leader.len() > u16::MAX as usize || req.entries.len() > u32::MAX as usize {
+        return None;
+    }
+    let mut total = 26_usize.checked_add(req.leader.len())?;
+    for entry in &req.entries {
+        if entry.cell.len() > u16::MAX as usize || entry.bytes.len() > u32::MAX as usize {
+            return None;
+        }
+        total = total
+            .checked_add(34)?
+            .checked_add(entry.cell.len())?
+            .checked_add(entry.bytes.len())?;
+    }
+    Some(total)
+}
+
 fn frame_append(req: &AppendReq) -> Vec<u8> {
     let payload = encode_append(req);
     let len = u32::try_from(payload.len()).expect("append frame fits in u32");
@@ -1786,13 +1826,13 @@ impl FollowerStore {
         for (_seg_id, path) in wal_files {
             let bytes = match self.filesystem.read(&path) {
                 Ok(bytes) => bytes,
-                Err(error) => {
-                    unknown_unreadable_range = true;
-                    warn!(leader, path = %path.display(), %error, "follower WAL segment could not be read");
-                    continue;
-                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                // A transient segment read failure is retryable; propagate it
+                // instead of caching a shortened state with `SuspectEnd::Unknown`.
+                Err(error) => return Err(error.into()),
             };
             let mut offset = 0_usize;
+            let mut broke = false;
             while offset + 8 <= bytes.len() {
                 let magic = &bytes[offset..offset + 4];
                 if magic == [0, 0, 0, 0] {
@@ -1805,6 +1845,7 @@ impl FollowerStore {
                             "follower WAL segment has non-zero bytes after zero tail"
                         );
                     }
+                    broke = true;
                     break;
                 }
                 if magic != WAL_SEGMENT_MAGIC {
@@ -1815,6 +1856,7 @@ impl FollowerStore {
                         offset,
                         "follower WAL segment has corrupt record magic"
                     );
+                    broke = true;
                     break;
                 }
                 let len = u32::from_le_bytes([
@@ -1833,6 +1875,7 @@ impl FollowerStore {
                         len,
                         "follower WAL segment has truncated record length"
                     );
+                    broke = true;
                     break;
                 }
                 match decode_committed_batch(&bytes[offset + 8..end]) {
@@ -1849,9 +1892,20 @@ impl FollowerStore {
                             %error,
                             "invalid committed follower WAL record ignored"
                         );
+                        broke = true;
                         break;
                     }
                 }
+            }
+            if !broke && offset < bytes.len() && bytes[offset..].iter().any(|&b| b != 0) {
+                unknown_unreadable_range = true;
+                warn!(
+                    leader,
+                    path = %path.display(),
+                    offset,
+                    remaining = bytes.len() - offset,
+                    "follower WAL segment has trailing non-zero bytes at EOF"
+                );
             }
         }
         batches.sort_by_key(|batch| batch.entries.first().map_or(0, |entry| entry.seq));
@@ -2063,12 +2117,16 @@ impl FollowerStore {
                 wal.has_legacy_files = false;
             }
         } else if let Some(wal_arc) = self.wal_writers.lock().unwrap().get(leader).cloned() {
+            let removed = |path: &Path| match self.filesystem.remove_file(path) {
+                Ok(()) => true,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+                Err(_) => false,
+            };
             let mut wal = wal_arc.lock().unwrap();
             let mut i = 0;
             while i < wal.sealed.len() {
-                if wal.sealed[i].1 <= seq {
-                    let (path, _) = wal.sealed.swap_remove(i);
-                    let _ = self.filesystem.remove_file(&path);
+                if wal.sealed[i].1 <= seq && removed(&wal.sealed[i].0) {
+                    wal.sealed.swap_remove(i);
                 } else {
                     i += 1;
                 }
@@ -2103,32 +2161,24 @@ impl FollowerStore {
                         if let Some(max_seq) =
                             wal_segment_max_seq(self.filesystem.as_ref(), &item.path)
                         {
-                            if max_seq <= seq {
-                                let _ = self.filesystem.remove_file(&item.path);
-                            } else {
+                            if max_seq > seq || !removed(&item.path) {
                                 wal.sealed.push((item.path, max_seq));
                             }
                         }
                     } else if let Some(stem) = name.strip_suffix(".entry") {
-                        if stem.parse::<u64>().is_ok_and(|s| s <= seq) {
-                            let _ = self.filesystem.remove_file(&item.path);
-                        } else {
+                        if !stem.parse::<u64>().is_ok_and(|s| s <= seq) || !removed(&item.path) {
                             any_legacy_left = true;
                         }
                     } else if let Some(stem) = name.strip_suffix(".entries") {
-                        if stem
+                        let covered = stem
                             .split_once('-')
                             .and_then(|(_, last)| last.parse::<u64>().ok())
-                            .is_some_and(|last| last <= seq)
-                        {
-                            let _ = self.filesystem.remove_file(&item.path);
-                        } else {
+                            .is_some_and(|last| last <= seq);
+                        if !covered || !removed(&item.path) {
                             any_legacy_left = true;
                         }
                     } else if let Some((_, last)) = follower_batch_range(name, ".batch") {
-                        if last <= seq {
-                            let _ = self.filesystem.remove_file(&item.path);
-                        } else {
+                        if last > seq || !removed(&item.path) {
                             any_legacy_left = true;
                         }
                     }
@@ -2420,6 +2470,11 @@ impl FollowerStore {
                         let seg_path = dir_owned.join(format!("seg-{seg_id:08}.wal"));
                         match filesystem.create_new_rw(&seg_path) {
                             Ok(mut file) => {
+                                // Consume the segment ID immediately once
+                                // exclusive creation succeeds so a failed
+                                // cleanup cannot cause retries to collide on
+                                // the same occupied path.
+                                wal.next_seg_id = seg_id + 1;
                                 let capacity = WAL_SEGMENT_SIZE.max(record_len);
                                 if let Err(error) =
                                     file.set_len(capacity).and_then(|()| file.sync_all())
@@ -2441,7 +2496,6 @@ impl FollowerStore {
                                     return Err(error);
                                 }
                                 dir_us = mono_us().saturating_sub(dir_started);
-                                wal.next_seg_id = seg_id + 1;
                                 wal.active = Some(ActiveWalSegment {
                                     path: seg_path,
                                     file,
@@ -3383,6 +3437,9 @@ pub struct FleetShipper {
     /// The stream window, when `CELLO_LOG_WINDOW` enables it. `None` keeps
     /// the round-bounded ship loop unchanged.
     stream: Option<Arc<StreamWindow>>,
+    /// Whether member lanes use the ordered stream transport (`true`) or
+    /// one-shot HTTP (`false` when `CELLO_LOG_TRANSPORT=http`).
+    stream_transport: bool,
 }
 
 impl crate::ltx_repl::Shipper for FleetShipper {
@@ -3960,7 +4017,19 @@ async fn stream_lane(
         }
     }
 
-    let io_deadline = std::time::Duration::from_millis(policy.backstop_ms + 100);
+    let io_deadline_ms = policy.backstop_ms.saturating_add(100);
+    let io_deadline = std::time::Duration::from_millis(io_deadline_ms);
+
+    fn job_stream_frame(job: &LaneJob) -> Option<Arc<Vec<u8>>> {
+        if let Some(framed) = &job.framed {
+            return (framed.len().saturating_sub(4) <= STREAM_FRAME_CAP).then(|| framed.clone());
+        }
+        let len = encoded_append_req_size(&job.req)?;
+        if len > STREAM_FRAME_CAP {
+            return None;
+        }
+        Some(Arc::new(frame_append(&job.req)))
+    }
 
     enum DialOutcome {
         Connected(StreamConnection),
@@ -4077,11 +4146,7 @@ async fn stream_lane(
                 job = jobs.recv() => job,
             };
             let Some(job) = job else { return };
-            let frame = job
-                .framed
-                .clone()
-                .unwrap_or_else(|| Arc::new(frame_append(&job.req)));
-            if frame.len().saturating_sub(4) > STREAM_FRAME_CAP {
+            let Some(frame) = job_stream_frame(&job) else {
                 // Larger than the stream frame cap (64 MiB): deliver via the
                 // one-shot HTTP route which allows larger bodies.
                 let work = http_append_job(member, transport, policy, health, tuning, job);
@@ -4092,7 +4157,7 @@ async fn stream_lane(
                     _ = &mut work => {},
                 }
                 continue;
-            }
+            };
             match dial_bounded(member, transport, io_deadline, stop).await {
                 DialOutcome::Connected(established) => conn = Some(established),
                 DialOutcome::Stopped => {
@@ -4252,10 +4317,17 @@ async fn stream_lane(
             }
         }
 
+        let ack_deadline = inflight.front().map(|entry| {
+            entry
+                .head_started
+                .unwrap_or(entry.started)
+                .saturating_add(io_deadline_ms)
+        });
         let responses = &mut conn.as_mut().expect("connected").responses;
         enum LaneEvent {
             Job(Option<LaneJob>),
             Response(Option<Vec<u8>>),
+            AckTimeout,
             HedgeFire,
             HedgeAnswer(AppendSend),
             Stopped,
@@ -4297,9 +4369,26 @@ async fn stream_lane(
                     } => stopped,
                     event = async {
                         crate::asyncrt::select_biased! {
-                            "a ready follower ack wins a tie with a new job so bursts never starve completions";
+                            "a ready follower ack wins a tie with timeouts and new jobs";
                             response = responses.recv() => LaneEvent::Response(response),
-                            job = jobs.recv() => LaneEvent::Job(job),
+                            event = async {
+                                crate::asyncrt::select_biased! {
+                                    "an overdue head acknowledgement retires the stream before queueing more frames";
+                                    timed_out = async {
+                                        match ack_deadline {
+                                            Some(deadline) => {
+                                                let wait = deadline.saturating_sub(mono_ms());
+                                                crate::asyncrt::sleep(std::time::Duration::from_millis(wait)).await
+                                            }
+                                            None => std::future::pending().await,
+                                        }
+                                    } => {
+                                        let () = timed_out;
+                                        LaneEvent::AckTimeout
+                                    },
+                                    job = jobs.recv() => LaneEvent::Job(job),
+                                }
+                            } => event,
                         }
                     } => event,
                 }
@@ -4313,16 +4402,33 @@ async fn stream_lane(
                 retire_connection(&mut conn).await;
                 return;
             }
+            LaneEvent::AckTimeout => {
+                warn!(
+                    event = "log_stream_ack_timeout",
+                    member = member.node,
+                    inflight = inflight.len(),
+                    timeout_ms = io_deadline_ms,
+                    "stream head acknowledgement timed out; retiring connection"
+                );
+                conn = reconnect(
+                    conn.take().expect("connected"),
+                    member,
+                    transport,
+                    policy,
+                    health,
+                    tuning,
+                    &mut inflight,
+                    io_deadline,
+                    stop,
+                )
+                .await;
+            }
             LaneEvent::Job(None) => {
                 retire_connection(&mut conn).await;
                 return;
             }
             LaneEvent::Job(Some(job)) => {
-                let frame = job
-                    .framed
-                    .clone()
-                    .unwrap_or_else(|| Arc::new(frame_append(&job.req)));
-                if frame.len().saturating_sub(4) > STREAM_FRAME_CAP {
+                let Some(frame) = job_stream_frame(&job) else {
                     // Preserve strict FIFO ordering: finish all prior inflight
                     // stream frames before sending the >64 MiB batch via HTTP.
                     if drain_inflight_before_oversized(
@@ -4360,7 +4466,7 @@ async fn stream_lane(
                         _ = &mut work => {},
                     }
                     continue;
-                }
+                };
                 let write = &mut conn.as_mut().expect("connected").write;
                 let started = mono_ms();
                 let written = write_bounded(write, &frame, io_deadline, stop).await;
@@ -4683,6 +4789,29 @@ impl FleetShipper {
                 crate::ltx_repl::ShipCompletion::unreserved(None),
             ));
         }
+        // Validate the encoded round size BEFORE reserving sequences or
+        // framing. Rounds exceeding both stream and HTTP transport limits fail
+        // cleanly so callers fall back to bucket durability without panicking.
+        let Some(encoded_len) = encoded_append_size(&self.node, &batch) else {
+            warn!(
+                entries = batch.len(),
+                "fleet round cannot be represented on wire; falling back to bucket"
+            );
+            return Box::pin(std::future::ready(
+                crate::ltx_repl::ShipCompletion::unreserved(None),
+            ));
+        };
+        if encoded_len > HTTP_APPEND_BODY_CAP {
+            warn!(
+                entries = batch.len(),
+                encoded_len,
+                cap = HTTP_APPEND_BODY_CAP,
+                "fleet round exceeds transport body limit; falling back to bucket"
+            );
+            return Box::pin(std::future::ready(
+                crate::ltx_repl::ShipCompletion::unreserved(None),
+            ));
+        }
         // The count rises BEFORE the degraded check:
         // maintain sets degraded and then reads the outstanding count as
         // its drain barrier, so the old order let a batch slip past a
@@ -4719,7 +4848,8 @@ impl FleetShipper {
             .iter()
             .map(|entry| entry.bytes.len() as u64)
             .sum::<u64>();
-        let framed = Arc::new(frame_append(&req));
+        let framed = (self.stream_transport && encoded_len <= STREAM_FRAME_CAP)
+            .then(|| Arc::new(frame_append(&req)));
         let receivers: Vec<tokio::sync::oneshot::Receiver<Option<(String, u64)>>> = self
             .lanes
             .iter()
@@ -4731,7 +4861,7 @@ impl FleetShipper {
                 let (resp, receive) = tokio::sync::oneshot::channel();
                 let _ = lane.send(LaneJob {
                     req: req.clone(),
-                    framed: Some(framed.clone()),
+                    framed: framed.clone(),
                     enqueued: mono_ms(),
                     bytes: req_bytes,
                     resp,
@@ -5555,6 +5685,7 @@ mod degraded_resume_guard_tests {
                 outstanding: Arc::new(std::sync::atomic::AtomicU64::new(1)),
                 policy: Arc::new(cello_logic::log_evict::EvictionPolicy::default()),
                 stream: None,
+                stream_transport: false,
             });
             *manager.inner.lock().unwrap() = Some(shipper.clone());
             let outcome = manager.maintain().await.expect("maintain runs");
@@ -5652,6 +5783,7 @@ mod degraded_resume_guard_tests {
                 outstanding: Arc::new(std::sync::atomic::AtomicU64::new(0)),
                 policy: Arc::new(cello_logic::log_evict::EvictionPolicy::default()),
                 stream: None,
+                stream_transport: false,
             });
             *manager.inner.lock().unwrap() = Some(shipper.clone());
             let outcome = manager.maintain().await.expect("maintain runs");
@@ -7812,6 +7944,7 @@ impl NodeLogManager {
             outstanding: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             policy: self.policy.clone(),
             stream,
+            stream_transport,
         }));
         // The successor record and its in-memory shipper form one state
         // transition. Keep shutdown excluded until both values are visible.

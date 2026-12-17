@@ -847,6 +847,7 @@ mod degraded_ensemble_resume_tests {
                 outstanding: Arc::new(std::sync::atomic::AtomicU64::new(0)),
                 policy: manager.policy.clone(),
                 stream: None,
+                stream_transport: false,
             };
             *manager.inner.lock().unwrap() = Some(Arc::new(shipper));
             // Mirror the live lease chain: the slot holds the installed
@@ -935,6 +936,7 @@ mod degraded_ensemble_resume_tests {
                 outstanding: Arc::new(std::sync::atomic::AtomicU64::new(1)),
                 policy: manager.policy.clone(),
                 stream: None,
+                stream_transport: false,
             };
             *manager.inner.lock().unwrap() = Some(Arc::new(shipper));
             // Mirror the live lease chain: the slot holds the installed
@@ -1447,5 +1449,97 @@ mod wal_segment_tests {
             assert_eq!(tail.entries.len(), 1);
             assert_eq!(tail.entries[0].seq, 3);
         });
+    }
+
+    #[test]
+    fn wal_rejects_incomplete_header_at_eof() {
+        let runtime = crate::asyncrt::shared_test_runtime();
+        runtime.block_on(async {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let bucket = test_bucket(dir.path());
+            open_record(&bucket, "leader", "gen-eof", 2).await;
+            let leader = "leader/gen-eof".to_string();
+
+            let store = FollowerStore::new(dir.path(), Some(bucket.clone()), "f1");
+            let resp = store
+                .append(AppendReq {
+                    leader: leader.clone(),
+                    epoch: 2,
+                    entries: vec![entry(1, b"first")],
+                    truncate_to: 0,
+                })
+                .await;
+            assert!(resp.ok && resp.end == 1);
+            drop(store);
+
+            // Truncate seg-00000001.wal right after the valid record and append
+            // a torn 4-byte `CWAL` header (< 8 bytes) at EOF.
+            let seg1 = dir.path().join("peerlog/leader/gen-eof/seg-00000001.wal");
+            let raw = std::fs::read(&seg1).expect("read seg1");
+            let rec_len = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]) as usize;
+            let mut torn = raw[..8 + rec_len].to_vec();
+            torn.extend_from_slice(WAL_SEGMENT_MAGIC);
+            std::fs::write(&seg1, &torn).expect("write torn eof seg1");
+
+            let reopened = FollowerStore::new(dir.path(), Some(bucket.clone()), "f1");
+            let tail = reopened
+                .tail(&TailReq {
+                    leader: leader.clone(),
+                })
+                .await
+                .expect("tail");
+            assert!(
+                !tail.range.complete,
+                "incomplete 4-byte WAL header at EOF must fail closed"
+            );
+            let sealed = reopened
+                .seal(&SealReq {
+                    leader: leader.clone(),
+                    epoch: 2,
+                })
+                .await
+                .expect("seal");
+            assert_eq!(
+                sealed.fragment_epoch, 0,
+                "incomplete 4-byte WAL header at EOF must not certify fragment_epoch"
+            );
+        });
+    }
+
+    #[test]
+    fn encoded_append_size_matches_wire_encoding() {
+        let batch = vec![
+            crate::ltx_repl::ShipEntry {
+                cell: "do:alpha".to_string(),
+                epoch: 7,
+                txid: 1,
+                bytes: b"payload-one".to_vec(),
+            },
+            crate::ltx_repl::ShipEntry {
+                cell: "Queue:beta".to_string(),
+                epoch: 8,
+                txid: 2,
+                bytes: vec![0xAB; 512],
+            },
+        ];
+        let req = AppendReq {
+            leader: "node-1/gen-42".to_string(),
+            epoch: 3,
+            truncate_to: 10,
+            entries: batch
+                .iter()
+                .enumerate()
+                .map(|(i, e)| Entry {
+                    seq: i as u64 + 1,
+                    cell: e.cell.clone(),
+                    cell_epoch: e.epoch,
+                    txid: e.txid,
+                    bytes: e.bytes.clone(),
+                })
+                .collect(),
+        };
+        let wire = encode_append(&req);
+        assert_eq!(encoded_append_size(&req.leader, &batch), Some(wire.len()));
+        assert_eq!(encoded_append_req_size(&req), Some(wire.len()));
     }
 }

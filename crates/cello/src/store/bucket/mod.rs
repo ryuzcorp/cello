@@ -1311,12 +1311,24 @@ impl Bucket {
                 )
             })?;
         let mut inflight = futures_util::stream::FuturesUnordered::new();
+        let mut first_error: Option<anyhow::Error> = None;
         for chunk in body.chunks(MULTIPART_PART_BYTES) {
             inflight.push(upload.put_part(chunk.to_vec().into()));
             if inflight.len() >= 4 {
                 if let Some(Err(error)) = inflight.next().await {
-                    let _ = upload.abort().await;
-                    return Err(anyhow!(error).context(format!(
+                    first_error = Some(anyhow!(error).context(format!(
+                        "write part {}://{}/{key}",
+                        this.scheme(),
+                        this.name
+                    )));
+                    break;
+                }
+            }
+        }
+        while let Some(res) = inflight.next().await {
+            if let Err(error) = res {
+                if first_error.is_none() {
+                    first_error = Some(anyhow!(error).context(format!(
                         "write part {}://{}/{key}",
                         this.scheme(),
                         this.name
@@ -1324,15 +1336,9 @@ impl Bucket {
                 }
             }
         }
-        while let Some(res) = inflight.next().await {
-            if let Err(error) = res {
-                let _ = upload.abort().await;
-                return Err(anyhow!(error).context(format!(
-                    "write part {}://{}/{key}",
-                    this.scheme(),
-                    this.name
-                )));
-            }
+        if let Some(error) = first_error {
+            let _ = upload.abort().await;
+            return Err(error);
         }
         if let Err(error) = upload.complete().await.with_context(|| {
             format!(

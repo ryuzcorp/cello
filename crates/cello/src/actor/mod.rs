@@ -258,7 +258,6 @@ impl Ownership {
             .await
             .map_err(ownership_read_failed)?
         {
-            crate::ownership_store::note_recent_ltx_absent(cell, crate::asyncrt::mono_ms());
             return Ok(record);
         }
         // A claim writes the record before any LTX, and cello never deletes
@@ -382,7 +381,6 @@ impl Ownership {
                 if matches!(guard, CasGuard::Absent)
                     && !bucket.skip_orphan_ltx_check()
                     && !crate::ownership_store::claim_skips_ltx_check(cell)
-                    && !crate::ownership_store::take_recent_ltx_absent(cell)
                     && bucket
                         .ltx_exists(cell)
                         .await
