@@ -1542,4 +1542,22 @@ mod wal_segment_tests {
         assert_eq!(encoded_append_size(&req.leader, &batch), Some(wire.len()));
         assert_eq!(encoded_append_req_size(&req), Some(wire.len()));
     }
+
+    #[test]
+    fn wal_segment_max_seq_distinguishes_read_error_from_corrupt() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fs = cello_ltx::DirectFileSystem;
+        // Reading a directory as a file returns an I/O error -> ReadError (retryable).
+        assert!(matches!(
+            wal_segment_max_seq(&fs, dir.path()),
+            WalSegmentScan::ReadError
+        ));
+        // A file with invalid magic -> Corrupt (retained without rescanning).
+        let corrupt_path = dir.path().join("seg-00000001.wal");
+        std::fs::write(&corrupt_path, b"BAD!1234").expect("write corrupt");
+        assert!(matches!(
+            wal_segment_max_seq(&fs, &corrupt_path),
+            WalSegmentScan::Corrupt
+        ));
+    }
 }

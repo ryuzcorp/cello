@@ -1052,13 +1052,15 @@ struct Cell {
     is_queue_cell: bool,
     /// Intrusive dirty-queue bit for `ship_loop` (avoids O(N) map scans).
     ship_queued: AtomicBool,
-    /// Once set by a final durability / close barrier (`sync_wait`, `evict`,
-    /// `close_replica*`), detached deferred checkpoints must not run on this
-    /// cell so a stale background TRUNCATE cannot advance local TXID past
-    /// remote coverage.
-    deferred_checkpoint_closed: AtomicBool,
-    /// Serializes deferred checkpoints against final durability barriers.
-    /// Lock order: `deferred_checkpoint_lock` -> `replica`.
+    /// Non-zero while a final durability / close barrier (`sync_wait`, `evict`,
+    /// `final_durability_barrier`, `close_replica_staged`) is active or has
+    /// completed handoff/close. Prevents detached deferred checkpoints in
+    /// `ship_loop` from running TRUNCATE and advancing local TXID past remote
+    /// coverage, while automatically reopening if a bounded eviction fails and
+    /// restarts the runtime in place.
+    deferred_checkpoint_pauses: std::sync::atomic::AtomicUsize,
+    /// Serializes detached deferred checkpoints against final durability
+    /// barriers. Lock order: `deferred_checkpoint_lock` -> `replica`.
     deferred_checkpoint_lock: tokio::sync::Mutex<()>,
     req_seq: AtomicU64,
     synced_seq: AtomicU64,
@@ -3259,7 +3261,7 @@ impl LtxRepl {
                 .split_once(':')
                 .is_some_and(|(class, _)| class == crate::deploy::QUEUE_CLASS),
             ship_queued: AtomicBool::new(false),
-            deferred_checkpoint_closed: AtomicBool::new(false),
+            deferred_checkpoint_pauses: std::sync::atomic::AtomicUsize::new(0),
             deferred_checkpoint_lock: tokio::sync::Mutex::new(()),
             req_seq: AtomicU64::new(0),
             synced_seq: AtomicU64::new(0),
@@ -3762,15 +3764,13 @@ impl LtxRepl {
         else {
             return SyncWait::Unsupported;
         };
-        // Block any new deferred checkpoints and settle any in-flight deferred
-        // checkpoint before the final capture/upload barrier so a stale
-        // background TRUNCATE can never advance local TXID past remote coverage.
-        handle
-            .deferred_checkpoint_closed
-            .store(true, Ordering::Release);
+        // Pause detached deferred checkpoints and settle any in-flight one
+        // before the final capture/upload barrier so a stale background
+        // TRUNCATE can never advance local TXID past remote coverage.
+        let _ckpt_pause = DeferredCheckpointPause::new(&handle);
         let fut = async {
             let _ckpt_guard = handle.deferred_checkpoint_lock.lock().await;
-            sync_cell(handle.clone(), false).await
+            sync_cell(handle.clone()).await
         };
         match asyncrt::timeout(timeout, fut).await {
             Ok(Some(true)) => SyncWait::Durable,
@@ -4020,6 +4020,7 @@ impl LtxRepl {
                 "this epoch's L0 chain is the complete handoff; skipping the snapshot PUT"
             );
         }
+        let ckpt_pause = DeferredCheckpointPause::new(&handle);
         let (snapshot, compaction_pause) = self
             .prepare_handoff_snapshot(&handle, skip_snapshot)
             .await?;
@@ -4096,10 +4097,23 @@ impl LtxRepl {
                 // Neither `ensure_wal_exists` nor `sync_before_close` runs on
                 // the skip path.
                 let local_covered = if skip_snapshot {
-                    handle
-                        .deferred_checkpoint_closed
-                        .store(true, Ordering::Release);
-                    let _ckpt_guard = handle.deferred_checkpoint_lock.lock().await;
+                    let remaining_ms = deadline.saturating_sub(asyncrt::mono_ms());
+                    if remaining_ms == 0 {
+                        return Err(anyhow!("final durability failed for {cell} epoch {epoch}"));
+                    }
+                    let _ckpt_guard = match asyncrt::timeout(
+                        Duration::from_millis(remaining_ms),
+                        handle.deferred_checkpoint_lock.lock(),
+                    )
+                    .await
+                    {
+                        Ok(guard) => guard,
+                        Err(_) => {
+                            return Err(anyhow!(
+                                "final durability failed for {cell} epoch {epoch}"
+                            ));
+                        }
+                    };
                     let handle_ = handle.clone();
                     let percell = percell_coverage(&handle);
                     asyncrt::blocking(move || {
@@ -4198,6 +4212,7 @@ impl LtxRepl {
         if let Some(pause) = compaction_pause {
             pause.handed_off();
         }
+        ckpt_pause.keep_closed();
         self.remove_local_with(
             cell,
             epoch,
@@ -4460,8 +4475,18 @@ impl LtxRepl {
 
     async fn final_durability_barrier(&self, cell: &str, epoch: u64) -> anyhow::Result<()> {
         let barrier_started_mono_ms = asyncrt::mono_ms();
+        let ckpt_pause = self
+            .cells
+            .lock()
+            .unwrap()
+            .get(&(cell.to_string(), epoch))
+            .map(DeferredCheckpointPause::new);
         match self.sync_wait(cell, epoch, Duration::from_secs(10)).await {
-            SyncWait::Durable => {}
+            SyncWait::Durable => {
+                if let Some(pause) = ckpt_pause {
+                    pause.keep_closed();
+                }
+            }
             SyncWait::Unsupported => {
                 return Err(anyhow!(
                     "final durability is unsupported for {cell} epoch {epoch}"
@@ -5390,11 +5415,47 @@ impl LtxRepl {
 ///
 /// `Some(true)` means success, `Some(false)` means failure, and `None` means
 /// that the replica lost its database.
-async fn sync_cell(handle: CellHandle, defer_checkpoint: bool) -> Option<bool> {
+/// RAII guard that pauses detached deferred checkpoints in `ship_loop` for the
+/// duration of a stop/eviction/reload barrier. Calling `keep_closed()` keeps
+/// admission closed permanently after a successful final proof through replica
+/// removal; dropping without `keep_closed()` reopens admission when a bounded
+/// eviction fails and restarts the runtime in place.
+struct DeferredCheckpointPause {
+    handle: CellHandle,
+    keep_closed: bool,
+}
+
+impl DeferredCheckpointPause {
+    fn new(handle: &CellHandle) -> Self {
+        handle
+            .deferred_checkpoint_pauses
+            .fetch_add(1, Ordering::AcqRel);
+        Self {
+            handle: handle.clone(),
+            keep_closed: false,
+        }
+    }
+
+    fn keep_closed(mut self) {
+        self.keep_closed = true;
+    }
+}
+
+impl Drop for DeferredCheckpointPause {
+    fn drop(&mut self) {
+        if !self.keep_closed {
+            self.handle
+                .deferred_checkpoint_pauses
+                .fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
+async fn sync_cell(handle: CellHandle) -> Option<bool> {
     // Tickets taken before the capture: their writes committed before
     // `db.sync` runs, so it captures them. Read before the capture so a
     // ticket taken during the sync is credited by the next one, not this.
-    type Staged = (u64, Vec<(u64, Vec<u8>)>, Option<(i64, i64)>);
+    type Staged = (u64, Vec<(u64, Vec<u8>)>);
     let handle_ = handle.clone();
     let staged: Option<Result<Staged, ()>> = asyncrt::blocking(move || {
         let captured = handle_.req_seq.load(Ordering::SeqCst);
@@ -5409,32 +5470,19 @@ async fn sync_cell(handle: CellHandle, defer_checkpoint: bool) -> Option<bool> {
         let db = replica.as_mut()?.db_mut()?;
         let handoff_pending = handle_.handoff_ticket.load(Ordering::SeqCst)
             > handle_.synced_seq.load(Ordering::SeqCst);
-        let deferred_ckpt = if handoff_pending {
-            if let Err(error) = db.sync_before_close() {
-                warn!(%error, "ltx wal capture failed");
-                return Some(Err(()));
-            }
-            None
-        } else if !defer_checkpoint {
-            // Close / clean-reload barriers (`sync_wait`) checkpoint inline
-            // before sampling `pos()` so any TRUNCATE-staged boundary L0 is
-            // uploaded before returning `SyncWait::Durable`.
-            if let Err(error) = db.sync() {
-                warn!(%error, "ltx wal capture failed");
-                return Some(Err(()));
-            }
-            None
+        let sync_res = if handoff_pending {
+            db.sync_before_close()
         } else {
-            match db.sync_without_checkpoint() {
-                Ok((orig_wal_size, new_wal_size, synced)) => {
-                    synced.then_some((orig_wal_size, new_wal_size))
-                }
-                Err(error) => {
-                    warn!(%error, "ltx wal capture failed");
-                    return Some(Err(()));
-                }
-            }
+            // Checkpoint inline before sampling `pos()` so any TRUNCATE-staged
+            // boundary L0 is uploaded in the same pass before releasing bucket
+            // proofs. Prevents both orphaned boundary TXIDs and post-proof
+            // background PUTs racing facet deletion.
+            db.sync()
         };
+        if let Err(error) = sync_res {
+            warn!(%error, "ltx wal capture failed");
+            return Some(Err(()));
+        }
         let dpos = match db.pos() {
             Ok(pos) => pos,
             Err(error) => {
@@ -5476,11 +5524,11 @@ async fn sync_cell(handle: CellHandle, defer_checkpoint: bool) -> Option<bool> {
                 }
             }
         }
-        Some(Ok((captured, files, deferred_ckpt)))
+        Some(Ok((captured, files)))
     })
     .await
     .unwrap_or(Some(Err(())));
-    let (captured, files, deferred_ckpt) = match staged {
+    let (captured, files) = match staged {
         None => return None,
         Some(Err(())) => {
             handle.ready.notify_waiters();
@@ -5535,64 +5583,6 @@ async fn sync_cell(handle: CellHandle, defer_checkpoint: bool) -> Option<bool> {
         .store(asyncrt::wall_ms().max(0) as u64, Ordering::SeqCst);
     note_proof(&handle);
     handle.ready.notify_waiters();
-    // Run any deferred checkpoint AFTER releasing foreground output-gate
-    // waiters so TRUNCATE/PASSIVE checkpoints never add latency to the ack.
-    // If a TRUNCATE checkpoint stages a boundary L0 at N+1, upload it right
-    // away so local TXID never runs ahead of remote coverage.
-    if let Some((orig_wal_size, new_wal_size)) = deferred_ckpt {
-        let _ckpt_guard = handle.deferred_checkpoint_lock.lock().await;
-        if !handle.deferred_checkpoint_closed.load(Ordering::Acquire) {
-            let uploaded_through = last.unwrap_or_else(|| percell_coverage(&handle));
-            let handle_ = handle.clone();
-            let boundary_rows: Vec<(u64, Vec<u8>)> = asyncrt::blocking(move || {
-                if handle_.deferred_checkpoint_closed.load(Ordering::Acquire) {
-                    return Vec::new();
-                }
-                let mut replica = handle_.replica.lock().unwrap();
-                let Some(db) = managed_db_mut(&mut replica) else {
-                    return Vec::new();
-                };
-                if let Err(error) = db.run_deferred_checkpoint(orig_wal_size, new_wal_size, true) {
-                    warn!(%error, "deferred ltx checkpoint failed");
-                    return Vec::new();
-                }
-                let Ok(after_pos) = db.pos() else {
-                    return Vec::new();
-                };
-                let mut extra = Vec::new();
-                let mut t = uploaded_through.saturating_add(1);
-                while t <= after_pos.txid.0 {
-                    if let Some(bytes) = db.take_last_l0_bytes(TXID(t)) {
-                        extra.push((t, bytes));
-                    } else if let Ok(bytes) = db.read_ltx_file(0, TXID(t), TXID(t)) {
-                        extra.push((t, bytes));
-                    } else {
-                        break;
-                    }
-                    t = t.saturating_add(1);
-                }
-                extra
-            })
-            .await
-            .unwrap_or_default();
-            for (txid, bytes) in boundary_rows {
-                if let Err(error) = handle
-                    .client
-                    .write_ltx_bytes(0, TXID(txid), TXID(txid), bytes::Bytes::from(bytes))
-                    .await
-                {
-                    warn!(%error, txid, "deferred checkpoint boundary l0 upload failed");
-                    break;
-                }
-                note_epoch_upload(&handle, 0, txid, txid);
-                handle.uploaded_epoch_objects.store(true, Ordering::SeqCst);
-                if let Some(replica) = handle.replica.lock().unwrap().as_mut() {
-                    replica.seed_pos(Pos::new(TXID(txid), 0));
-                }
-                credit_percell_upload(&handle, txid);
-            }
-        }
-    }
     Some(true)
 }
 
@@ -6111,7 +6101,7 @@ async fn sync_loop(
                     }
                     let ok = {
                         let _permit = slots.acquire().await;
-                        sync_cell(cell.clone(), true).await
+                        sync_cell(cell.clone()).await
                     };
                     // Registry removal closes the replica while this owned
                     // task can still own the Cell. A closed slot cannot become
@@ -6686,7 +6676,7 @@ async fn ship_loop(
                         // a close/reload barrier has already closed deferred
                         // checkpoints for this cell.
                         let needs_ckpt = did_sync
-                            && !handle.deferred_checkpoint_closed.load(Ordering::Acquire)
+                            && handle.deferred_checkpoint_pauses.load(Ordering::Acquire) == 0
                             && ((db.truncate_page_n > 0
                                 && orig_wal_size
                                     >= 32 + (db.truncate_page_n as i64) * (4096 + 24))
@@ -6924,21 +6914,22 @@ async fn ship_loop(
         loop_rounds += 1;
         // Run any deferred SQLite checkpoints asynchronously now that the
         // fleet batch is already on the wire to followers. Each cell's
-        // `deferred_checkpoint_lock` + `deferred_checkpoint_closed` excludes
-        // this worker from running after a close/reload durability barrier.
+        // `deferred_checkpoint_lock` + `deferred_checkpoint_pauses` excludes
+        // this worker from running during or after a close/reload durability
+        // barrier.
         if !deferred_ckpts.is_empty() {
             asyncrt::spawn(async move {
                 for (handle, orig_wal_size, new_wal_size) in deferred_ckpts {
-                    if handle.deferred_checkpoint_closed.load(Ordering::Acquire) {
+                    if handle.deferred_checkpoint_pauses.load(Ordering::Acquire) != 0 {
                         continue;
                     }
                     let _ckpt_guard = handle.deferred_checkpoint_lock.lock().await;
-                    if handle.deferred_checkpoint_closed.load(Ordering::Acquire) {
+                    if handle.deferred_checkpoint_pauses.load(Ordering::Acquire) != 0 {
                         continue;
                     }
                     let handle_ = handle.clone();
                     let _ = asyncrt::blocking(move || {
-                        if handle_.deferred_checkpoint_closed.load(Ordering::Acquire) {
+                        if handle_.deferred_checkpoint_pauses.load(Ordering::Acquire) != 0 {
                             return;
                         }
                         let mut replica = handle_.replica.lock().unwrap();
@@ -7317,8 +7308,8 @@ fn close_replica(handle: &CellHandle) -> anyhow::Result<()> {
 /// position, because no capture can reach the database after the take.
 fn close_replica_staged(handle: &CellHandle) -> (Option<u64>, anyhow::Result<()>) {
     handle
-        .deferred_checkpoint_closed
-        .store(true, Ordering::Release);
+        .deferred_checkpoint_pauses
+        .fetch_add(1, Ordering::AcqRel);
     cancel_compaction(handle);
     let replica = handle.replica.lock().unwrap().take();
     let Some(mut db) = replica.and_then(Replica::into_db) else {
