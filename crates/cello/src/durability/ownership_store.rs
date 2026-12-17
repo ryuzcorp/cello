@@ -482,29 +482,57 @@ const MINTED_UNIQUE_TTL_MS: u64 = 5_000;
 #[derive(Default)]
 struct MintedUniqueIds {
     entries: std::collections::HashMap<String, u64>,
-    order: std::collections::VecDeque<String>,
+    order: std::collections::VecDeque<(String, u64)>,
 }
 
 impl MintedUniqueIds {
-    fn insert(&mut self, hex_id: String, now_mono_ms: u64) {
-        if let Some(ts) = self.entries.get_mut(&hex_id) {
-            *ts = now_mono_ms;
-            return;
-        }
-        while self.order.len() >= MINTED_UNIQUE_ID_CAP {
-            if let Some(oldest) = self.order.pop_front() {
-                self.entries.remove(&oldest);
+    fn prune_expired(&mut self, now_mono_ms: u64) {
+        while let Some((oldest, ts)) = self.order.front() {
+            let expired = now_mono_ms.saturating_sub(*ts) > MINTED_UNIQUE_TTL_MS;
+            let already_taken = self.entries.get(oldest) != Some(ts);
+            if expired || already_taken {
+                let (oldest, ts) = self.order.pop_front().expect("front exists");
+                if self.entries.get(&oldest) == Some(&ts) {
+                    self.entries.remove(&oldest);
+                }
+            } else {
+                break;
             }
         }
-        self.order.push_back(hex_id.clone());
+        if self.order.is_empty() && self.order.capacity() > 1024 {
+            self.order.shrink_to(256);
+        }
+        if self.entries.is_empty() && self.entries.capacity() > 1024 {
+            self.entries.shrink_to(256);
+        }
+    }
+
+    fn insert(&mut self, hex_id: String, now_mono_ms: u64) {
+        self.prune_expired(now_mono_ms);
+        if let Some(ts) = self.entries.get_mut(&hex_id) {
+            *ts = now_mono_ms;
+            self.order.push_back((hex_id, now_mono_ms));
+            return;
+        }
+        while self.entries.len() >= MINTED_UNIQUE_ID_CAP {
+            if let Some((oldest, ts)) = self.order.pop_front() {
+                if self.entries.get(&oldest) == Some(&ts) {
+                    self.entries.remove(&oldest);
+                }
+            } else {
+                break;
+            }
+        }
+        self.order.push_back((hex_id.clone(), now_mono_ms));
         self.entries.insert(hex_id, now_mono_ms);
     }
 
     /// Consume the proof, returning the monotonic instant it was minted at
     /// when it is still fresh.
     fn take(&mut self, hex_id: &str, now_mono_ms: u64) -> Option<u64> {
-        let minted_at = self.entries.remove(hex_id)?;
-        (now_mono_ms.saturating_sub(minted_at) <= MINTED_UNIQUE_TTL_MS).then_some(minted_at)
+        let minted_at = self.entries.remove(hex_id);
+        self.prune_expired(now_mono_ms);
+        minted_at.filter(|ts| now_mono_ms.saturating_sub(*ts) <= MINTED_UNIQUE_TTL_MS)
     }
 }
 
@@ -1230,8 +1258,9 @@ impl BucketOwnership {
         match self.bucket.put_cas(&key, body, etag).await? {
             Some(token) => {
                 let mut claimed = self.claimed_etags.lock().unwrap();
-                if claimed.len() >= 131_072 {
+                if claimed.len() >= 32_768 {
                     claimed.clear();
+                    claimed.shrink_to(4096);
                 }
                 claimed.insert((cell.to_string(), epoch), token);
                 Ok(CasOutcome::Applied)
@@ -2178,5 +2207,29 @@ mod serving_version_tests {
             assert_eq!(released.epoch, 2);
             assert_eq!(n2.verify_owner_head("do:c1", 2).await.unwrap(), None);
         });
+    }
+
+    #[test]
+    fn minted_unique_ids_prunes_expired_and_consumed_entries_from_order() {
+        let mut minted = MintedUniqueIds::default();
+        for i in 0..200u64 {
+            minted.insert(format!("id-{i:04}"), i * 10);
+        }
+        assert_eq!(minted.entries.len(), 200);
+        assert_eq!(minted.order.len(), 200);
+        // Consuming the first 50 entries and expiring the next 100 must remove
+        // all 150 from BOTH `entries` and `order`.
+        for i in 0..50u64 {
+            assert!(minted.take(&format!("id-{i:04}"), 500).is_some());
+        }
+        // Expire entries up to i = 149 (minted_at <= 1490).
+        let now = 1490 + MINTED_UNIQUE_TTL_MS + 1;
+        minted.prune_expired(now);
+        assert_eq!(minted.entries.len(), 50);
+        assert_eq!(minted.order.len(), 50);
+        // Expire everything remaining: both containers drain completely.
+        minted.prune_expired(now + 10_000);
+        assert!(minted.entries.is_empty());
+        assert!(minted.order.is_empty());
     }
 }

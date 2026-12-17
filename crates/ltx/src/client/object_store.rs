@@ -365,8 +365,8 @@ impl ObjectStoreConfig {
             .with_allow_http2()
             .with_http2_keep_alive_interval(std::time::Duration::from_secs(30))
             .with_http2_keep_alive_while_idle()
-            .with_pool_max_idle_per_host(64)
-            .with_pool_idle_timeout(std::time::Duration::from_secs(60))
+            .with_pool_max_idle_per_host(16)
+            .with_pool_idle_timeout(std::time::Duration::from_secs(30))
             .with_connect_timeout(std::time::Duration::from_secs(3))
             .with_timeout(std::time::Duration::from_secs(15));
         builder = builder.with_client_options(client_options);
@@ -1453,8 +1453,8 @@ impl SyncRangeTransport {
         let client = reqwest::Client::builder()
             .timeout(FAULT_TIMEOUT)
             .tcp_nodelay(true)
-            .pool_max_idle_per_host(64)
-            .pool_idle_timeout(std::time::Duration::from_secs(60))
+            .pool_max_idle_per_host(16)
+            .pool_idle_timeout(std::time::Duration::from_secs(30))
             .danger_accept_invalid_certs(skip_verify)
             .build()
             .map_err(|e| Error::Other(format!("paged: build http client: {e}").into()))?;

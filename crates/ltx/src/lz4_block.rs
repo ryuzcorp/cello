@@ -23,6 +23,24 @@ pub(crate) struct Compressor {
     in_use: Vec<u32>,
 }
 
+thread_local! {
+    static THREAD_COMPRESSOR: std::cell::RefCell<Option<Compressor>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Borrow the calling worker thread's reusable 136 KiB LZ4 compressor instead
+/// of pinning one per `Db` (136 MiB / 1,000 resident or parked cells).
+pub(crate) fn take_thread_compressor() -> Compressor {
+    THREAD_COMPRESSOR.with(|cell| cell.borrow_mut().take().unwrap_or_default())
+}
+
+/// Return a reusable LZ4 compressor to the calling worker thread.
+pub(crate) fn return_thread_compressor(compressor: Compressor) {
+    THREAD_COMPRESSOR.with(|cell| {
+        *cell.borrow_mut() = Some(compressor);
+    });
+}
+
 impl Default for Compressor {
     fn default() -> Self {
         Self {

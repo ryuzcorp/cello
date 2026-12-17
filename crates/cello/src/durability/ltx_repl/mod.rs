@@ -2169,7 +2169,17 @@ impl LtxRepl {
 
     /// Remember that the bucket holds this cell epoch through `txid`.
     fn note_covered(&self, cell: &str, epoch: u64, txid: u64) {
+        const MAX_COVERED_CACHE: usize = 32_768;
         let mut covered = self.covered_by_cell.lock().unwrap();
+        if covered.len() >= MAX_COVERED_CACHE && !covered.contains_key(&(cell.to_string(), epoch)) {
+            // Bounded read-cache: drop the oldest half on overflow (misses
+            // safely re-query the store or retired mark).
+            let drop_count = covered.len() / 2;
+            let doomed: Vec<(String, u64)> = covered.keys().take(drop_count).cloned().collect();
+            for key in doomed {
+                covered.remove(&key);
+            }
+        }
         let entry = covered.entry((cell.to_string(), epoch)).or_insert(0);
         *entry = (*entry).max(txid);
     }
@@ -2226,11 +2236,48 @@ impl LtxRepl {
     /// because an older read racing a newer write must not lower it.
     /// Returns the mark the cache now holds.
     fn remember_retired(&self, cell: &str, mark: Option<u64>, at: u64) -> Option<u64> {
+        const MAX_RETIRED_MARKS: usize = 16_384;
         let mut marks = self.retired_marks.lock().unwrap();
+        if marks.len() >= MAX_RETIRED_MARKS && !marks.contains_key(cell) {
+            marks.retain(|_, (cached_mark, read_at)| {
+                let ttl = if cached_mark.is_some() {
+                    RETIRED_MARK_TTL_MS
+                } else {
+                    RETIRED_MARK_ABSENT_TTL_MS
+                };
+                at.saturating_sub(*read_at) < ttl
+            });
+            if marks.len() >= MAX_RETIRED_MARKS {
+                let drop_count = marks.len() / 2;
+                let doomed: Vec<String> = marks.keys().take(drop_count).cloned().collect();
+                for key in doomed {
+                    marks.remove(&key);
+                }
+            }
+        }
         let entry = marks.entry(cell.to_string()).or_insert((None, at));
         entry.0 = entry.0.max(mark);
         entry.1 = at;
         entry.0
+    }
+
+    /// Ask SQLite on the cell's LTX connections (`conn` and `rtx_conn`) to
+    /// release cached pages (e.g. when the cell is parked).
+    pub fn shrink_cell_memory(&self, cell: &str, epoch: u64) {
+        let Some(handle) = self
+            .cells
+            .lock()
+            .unwrap()
+            .get(&(cell.to_string(), epoch))
+            .cloned()
+        else {
+            return;
+        };
+        if let Ok(mut replica) = handle.replica.try_lock() {
+            if let Some(db) = managed_db_mut(&mut replica) {
+                db.shrink_memory();
+            }
+        };
     }
 
     /// The epoch-GC grace in milliseconds, or `None` when epoch GC is off.
@@ -4301,6 +4348,7 @@ impl LtxRepl {
         journal.retain(|(level, min_txid, max_txid)| {
             *level != 0 || !gone.contains(&(*min_txid, *max_txid))
         });
+        journal.shrink_to_fit();
     }
 
     /// Delete this handle's live-epoch L0 store objects a successful fold
@@ -4863,7 +4911,8 @@ impl LtxRepl {
         }
         let key = (cell.to_string(), epoch);
         match (keep_meta, dormant_meta) {
-            (true, Some(meta)) => {
+            (true, Some(mut meta)) => {
+                meta.epoch_uploads.shrink_to_fit();
                 let mut map = self.dormant_resume.lock().unwrap();
                 if map.len() >= DORMANT_RESUME_MAX && !map.contains_key(&key) {
                     if let Some((evict_cell, evict_epoch)) = map.keys().next().cloned() {
@@ -5666,6 +5715,10 @@ fn start_compaction_loop(
                 let requeues = tasks.clone();
                 tasks.spawn_owned("ltx_compaction_worker", async move {
                     let _permit = permit;
+                    let reg = cell
+                        .compaction
+                        .as_ref()
+                        .map(|c| c.fetcher.registration.clone());
                     compact_cell(
                         cell,
                         work.queued_at_mono_ms,
@@ -5674,6 +5727,13 @@ fn start_compaction_loop(
                         Some(requeues),
                     )
                     .await;
+                    if let Some(manager) = reg
+                        .as_ref()
+                        .and_then(registered_durability)
+                        .map(|t| t.manager.clone())
+                    {
+                        manager.clear_bundle_cache().await;
+                    }
                 });
             }
         });

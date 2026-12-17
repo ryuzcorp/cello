@@ -655,6 +655,10 @@ pub struct Generation {
     /// The shared reserved classes live under `RUNTIME_SCRIPT` instead: a
     /// runtime-only pool whose isolates evaluate no tenant bundle.
     pub(crate) cell_isolates: HashMap<String, Arc<crate::pool::Pool>>,
+    /// Shared bell rung whenever any cell isolate in this generation drops to
+    /// zero cells or the generation is retired, waking `watch_generation` to
+    /// free empty V8 heaps and drained generations immediately.
+    pub(crate) cell_reclaim: Arc<tokio::sync::Notify>,
     pub(crate) default_do_class: Option<Arc<str>>,
     pub(crate) assets: HashMap<String, AssetResolver>,
     /// Every container class of every script in the graph.
@@ -776,6 +780,11 @@ impl Generation {
         for pool in self.cell_isolates.values() {
             pool.retire_all();
         }
+        self.cell_reclaim.notify_one();
+    }
+
+    pub(crate) fn reclaim_bell(&self) -> Arc<tokio::sync::Notify> {
+        self.cell_reclaim.clone()
     }
 
     /// Whether every isolate of this generation has been freed, so the
@@ -789,11 +798,16 @@ impl Generation {
 
     /// One maintenance pass over the cell pools: retire and free every empty
     /// isolate. An empty cell heap carries no warm request capacity worth
-    /// preserving, unlike a stateless one.
-    pub(crate) fn reap_cell_pools(&self) {
+    /// preserving, unlike a stateless one. Returns `false` if any pool was
+    /// temporarily busy building an isolate.
+    pub(crate) fn reap_cell_pools(&self) -> bool {
+        let mut all_reaped = true;
         for pool in self.cell_isolates.values() {
-            pool.reap_empty();
+            if !pool.reap_empty() {
+                all_reaped = false;
+            }
         }
+        all_reaped
     }
 
     /// The isolates this generation holds right now, for `/state`.
@@ -1081,11 +1095,19 @@ impl Generation {
                     .with_generation(id)
                     .with_cache_scope(cache_scope.clone()),
             );
-            let pool = crate::runtime::StatelessRuntime::start(
-                config.clone(),
-                node.clone(),
-                region.clone(),
-            )?;
+            let pool = if is_primary {
+                crate::runtime::StatelessRuntime::start(
+                    config.clone(),
+                    node.clone(),
+                    region.clone(),
+                )?
+            } else {
+                crate::runtime::StatelessRuntime::start_cohosted(
+                    config.clone(),
+                    node.clone(),
+                    region.clone(),
+                )?
+            };
             if service_pools.insert(script.clone(), pool).is_some() {
                 return Err(anyhow!("duplicate co-hosted Worker script {script}"));
             }
@@ -1107,12 +1129,13 @@ impl Generation {
             }
         }
         let stateless = service_pools[&primary_script].clone();
+        let cell_reclaim = Arc::new(tokio::sync::Notify::new());
         let cell_isolates: HashMap<String, Arc<crate::pool::Pool>> = cell_configs
             .values()
             .map(|config| {
                 (
                     config.script_name.clone(),
-                    crate::runtime::cell_pool(config.clone()),
+                    crate::runtime::cell_pool(config.clone(), cell_reclaim.clone()),
                 )
             })
             .collect();
@@ -1127,6 +1150,7 @@ impl Generation {
             services: service_pools,
             cell_configs,
             cell_isolates,
+            cell_reclaim,
             default_do_class,
             assets,
             containers: all_containers,

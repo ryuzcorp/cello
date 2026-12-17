@@ -796,6 +796,8 @@ pub fn init(
             SinkRuntime::Otlp {
                 client: reqwest::Client::builder()
                     .timeout(config.otlp_timeout)
+                    .pool_max_idle_per_host(4)
+                    .pool_idle_timeout(Duration::from_secs(30))
                     .build()
                     .map_err(|error| anyhow!("otlp client: {error}"))?,
                 traces_url: format!("{endpoint}/v1/traces"),

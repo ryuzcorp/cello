@@ -88,7 +88,7 @@ struct AssetResolverInner {
     fallback_state: std::sync::Mutex<FallbackState>,
     cache_root: PathBuf,
     cache_max_bytes: u64,
-    download_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    download_locks: Mutex<HashMap<String, std::sync::Weak<Mutex<()>>>>,
     cleanup_lock: Mutex<()>,
     header_rules: Vec<HeaderRule>,
     redirect_rules: Vec<RedirectRule>,
@@ -660,10 +660,14 @@ impl AssetResolver {
 
         let lock = {
             let mut locks = self.inner.download_locks.lock().await;
-            locks
-                .entry(entry.sha256.clone())
-                .or_insert_with(|| Arc::new(Mutex::new(())))
-                .clone()
+            locks.retain(|_, weak| weak.strong_count() > 0);
+            if let Some(existing) = locks.get(&entry.sha256).and_then(std::sync::Weak::upgrade) {
+                existing
+            } else {
+                let fresh = Arc::new(Mutex::new(()));
+                locks.insert(entry.sha256.clone(), Arc::downgrade(&fresh));
+                fresh
+            }
         };
         let _guard = lock.lock().await;
         if let Some(file) = valid_cached_file(&cache_path, entry.bytes).await? {
@@ -681,20 +685,27 @@ impl AssetResolver {
         let temporary = parent.join(format!(".{}.{}.tmp", std::process::id(), random.next_u64()));
         let key = asset_blob_key(&entry.sha256)
             .ok_or_else(|| anyhow!("invalid asset digest for {resolved_path}"))?;
-        let (body, _) = self
+        let blob = match self
             .inner
             .bucket
-            .get(&key)
+            .get_blob(
+                &key,
+                crate::bucket::BlobRange::Whole,
+                &crate::bucket::BlobConditions::default(),
+            )
             .await
             .with_context(|| format!("read asset {resolved_path}"))?
-            .with_context(|| {
-                format!(
+        {
+            crate::bucket::BlobRead::Hit(blob) => blob,
+            crate::bucket::BlobRead::Missing | crate::bucket::BlobRead::Unmet(_) => {
+                return Err(anyhow!(
                     "asset {resolved_path} missing from {}://{}/{key}",
                     self.inner.bucket.scheme(),
                     self.inner.bucket.name
-                )
-            })?;
-        if body.len() as u64 != entry.bytes {
+                ));
+            }
+        };
+        if blob.meta.size != entry.bytes {
             return Err(anyhow!("asset {resolved_path} has the wrong bucket size"));
         }
         let mut file = tokio::fs::OpenOptions::new()
@@ -703,19 +714,35 @@ impl AssetResolver {
             .open(&temporary)
             .await
             .with_context(|| format!("create asset cache file {}", temporary.display()))?;
+        let mut body = blob.body;
         let write = async {
-            file.write_all(&body).await?;
+            let mut hasher = Sha256::new();
+            let mut written: u64 = 0;
+            while let Some(chunk) = body.next().await {
+                let chunk = chunk.map_err(|error| anyhow!(error))?;
+                written = written.saturating_add(chunk.len() as u64);
+                if written > entry.bytes {
+                    anyhow::bail!("asset {resolved_path} has the wrong bucket size");
+                }
+                hasher.update(&chunk);
+                file.write_all(&chunk).await?;
+            }
+            if written != entry.bytes {
+                anyhow::bail!("asset {resolved_path} has the wrong bucket size");
+            }
             file.sync_all().await?;
-            anyhow::Ok(())
+            anyhow::Ok(format!("{:x}", hasher.finalize()))
         }
         .await;
-        if let Err(error) = write {
-            drop(file);
-            let _ = tokio::fs::remove_file(&temporary).await;
-            return Err(error);
-        }
+        let actual = match write {
+            Ok(actual) => actual,
+            Err(error) => {
+                drop(file);
+                let _ = tokio::fs::remove_file(&temporary).await;
+                return Err(error);
+            }
+        };
         drop(file);
-        let actual = format!("{:x}", Sha256::digest(&body));
         if actual != entry.sha256 {
             let _ = tokio::fs::remove_file(&temporary).await;
             return Err(anyhow!(

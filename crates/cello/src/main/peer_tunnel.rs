@@ -862,7 +862,7 @@ where
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let mut scanner = cello_logic::schedule::WebSocketCloseScanner::default();
-    let mut buffer = [0u8; 8192];
+    let mut buffer = [0u8; 4096];
     loop {
         let read = match owner.read(&mut buffer).await {
             Ok(0) | Err(_) => return scanner.can_append_close(),

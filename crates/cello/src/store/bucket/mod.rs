@@ -968,8 +968,8 @@ impl Bucket {
             .with_allow_http2()
             .with_http2_keep_alive_interval(Duration::from_secs(30))
             .with_http2_keep_alive_while_idle()
-            .with_pool_max_idle_per_host(64)
-            .with_pool_idle_timeout(Duration::from_secs(60));
+            .with_pool_max_idle_per_host(16)
+            .with_pool_idle_timeout(Duration::from_secs(30));
         if let Some(app) = app {
             options = options.with_user_agent(
                 hyper::header::HeaderValue::from_str(&format!("cello app/{app}"))

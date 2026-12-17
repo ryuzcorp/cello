@@ -37,7 +37,6 @@
 use crate::ltx::lock_pgno;
 use crate::paged::PageSource;
 use rusqlite::ffi;
-use std::collections::HashSet;
 use std::ffi::{c_void, CStr, CString};
 use std::os::raw::{c_char, c_int};
 use std::path::Path;
@@ -79,15 +78,21 @@ impl PageReader for PageSource {
 /// foreground reads behind the walk's mutex hold. The count tracks only
 /// pages inside the cut (`1..=commit`, never the lock page); the commit is
 /// fixed for the registration, so inserts and truncations keep it exact.
+/// Dense bitset (1 bit/page vs `HashSet<u32>` ~8–10 B/page: 64× smaller,
+/// ~164 KiB vs ~11 MiB for a 5 GiB whale) with an exact cut-relative count.
 #[derive(Default)]
 struct HydratedSet {
-    pages: HashSet<u32>,
+    bits: Vec<u64>,
     counted: u32,
 }
 
 impl HydratedSet {
     fn contains(&self, pgno: &u32) -> bool {
-        self.pages.contains(pgno)
+        let idx = *pgno as usize;
+        let word = idx >> 6;
+        self.bits
+            .get(word)
+            .is_some_and(|bits| (bits & (1u64 << (idx & 63))) != 0)
     }
 
     /// Whether a page counts toward the cut's hydration.
@@ -99,8 +104,18 @@ impl HydratedSet {
     /// Past-cut pages (sparse zeros) and the lock page resolve without
     /// counting, exactly as the set membership always did.
     fn insert_counted(&mut self, pgno: u32, commit: u32, lock: u32) {
-        if self.pages.insert(pgno) && Self::in_cut(pgno, commit, lock) {
-            self.counted += 1;
+        let idx = pgno as usize;
+        let word = idx >> 6;
+        let mask = 1u64 << (idx & 63);
+        if word >= self.bits.len() {
+            self.bits.resize(word + 1, 0);
+        }
+        let slot = &mut self.bits[word];
+        if (*slot & mask) == 0 {
+            *slot |= mask;
+            if Self::in_cut(pgno, commit, lock) {
+                self.counted += 1;
+            }
         }
     }
 
@@ -113,14 +128,34 @@ impl HydratedSet {
 
     /// Forget pages past a truncation, uncounting the ones inside the cut.
     fn retain_above(&mut self, keep: u32, commit: u32, lock: u32) {
-        let mut uncounted = 0;
-        self.pages.retain(|pgno| {
-            let drop_page = *pgno > keep;
-            if drop_page && Self::in_cut(*pgno, commit, lock) {
-                uncounted += 1;
+        let max_pgno = (self.bits.len() * 64).saturating_sub(1) as u32;
+        if keep >= max_pgno {
+            return;
+        }
+        let first_drop = keep.saturating_add(1) as usize;
+        let first_word = first_drop >> 6;
+        let first_bit = first_drop & 63;
+        let mut uncounted = 0_u32;
+        for word_idx in first_word..self.bits.len() {
+            let word_mask = if word_idx == first_word {
+                !((1u64 << first_bit) - 1)
+            } else {
+                u64::MAX
+            };
+            let mut dropped = self.bits[word_idx] & word_mask;
+            self.bits[word_idx] &= !word_mask;
+            while dropped != 0 {
+                let bit = dropped.trailing_zeros();
+                let pgno = ((word_idx << 6) as u32).saturating_add(bit);
+                if Self::in_cut(pgno, commit, lock) {
+                    uncounted += 1;
+                }
+                dropped &= dropped - 1;
             }
-            !drop_page
-        });
+        }
+        while self.bits.last() == Some(&0) {
+            self.bits.pop();
+        }
         self.counted -= uncounted;
     }
 }
@@ -655,6 +690,9 @@ impl Hydrator {
             name,
         )
         .map_err(|error| crate::error::Error::Other(format!("hydrator open: {error}").into()))?;
+        let _ = crate::db::disable_lookaside(&conn);
+        let _ = conn.pragma_update(None, "cache_size", -16);
+        conn.set_prepared_statement_cache_capacity(4);
         Ok(Self {
             conn,
             name: name.to_string(),
@@ -840,7 +878,7 @@ mod tests {
             let lock = lock_pgno(app.reader.page_size());
             let set = app.hydrated.lock().unwrap();
             (1..=commit)
-                .filter(|p| *p != lock && set.pages.contains(p))
+                .filter(|p| *p != lock && set.contains(p))
                 .count() as u32
         }
     }

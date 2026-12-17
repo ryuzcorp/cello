@@ -69,7 +69,7 @@ fn sql_err(e: rusqlite::Error) -> Error {
     Error::Other(Box::new(e))
 }
 
-fn disable_lookaside(conn: &Connection) -> Result<()> {
+pub(crate) fn disable_lookaside(conn: &Connection) -> Result<()> {
     // SQLite's default lookaside arena reserves 48 KiB for each connection.
     // Every resident cell owns both connections below, so the unused arenas
     // repeat a fixed cost at fleet density. LTX prepares a fixed, small SQL
@@ -192,7 +192,19 @@ struct LastL0Header {
     wal_salt2: u32,
     commit: u32,
     final_pgno: u32,
-    final_page: Vec<u8>,
+    /// Dual-polynomial 128-bit digest + length of the final consumed WAL page,
+    /// replacing a 4 KiB per-cell `Vec<u8>` copy (4 MiB / 1,000 cells).
+    final_page_len: u32,
+    final_page_crc1: u64,
+    final_page_crc2: u64,
+}
+
+fn final_page_digest(pgno: u32, data: &[u8]) -> (u32, u64, u64) {
+    (
+        data.len() as u32,
+        ltx::checksum_page(pgno, data),
+        crc_fast::checksum(crc_fast::CrcAlgorithm::Crc64Xz, data),
+    )
 }
 
 /// Per-phase wall time of one `Db::sync` call, in microseconds.
@@ -354,8 +366,6 @@ pub struct Db {
     /// RPO=0 durability comes from follower/bucket replication and unclean
     /// restarts wipe live local epochs (`prune_unclean_restart`).
     pub sync_fsync: bool,
-    /// Reusable LZ4 block compressor for v0.5.2 L0 and snapshot encoding.
-    compressor: Option<crate::lz4_block::Compressor>,
     /// The encoded bytes of the most recently captured L0 file, keyed by its
     /// TXID, so callers (`sync_cell`, `ship_loop`) can upload/ship without
     /// immediately re-opening and re-reading `<txid>.ltx` from disk.
@@ -455,6 +465,9 @@ impl Db {
         // control tables and their schema pages.
         conn.pragma_update(None, "cache_size", -64)
             .map_err(sql_err)?;
+        // `conn` only executes control-table & checkpoint queries; lower
+        // rusqlite's default 16-slot statement cache to 6.
+        conn.set_prepared_statement_cache_capacity(6);
 
         // DSN pragmas: busy_timeout + wal_autocheckpoint(0) (db.go:818).
         // autocheckpoint MUST be 0 because litestream owns checkpointing.
@@ -491,6 +504,8 @@ impl Db {
         rtx_conn
             .pragma_update(None, "cache_size", -16)
             .map_err(sql_err)?;
+        // `rtx_conn` only executes the read-lock queries; cap stmt cache at 4.
+        rtx_conn.set_prepared_statement_cache_capacity(4);
         rtx_conn
             .busy_timeout(Self::DEFAULT_BUSY_TIMEOUT)
             .map_err(sql_err)?;
@@ -520,7 +535,6 @@ impl Db {
             wal_file: None,
             max_l0_file_info: None,
             sync_fsync: true,
-            compressor: None,
             last_l0_bytes: None,
         };
 
@@ -1120,9 +1134,20 @@ impl Db {
     ) -> Result<()> {
         let phase = crate::host::telemetry_us();
         self.checkpoint_if_needed(orig_wal_size, new_wal_size, timed_checkpoint)?;
+        // A deferred TRUNCATE checkpoint can stage a full-DB boundary L0 into
+        // `last_l0_bytes` with no immediate consumer; drop the RAM copy so it
+        // does not stay stranded on an idle or parked cell (disk copy remains).
+        self.last_l0_bytes = None;
         self.last_sync_timing.checkpoint_us = crate::host::telemetry_us().saturating_sub(phase);
         let _ = self.pos()?;
         Ok(())
+    }
+
+    /// Ask SQLite to release non-essential cached pages from `conn` and
+    /// `rtx_conn` (e.g. after checkpointing or when parking a cell).
+    pub fn shrink_memory(&mut self) {
+        let _ = self.conn.execute_batch("PRAGMA shrink_memory");
+        let _ = self.rtx_conn.execute_batch("PRAGMA shrink_memory");
     }
 
     /// Returns a clone of the encoded L0 bytes cached by the most recent
@@ -1156,7 +1181,9 @@ impl Db {
     /// size-based checkpoints still run. A handoff that is cancelled keeps
     /// `synced_since_checkpoint`, so the next ordinary sync checkpoints.
     pub fn sync_before_close(&mut self) -> Result<()> {
-        self.sync_with_verify_hook(None, false)
+        let res = self.sync_with_verify_hook(None, false);
+        self.last_l0_bytes = None;
+        res
     }
 
     /// `sync` with an optional hook that runs between `verify` and the
@@ -1394,7 +1421,9 @@ impl Db {
                 wal_salt2: parsed.wal_salt2,
                 commit: parsed.commit,
                 final_pgno: 0,
-                final_page: Vec::new(),
+                final_page_len: 0,
+                final_page_crc1: 0,
+                final_page_crc2: 0,
             },
             Some(ltx_bytes),
         ))
@@ -1562,7 +1591,7 @@ impl Db {
         prev_wal_offset: i64,
         frame_size: i64,
     ) -> Result<bool> {
-        if prev_wal_offset <= WAL_HEADER_SIZE as i64 || hdr.final_page.is_empty() {
+        if prev_wal_offset <= WAL_HEADER_SIZE as i64 || hdr.final_page_len == 0 {
             return Ok(false);
         }
         let frame = self.wal_bytes_at(prev_wal_offset, frame_size)?;
@@ -1573,7 +1602,8 @@ impl Db {
         Ok(fsalt1 == hdr.wal_salt1
             && fsalt2 == hdr.wal_salt2
             && pgno == hdr.final_pgno
-            && data == hdr.final_page.as_slice())
+            && final_page_digest(pgno, data)
+                == (hdr.final_page_len, hdr.final_page_crc1, hdr.final_page_crc2))
     }
 
     /// Detects whether a FULL or RESTART checkpoint occurred (we may have missed
@@ -1884,7 +1914,7 @@ impl Db {
         self.last_sync_timing.map_collect_us = crate::host::telemetry_us().saturating_sub(phase);
         let phase = crate::host::telemetry_us();
 
-        let compressor = self.compressor.take().unwrap_or_default();
+        let compressor = crate::lz4_block::take_thread_compressor();
         let mut encoder =
             crate::codec::Encoder::new_block_with_compressor(Vec::with_capacity(4096), compressor);
         let mut db_page_buf = Vec::new();
@@ -1916,7 +1946,9 @@ impl Db {
             encoder.close(0)?;
             Ok(())
         })();
-        self.compressor = encoder.take_compressor();
+        if let Some(compressor) = encoder.take_compressor() {
+            crate::lz4_block::return_thread_compressor(compressor);
+        }
         encode_result?;
         let encoded = encoder.writer;
         self.last_sync_timing.ltx_encode_us = crate::host::telemetry_us().saturating_sub(phase);
@@ -1950,13 +1982,19 @@ impl Db {
         // spares it re-reading the file it just watched being written.
         let frame_size = self.page_size as i64 + WAL_FRAME_HEADER_SIZE as i64;
         let final_frame_offset = max_offset - frame_size;
-        let (final_pgno, final_page) = match (final_frame_offset >= WAL_HEADER_SIZE as i64)
-            .then(|| wal.slice(final_frame_offset, frame_size as usize))
-            .flatten()
-        {
-            Some(frame) => (be_u32(&frame[0..]), frame[WAL_FRAME_HEADER_SIZE..].to_vec()),
-            None => (0, Vec::new()),
-        };
+        let (final_pgno, final_page_len, final_page_crc1, final_page_crc2) =
+            match (final_frame_offset >= WAL_HEADER_SIZE as i64)
+                .then(|| wal.slice(final_frame_offset, frame_size as usize))
+                .flatten()
+            {
+                Some(frame) => {
+                    let pgno = be_u32(&frame[0..]);
+                    let (len, crc1, crc2) =
+                        final_page_digest(pgno, &frame[WAL_FRAME_HEADER_SIZE..]);
+                    (pgno, len, crc1, crc2)
+                }
+                None => (0, 0, 0, 0),
+            };
         self.last_l0_header = Some((
             tx_id,
             LastL0Header {
@@ -1966,7 +2004,9 @@ impl Db {
                 wal_salt2: rd_salt2,
                 commit,
                 final_pgno,
-                final_page,
+                final_page_len,
+                final_page_crc1,
+                final_page_crc2,
             },
         ));
 
@@ -2236,6 +2276,7 @@ impl Db {
         rb?;
 
         self.synced_since_checkpoint = false;
+        self.shrink_memory();
         Ok(())
     }
 
@@ -2429,7 +2470,7 @@ impl Db {
         // abort immediately when over budget.
         let lock = lock_pgno(self.page_size);
         let mut rolling: crate::Checksum = crate::CHECKSUM_FLAG;
-        let compressor = self.compressor.take().unwrap_or_default();
+        let compressor = crate::lz4_block::take_thread_compressor();
         let mut encoder = crate::codec::Encoder::new_block_with_compressor(&mut *w, compressor);
         let mut db_page_buf = Vec::new();
         let encode_result: Result<()> = (|| {
@@ -2448,7 +2489,9 @@ impl Db {
             encoder.close(rolling)?;
             Ok(())
         })();
-        self.compressor = encoder.take_compressor();
+        if let Some(compressor) = encoder.take_compressor() {
+            crate::lz4_block::return_thread_compressor(compressor);
+        }
         encode_result?;
 
         Ok(Pos::new(pos.txid, rolling))

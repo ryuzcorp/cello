@@ -60,8 +60,22 @@ pub struct BundleEntry {
 }
 
 pub fn encode(entries: &[BundleEntry]) -> Result<Vec<u8>> {
-    let mut out = Vec::new();
-    let mut footer = Vec::new();
+    let mut payload_len: usize = 0;
+    let mut footer_len: usize = 0;
+    for entry in entries {
+        payload_len = payload_len
+            .checked_add(entry.bytes.len())
+            .ok_or_else(|| malformed("bundle payload too large"))?;
+        footer_len = footer_len
+            .checked_add(2 + entry.cell.len() + 32)
+            .ok_or_else(|| malformed("footer too large"))?;
+    }
+    let total_len = payload_len
+        .checked_add(footer_len)
+        .and_then(|n| n.checked_add(4 + MAGIC.len()))
+        .ok_or_else(|| malformed("bundle too large"))?;
+    let mut out = Vec::with_capacity(total_len);
+    let mut footer = Vec::with_capacity(footer_len);
     for entry in entries {
         let cell = entry.cell.as_bytes();
         let cell_len: u16 = cell

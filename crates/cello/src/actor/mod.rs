@@ -2700,6 +2700,8 @@ impl Actor {
             // cells to hold it.
             if reason.is_some() && self.logged_shed_reason.is_none() {
                 crate::worker_cache::shed_cache();
+                crate::js::clear_module_code_cache();
+                crate::asyncrt::blocking(crate::memory::purge_allocators_now).detach();
             }
             self.logged_shed_reason = reason;
             // How many V8 heaps the resident cells hold open. Most of

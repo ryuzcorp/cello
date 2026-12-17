@@ -19,7 +19,6 @@ use crate::ltx_file_path;
 use crate::TXID;
 use futures_util::StreamExt;
 use std::collections::BTreeSet;
-use std::collections::HashMap;
 use std::io::Read;
 use std::io::Seek;
 use std::sync::Mutex;
@@ -111,13 +110,27 @@ pub async fn fetch_page_index<C: ReplicaClient>(
     }
 }
 
-/// Where one page's frame lives: the object that holds it and the byte range of
-/// its frame within that object.
-#[derive(Debug, Clone)]
-pub struct PageLocator {
-    pub info: FileInfo,
-    pub offset: u64,
-    pub size: u64,
+/// Compact 16-byte page locator indexing into [`PageMap::files`], replacing an
+/// 80-byte per-page `PageLocator` + `HashMap` overhead (~6.5× smaller: ~140 MiB
+/// -> ~20 MiB for a 5 GiB paged whale).
+#[derive(Debug, Clone, Copy)]
+struct CompactPageLoc {
+    /// Index into `PageMap::files`, or `u32::MAX` when absent.
+    file_idx: u32,
+    size: u32,
+    offset: u64,
+}
+
+impl CompactPageLoc {
+    const ABSENT: Self = Self {
+        file_idx: u32::MAX,
+        size: 0,
+        offset: 0,
+    };
+
+    fn is_present(self) -> bool {
+        self.file_idx != u32::MAX
+    }
 }
 
 /// An immutable per-activation view of a restore cut: which object serves each
@@ -128,7 +141,9 @@ pub struct PageLocator {
 pub struct PageMap {
     pub page_size: u32,
     pub commit: u32,
-    pub pages: HashMap<u32, PageLocator>,
+    files: Vec<FileInfo>,
+    /// Dense table indexed by `pgno - 1` (`1..=commit`).
+    pages: Vec<CompactPageLoc>,
 }
 
 /// Builds a page map over a restore `plan` (as [`crate::replica::calc_restore_plan`]
@@ -138,7 +153,6 @@ pub struct PageMap {
 /// each page. The page size and commit come from the newest object's header.
 pub async fn build_page_map<C: ReplicaClient>(client: &C, plan: &[FileInfo]) -> Result<PageMap> {
     let newest = plan.last().ok_or(Error::TxNotAvailable)?;
-    let mut pages: HashMap<u32, PageLocator> = HashMap::new();
     // The indexes are independent reads, so fetch them concurrently; a whale's
     // plan of two dozen objects otherwise costs two round-trips each, in
     // series, on the activation path. `buffered` keeps plan order for the
@@ -155,36 +169,51 @@ pub async fn build_page_map<C: ReplicaClient>(client: &C, plan: &[FileInfo]) -> 
         )
         .await?;
     let header = Header::parse(&header_bytes)?;
+    let files: Vec<FileInfo> = plan.to_vec();
+    let mut pages = vec![CompactPageLoc::ABSENT; header.commit as usize];
     let fetches: Vec<_> = plan
         .iter()
         .map(|info| fetch_page_index(client, info))
         .collect();
     let mut indexes = futures_util::stream::iter(fetches).buffered(INDEX_FETCH_CONCURRENCY);
-    let mut planned = plan.iter();
+    let mut file_idx: u32 = 0;
     while let Some(index) = indexes.next().await {
-        let info = planned.next().expect("one index per planned object");
         let index = index?;
         // An older object can hold pages past the newest commit (the
         // database shrank since); they are not part of the cut.
-        for (pgno, offset, size) in index.into_iter().filter(|(p, _, _)| *p <= header.commit) {
-            pages.insert(
-                pgno,
-                PageLocator {
-                    info: info.clone(),
-                    offset,
-                    size,
-                },
-            );
+        for (pgno, offset, size) in index
+            .into_iter()
+            .filter(|(p, _, _)| *p >= 1 && *p <= header.commit)
+        {
+            let size = u32::try_from(size).map_err(|_| Error::LTXCorrupted)?;
+            pages[(pgno - 1) as usize] = CompactPageLoc {
+                file_idx,
+                size,
+                offset,
+            };
         }
+        file_idx += 1;
     }
     Ok(PageMap {
         page_size: header.page_size,
         commit: header.commit,
+        files,
         pages,
     })
 }
 
 impl PageMap {
+    #[inline]
+    fn get_loc(&self, pgno: u32) -> Option<CompactPageLoc> {
+        if pgno == 0 {
+            return None;
+        }
+        self.pages
+            .get((pgno - 1) as usize)
+            .copied()
+            .filter(|loc| loc.is_present())
+    }
+
     /// Serves one page: range-reads its frame from the object the map points to
     /// and decodes it. `None` when the cut has no such page (a page above the
     /// commit, or one never written).
@@ -193,16 +222,17 @@ impl PageMap {
         client: &C,
         pgno: u32,
     ) -> Result<Option<Vec<u8>>> {
-        let Some(loc) = self.pages.get(&pgno) else {
+        let Some(loc) = self.get_loc(pgno) else {
             return Ok(None);
         };
+        let info = &self.files[loc.file_idx as usize];
         let frame = client
             .read_range(
-                loc.info.level,
-                loc.info.min_txid,
-                loc.info.max_txid,
+                info.level,
+                info.min_txid,
+                info.max_txid,
                 loc.offset,
-                loc.size,
+                u64::from(loc.size),
             )
             .await?;
         Ok(Some(decode_page_frame_of(
@@ -222,31 +252,34 @@ impl PageMap {
         pgno: u32,
         max_bytes: u64,
     ) -> Result<Vec<(u32, Vec<u8>)>> {
-        let Some(first) = self.pages.get(&pgno) else {
+        let Some(first) = self.get_loc(pgno) else {
             return Ok(Vec::new());
         };
+        let first_info = &self.files[first.file_idx as usize];
         // The cap is in decoded page bytes: frames are LZ4-compressed, and a
         // cap on frame bytes let one fault of a compressible file bring the
         // whole database (a 13MB fixture in a single 1MiB "run").
         let max_pages = (max_bytes / u64::from(self.page_size)).max(1) as u32;
-        let mut end = first.offset + first.size;
+        let mut end = first.offset + u64::from(first.size);
         let mut last = pgno;
-        while let Some(next) = self.pages.get(&(last + 1)) {
-            let adjacent = next.info == first.info && next.offset == end;
+        while let Some(next) = self.get_loc(last + 1) {
+            let adjacent = (next.file_idx == first.file_idx
+                || self.files[next.file_idx as usize] == *first_info)
+                && next.offset == end;
             if !adjacent || last + 1 - pgno >= max_pages {
                 break;
             }
-            end += next.size;
+            end += u64::from(next.size);
             last += 1;
         }
-        let bytes = reader.read_range(&first.info, first.offset, end - first.offset)?;
+        let bytes = reader.read_range(first_info, first.offset, end - first.offset)?;
         let mut run = Vec::with_capacity((last - pgno + 1) as usize);
         let mut at = 0;
         if (bytes.len() as u64) < end - first.offset {
             return Err(Error::LTXCorrupted);
         }
         for pgno_ in pgno..=last {
-            let size = self.pages[&pgno_].size as usize;
+            let size = self.pages[(pgno_ - 1) as usize].size as usize;
             let page = decode_page_frame_of(&bytes[at..at + size], self.page_size as usize, pgno_)?;
             run.push((pgno_, page));
             at += size;
@@ -542,5 +575,44 @@ impl RangeReader for EpochChainReader {
             .find(|(lo, _)| *lo <= info.min_txid)
             .unwrap_or(&self.spans[0]);
         reader.read_range(info, offset, len)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compact_page_map_handles_present_absent_and_bounds() {
+        assert_eq!(std::mem::size_of::<CompactPageLoc>(), 16);
+        let map = PageMap {
+            page_size: 4096,
+            commit: 4,
+            files: Vec::new(),
+            pages: vec![
+                CompactPageLoc {
+                    file_idx: 0,
+                    size: 50,
+                    offset: 10,
+                },
+                CompactPageLoc {
+                    file_idx: 1,
+                    size: 40,
+                    offset: 20,
+                },
+                CompactPageLoc::ABSENT,
+                CompactPageLoc {
+                    file_idx: 0,
+                    size: 50,
+                    offset: 110,
+                },
+            ],
+        };
+        assert!(map.get_loc(0).is_none());
+        assert_eq!(map.get_loc(1).unwrap().offset, 10);
+        assert_eq!(map.get_loc(2).unwrap().file_idx, 1);
+        assert!(map.get_loc(3).is_none(), "hole page reports None");
+        assert_eq!(map.get_loc(4).unwrap().offset, 110);
+        assert!(map.get_loc(5).is_none(), "past commit reports None");
     }
 }

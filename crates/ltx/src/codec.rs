@@ -30,6 +30,7 @@ pub(crate) struct Decoder<R> {
     pub(crate) trailer: Trailer,
     hash: Crc64,
     rolling_checksum: u64,
+    compressed_buf: Vec<u8>,
 }
 
 impl<R: Read> Decoder<R> {
@@ -41,6 +42,7 @@ impl<R: Read> Decoder<R> {
             trailer: Trailer::default(),
             hash: Crc64::new(),
             rolling_checksum: 0,
+            compressed_buf: Vec::new(),
         }
     }
 
@@ -86,9 +88,9 @@ impl<R: Read> Decoder<R> {
             if compressed_size > crate::lz4_block::compress_bound(data.len()) {
                 return Err(Error::LTXCorrupted);
             }
-            let mut compressed = vec![0; compressed_size];
-            self.reader.read_exact(&mut compressed)?;
-            let n = lz4_flex::block::decompress_into(&compressed, data)
+            self.compressed_buf.resize(compressed_size, 0);
+            self.reader.read_exact(&mut self.compressed_buf)?;
+            let n = lz4_flex::block::decompress_into(&self.compressed_buf, data)
                 .map_err(|_| Error::LTXCorrupted)?;
             if n != data.len() {
                 return Err(Error::LTXCorrupted);
@@ -179,7 +181,11 @@ impl<W: Write> Encoder<W> {
     }
 
     pub(crate) fn new_block(writer: W) -> Self {
-        Self::new(writer, PageEncoding::SizedBlock, None)
+        Self::new(
+            writer,
+            PageEncoding::SizedBlock,
+            Some(crate::lz4_block::take_thread_compressor()),
+        )
     }
 
     pub(crate) fn new_block_with_compressor(
@@ -327,6 +333,9 @@ impl<W: Write> Encoder<W> {
         self.writer.write_all(&self.trailer.marshal())?;
         self.bytes_written += TRAILER_SIZE as u64;
         self.closed = true;
+        if let Some(compressor) = self.compressor.take() {
+            crate::lz4_block::return_thread_compressor(compressor);
+        }
         Ok(())
     }
 

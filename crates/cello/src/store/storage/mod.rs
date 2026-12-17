@@ -1070,9 +1070,10 @@ fn finish_open(
         }
     }
     c.authorizer(Some(authorize_sql));
-    // rusqlite's default holds 16 statements; the KV texts plus a cell's
-    // few hot user statements fit in 64 without evicting each other.
-    c.set_prepared_statement_cache_capacity(64);
+    // Keep rusqlite's uncapped built-in statement cache compact (16 slots cover
+    // KV/pragma hot paths); user SQL statements ride the byte-budgeted
+    // `SqlStatementCache` (128 KiB).
+    c.set_prepared_statement_cache_capacity(16);
     // One connection serves one resident cell, so the stock 2 MiB page cache
     // multiplies by residency. `cache_size` is negative KiB here, not pages,
     // so the knob budgets KiB directly. The authorizer stays off for the

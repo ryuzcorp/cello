@@ -383,11 +383,45 @@ enum RpcSignalState {
     Aborted(Vec<u8>),
 }
 
-static RPC_SIGNALS: OnceLock<std::sync::Mutex<HashMap<RequestId, RpcSignalState>>> =
+struct RpcSignalEntry {
+    owner: Option<cello_logic::isolate::HeapId>,
+    state: RpcSignalState,
+}
+
+static RPC_SIGNALS: OnceLock<std::sync::Mutex<HashMap<RequestId, RpcSignalEntry>>> =
     OnceLock::new();
 
-fn rpc_signals() -> &'static std::sync::Mutex<HashMap<RequestId, RpcSignalState>> {
+fn rpc_signals() -> &'static std::sync::Mutex<HashMap<RequestId, RpcSignalEntry>> {
     RPC_SIGNALS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+/// Release every RPC `AbortSignal` created by a V8 isolate whose heap has
+/// just been freed. Live subscribers observe `None` (signal released) so they
+/// wake up cleanly instead of leaking table entries for the process lifetime.
+pub(crate) fn release_rpc_signals_for_heap(heap: cello_logic::isolate::HeapId) {
+    let mut released_subscribers = Vec::new();
+    {
+        let mut signals = rpc_signals().lock().unwrap();
+        let owned: Vec<RequestId> = signals
+            .iter()
+            .filter_map(|(id, entry)| (entry.owner == Some(heap)).then_some(*id))
+            .collect();
+        for id in owned {
+            if let Some(RpcSignalEntry {
+                state: RpcSignalState::Live(subscribers),
+                ..
+            }) = signals.remove(&id)
+            {
+                released_subscribers.extend(subscribers.into_values());
+            }
+        }
+        if signals.is_empty() && signals.capacity() > 64 {
+            signals.shrink_to_fit();
+        }
+    }
+    for subscriber in released_subscribers {
+        let _ = subscriber.send(None);
+    }
 }
 
 /// Whether the test-only retained-wait ops exist. True only with
@@ -427,7 +461,11 @@ struct RpcSignalSubscriptionGuard {
 impl Drop for RpcSignalSubscriptionGuard {
     fn drop(&mut self) {
         let mut signals = rpc_signals().lock().unwrap();
-        if let Some(RpcSignalState::Live(subscribers)) = signals.get_mut(&self.signal) {
+        if let Some(RpcSignalEntry {
+            state: RpcSignalState::Live(subscribers),
+            ..
+        }) = signals.get_mut(&self.signal)
+        {
             subscribers.remove(&self.subscription);
         }
     }
@@ -837,7 +875,10 @@ fn tenant_manual_client() -> reqwest::Client {
         "port-scoped policies take pinned per-request clients"
     );
     tenant_tls(crate::egress::apply_tenant_policy(
-        reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()),
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .pool_max_idle_per_host(16)
+            .pool_idle_timeout(Duration::from_secs(30)),
         &policy,
         crate::egress::HopPort::unpinned(),
     ))
@@ -855,7 +896,9 @@ fn tenant_pinned_client(
 ) -> reqwest::Client {
     let pin = crate::egress::HopPort::new(initial_port);
     tenant_tls(crate::egress::apply_tenant_policy(
-        reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()),
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .pool_max_idle_per_host(0),
         policy,
         pin,
     ))
@@ -863,11 +906,10 @@ fn tenant_pinned_client(
     .expect("build the pinned tenant fetch client")
 }
 
-thread_local! {
-    // One outbound HTTP client per JS thread — building it per fetch rebuilds
-    // the TLS stack every call (async-op-hazards.md).
-    static HTTP_MANUAL: reqwest::Client = tenant_manual_client();
-}
+// One process-wide outbound HTTP client shared across all JS worker threads
+// (`reqwest::Client` is Arc-backed and thread-safe). Avoids creating N_threads
+// duplicate TLS root stores, session caches, and idle connection pools.
+static HTTP_MANUAL: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
 
 fn fetch_type_error(message: String, type_error: bool) -> String {
     if type_error {
@@ -2526,7 +2568,7 @@ fn rejection_value(
 // URLs; Cello's own process-wide CompiledWasmCache already deduplicates by
 // bytes + source URL across isolates, so leave V8's cache off.
 const V8_COMPAT_FLAGS: &str =
-    "--js-iterator-includes --js-iterator-join --js-joint-iteration --no-wasm-native-module-cache";
+    "--js-iterator-includes --js-iterator-join --js-joint-iteration --no-wasm-native-module-cache --max-semi-space-size=4";
 
 pub struct Engine;
 impl Engine {
@@ -2581,7 +2623,11 @@ impl Engine {
             // fails rather than silently narrowing it; the fix would be to
             // re-embed rusty_v8's `third_party/icu/common/icudtl.dat`,
             // 16-byte-aligned.
-            let platform = v8::new_default_platform(0, false).make_shared();
+            // Size V8's background thread pool from cgroup-aware parallelism
+            // rather than raw host CPU count (`0` spawns up to 8 threads on
+            // large hosts even inside a 1-2 vCPU container).
+            let v8_threads = crate::memory::effective_parallelism().clamp(1, 4) as u32;
+            let platform = v8::new_default_platform(v8_threads, false).make_shared();
             v8::V8::initialize_platform(platform);
             v8::V8::initialize();
         });
@@ -3216,6 +3262,9 @@ pub struct WorkerIsolate {
     /// turns run on whatever tokio worker holds the isolate. See
     /// `storage::Cells`.
     cells: storage::Cells,
+    /// Rate-limits post-cell-release GC notifications so batch evictions in a
+    /// shared isolate reclaim heap pages without stalling every single drop.
+    last_release_gc: Option<Instant>,
 }
 
 /// An isolate's context and the entry `fetch` that lives in it.
@@ -7615,7 +7664,6 @@ impl Worker {
                 }
             }
         }
-        let src: &str = &config.src;
         let script_name = config.script_name.as_str();
         let do_classes = config.do_classes.as_slice();
         let node = config.node.as_str();
@@ -7711,22 +7759,23 @@ impl Worker {
                     .internals
                     .set(v8::Global::new(scope, internals))
                     .unwrap_or_else(|_| panic!("internals were already installed"));
+                // Snapshots are deduplicated by the 4 compat flags that affect
+                // bootstrap evaluation, so stamp the isolate's exact full
+                // compatibility flag surfaces onto the restored context.
+                inject_compatibility_flags(scope, compat)?;
+                inject_storage_compatibility_with(scope, internals, compat)?;
                 install_performance_observer_property(scope)?;
                 install_event_hooks(scope)?;
                 install_lazy_globals(scope, compat)?;
             } else {
                 let arguments = install_ops(scope);
-                // A global, so it must exist before the harness and module
-                // evaluate: finalize.js reads the temporal flag, harness.js
-                // picks process.version from nodejs_process_version_24, and
-                // bundles read Cloudflare.compatibilityFlags at module scope.
+                // A global, so it must exist before the prelude, harness and
+                // module evaluate: crypto.js reads webcrypto_modern_algorithms,
+                // finalize.js reads temporal, harness.js reads
+                // nodejs_process_version_24 / nodejs_compat_v2, and bundles
+                // read Cloudflare.compatibilityFlags at module scope.
                 inject_compatibility_flags(scope, compat)?;
                 install_prelude(scope, &arguments)?; // Web Platform APIs
-                                                     // A global, so it must exist before the module evaluates: bundles
-                                                     // read Cloudflare.compatibilityFlags at module scope. Installed
-                                                     // before the harness too, because crypto.js shapes its interface
-                                                     // (modern WebCrypto methods and supports()) from the flags.
-                inject_compatibility_flags(scope, compat)?;
                 install_harness(scope, &arguments)?; // DO object model + minimal Response
                 install_lazy_globals(scope, compat)?;
                 inject_storage_compatibility(scope, compat)?;
@@ -7738,7 +7787,7 @@ impl Worker {
             populate_process_env(scope, &config)?;
             populate_loader_process_env(scope, &config)?;
 
-            let module = match compile_bundle_module(scope, &config.main_module_name, src) {
+            let module = match compile_bundle_module(scope, &config.main_module_name, &config.src) {
                 Some(m) => m,
                 None => return Err(anyhow!("compile: {}", exc!(scope))),
             };
@@ -7993,6 +8042,7 @@ impl Worker {
                 compat,
                 loader_owner,
                 cells: storage::Cells::default(),
+                last_release_gc: None,
             }),
         })
     }
@@ -8014,17 +8064,44 @@ impl Worker {
         cell: &str,
         storage: Option<CellStorage<'_>>,
     ) -> Result<cello_logic::wake::AlarmSnapshot> {
+        let releasing = storage.is_none();
         let compat = self.inner.as_ref().expect("live worker isolate").compat;
-        let (mut locker, _cells) = self.lock();
-        v8::scope!(let hs, &mut *locker);
-        let realm = self.realm(hs);
-        let context = realm.context;
-        let cs = &mut v8::ContextScope::new(hs, context);
-        let tc = std::pin::pin!(v8::TryCatch::new(cs));
-        let alarm = adopt_cell(&mut tc.init(), cell, storage, compat)?;
-        // The source identity belongs to this installed SQLite turn. Reading
-        // it from the pool after this guard drops reaches no cell connection.
-        Ok(observe_alarm(cell, alarm))
+        let alarm = {
+            let (mut locker, _cells) = self.lock();
+            v8::scope!(let hs, &mut *locker);
+            let realm = self.realm(hs);
+            let context = realm.context;
+            let cs = &mut v8::ContextScope::new(hs, context);
+            let tc = std::pin::pin!(v8::TryCatch::new(cs));
+            let alarm = adopt_cell(&mut tc.init(), cell, storage, compat)?;
+            // The source identity belongs to this installed SQLite turn. Reading
+            // it from the pool after this guard drops reaches no cell connection.
+            observe_alarm(cell, alarm)
+        };
+        if releasing {
+            // Releasing a cell drops its JS instance from `__cell.instances`,
+            // but V8 may retain its pages indefinitely in a shared isolate that
+            // still houses other cells. Rate-limit notifications so batch
+            // evictions reclaim memory without stalling every single drop.
+            const RELEASE_GC_COOLDOWN: Duration = Duration::from_secs(2);
+            let should_gc = self
+                .inner
+                .as_ref()
+                .and_then(|inner| inner.last_release_gc)
+                .is_none_or(|last| last.elapsed() >= RELEASE_GC_COOLDOWN);
+            if should_gc {
+                if let Some(inner) = self.inner.as_mut() {
+                    inner.last_release_gc = Some(Instant::now());
+                }
+                let (mut locker, _cells) = self.lock();
+                if crate::ownership_store::node_is_shedding() {
+                    locker.low_memory_notification();
+                } else {
+                    locker.memory_pressure_notification(v8::MemoryPressureLevel::Moderate);
+                }
+            }
+        }
+        Ok(alarm)
     }
 
     /// Collect objects left by cell adoption after an isolate becomes full.
@@ -8402,20 +8479,55 @@ fn op_external_references() -> &'static [v8::ExternalReference] {
         .0
 }
 
+/// The 4 compatibility flags actually read while evaluating prelude/harness
+/// bootstrap scripts during V8 snapshot creation. Every other flag is stamped
+/// onto the restored context via `inject_compatibility_flags` and
+/// `inject_storage_compatibility_with`, so workers with different runtime flags
+/// share one compact snapshot instead of leaking a 3-5 MiB blob per variant.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct SnapshotCompatKey {
+    temporal: bool,
+    webcrypto_modern_algorithms: bool,
+    nodejs_process_version_24: bool,
+    nodejs_compat_v2: bool,
+}
+
+impl SnapshotCompatKey {
+    fn from_compat(compat: Compat) -> Self {
+        Self {
+            temporal: compat.temporal,
+            webcrypto_modern_algorithms: compat.webcrypto_modern_algorithms,
+            nodejs_process_version_24: compat.nodejs_process_version_24,
+            nodejs_compat_v2: compat.nodejs_compat_v2,
+        }
+    }
+
+    fn canonical_compat(self) -> Compat {
+        Compat {
+            temporal: self.temporal,
+            webcrypto_modern_algorithms: self.webcrypto_modern_algorithms,
+            nodejs_process_version_24: self.nodejs_process_version_24,
+            nodejs_compat_v2: self.nodejs_compat_v2,
+            ..Compat::default()
+        }
+    }
+}
+
 fn bootstrap_snapshot(compat: Compat) -> Result<Option<&'static [u8]>> {
-    static SNAPSHOTS: OnceLock<Mutex<HashMap<Compat, &'static [u8]>>> = OnceLock::new();
-    const MAX_SNAPSHOTS: usize = 16;
+    static SNAPSHOTS: OnceLock<Mutex<HashMap<SnapshotCompatKey, &'static [u8]>>> = OnceLock::new();
+    const MAX_SNAPSHOTS: usize = 8;
+    let key = SnapshotCompatKey::from_compat(compat);
     let cache = SNAPSHOTS.get_or_init(|| Mutex::new(HashMap::new()));
     let mut guard = cache.lock().unwrap();
-    if let Some(&blob) = guard.get(&compat) {
+    if let Some(&blob) = guard.get(&key) {
         return Ok(Some(blob));
     }
     if guard.len() >= MAX_SNAPSHOTS {
         return Ok(None);
     }
-    let blob = build_bootstrap_snapshot(compat)?;
+    let blob = build_bootstrap_snapshot(key.canonical_compat())?;
     let leaked: &'static [u8] = Box::leak(blob.into_boxed_slice());
-    guard.insert(compat, leaked);
+    guard.insert(key, leaked);
     Ok(Some(leaked))
 }
 
@@ -8435,7 +8547,6 @@ fn build_bootstrap_snapshot(compat: Compat) -> Result<Vec<u8>> {
         let (internals, arguments) = install_ops_for_snapshot(scope);
         inject_compatibility_flags(scope, compat)?;
         install_prelude(scope, &arguments)?;
-        inject_compatibility_flags(scope, compat)?;
         install_harness_scripts(scope, &arguments)?;
         inject_storage_compatibility_with(scope, internals, compat)?;
         scope.set_default_context(context);
@@ -11359,10 +11470,14 @@ fn op_rpc_signal_new(
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
     let signal = next_request_id();
-    rpc_signals()
-        .lock()
-        .unwrap()
-        .insert(signal, RpcSignalState::Live(HashMap::new()));
+    let owner = crate::pool::current_slot().map(|slot| slot.heap_id());
+    rpc_signals().lock().unwrap().insert(
+        signal,
+        RpcSignalEntry {
+            owner,
+            state: RpcSignalState::Live(HashMap::new()),
+        },
+    );
     let signal = v8::String::new(scope, &request_id_string(signal)).unwrap();
     rv.set(signal.into());
 }
@@ -11378,13 +11493,13 @@ fn op_rpc_signal_abort(
     let reason = view_bytes(args.get(1)).unwrap_or_default();
     let subscribers = {
         let mut signals = rpc_signals().lock().unwrap();
-        let Some(state) = signals.get_mut(&signal) else {
+        let Some(entry) = signals.get_mut(&signal) else {
             return;
         };
-        match std::mem::replace(state, RpcSignalState::Aborted(reason.clone())) {
+        match std::mem::replace(&mut entry.state, RpcSignalState::Aborted(reason.clone())) {
             RpcSignalState::Live(subscribers) => subscribers,
             RpcSignalState::Aborted(prior) => {
-                *state = RpcSignalState::Aborted(prior);
+                entry.state = RpcSignalState::Aborted(prior);
                 return;
             }
         }
@@ -11402,8 +11517,12 @@ fn op_rpc_signal_release(
     let Some(signal) = parse_request_id(&args.get(0).to_rust_string_lossy(scope)) else {
         return;
     };
-    let state = rpc_signals().lock().unwrap().remove(&signal);
-    if let Some(RpcSignalState::Live(subscribers)) = state {
+    let entry = rpc_signals().lock().unwrap().remove(&signal);
+    if let Some(RpcSignalEntry {
+        state: RpcSignalState::Live(subscribers),
+        ..
+    }) = entry
+    {
         for subscriber in subscribers.into_values() {
             let _ = subscriber.send(None);
         }
@@ -11421,7 +11540,10 @@ fn op_rpc_signal_unsubscribe(
     let Some(subscription) = parse_request_id(&args.get(1).to_rust_string_lossy(scope)) else {
         return;
     };
-    if let Some(RpcSignalState::Live(subscribers)) = rpc_signals().lock().unwrap().get_mut(&signal)
+    if let Some(RpcSignalEntry {
+        state: RpcSignalState::Live(subscribers),
+        ..
+    }) = rpc_signals().lock().unwrap().get_mut(&signal)
     {
         subscribers.remove(&subscription);
     }
@@ -11436,7 +11558,7 @@ fn op_rpc_signal_poll(
         return;
     };
     let signals = rpc_signals().lock().unwrap();
-    match signals.get(&signal) {
+    match signals.get(&signal).map(|entry| &entry.state) {
         Some(RpcSignalState::Aborted(reason)) => {
             let Some(reason) = bytes_value_or_throw(scope, reason.clone()) else {
                 return;
@@ -11461,7 +11583,7 @@ fn op_rpc_signal_wait(
     let (tx, rx) = tokio::sync::oneshot::channel();
     let immediate = {
         let mut signals = rpc_signals().lock().unwrap();
-        match signals.get_mut(&signal) {
+        match signals.get_mut(&signal).map(|entry| &mut entry.state) {
             Some(RpcSignalState::Live(subscribers)) => {
                 subscribers.insert(subscription, tx);
                 None
@@ -12450,7 +12572,7 @@ fn op_fetch(
         // builds its own pinned client.
         tenant_pinned_client(&egress_policy, crate::egress::initial_hop_port(&url))
     } else {
-        HTTP_MANUAL.with(|client| client.clone())
+        HTTP_MANUAL.get_or_init(tenant_manual_client).clone()
     };
     // The creating context, read here while JS is still running: the op
     // future resolves on whatever worker polls it, far from any CPED.
@@ -14431,6 +14553,14 @@ impl BundleFs {
     }
 }
 
+struct ArcStrBytes(Arc<str>);
+
+impl AsRef<[u8]> for ArcStrBytes {
+    fn as_ref(&self) -> &[u8] {
+        self.0.as_bytes()
+    }
+}
+
 impl BundleTree {
     /// Project every bundle module into `/bundle`, keyed by its name as a path.
     ///
@@ -14443,19 +14573,17 @@ impl BundleTree {
         nodes.insert("/bundle".to_string(), BundleNode::Directory);
         let entry = std::iter::once((
             ENTRY_MODULE_NAME,
-            bytes::Bytes::copy_from_slice(config.src.as_bytes()),
+            bytes::Bytes::from_owner(ArcStrBytes(Arc::clone(&config.src))),
         ));
         let modules = config.modules.iter().map(|(name, source)| {
             let bytes = match source {
-                // A text or ES module body is shared through the config's
-                // `Arc<str>`, so the projection copies it once per generation.
-                // A wasm body is already `Bytes`, so it is shared rather than
-                // copied.
+                // Share the `Arc<str>` buffer zero-copy via `Bytes::from_owner`
+                // so projecting `/bundle` never duplicates multi-MB JS sources.
                 StoredModuleSource::Text(source)
                 | StoredModuleSource::EsModule(source)
                 | StoredModuleSource::Json(source)
                 | StoredModuleSource::CommonJs(source) => {
-                    bytes::Bytes::copy_from_slice(source.as_bytes())
+                    bytes::Bytes::from_owner(ArcStrBytes(Arc::clone(source)))
                 }
                 StoredModuleSource::Data(bytes) | StoredModuleSource::Wasm(bytes) => bytes.clone(),
             };
@@ -16595,18 +16723,51 @@ fn op_btoa(
 /// yet.
 ///
 /// Dropping the isolate drops the table, so a decoder abandoned by a cell
-/// that goes away needs no finalizer to run.
+/// that goes away needs no finalizer to run. Bounded per isolate so a guest
+/// that creates streaming decoders without finishing them cannot grow native
+/// heap without bound.
 #[derive(Default)]
-struct TextDecoders(HashMap<u64, encoding_rs::Decoder>);
+struct TextDecoders {
+    map: HashMap<u64, encoding_rs::Decoder>,
+    order: std::collections::VecDeque<u64>,
+}
+
+const MAX_TEXT_DECODERS: usize = 4096;
+
+impl TextDecoders {
+    fn insert(&mut self, id: u64, dec: encoding_rs::Decoder) {
+        if self.map.insert(id, dec).is_none() {
+            self.order.push_back(id);
+        }
+        while self.map.len() > MAX_TEXT_DECODERS {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.map.remove(&oldest);
+        }
+    }
+
+    fn remove(&mut self, id: u64) -> Option<encoding_rs::Decoder> {
+        let removed = self.map.remove(&id);
+        while self
+            .order
+            .front()
+            .is_some_and(|k| !self.map.contains_key(k))
+        {
+            self.order.pop_front();
+        }
+        removed
+    }
+}
 
 static TEXT_DECODER_NEXT: AtomicU64 = AtomicU64::new(1);
 
 /// The calling isolate's decoder table, created on first use.
-fn text_decoders<'a>(scope: &'a mut v8::PinScope) -> &'a mut HashMap<u64, encoding_rs::Decoder> {
+fn text_decoders<'a>(scope: &'a mut v8::PinScope) -> &'a mut TextDecoders {
     if scope.get_slot::<TextDecoders>().is_none() {
         scope.set_slot(TextDecoders::default());
     }
-    &mut scope.get_slot_mut::<TextDecoders>().expect("just set").0
+    scope.get_slot_mut::<TextDecoders>().expect("just set")
 }
 
 /// `$$textDecoderLabel(label)` -> canonical lowercase name, or undefined
@@ -16662,9 +16823,10 @@ fn op_text_decoder_decode(
         rv.set(v8::String::empty(scope).into());
         return;
     }
-    let mut dec = text_decoders(scope)
-        .remove(&id)
-        .expect("JS holds the only live id");
+    let Some(mut dec) = text_decoders(scope).remove(id) else {
+        throw_invalid_encoded_data(scope);
+        return;
+    };
     let Ok(out) = run_decoder(&mut dec, &bytes, fatal, last) else {
         throw_invalid_encoded_data(scope);
         return;
@@ -16750,7 +16912,7 @@ fn op_text_decoder_free(
     _rv: v8::ReturnValue<v8::Value>,
 ) {
     let id = args.get(0).integer_value(scope).unwrap_or(0) as u64;
-    text_decoders(scope).remove(&id);
+    text_decoders(scope).remove(id);
 }
 
 // ---- the JS harness: Web API + the DO object model ----
@@ -16772,6 +16934,7 @@ use bootstrap::{
     populate_loader_process_env, populate_process_env, register_class, register_entrypoints,
     validate_workflow_classes, EmbeddedStartup,
 };
+pub(crate) use modules::clear_module_code_cache;
 use modules::{
     compile_bundle_module, host_import_module_dynamically, initialize_import_meta,
     install_lazy_globals, op_builtin_module, register_loader_modules, register_stubs,
@@ -18089,5 +18252,46 @@ export function meta() {
                 "{text}"
             );
         });
+    }
+
+    #[test]
+    fn release_rpc_signals_for_heap_purges_only_retired_owner_and_wakes_subscribers() {
+        let retired = cello_logic::isolate::HeapId::new(9_000_001);
+        let survivor = cello_logic::isolate::HeapId::new(9_000_002);
+        let retired_signal = super::next_request_id();
+        let survivor_signal = super::next_request_id();
+        let sub_id = super::next_request_id();
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        {
+            let mut live_subs = std::collections::HashMap::new();
+            live_subs.insert(sub_id, tx);
+            let mut signals = super::rpc_signals().lock().unwrap();
+            signals.insert(
+                retired_signal,
+                super::RpcSignalEntry {
+                    owner: Some(retired),
+                    state: super::RpcSignalState::Live(live_subs),
+                },
+            );
+            signals.insert(
+                survivor_signal,
+                super::RpcSignalEntry {
+                    owner: Some(survivor),
+                    state: super::RpcSignalState::Live(std::collections::HashMap::new()),
+                },
+            );
+        }
+
+        super::release_rpc_signals_for_heap(retired);
+
+        assert_eq!(
+            rx.try_recv().ok(),
+            Some(None),
+            "live subscriber receives None when owning isolate retires"
+        );
+        let mut signals = super::rpc_signals().lock().unwrap();
+        assert!(!signals.contains_key(&retired_signal));
+        assert!(signals.contains_key(&survivor_signal));
+        signals.remove(&survivor_signal);
     }
 }

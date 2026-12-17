@@ -56,6 +56,31 @@ use tokio::sync::{mpsc, oneshot, watch};
 #[global_allocator]
 static ALLOC: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
+#[cfg(not(target_env = "msvc"))]
+#[repr(transparent)]
+struct SyncMallocConf(*const std::ffi::c_char);
+
+// SAFETY: Points to a static NUL-terminated C string literal read only by
+// jemalloc during process startup.
+#[cfg(not(target_env = "msvc"))]
+unsafe impl Sync for SyncMallocConf {}
+
+// Bound jemalloc arenas to 4 (vs default 4*ncpus = 64–128) and disable muzzy
+// MADV_FREE caching so freed Rust pages return to the OS via MADV_DONTNEED
+// within 2 s without phantom RSS.
+#[cfg(target_os = "linux")]
+#[allow(non_upper_case_globals)]
+#[export_name = "_rjem_malloc_conf"]
+static malloc_conf: SyncMallocConf = SyncMallocConf(
+    c"dirty_decay_ms:2000,muzzy_decay_ms:0,narenas:4,background_thread:true".as_ptr(),
+);
+
+#[cfg(all(not(target_os = "linux"), not(target_env = "msvc")))]
+#[allow(non_upper_case_globals)]
+#[export_name = "_rjem_malloc_conf"]
+static malloc_conf: SyncMallocConf =
+    SyncMallocConf(c"dirty_decay_ms:2000,muzzy_decay_ms:0,narenas:4".as_ptr());
+
 /// Let an admitted HTTP request finish, then close the transport even when a
 /// response stream or a client keep-alive does not settle. The semantic drain
 /// continues after this bound, so durability and resident activity still use
@@ -4356,9 +4381,14 @@ fn main() -> anyhow::Result<()> {
     cello::runtime::init_v8();
     let mut builder = tokio::runtime::Builder::new_multi_thread();
     builder.enable_all();
-    if let Some(workers) = cello::env_vars::positive::<usize>("CELLO_TOKIO_THREADS")? {
-        builder.worker_threads(workers);
-    }
+    let workers = match cello::env_vars::positive::<usize>("CELLO_TOKIO_THREADS")? {
+        Some(workers) => workers,
+        None => cello::memory::effective_parallelism(),
+    };
+    builder
+        .worker_threads(workers)
+        .max_blocking_threads(workers.saturating_mul(8).clamp(32, 128))
+        .thread_keep_alive(Duration::from_secs(3));
     builder
         .build()?
         .block_on(async_main(telemetry_config, action))
@@ -5084,6 +5114,8 @@ async fn async_main(
         // multi-segment peer body. Peer requests are latency-bound, so the
         // socket must write eagerly.
         .tcp_nodelay(true)
+        .pool_max_idle_per_host(16)
+        .pool_idle_timeout(Duration::from_secs(30))
         .build()
         .unwrap();
     let resume_generation = cello::runtime::take_clean_reload_generation(&data_dir, &node);

@@ -978,13 +978,17 @@ async fn presence_session(
                     return Ok(Some(response.to_string()));
                 }
                 Some("deployment") => {
-                    let client = reqwest::Client::builder()
-                        .timeout(Duration::from_secs(30))
-                        .build()?;
-                    if poll_and_apply(&client, config, &runtime.s3)
-                        .await?
-                        .is_some()
-                    {
+                    static DEPLOY_POLL_CLIENT: std::sync::OnceLock<reqwest::Client> =
+                        std::sync::OnceLock::new();
+                    let client = DEPLOY_POLL_CLIENT.get_or_init(|| {
+                        reqwest::Client::builder()
+                            .timeout(Duration::from_secs(30))
+                            .pool_max_idle_per_host(4)
+                            .pool_idle_timeout(Duration::from_secs(30))
+                            .build()
+                            .expect("build control-plane deployment poll client")
+                    });
+                    if poll_and_apply(client, config, &runtime.s3).await?.is_some() {
                         crate::generation::nudge(&runtime.reload);
                     }
                 }

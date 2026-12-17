@@ -214,11 +214,12 @@ fn encoded_append_req_size(req: &AppendReq) -> Option<usize> {
 }
 
 fn frame_append(req: &AppendReq) -> Vec<u8> {
-    let payload = encode_append(req);
-    let len = u32::try_from(payload.len()).expect("append frame fits in u32");
-    let mut framed = Vec::with_capacity(4 + payload.len());
-    framed.extend_from_slice(&len.to_le_bytes());
-    framed.extend_from_slice(&payload);
+    let payload_len = encoded_append_req_size(req).unwrap_or(0);
+    let mut framed = Vec::with_capacity(4 + payload_len);
+    framed.extend_from_slice(&[0u8; 4]);
+    encode_append_into(req, &mut framed);
+    let len = u32::try_from(framed.len() - 4).expect("append frame fits in u32");
+    framed[..4].copy_from_slice(&len.to_le_bytes());
     framed
 }
 
@@ -359,6 +360,14 @@ where
         if !reply_buf.is_empty() {
             io.write_all(&reply_buf).await?;
             io.flush().await?;
+        }
+        // Release oversized read/reply buffers after large-frame bursts so a
+        // single 32–64 MiB batch does not pin 64–128 MiB per peer stream.
+        if buf.is_empty() && buf.capacity() > SERVE_READ_CHUNK * 4 {
+            buf = bytes::BytesMut::with_capacity(SERVE_READ_CHUNK);
+        }
+        if reply_buf.capacity() > 64 * 1024 {
+            reply_buf = Vec::with_capacity(1024);
         }
         let ack_done = mono_us();
         tracing::debug!(
@@ -536,6 +545,7 @@ impl BundleIndex {
                 });
                 if empty {
                     self.by_cell.remove(&cell);
+                    self.evicted.retain(|(c, _), _| c != &cell);
                 }
             }
         }
@@ -1022,7 +1032,13 @@ fn decode_entry(buf: &mut &[u8]) -> anyhow::Result<Entry> {
 }
 
 pub fn encode_append(req: &AppendReq) -> Vec<u8> {
-    let mut out = Vec::new();
+    let cap = encoded_append_req_size(req).unwrap_or(0);
+    let mut out = Vec::with_capacity(cap);
+    encode_append_into(req, &mut out);
+    out
+}
+
+fn encode_append_into(req: &AppendReq, out: &mut Vec<u8>) {
     out.extend_from_slice(APPEND_MAGIC);
     out.extend_from_slice(&(req.leader.len() as u16).to_le_bytes());
     out.extend_from_slice(req.leader.as_bytes());
@@ -1030,9 +1046,8 @@ pub fn encode_append(req: &AppendReq) -> Vec<u8> {
     out.extend_from_slice(&req.truncate_to.to_le_bytes());
     out.extend_from_slice(&(req.entries.len() as u32).to_le_bytes());
     for entry in &req.entries {
-        encode_entry(entry, &mut out);
+        encode_entry(entry, out);
     }
-    out
 }
 
 pub fn decode_append(mut body: &[u8]) -> anyhow::Result<AppendReq> {
@@ -1370,10 +1385,17 @@ impl CommittedBatchScan {
     }
 }
 
-fn encode_committed_batch(state: FollowerState, entries: &[Entry]) -> Vec<u8> {
+fn encode_committed_batch_wal(state: FollowerState, entries: &[Entry]) -> anyhow::Result<Vec<u8>> {
     use sha2::Digest as _;
 
-    let mut out = Vec::new();
+    // 8 (WAL header) + 4 (magic) + 32 (4×u64) + 4 (count) + entries + 32 (sha256)
+    let mut est = 8 + 40 + COMMITTED_BATCH_DIGEST_LEN;
+    for entry in entries {
+        est = est.saturating_add(34 + entry.cell.len() + entry.bytes.len());
+    }
+    let mut out = Vec::with_capacity(est);
+    out.extend_from_slice(WAL_SEGMENT_MAGIC);
+    out.extend_from_slice(&[0u8; 4]);
     out.extend_from_slice(COMMITTED_BATCH_MAGIC);
     out.extend_from_slice(&state.fragment_epoch.to_le_bytes());
     out.extend_from_slice(&state.base.to_le_bytes());
@@ -1383,9 +1405,11 @@ fn encode_committed_batch(state: FollowerState, entries: &[Entry]) -> Vec<u8> {
     for entry in entries {
         encode_entry(entry, &mut out);
     }
-    let digest = sha2::Sha256::digest(&out);
+    let digest = sha2::Sha256::digest(&out[8..]);
     out.extend_from_slice(&digest);
-    out
+    let payload_len = u32::try_from(out.len() - 8)?;
+    out[4..8].copy_from_slice(&payload_len.to_le_bytes());
+    Ok(out)
 }
 
 fn decode_committed_batch(bytes: &[u8]) -> anyhow::Result<CommittedBatch> {
@@ -2438,7 +2462,7 @@ impl FollowerStore {
                 .last()
                 .expect("an accepted batch has a last entry")
                 .seq;
-            let encoded = encode_committed_batch(new_state, &accepted);
+            let encoded_record = encode_committed_batch_wal(new_state, &accepted);
             let filesystem = self.filesystem.clone();
             let root = self.root.clone();
             let synced_namespaces = self.synced_namespaces.clone();
@@ -2446,6 +2470,7 @@ impl FollowerStore {
             let leader_owned = leader.clone();
             let dir_owned = dir.clone();
             let persisted = crate::asyncrt::blocking(move || -> anyhow::Result<(u64, u64, u64)> {
+                let record = encoded_record?;
                 let mut wal = wal_writer.lock().unwrap();
                 if !wal.unsupported {
                     // If a prior write/sync failed and could not yet truncate
@@ -2462,7 +2487,7 @@ impl FollowerStore {
                             wal.sealed.push((path, max_seq));
                         }
                     }
-                    let record_len = 8_u64 + encoded.len() as u64;
+                    let record_len = record.len() as u64;
                     let need_new_seg = wal
                         .active
                         .as_ref()
@@ -2533,10 +2558,6 @@ impl FollowerStore {
                         }
                     }
                     if let Some(seg) = wal.active.as_mut() {
-                        let mut record = Vec::with_capacity(8 + encoded.len());
-                        record.extend_from_slice(WAL_SEGMENT_MAGIC);
-                        record.extend_from_slice(&u32::try_from(encoded.len())?.to_le_bytes());
-                        record.extend_from_slice(&encoded);
                         let write_started = mono_us();
                         let write_res = seg.file.write_all_at(seg.offset, &record);
                         let write_us = mono_us().saturating_sub(write_started);
@@ -2575,7 +2596,7 @@ impl FollowerStore {
                 // Fallback for filesystems without `open_rw` (e.g. sim/mock FS).
                 let path = dir_owned.join(format!("{first}-{last}.batch"));
                 let write_started = mono_us();
-                filesystem.write(&path, &encoded)?;
+                filesystem.write(&path, &record[8..])?;
                 let write_us = mono_us().saturating_sub(write_started);
                 let fsync_started = mono_us();
                 filesystem.sync_all(&path)?;
@@ -2795,6 +2816,8 @@ impl FollowerStore {
                         ..state
                     },
                 );
+                drop(_held);
+                self.evict_closed_session_caches(&leader);
                 continue;
             }
             let _ = self.remove_entries_below(&leader, u64::MAX);
@@ -2815,7 +2838,24 @@ impl FollowerStore {
                     epoch = state.fragment_epoch,
                     "fragment GC: closed epoch's fragments removed"
                 );
+                drop(_held);
+                self.evict_closed_session_caches(&leader);
             }
+        }
+    }
+
+    /// Release in-memory WAL writer, namespace, and unreferenced guard/state
+    /// entries for a session whose fragments are closed and sealed empty.
+    fn evict_closed_session_caches(&self, leader: &str) {
+        self.wal_writers.lock().unwrap().remove(leader);
+        self.synced_namespaces.lock().unwrap().remove(leader);
+        let mut guards = self.guards.lock().unwrap();
+        if guards
+            .get(leader)
+            .is_some_and(|guard| Arc::strong_count(guard) == 1)
+        {
+            guards.remove(leader);
+            self.logs.lock().unwrap().remove(leader);
         }
     }
 
@@ -3075,14 +3115,11 @@ fn tail_covers_sealed_range(base: u64, end: u64, entries: &[Entry]) -> bool {
     covered == end
 }
 
-/// The signed production implementation. It preserves the previous request
-/// construction, authentication, response validation, and timeout behavior.
+/// The signed production implementation. Uses a single shared `reqwest::Client`
+/// (with bounded idle pool) and applies per-request timeouts on non-streaming
+/// RPCs while letting streaming tail reads run under a progress timeout.
 struct SignedPeerTransport {
     http: reqwest::Client,
-    /// Large-response reads (follower tails) ride this client with no
-    /// whole-request timeout: the response body streams under a progress
-    /// timeout instead (upstream #250). Connection setup stays bounded.
-    stream_http: reqwest::Client,
     auth: Arc<PeerAuth>,
 }
 
@@ -3090,15 +3127,12 @@ impl SignedPeerTransport {
     fn new(auth: Arc<PeerAuth>) -> Self {
         Self {
             http: reqwest::Client::builder()
-                .timeout(std::time::Duration::from_secs(10))
-                .tcp_nodelay(true)
-                .build()
-                .expect("build log peer client"),
-            stream_http: reqwest::Client::builder()
                 .connect_timeout(std::time::Duration::from_secs(5))
                 .tcp_nodelay(true)
+                .pool_max_idle_per_host(16)
+                .pool_idle_timeout(std::time::Duration::from_secs(30))
                 .build()
-                .expect("build log peer stream client"),
+                .expect("build log peer client"),
             auth,
         }
     }
@@ -3139,10 +3173,11 @@ impl LogTransport for SignedPeerTransport {
         Box<dyn std::future::Future<Output = anyhow::Result<bytes::Bytes>> + Send + 'a>,
     > {
         Box::pin(async move {
-            let mut builder = self.http.post(format!("http://{addr}{path}"));
-            if let Some(deadline) = deadline {
-                builder = builder.timeout(deadline);
-            }
+            let timeout = deadline.unwrap_or(std::time::Duration::from_secs(10));
+            let builder = self
+                .http
+                .post(format!("http://{addr}{path}"))
+                .timeout(timeout);
             let request = self.auth.sign(builder, "POST", path, &body, node)?;
             let request = crate::operator_token::authenticate(request)?;
             let response = request.body(body).send().await?;
@@ -3177,7 +3212,7 @@ impl LogTransport for SignedPeerTransport {
         Box<dyn std::future::Future<Output = anyhow::Result<bytes::Bytes>> + Send + 'a>,
     > {
         Box::pin(async move {
-            let request = self.stream_http.post(format!("http://{addr}{path}"));
+            let request = self.http.post(format!("http://{addr}{path}"));
             let request = self.auth.sign(request, "POST", path, &body, node)?;
             let request = crate::operator_token::authenticate(request)?;
             // The stream client carries no whole-request timeout (upstream
@@ -3215,10 +3250,10 @@ impl LogTransport for SignedPeerTransport {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<LogStreamIo>> + Send + 'a>>
     {
         Box::pin(async move {
-            // Reuse the dedicated stream client (no whole-request timeout) so
-            // stream reconnects don't construct a fresh reqwest pool every time.
+            // Reuse the shared peer client (no default whole-request timeout)
+            // so stream reconnects share the pool and never build a fresh client.
             let builder = self
-                .stream_http
+                .http
                 .post(format!("http://{addr}{path}"))
                 .header(hyper::header::CONNECTION, "upgrade")
                 .header(hyper::header::UPGRADE, LOG_STREAM_UPGRADE);
@@ -8836,6 +8871,9 @@ impl NodeLogManager {
                 return false;
             }
         };
+        // Release the unencoded L0 payloads immediately so we do not hold both
+        // `entries` and `body` (2× bundle RAM) across the bucket PUT RTT.
+        drop(entries);
         let rows = match cello_ltx::bundle::decode_rows(&body) {
             Ok(rows) => rows,
             Err(error) => {
@@ -8940,21 +8978,27 @@ impl NodeLogManager {
         Ok(located)
     }
 
-    pub(crate) async fn fetch_bundle(&self, source: &str) -> anyhow::Result<Vec<u8>> {
+    pub(crate) async fn fetch_bundle(&self, source: &str) -> anyhow::Result<Arc<Vec<u8>>> {
         {
             let cache = self.bundle_cache.lock().await;
             if let Some((key, bytes)) = cache.as_ref() {
                 if key == source {
-                    return Ok(bytes.as_ref().clone());
+                    return Ok(bytes.clone());
                 }
             }
         }
         let Some((bytes, _)) = self.bucket.get(source).await? else {
             anyhow::bail!("bundle {source} vanished");
         };
-        let bytes: Vec<u8> = bytes.to_vec();
-        *self.bundle_cache.lock().await = Some((source.to_string(), Arc::new(bytes.clone())));
+        let bytes = Arc::new(bytes.to_vec());
+        *self.bundle_cache.lock().await = Some((source.to_string(), bytes.clone()));
         Ok(bytes)
+    }
+
+    /// Drop any cached compaction bundle bytes (e.g. under memory pressure or
+    /// when a compaction pass finishes).
+    pub(crate) async fn clear_bundle_cache(&self) {
+        *self.bundle_cache.lock().await = None;
     }
 
     /// Compaction can encounter a snapshot row larger than its input budget.

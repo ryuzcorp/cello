@@ -3584,3 +3584,64 @@ fn a_stuck_runtime_start_times_out_without_duplicating() {
     );
     shell.state.validate().expect("state invariant");
 }
+
+/// Settled `Phase::Inactive` cells that hold no alarm, retry, or pending work
+/// are pruned from `State::cells` on `LoadSampled` so long-running nodes that
+/// churn millions of ephemeral cells do not accumulate unbounded `Cell` rows.
+/// Cells that still carry a scheduled alarm must be preserved.
+#[test]
+fn load_sampled_prunes_settled_inactive_cells_and_keeps_alarmed_cells() {
+    let mut shell = Shell::new(10, |effect| matches!(effect, Effect::AdoptReleased { .. }));
+    shell.start();
+    shell.serve(1, "ephemeral");
+    shell.serve(2, "alarmed");
+    // Give "alarmed" a far-future alarm so it remains tracked after release.
+    shell.observe_alarm("alarmed", NOW_MS as i64 + 7_200_000);
+    // Evict both cells to `Dormant`, then rebalance-release both to `Inactive`.
+    shell.send(Event::Evict {
+        cell: "ephemeral".into(),
+    });
+    shell.send(Event::Evict {
+        cell: "alarmed".into(),
+    });
+    shell.send(Event::Rebalance { cells: 2 });
+    let held = std::mem::take(&mut shell.held);
+    for effect in held {
+        if let Effect::AdoptReleased { op, .. } = effect {
+            shell.send(Event::SuccessorAdopted {
+                op,
+                result: Err(Failure::Definite),
+            });
+        }
+    }
+    assert_eq!(
+        shell.state.phase("ephemeral"),
+        Some(&cello_logic::Phase::Inactive)
+    );
+    assert_eq!(
+        shell.state.phase("alarmed"),
+        Some(&cello_logic::Phase::Inactive)
+    );
+
+    // Periodic load sample triggers pruning of settled inactive cells.
+    shell.send(Event::LoadSampled {
+        load: pressure::Load {
+            resident_cells: 0,
+            rss_bytes: 0,
+            in_use_bytes: 0,
+            cgroup_working_set_bytes: None,
+            cgroup_current_bytes: None,
+            container_reserved_bytes: 0,
+        },
+        now_mono_ms: MONO_MS + 10_000,
+    });
+    assert!(
+        !shell.state.has_tracked_cell("ephemeral"),
+        "settled inactive cell without alarm or work is pruned"
+    );
+    assert!(
+        shell.state.has_tracked_cell("alarmed"),
+        "inactive cell with a scheduled alarm must stay tracked"
+    );
+    shell.state.validate().expect("state invariant");
+}

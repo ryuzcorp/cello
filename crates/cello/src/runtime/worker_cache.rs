@@ -383,6 +383,7 @@ impl WorkerCache {
     /// shedding load: best-effort cache bytes go before billable cells.
     pub fn shed(&mut self) {
         self.entries.clear();
+        self.entries.shrink_to_fit();
         self.recency.clear();
         self.used_bytes = 0;
     }

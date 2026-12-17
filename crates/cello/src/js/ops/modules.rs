@@ -59,14 +59,104 @@ static_source!(URL_PATTERN_SOURCE, "web/url_pattern.js");
 /// and internal shims). Keyed by `(sha256_head(origin), sha256_head(source))`
 /// so identical bundle modules across cell isolates skip re-lexing and
 /// re-parsing on every cold isolate build.
-type ModuleCodeCache = std::collections::HashMap<(u64, u64), std::sync::Arc<Vec<u8>>>;
+///
+/// Bounded by BOTH entry count and total cached bytes so large multi-MB bundles
+/// cannot balloon host RSS across deployments.
+#[derive(Default)]
+struct ModuleCodeCache {
+    entries: std::collections::HashMap<(u64, u64), std::sync::Arc<Vec<u8>>>,
+    order: std::collections::VecDeque<(u64, u64)>,
+    total_bytes: usize,
+}
 
 const MODULE_CODE_CACHE_MAX_ENTRIES: usize = 512;
+const MODULE_CODE_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
+/// Minimum source length before sharing an ASCII `Arc<str>` with V8 as an
+/// external one-byte string instead of copying into the isolate's V8 heap.
+const EXTERNAL_MODULE_MIN_BYTES: usize = 4096;
+
+impl ModuleCodeCache {
+    fn get(&self, key: &(u64, u64)) -> Option<std::sync::Arc<Vec<u8>>> {
+        self.entries.get(key).cloned()
+    }
+
+    fn insert(&mut self, key: (u64, u64), bytes: std::sync::Arc<Vec<u8>>) {
+        let len = bytes.len();
+        // Never let a single oversized entry wipe the entire cache.
+        if len > MODULE_CODE_CACHE_MAX_BYTES / 2 {
+            return;
+        }
+        if let Some(prev) = self.entries.insert(key, bytes) {
+            self.total_bytes = self.total_bytes.saturating_sub(prev.len());
+        } else {
+            self.order.push_back(key);
+        }
+        self.total_bytes = self.total_bytes.saturating_add(len);
+        while self.entries.len() > MODULE_CODE_CACHE_MAX_ENTRIES
+            || self.total_bytes > MODULE_CODE_CACHE_MAX_BYTES
+        {
+            let Some(evict) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(removed) = self.entries.remove(&evict) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.len());
+            }
+        }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.entries.shrink_to_fit();
+        self.order.clear();
+        self.order.shrink_to_fit();
+        self.total_bytes = 0;
+    }
+}
 
 fn module_code_cache() -> &'static std::sync::Mutex<ModuleCodeCache> {
     static CACHE: std::sync::OnceLock<std::sync::Mutex<ModuleCodeCache>> =
         std::sync::OnceLock::new();
     CACHE.get_or_init(Default::default)
+}
+
+/// Drop cached V8 module bytecode under node memory pressure. Cold isolates
+/// will re-parse from source and repopulate the cache as needed.
+pub(crate) fn clear_module_code_cache() {
+    module_code_cache().lock().unwrap().clear();
+}
+
+unsafe extern "C" fn drop_arc_str_external_onebyte(ptr: *mut std::ffi::c_char, len: usize) {
+    let slice = std::ptr::slice_from_raw_parts(ptr as *const u8, len);
+    // SAFETY: `ptr` and `len` came from `Arc::<str>::into_raw`, whose thin
+    // data pointer and byte length reconstruct the exact `*const str`.
+    let raw_str = slice as *const str;
+    unsafe {
+        drop(Arc::from_raw(raw_str));
+    }
+}
+
+/// Wrap an ASCII `Arc<str>` as a zero-copy V8 external one-byte string so
+/// multi-MB bundles are shared across all isolates without copying source text
+/// into every V8 heap. Falls back to `v8::String::new` for short or non-ASCII
+/// sources.
+fn v8_string_from_arc<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    src: &Arc<str>,
+) -> Option<v8::Local<'s, v8::String>> {
+    if src.len() >= EXTERNAL_MODULE_MIN_BYTES && src.len() <= (1 << 28) && src.is_ascii() {
+        let cloned = Arc::clone(src);
+        let len = cloned.len();
+        let raw = Arc::into_raw(cloned) as *const u8 as *mut std::ffi::c_char;
+        // SAFETY: `raw` points to `len` immutable ASCII bytes owned by the
+        // leaked `Arc<str>` refcount. `v8::String::NewExternalOneByte` always
+        // takes ownership of the `ExternalOneByteString` resource (deleting it
+        // on failure as well as on GC), invoking `drop_arc_str_external_onebyte`
+        // exactly once with `(raw, len)`.
+        return unsafe {
+            v8::String::new_external_onebyte_raw(scope, raw, len, drop_arc_str_external_onebyte)
+        };
+    }
+    v8::String::new(scope, src)
 }
 
 fn module_cache_key(name: &str, src: &str) -> (u64, u64) {
@@ -87,9 +177,27 @@ pub(super) fn compile_module<'s>(
     name: &str,
     src: &str,
 ) -> Option<v8::Local<'s, v8::Module>> {
+    let source = v8::String::new(scope, src)?;
+    compile_module_with_source(scope, name, src, source)
+}
+
+pub(super) fn compile_module_arc<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    name: &str,
+    src: &Arc<str>,
+) -> Option<v8::Local<'s, v8::Module>> {
+    let source = v8_string_from_arc(scope, src)?;
+    compile_module_with_source(scope, name, src, source)
+}
+
+fn compile_module_with_source<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    name: &str,
+    src: &str,
+    source: v8::Local<'s, v8::String>,
+) -> Option<v8::Local<'s, v8::Module>> {
     use v8::script_compiler::{CachedData, CompileOptions, NoCacheReason, Source};
     let name_v8 = v8::String::new(scope, name)?;
-    let source = v8::String::new(scope, src)?;
     let origin = v8::ScriptOrigin::new(
         scope,
         name_v8.into(),
@@ -110,7 +218,7 @@ pub(super) fn compile_module<'s>(
         return v8::script_compiler::compile_module(scope, &mut s);
     }
     let key = module_cache_key(name, src);
-    let cached = module_code_cache().lock().unwrap().get(&key).cloned();
+    let cached = module_code_cache().lock().unwrap().get(&key);
     if let Some(bytes) = cached {
         let data = CachedData::new(&bytes);
         let mut s = Source::new_with_cached_data(source, Some(&origin), data);
@@ -140,11 +248,10 @@ pub(super) fn compile_module<'s>(
         NoCacheReason::NoReason,
     )?;
     if let Some(data) = module.get_unbound_module_script(scope).create_code_cache() {
-        let mut cache = module_code_cache().lock().unwrap();
-        if cache.len() >= MODULE_CODE_CACHE_MAX_ENTRIES {
-            cache.clear();
-        }
-        cache.insert(key, std::sync::Arc::new(data.to_vec()));
+        module_code_cache()
+            .lock()
+            .unwrap()
+            .insert(key, std::sync::Arc::new(data.to_vec()));
     }
     Some(module)
 }
@@ -156,10 +263,10 @@ pub(super) fn compile_module<'s>(
 pub(super) fn compile_bundle_module<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     name: &str,
-    src: &str,
+    src: &Arc<str>,
 ) -> Option<v8::Local<'s, v8::Module>> {
     let origin = modreg(scope).bundle_id(name);
-    compile_module(scope, &origin, src)
+    compile_module_arc(scope, &origin, src)
 }
 
 /// specifier -> pre-compiled module. Plain keys serve static resolution, and
@@ -2182,7 +2289,7 @@ fn instantiate_module_variant<'s>(
         BundleModuleKind::CommonJs => {
             create_cjs_module(scope, Arc::clone(&definition.source), &definition_id)?
         }
-        _ => compile_module(scope, &definition_id, &definition.source)?,
+        _ => compile_module_arc(scope, &definition_id, &definition.source)?,
     };
     let global = v8::Global::new(scope, module);
     if definition.trusted {
