@@ -307,6 +307,24 @@ fn absent_compatibility_date_keeps_integer() {
     let project = fixture_tempdir("cello-do-sql-bool-undated-");
     let node = boot_with(project.path(), None, &[]);
     assert_binds(&route(&node.public, "/binds"), false);
+    let edge = route(&node.public, "/edge-binds");
+    assert_eq!(
+        text(&edge, &["bigTy"]),
+        "integer",
+        "2**53 must bind as INTEGER"
+    );
+    assert_eq!(text(&edge, &["bigVal"]), "9007199254740992");
+    assert_eq!(
+        text(&edge, &["blobTy"]),
+        "blob",
+        "Uint8Array must bind as BLOB"
+    );
+    assert_eq!(text(&edge, &["blobHex"]), "01020304");
+    assert_eq!(
+        text(&edge, &["valueOfCalls"]),
+        "0",
+        "Uint8Array.valueOf must not be called before BLOB bind"
+    );
 }
 
 #[test]

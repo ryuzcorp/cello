@@ -461,8 +461,12 @@ pub struct BucketOwnership {
 }
 
 type InFlightLeaseOutcome = Option<Result<Option<NodeLeaseRecord>, String>>;
-type InFlightLeaseMap =
-    std::collections::HashMap<String, tokio::sync::watch::Receiver<InFlightLeaseOutcome>>;
+struct InFlightLease {
+    started_seq: u64,
+    rx: tokio::sync::watch::Receiver<InFlightLeaseOutcome>,
+}
+type InFlightLeaseMap = std::collections::HashMap<String, InFlightLease>;
+static NEXT_LEASE_READ_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 /// Maximum number of freshly minted `newUniqueId()` hex IDs remembered for the
 /// one-shot cold-create fast path. Bounded with FIFO eviction so rapid ID
@@ -796,53 +800,85 @@ impl BucketOwnership {
     }
 
     pub async fn read_node_lease(&self, owner: &str) -> anyhow::Result<Option<NodeLeaseRecord>> {
-        let mut follower_rx = None;
-        let leader_tx = {
-            let mut inflight = self.in_flight_leases.lock().unwrap();
-            if let Some(rx) = inflight.get(owner) {
-                follower_rx = Some(rx.clone());
-                None
-            } else {
-                let (tx, rx) = tokio::sync::watch::channel(None);
-                inflight.insert(owner.to_string(), rx);
-                Some(tx)
-            }
-        };
-        if let Some(mut rx) = follower_rx {
-            loop {
-                if let Some(outcome) = rx.borrow().clone() {
+        let entered_seq = NEXT_LEASE_READ_SEQ.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        loop {
+            let mut follower = None;
+            let leader = {
+                let mut inflight = self.in_flight_leases.lock().unwrap();
+                if let Some(existing) = inflight.get(owner) {
+                    follower = Some((existing.started_seq, existing.rx.clone()));
+                    None
+                } else {
+                    let started_seq =
+                        NEXT_LEASE_READ_SEQ.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                    let (tx, rx) = tokio::sync::watch::channel(None);
+                    inflight.insert(owner.to_string(), InFlightLease { started_seq, rx });
+                    Some((started_seq, tx))
+                }
+            };
+            if let Some((started_seq, mut rx)) = follower {
+                let outcome = loop {
+                    if let Some(outcome) = rx.borrow().clone() {
+                        break Some(outcome);
+                    }
+                    if rx.changed().await.is_err() {
+                        break None;
+                    }
+                };
+                let Some(outcome) = outcome else {
+                    // Leader was cancelled before publishing; retry cleanly.
+                    continue;
+                };
+                if started_seq > entered_seq {
+                    // This GET began strictly after we entered `read_node_lease`,
+                    // so every outcome (live, expired, absent) is linearizable.
                     return outcome.map_err(anyhow::Error::msg);
                 }
-                if rx.changed().await.is_err() {
-                    return load_node_lease(&self.bucket, owner).await;
+                // An older GET that started before we entered may only be reused
+                // when it proves the node is currently live; expired/absent
+                // results must come from a GET that began after `entered_seq`
+                // so a restarted node's fresh lease can never be bypassed.
+                if let Ok(Some(lease)) = &outcome {
+                    if lease.expires_ms > now_ms() {
+                        return Ok(Some(lease.clone()));
+                    }
+                }
+                continue;
+            }
+            let (started_seq, tx) = leader.expect("leader branch holds sender");
+            struct Cleanup<'a> {
+                map: &'a std::sync::Mutex<InFlightLeaseMap>,
+                key: String,
+                started_seq: u64,
+            }
+            impl Drop for Cleanup<'_> {
+                fn drop(&mut self) {
+                    let mut map = self.map.lock().unwrap();
+                    if map
+                        .get(&self.key)
+                        .is_some_and(|entry| entry.started_seq == self.started_seq)
+                    {
+                        map.remove(&self.key);
+                    }
                 }
             }
-        }
-        let tx = leader_tx.expect("leader branch holds sender");
-        struct Cleanup<'a> {
-            map: &'a std::sync::Mutex<InFlightLeaseMap>,
-            key: String,
-        }
-        impl Drop for Cleanup<'_> {
-            fn drop(&mut self) {
-                self.map.lock().unwrap().remove(&self.key);
+            let cleanup = Cleanup {
+                map: &self.in_flight_leases,
+                key: owner.to_string(),
+                started_seq,
+            };
+            let result = load_node_lease(&self.bucket, owner).await;
+            drop(cleanup);
+            match &result {
+                Ok(lease) => {
+                    let _ = tx.send(Some(Ok(lease.clone())));
+                }
+                Err(error) => {
+                    let _ = tx.send(Some(Err(format!("{error:#}"))));
+                }
             }
+            return result;
         }
-        let cleanup = Cleanup {
-            map: &self.in_flight_leases,
-            key: owner.to_string(),
-        };
-        let result = load_node_lease(&self.bucket, owner).await;
-        drop(cleanup);
-        match &result {
-            Ok(lease) => {
-                let _ = tx.send(Some(Ok(lease.clone())));
-            }
-            Err(error) => {
-                let _ = tx.send(Some(Err(format!("{error:#}"))));
-            }
-        }
-        result
     }
 
     /// Read this process's authority record through the isolated lease pool.
@@ -2033,6 +2069,78 @@ mod serving_version_tests {
                 .expect("ok")
                 .expect("present");
             assert_eq!(fresh.generation, "g2");
+        });
+    }
+
+    #[test]
+    fn read_node_lease_does_not_reuse_stale_expired_result_for_newer_caller() {
+        let runtime = crate::asyncrt::shared_test_runtime();
+        runtime.block_on(async {
+            let bucket = crate::bucket::Bucket::for_test();
+            let ownership = Arc::new(BucketOwnership::new(
+                bucket.clone(),
+                bucket.clone(),
+                "n1".to_string(),
+                "probe".to_string(),
+            ));
+            // Seed a fresh live lease in the bucket (simulating a peer that
+            // restarted/renewed after an older GET had already started).
+            let live_wire = NodeLeaseWire {
+                node: "n2".to_string(),
+                expires_ms: now_ms() + 30_000,
+                addr: "127.0.0.1:9002".to_string(),
+                probe_public_key: "pk2".to_string(),
+                peer_protocol: 1,
+                paced_handoff: false,
+                generation: "g-live".to_string(),
+                serving: None,
+                log: None,
+                load: Default::default(),
+            };
+            bucket
+                .put("nodes/n2.json", serde_json::to_vec(&live_wire).unwrap())
+                .await
+                .expect("seed live lease");
+
+            // Install an older in-flight GET (`started_seq` strictly before the
+            // caller below enters `read_node_lease`).
+            let old_seq = NEXT_LEASE_READ_SEQ.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            let (tx, rx) = tokio::sync::watch::channel(None);
+            ownership.in_flight_leases.lock().unwrap().insert(
+                "n2".to_string(),
+                InFlightLease {
+                    started_seq: old_seq,
+                    rx,
+                },
+            );
+
+            let o = ownership.clone();
+            let reader = crate::asyncrt::spawn(async move { o.read_node_lease("n2").await });
+            tokio::task::yield_now().await;
+
+            // Remove the old slot and resolve it with an EXPIRED lease record
+            // (as an older GET that raced before the renewal would return).
+            ownership.in_flight_leases.lock().unwrap().remove("n2");
+            let expired = NodeLeaseRecord {
+                node: "n2".to_string(),
+                expires_ms: 1,
+                addr: "127.0.0.1:9002".to_string(),
+                peer_protocol: 1,
+                generation: "g-expired".to_string(),
+                log_state: None,
+                etag: String::new(),
+            };
+            let _ = tx.send(Some(Ok(Some(expired))));
+
+            let got = reader
+                .await
+                .expect("join")
+                .expect("ok")
+                .expect("fresh live lease");
+            assert_eq!(
+                got.generation, "g-live",
+                "newer caller must not reuse an older GET's expired lease"
+            );
         });
     }
 

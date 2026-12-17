@@ -3515,19 +3515,25 @@ impl LtxRepl {
             anyhow::bail!("ltx cell not resident: {cell} epoch {epoch}");
         };
         let ticket = handle.req_seq.fetch_add(1, Ordering::SeqCst) + 1;
-        enqueue_dirty_for_ship(
-            cell,
-            epoch,
-            &handle,
-            &self.dirty_ship_cells,
-            &self.dirty_queue_cells,
-        );
-        self.dirty_ship.notify_one();
+        let registered = registered_durability(&self.registration);
+        let shipper_active = registered
+            .as_ref()
+            .is_some_and(|targets| targets.shipper.active());
+        if shipper_active {
+            enqueue_dirty_for_ship(
+                cell,
+                epoch,
+                &handle,
+                &self.dirty_ship_cells,
+                &self.dirty_queue_cells,
+            );
+            self.dirty_ship.notify_one();
+        }
         self.dirty_bundle.notify_one();
         // Avoid waking `sync_loop` on every write when fleet bundling owns
         // tiering; `sync_loop`'s 25 ms tick and registration notifications
         // still cover any transition into degraded bucket mode.
-        let bundling = registered_durability(&self.registration).is_some_and(|targets| {
+        let bundling = registered.as_ref().is_some_and(|targets| {
             sync_should_bundle(
                 self.flush_ms > 0 && targets.shipper.active(),
                 targets.manager.bundle_active(),
@@ -3570,15 +3576,18 @@ impl LtxRepl {
             .fetch_max(handle.req_seq.load(Ordering::SeqCst) + 1, Ordering::SeqCst);
         let ticket = handle.req_seq.fetch_add(1, Ordering::SeqCst) + 1;
         handle.handoff_ticket.fetch_max(ticket, Ordering::SeqCst);
-        enqueue_dirty_for_ship(
-            cell,
-            epoch,
-            &handle,
-            &self.dirty_ship_cells,
-            &self.dirty_queue_cells,
-        );
+        if registered_durability(&self.registration).is_some_and(|targets| targets.shipper.active())
+        {
+            enqueue_dirty_for_ship(
+                cell,
+                epoch,
+                &handle,
+                &self.dirty_ship_cells,
+                &self.dirty_queue_cells,
+            );
+            self.dirty_ship.notify_one();
+        }
         self.dirty.notify_one();
-        self.dirty_ship.notify_one();
         self.dirty_bundle.notify_one();
         self.wait_for_durability_ticket(&handle, cell, epoch, ticket)
             .await
@@ -3743,7 +3752,7 @@ impl LtxRepl {
         else {
             return SyncWait::Unsupported;
         };
-        match asyncrt::timeout(timeout, sync_cell(handle.clone())).await {
+        match asyncrt::timeout(timeout, sync_cell(handle.clone(), false)).await {
             Ok(Some(true)) => SyncWait::Durable,
             Ok(Some(false)) | Err(_) => SyncWait::Failed,
             Ok(None) => SyncWait::Unsupported,
@@ -5357,7 +5366,7 @@ impl LtxRepl {
 ///
 /// `Some(true)` means success, `Some(false)` means failure, and `None` means
 /// that the replica lost its database.
-async fn sync_cell(handle: CellHandle) -> Option<bool> {
+async fn sync_cell(handle: CellHandle, defer_checkpoint: bool) -> Option<bool> {
     // Tickets taken before the capture: their writes committed before
     // `db.sync` runs, so it captures them. Read before the capture so a
     // ticket taken during the sync is credited by the next one, not this.
@@ -5378,6 +5387,15 @@ async fn sync_cell(handle: CellHandle) -> Option<bool> {
             > handle_.synced_seq.load(Ordering::SeqCst);
         let deferred_ckpt = if handoff_pending {
             if let Err(error) = db.sync_before_close() {
+                warn!(%error, "ltx wal capture failed");
+                return Some(Err(()));
+            }
+            None
+        } else if !defer_checkpoint {
+            // Close / clean-reload barriers (`sync_wait`) checkpoint inline
+            // before sampling `pos()` so any TRUNCATE-staged boundary L0 is
+            // uploaded before returning `SyncWait::Durable`.
+            if let Err(error) = db.sync() {
                 warn!(%error, "ltx wal capture failed");
                 return Some(Err(()));
             }
@@ -5495,17 +5513,55 @@ async fn sync_cell(handle: CellHandle) -> Option<bool> {
     handle.ready.notify_waiters();
     // Run any deferred checkpoint AFTER releasing foreground output-gate
     // waiters so TRUNCATE/PASSIVE checkpoints never add latency to the ack.
+    // If a TRUNCATE checkpoint stages a boundary L0 at N+1, upload it right
+    // away so local TXID never runs ahead of remote coverage.
     if let Some((orig_wal_size, new_wal_size)) = deferred_ckpt {
+        let uploaded_through = last.unwrap_or_else(|| percell_coverage(&handle));
         let handle_ = handle.clone();
-        let _ = asyncrt::blocking(move || {
+        let boundary_rows: Vec<(u64, Vec<u8>)> = asyncrt::blocking(move || {
             let mut replica = handle_.replica.lock().unwrap();
-            if let Some(db) = managed_db_mut(&mut replica) {
-                if let Err(error) = db.run_deferred_checkpoint(orig_wal_size, new_wal_size, true) {
-                    warn!(%error, "deferred ltx checkpoint failed");
-                }
+            let Some(db) = managed_db_mut(&mut replica) else {
+                return Vec::new();
+            };
+            if let Err(error) = db.run_deferred_checkpoint(orig_wal_size, new_wal_size, true) {
+                warn!(%error, "deferred ltx checkpoint failed");
+                return Vec::new();
             }
+            let Ok(after_pos) = db.pos() else {
+                return Vec::new();
+            };
+            let mut extra = Vec::new();
+            let mut t = uploaded_through.saturating_add(1);
+            while t <= after_pos.txid.0 {
+                if let Some(bytes) = db.take_last_l0_bytes(TXID(t)) {
+                    extra.push((t, bytes));
+                } else if let Ok(bytes) = db.read_ltx_file(0, TXID(t), TXID(t)) {
+                    extra.push((t, bytes));
+                } else {
+                    break;
+                }
+                t = t.saturating_add(1);
+            }
+            extra
         })
-        .await;
+        .await
+        .unwrap_or_default();
+        for (txid, bytes) in boundary_rows {
+            if let Err(error) = handle
+                .client
+                .write_ltx_bytes(0, TXID(txid), TXID(txid), bytes::Bytes::from(bytes))
+                .await
+            {
+                warn!(%error, txid, "deferred checkpoint boundary l0 upload failed");
+                break;
+            }
+            note_epoch_upload(&handle, 0, txid, txid);
+            handle.uploaded_epoch_objects.store(true, Ordering::SeqCst);
+            if let Some(replica) = handle.replica.lock().unwrap().as_mut() {
+                replica.seed_pos(Pos::new(TXID(txid), 0));
+            }
+            credit_percell_upload(&handle, txid);
+        }
     }
     Some(true)
 }
@@ -6025,7 +6081,7 @@ async fn sync_loop(
                     }
                     let ok = {
                         let _permit = slots.acquire().await;
-                        sync_cell(cell.clone()).await
+                        sync_cell(cell.clone(), true).await
                     };
                     // Registry removal closes the replica while this owned
                     // task can still own the Cell. A closed slot cannot become
@@ -6456,10 +6512,15 @@ async fn ship_loop(
                 inflight = futures_util::stream::FuturesOrdered::new();
                 reset_submitted(&cells, &dirty_ship_cells, &dirty_queue_cells);
             }
+            // Drop any queued `Arc<Cell>` handles while fleet shipping is
+            // inactive (e.g. bucket posture) so retired residencies never
+            // accumulate in `dirty_ship_cells`.
+            clear_dirty_for_ship(&dirty_ship_cells, &dirty_queue_cells);
             current = None;
             current_epoch = None;
             continue;
         };
+        let became_active = current.is_none();
         let capture_epoch = active.epoch();
         if current_epoch != Some(capture_epoch) {
             if !inflight.is_empty() {
@@ -6468,6 +6529,9 @@ async fn ship_loop(
             }
             current = Some(active.clone());
             current_epoch = Some(capture_epoch);
+            if became_active {
+                enqueue_all_dirty_for_ship(&cells, &dirty_ship_cells, &dirty_queue_cells);
+            }
         }
         ledger.observe_epoch(capture_epoch);
         let work = drain_dirty_for_ship(&dirty_ship_cells, &dirty_queue_cells);
@@ -6952,6 +7016,17 @@ fn enqueue_all_dirty_for_ship(
             dirty.push((key, handle));
         }
     }
+}
+
+fn clear_dirty_for_ship(
+    dirty_ship_cells: &DirtyShipCells,
+    dirty_queue_cells: &Arc<std::sync::atomic::AtomicUsize>,
+) {
+    let drained = std::mem::take(&mut *dirty_ship_cells.lock().unwrap());
+    for (_, handle) in drained {
+        handle.ship_queued.store(false, Ordering::SeqCst);
+    }
+    dirty_queue_cells.store(0, Ordering::Release);
 }
 
 fn drain_dirty_for_ship(

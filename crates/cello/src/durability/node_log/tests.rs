@@ -1387,4 +1387,65 @@ mod wal_segment_tests {
             );
         });
     }
+
+    #[test]
+    fn wal_reclaims_pre_restart_segments_and_legacy_files_on_watermark_advance() {
+        let runtime = crate::asyncrt::shared_test_runtime();
+        runtime.block_on(async {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let bucket = test_bucket(dir.path());
+            open_record(&bucket, "leader", "gen-gc", 1).await;
+            let leader = "leader/gen-gc".to_string();
+
+            let store = FollowerStore::new(dir.path(), Some(bucket.clone()), "f1");
+            let resp1 = store
+                .append(AppendReq {
+                    leader: leader.clone(),
+                    epoch: 1,
+                    entries: vec![entry(1, b"one"), entry(2, b"two")],
+                    truncate_to: 0,
+                })
+                .await;
+            assert!(resp1.ok && resp1.end == 2);
+            drop(store);
+
+            // Simulate a leftover legacy .batch file alongside pre-restart seg-00000001.wal.
+            let leader_dir = dir.path().join("peerlog/leader/gen-gc");
+            let seg1 = leader_dir.join("seg-00000001.wal");
+            assert!(seg1.is_file());
+            let legacy = leader_dir.join("00000000000000000001-0000000000000002.batch");
+            std::fs::write(&legacy, b"legacy").expect("write legacy batch");
+
+            let reopened = FollowerStore::new(dir.path(), Some(bucket.clone()), "f1");
+            let resp2 = reopened
+                .append(AppendReq {
+                    leader: leader.clone(),
+                    epoch: 1,
+                    entries: vec![entry(3, b"three")],
+                    truncate_to: 2,
+                })
+                .await;
+            assert!(resp2.ok && resp2.end == 3);
+            let seg2 = leader_dir.join("seg-00000002.wal");
+            assert!(
+                !seg1.exists(),
+                "pre-restart WAL segment covered by watermark must be reclaimed"
+            );
+            assert!(
+                !legacy.exists(),
+                "legacy .batch file covered by watermark must be reclaimed"
+            );
+            assert!(seg2.is_file(), "uncovered post-restart WAL segment remains");
+
+            let tail = reopened
+                .tail(&TailReq {
+                    leader: leader.clone(),
+                })
+                .await
+                .expect("tail");
+            assert!(tail.range.complete);
+            assert_eq!(tail.entries.len(), 1);
+            assert_eq!(tail.entries[0].seq, 3);
+        });
+    }
 }

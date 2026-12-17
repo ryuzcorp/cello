@@ -14,7 +14,35 @@ export class Store {
     if (route === "/prepare") return Response.json(this.prepareMigration(sql));
     if (route === "/rewrite") return Response.json(this.rewriteMigration(sql));
     if (route === "/read") return Response.json(this.readMigration(sql));
+    if (route === "/edge-binds") return Response.json(this.edgeBinds(sql));
     return new Response("not found", { status: 404 });
+  }
+
+  edgeBinds(sql) {
+    // 2**53 = 9007199254740992 exceeds Number.MAX_SAFE_INTEGER (2**53 - 1) and
+    // must keep SQLite INTEGER storage rather than turning into REAL.
+    const big = 9007199254740992;
+    const bigRow = sql.exec("SELECT ? AS v, typeof(?) AS ty", big, big).one();
+
+    // A Uint8Array with a custom valueOf() must be bound as BLOB without
+    // invoking valueOf() (which could mutate the buffer or throw).
+    let valueOfCalls = 0;
+    const bytes = new Uint8Array([1, 2, 3, 4]);
+    bytes.valueOf = () => {
+      valueOfCalls += 1;
+      bytes[0] = 99;
+      return 42;
+    };
+    const blobRow = sql
+      .exec("SELECT typeof(?) AS ty, hex(?) AS h", bytes, bytes)
+      .one();
+    return {
+      bigTy: bigRow.ty,
+      bigVal: bigRow.v,
+      blobTy: blobRow.ty,
+      blobHex: blobRow.h,
+      valueOfCalls,
+    };
   }
 
   binds(sql) {

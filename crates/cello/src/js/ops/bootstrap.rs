@@ -377,11 +377,22 @@ pub(super) fn install_performance_observer_property(scope: &mut v8::PinScope) ->
 
 /// Resolve the per-event harness hooks once and hold them for the isolate.
 pub(super) fn install_event_hooks(scope: &mut v8::PinScope) -> Result<()> {
+    static PROCESS_STUB_PREFIX: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     static NEXT_STUB_ISOLATE_ID: std::sync::atomic::AtomicU64 =
         std::sync::atomic::AtomicU64::new(1);
+    let prefix = PROCESS_STUB_PREFIX.get_or_init(|| {
+        let mut bytes = [0u8; 16];
+        getrandom::fill(&mut bytes).expect("OS CSPRNG for stub isolate prefix");
+        let mut out = String::with_capacity(32);
+        for b in bytes {
+            use std::fmt::Write as _;
+            let _ = write!(&mut out, "{b:02x}");
+        }
+        out
+    });
     let set_stub_isolate = internal_function(scope, "__setStubIsolate")?;
     let stub_id = format!(
-        "i{}",
+        "{prefix}-i{}",
         NEXT_STUB_ISOLATE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     );
     let stub_id = v8::String::new(scope, &stub_id).unwrap();
