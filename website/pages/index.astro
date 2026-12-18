@@ -361,21 +361,40 @@ const structuredDataJson = JSON.stringify(structuredData).replaceAll("<", "\\u00
       (() => {
         const strip = document.querySelector("[data-install-strip]");
         if (strip) {
-          const modeBtn = strip.querySelector("[data-install-mode]");
+          const tabs = Array.from(strip.querySelectorAll("[data-install-tab]"));
           const cmdEl = strip.querySelector("[data-install-cmd]");
           const copyBtn = strip.querySelector("[data-install-copy]");
-          const binCmd = strip.getAttribute("data-bin") || "";
-          const dockerCmd = strip.getAttribute("data-docker") || "";
-          let mode = "binary";
+          const panel = strip.querySelector("[data-install-panel]");
           let timer = 0;
 
-          if (modeBtn && cmdEl) {
-            modeBtn.addEventListener("click", () => {
-              mode = mode === "binary" ? "docker" : "binary";
-              modeBtn.textContent = mode === "binary" ? "Binary" : "Docker";
-              cmdEl.textContent = mode === "binary" ? binCmd : dockerCmd;
+          const select = (tab) => {
+            if (!tab || !cmdEl) return;
+            cmdEl.textContent = tab.getAttribute("data-install-command") || "";
+            for (const item of tabs) {
+              const selected = item === tab;
+              item.setAttribute("aria-selected", selected ? "true" : "false");
+              item.tabIndex = selected ? 0 : -1;
+            }
+            if (panel) panel.setAttribute("aria-labelledby", tab.id);
+          };
+
+          for (const tab of tabs) {
+            tab.addEventListener("click", () => select(tab));
+            tab.addEventListener("keydown", (event) => {
+              const keys = ["ArrowLeft", "ArrowRight", "Home", "End"];
+              if (!keys.includes(event.key)) return;
+              event.preventDefault();
+              const index = tabs.indexOf(tab);
+              let next = index;
+              if (event.key === "ArrowRight") next = (index + 1) % tabs.length;
+              if (event.key === "ArrowLeft") next = (index - 1 + tabs.length) % tabs.length;
+              if (event.key === "Home") next = 0;
+              if (event.key === "End") next = tabs.length - 1;
+              select(tabs[next]);
+              tabs[next].focus();
             });
           }
+
           if (copyBtn && cmdEl) {
             copyBtn.addEventListener("click", async () => {
               try {

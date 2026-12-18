@@ -1,11 +1,27 @@
 ---
 import { badge } from "coatx/badge";
 import { button } from "coatx/button";
+import { tabsList, tabsTab } from "coatx/tabs";
 import { PIPELINE_STAGES } from "./copy";
 import { join, s, sx } from "./styles";
 
-const INSTALL_BIN = "curl -fsSL https://cello.ryuzcorp.com/install.sh | sh";
-const INSTALL_DOCKER = "docker run --rm ghcr.io/ryuzcorp/cello:latest --version";
+const INSTALL_METHODS = [
+  {
+    id: "mise",
+    label: "mise",
+    command: "mise use -g github:ryuzcorp/cello",
+  },
+  {
+    id: "docker",
+    label: "docker",
+    command: "docker run --rm ghcr.io/ryuzcorp/cello:latest --version",
+  },
+  {
+    id: "binary",
+    label: "binary",
+    command: "curl -fsSL https://cello.ryuzcorp.com/install.sh | sh",
+  },
+] as const;
 ---
 
 <section class={sx(s.heroSection)} aria-labelledby="cl-hero-title">
@@ -41,21 +57,40 @@ const INSTALL_DOCKER = "docker run --rm ghcr.io/ryuzcorp/cello:latest --version"
         </a>
       </div>
 
-      <div
-        class={sx(s.installStrip)}
-        data-install-strip
-        data-bin={INSTALL_BIN}
-        data-docker={INSTALL_DOCKER}
-      >
-        <button
-          type="button"
-          class={sx(s.installModeBtn)}
-          data-install-mode
-          aria-label="Switch between binary and Docker install command"
-        >
-          Binary
-        </button>
-        <pre class={sx(s.installPre)} tabindex="0"><span class={sx(s.installDollar)}>$</span><code data-install-cmd>{INSTALL_BIN}</code></pre>
+      <div class={sx(s.installStrip)} data-install-strip>
+        <div class={sx(s.installTabs)}>
+          <div
+            role="tablist"
+            aria-label="Install method"
+            class={tabsList()}
+          >
+            {
+              INSTALL_METHODS.map((method, index) => (
+                <button
+                  type="button"
+                  role="tab"
+                  id={`install-tab-${method.id}`}
+                  aria-selected={index === 0 ? "true" : "false"}
+                  aria-controls="install-command"
+                  tabindex={index === 0 ? 0 : -1}
+                  data-install-tab={method.id}
+                  data-install-command={method.command}
+                  class={tabsTab()}
+                >
+                  {method.label}
+                </button>
+              ))
+            }
+          </div>
+        </div>
+        <pre
+          id="install-command"
+          role="tabpanel"
+          aria-labelledby="install-tab-mise"
+          class={sx(s.installPre)}
+          data-install-panel
+          tabindex="0"
+        ><span class={sx(s.installDollar)}>$</span><code data-install-cmd>{INSTALL_METHODS[0].command}</code></pre>
         <button
           type="button"
           class={sx(s.installCopyBtn)}
@@ -66,8 +101,8 @@ const INSTALL_DOCKER = "docker run --rm ghcr.io/ryuzcorp/cello:latest --version"
       </div>
 
       <p class={sx(s.heroFootNote)}>
-        Linux amd64 &amp; arm64 · Signed SLSA provenance · Click "Binary" to
-        switch to Docker
+        Linux amd64 &amp; arm64 · Signed SLSA provenance · mise default, Docker
+        or binary
       </p>
     </div>
 
