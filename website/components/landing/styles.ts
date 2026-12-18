@@ -242,7 +242,11 @@ export const s = stylex.create({
     borderStyle: "solid",
     borderWidth: 1,
     boxShadow: shadows.xs,
-    display: "flex",
+    display: "grid",
+    gridTemplateColumns: {
+      default: "minmax(0, 1fr) auto",
+      [SM]: "auto minmax(0, 1fr) auto",
+    },
     marginInline: "auto",
     marginTop: "1.5rem",
     maxWidth: "38rem",
@@ -250,41 +254,59 @@ export const s = stylex.create({
     width: "100%",
   },
 
-  installModeBtn: {
+  installTabs: {
+    alignItems: "center",
     backgroundColor: clTokens.surfaceMuted,
-    borderBottomWidth: 0,
-    borderLeftWidth: 0,
+    borderBottomColor: clTokens.border,
+    borderBottomStyle: "solid",
+    borderBottomWidth: {
+      default: 1,
+      [SM]: 0,
+    },
     borderRightColor: clTokens.border,
     borderRightStyle: "solid",
-    borderRightWidth: 1,
-    borderTopWidth: 0,
-    color: clTokens.ink,
-    cursor: "pointer",
-    flexShrink: 0,
-    fontFamily: fonts.mono,
-    fontSize: "0.75rem",
-    fontWeight: 600,
-    height: "2.75rem",
-    minWidth: "4.75rem",
-    paddingInline: "0.75rem",
+    borderRightWidth: {
+      default: 0,
+      [SM]: 1,
+    },
+    display: "flex",
+    gridColumn: {
+      default: "1 / -1",
+      [SM]: "auto",
+    },
+    justifyContent: {
+      default: "center",
+      [SM]: "flex-start",
+    },
+    paddingBlock: "0.25rem",
+    paddingInline: "0.5rem",
   },
 
   installPre: {
+    alignSelf: "center",
     color: clTokens.ink,
-    flexGrow: 1,
     fontFamily: fonts.mono,
-    fontSize: "0.8125rem",
+    fontSize: {
+      default: "0.75rem",
+      [SM]: "0.8125rem",
+    },
     marginBlock: 0,
     overflowX: "auto",
     paddingBlock: "0.5rem",
-    paddingInline: "0.875rem",
+    paddingInline: {
+      default: "0.375rem",
+      [SM]: "0.875rem",
+    },
     textAlign: "left",
     whiteSpace: "nowrap",
   },
 
   installDollar: {
     color: clTokens.brandDeep,
-    marginRight: "0.5rem",
+    marginRight: {
+      default: "0.3125rem",
+      [SM]: "0.5rem",
+    },
     userSelect: "none",
   },
 
@@ -309,8 +331,14 @@ export const s = stylex.create({
     fontSize: "0.75rem",
     fontWeight: 600,
     height: "2.75rem",
-    minWidth: "4.75rem",
-    paddingInline: "0.75rem",
+    minWidth: {
+      default: "3rem",
+      [SM]: "4.75rem",
+    },
+    paddingInline: {
+      default: "0.5rem",
+      [SM]: "0.75rem",
+    },
   },
 
   heroFootNote: {

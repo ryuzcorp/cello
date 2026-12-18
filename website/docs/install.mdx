@@ -1,29 +1,11 @@
 ---
 title: Install
-description: Install the Cello Linux binary or pull the Docker image, and check host requirements.
+description: Install Cello with mise, the Linux binary, or Docker, and check host requirements.
 ---
 
-Install Cello as a standalone Linux binary or run the official container image for `amd64` and `arm64`.
+Install Cello on Linux (`amd64` / `arm64`) with [mise](https://mise.jdx.dev) (the default), as a standalone Linux binary, or by running the official container image.
 
 <Tabs>
-  <Tab title="Linux binary">
-    Download the latest stable release from [GitHub Releases](https://github.com/ryuzcorp/cello/releases):
-
-    ```sh
-    curl -fsSL https://cello.ryuzcorp.com/install.sh | sh
-    ```
-
-    Verify the install:
-
-    ```sh
-    cello --version
-    ```
-
-    The installer places `cello` in `/usr/local/bin` (or `~/.local/bin` if `/usr/local/bin` is not writable). Override the install path with `CELLO_INSTALL_DIR`.
-
-    - **Prereleases:** Pass `--beta` or set `CELLO_CHANNEL=beta`.
-    - **Exact version:** Set `CELLO_VERSION=0.5.1` (or `v0.5.1`).
-  </Tab>
   <Tab title="mise">
     Install with [mise](https://mise.jdx.dev) on Linux `amd64` / `arm64` via its GitHub backend:
 
@@ -75,6 +57,24 @@ Install Cello as a standalone Linux binary or run the official container image f
     The internal listener carries operator routes with no TLS; keep it off tenant-reachable networks (the [security guide](./guides/security.md) covers the trade-off). With the flag and a Preserve stop, `docker wait cello` reports `0` only after the required drain, a bucket-sealed (or never published) node log without a declared bundle loss, the local durability shutdown, and no live staged-invoke task; `4` (visible with `docker inspect --format '{{.State.ExitCode}}' cello`) means the stop did not prove portable state. The complete contract is in the [CLI reference](./reference/cli.md#stop-proof).
 
     The official image already includes the pinned `esbuild` binary at `/usr/local/bin/esbuild`.
+  </Tab>
+  <Tab title="Linux binary">
+    Download the latest stable release from [GitHub Releases](https://github.com/ryuzcorp/cello/releases):
+
+    ```sh
+    curl -fsSL https://cello.ryuzcorp.com/install.sh | sh
+    ```
+
+    Verify the install:
+
+    ```sh
+    cello --version
+    ```
+
+    The installer places `cello` in `/usr/local/bin` (or `~/.local/bin` if `/usr/local/bin` is not writable). Override the install path with `CELLO_INSTALL_DIR`.
+
+    - **Prereleases:** Pass `--beta` or set `CELLO_CHANNEL=beta`.
+    - **Exact version:** Set `CELLO_VERSION=0.5.1` (or `v0.5.1`).
   </Tab>
 </Tabs>
 
