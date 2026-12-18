@@ -1,0 +1,70 @@
+---
+title: "Cello vs OpenOrange / Rivet: why a Workers-shaped fleet"
+description: "Workers portability off Cloudflare: Cello runs your wrangler.json on a bucket-backed Linux fleet, while OpenOrange and Rivet Actors run Docker containers on Rivet's control plane."
+date: 2026-12-18
+---
+
+The architectural fork is not "self-hosted vs hosted". It is **what runs your code**: the [Workers API surface](/services) from your existing `wrangler.json`, or a framework-specific actor SDK.
+
+- **Cello** is Workers-shaped. Your Worker, Durable Object classes, bindings, and `wrangler.json` deploy unchanged to a fleet of Linux nodes backed by your object-storage bucket. There is no control plane to operate, and acknowledged writes are output-gated for RPO=0.
+- **OpenOrange** is Workers-shaped too, but runs your Worker on Node.js inside Docker containers, fronted by Rivet's control plane. Durable Objects become Rivet Actors, which is where its compatibility is partial.
+- **Rivet Actors** are not Workers-shaped. You write actors with the RivetKit SDK; there is no `wrangler.json` portability story.
+
+Identity note: this article compares **OpenOrange by Rivet** ([openorange.dev](https://openorange.dev/), [rivet-dev/open-orange](https://github.com/rivet-dev/open-orange)) and **Rivet** ([rivet.dev](https://rivet.dev/), [rivet-dev/rivet](https://github.com/rivet-dev/rivet)); it does not cover the unrelated [openorange.ai](https://openorange.ai/) product of the same name.
+
+## Cello
+
+**What it is.** A self-hosted runtime for Workers and Durable Objects on Linux amd64/arm64. Every Durable Object is a single-writer **cell** with its own SQLite database; ownership, leases, deployments, and cell state live in an object-store bucket you own (S3, R2, Tigris, GCS, or Azure Blob). See the [services matrix](/services) and [durability contract](/concepts/durability).
+
+**State model.** A cell is served by one node at a time and fenced by an epoch in `cells/<cell>/own.json`. Writes are held behind an output gate until a durability proof covers every write an external response can reveal (peer-fsync fleet posture, or direct bucket proof).
+
+**Ops model.** Nodes point at one bucket and discover each other through bucket leases. No control plane, no etcd/Raft cluster, no separate database or message bus. A supervisor restarts exited nodes.
+
+**License.** Apache-2.0.
+
+**Measured on loopback** (method and full tables in [Testing & benchmarks](/concepts/testing), Ryzen AI MAX+ 395):
+
+- `5,073 req/s` on concurrent SQLite Durable Object writes at `c=16` (RPO=0, output-gated)
+- `62.1 MB` idle RSS
+- `~$0.02/resident cell-month` (`$48` per 8 GB node)
+- `420/420` differential conformance cases against Cloudflare's `workerd 1.20261211.1`
+
+## OpenOrange
+
+**What it is.** Rivet's tool to run an existing Cloudflare Workers project on AWS, GCP, Azure, or your own servers, announced 2026-11-12. It reads your `wrangler.json` and runs Workers on Node.js (22+) in standard Docker containers, with Durable Objects mapped one-to-one to Rivet Actors ([architecture](https://openorange.dev/docs/architecture/), [repository](https://github.com/rivet-dev/open-orange)).
+
+**State model.** Each Durable Object is one Rivet Actor with its own SQLite database. OpenOrange documents Durable Objects as **Partial**: SQL and KV storage, transactions, alarms, RPC, `fetch()`, and WebSockets work through `cloudflare:workers`, but an idle object drops its instance fields after 10 seconds, WebSocket hibernation is emulated (the actor stays awake while a socket is open), and `stub.connect()`, point-in-time recovery, read replication, and `ctx.props` are missing ([Durable Objects docs](https://openorange.dev/docs/bindings/durable-objects/)). The binding table in the repo also marks Workflows, Cache, Tail Workers, Worker Loader, and WebSocket hibernation as partial, and Vectorize, Images, Media, Stream, Pipelines, AI Search, mTLS certificates, and VPC as unsupported. Their own compatibility run reports `1,670 / 1,851` workerd conformance tests (90.2%) against `workerd v1.20260903.1` ([compatibility](https://openorange.dev/docs/compatibility/)); Cello reports `420/420` on its differential suite against a newer `workerd 1.20261211.1`, so treat the two suites as different instruments, not directly comparable percentages.
+
+**Ops model.** You need Docker containers plus a Rivet control plane (or Rivet Cloud / BYOC). `orange deploy` builds an image; the Rivet control plane schedules Actors and routes requests, with data offloaded to S3 ([deploy docs](https://openorange.dev/docs/deploy/)). Self-hosting means running control-plane instances and nodes, not a single bucket-backed fleet.
+
+**License.** Apache-2.0 (the Rivet control plane and `rivetkit` SDK are also Apache-2.0).
+
+## Rivet (Rivet Actors)
+
+**What it is.** An open-source actor orchestrator from Rivet Gaming, Inc. (`rivetdev/engine` control plane in Rust, `rivetkit` SDK for TypeScript, Rust, Effect, React, and Swift). It is the substrate OpenOrange is built on, but as a product it asks you to write actors with the Rivet SDK rather than Cloudflare Worker entrypoints ([repository](https://github.com/rivet-dev/rivet), [architecture](https://rivet.dev/docs/architecture/)).
+
+**State model.** Each Actor has an in-memory state object, its own SQLite database, WebSockets, and scheduling. The SQLite docs say each commit is replicated before it returns; the architecture page describes writes going to disk in three availability zones and being acknowledged once two have them, with background offloading to object storage and SSD caching ([SQLite](https://rivet.dev/docs/actors/sqlite/), [architecture](https://rivet.dev/docs/architecture/)). Actors sleep when idle and wake on the next request with durable state.
+
+**Ops model.** Self-hosting runs control-plane instances (one to try, three or more in production), a local disk per instance, one bucket, and nodes that connect out to the control plane on port 6420 ([self-hosting](https://rivet.dev/docs/deploy/self-host/control-plane/)). Rivet Cloud and BYOC are the managed forms.
+
+**License.** Apache-2.0.
+
+## Comparison
+
+| | Cello | OpenOrange | Rivet Actors |
+| --- | --- | --- | --- |
+| What you write | Existing Worker + Durable Object classes, `wrangler.json` unchanged | Existing `wrangler.json` project; Worker runs on Node.js, DO classes become Rivet Actors | RivetKit actors (`actor`, actions, `rivetkit/client`); not Workers-shaped |
+| Runtime shape | V8 workers; `420/420` differential cases vs `workerd 1.20261211.1` | Node.js 22+ in Docker; `1,670/1,851` workerd-suite cases (90.2%) per their run | Node.js, Rust, Effect, React, Swift SDK processes |
+| Durable SQLite object | Single-writer cell; RPO=0 output gate; epochs; alarm hints via bucket | One Rivet Actor per object; partial DO API (drops instance fields after 10 s idle; emulated hibernation) | One SQLite DB per Actor; replicated before commit returns; sleeps when idle |
+| Workers services | Workers, SQLite DO + Facets, D1, KV, R2, Queues, Workflows, Cron, Assets, Cache, Dynamic Workers, service-backed Workers AI, outbound Email | Workers, DO (partial), KV, D1, R2 (pluggable), Queues, Workflows (partial), Cron, Assets (partial, no `_headers`/`_redirects`), Cache (partial), Rate Limiting; no Vectorize/Images/Stream/Pipelines | Actors, Agents, Workflows, schedules, sandboxes (agentOS); not a Cloudflare binding set |
+| Durability contract | **RPO=0** by construction: responses held until proof covers committed writes | Rivet engine replication (documented as 2-of-3 disks, offload to S3); no RPO=0 output-gate claim | Same Rivet engine storage contract |
+| Ops surface | Nodes + one bucket; no control plane, no etcd/Raft | Containers + Rivet control plane (1 or 3+ instances) or Rivet Cloud/BYOC | Rivet control plane + per-instance disk + bucket; or Rivet Cloud/BYOC |
+| License | Apache-2.0 | Apache-2.0 | Apache-2.0 |
+
+## When to choose each
+
+**Choose Cello** when your application already runs on the Workers API and you want the same `wrangler.json` deployment running off Cloudflare on Linux machines you own, with full Workers/DO API fidelity, an RPO=0 durability contract, and no control plane to operate beyond nodes plus a bucket. The [Cloudflare compatibility matrix](/reference/cloudflare-compat) lists every supported or refused API before you deploy.
+
+**Choose OpenOrange** when you have a Workers project that leans on Node.js APIs (the Worker runs on stock Node.js, not V8 isolates) and you accept Docker containers plus a Rivet control plane. It is a good fit if you value its `orange migrate` path off Cloudflare or its pluggable providers for AI, email, browser rendering, and sandboxes. Weigh the partial Durable Objects semantics and the 181 recorded conformance failures before relying on Workers edge cases.
+
+**Choose Rivet Actors** when you are building a stateful backend, durable agent, or multiplayer service from scratch and are happy to adopt the RivetKit SDK; you get actors as a first-class primitive, but not Workers API portability. If you are already on Rivet actors, OpenOrange is the bridge that runs a Cloudflare-shaped project on that same control plane.

@@ -1,0 +1,56 @@
+---
+title: "Cello vs celld: why the fork"
+description: "Cello builds on celld's Apache-2.0 foundation. What changed in the fork, what the numbers say, and when to stay on celld."
+date: 2026-12-18
+---
+
+**Verdict:** Cello is a fork of [celld](https://github.com/denoland/celld) — same single-writer SQLite cells, same bucket-backed fleet model, same `wrangler.json` deployment flow. It keeps that foundation and adds performance and memory-density work, more Cloudflare service coverage, hardening, staged activation, and a `workerd` differential conformance suite. Upstream celld's last release is [v0.6.3](https://github.com/denoland/celld/releases/tag/v0.6.3) (October 21, 2026), and the repository is archived: its README states that Deno was acquired by Cloudflare and that "there will be no more releases of celld." Choose Cello if you want fixes, performance, or compatibility work on that architecture; stay on celld only if you are pinned to a deployment that already meets your targets and you accept running unmaintained software.
+
+:::warning[celld is discontinued — no security updates]
+celld was discontinued about two months ago (final release October 21, 2026; repository archived). It will not receive security fixes, including fixes for future V8, SQLite, or dependency vulnerabilities. Do not start new deployments on celld; if you stay on a pinned celld 0.6.3 fleet, you own all patching yourself.
+:::
+
+## Relationship to celld
+
+celld is an open-source daemon that runs a Cloudflare Workers application — Workers, Durable Objects, KV, Queues, D1, R2, Workflows, Cron Triggers, and static assets — on your own machines, deployed from the `wrangler.json` you already have. Each object is a **cell** with its own SQLite database. A node is one `celld` process; nodes sharing one bucket form a fleet, and the bucket holds deployments, cell state, and small ownership records, with no membership protocol or consensus service. Long-term state lives in your own S3-compatible, Google Cloud Storage, or Azure Blob Storage bucket. See the [celld v0.6.3 README](https://github.com/denoland/celld/blob/v0.6.3/README.md) and [celld documentation](https://github.com/denoland/celld/tree/v0.6.3/docs).
+
+Cello builds on the **Apache-2.0 foundation of celld by Deno Land Inc.** See [NOTICE](https://github.com/ryuzcorp/cello/blob/main/NOTICE) and [LICENSE](https://github.com/ryuzcorp/cello/blob/main/LICENSE). The node → fleet → bucket model, the cell abstraction, LTX storage, and the deployment flow are carried forward; Cello is developed independently on that base.
+
+## Head-to-head numbers
+
+Cello 0.5.1 vs celld 0.6.3, measured on Linux x86_64 (AMD Ryzen AI MAX+ 395), release binaries, identical `wrangler.json` + SQLite Durable Object app over HTTP/1.1 keep-alive loopback. Full methodology, tables, and reproduction notes are in [Testing & benchmarks](/concepts/testing).
+
+| Property | Cello 0.5.1 | celld 0.6.3 | Delta |
+| --- | --- | --- | --- |
+| **Concurrent SQLite DO writes** (`c=16`, 1t) | **5,073 req/s** (`2.45 ms` p50 / `8.70 ms` p99) | 1,519 req/s (`9.76 ms` p50 / `20.0 ms` p99) | **3.3×** throughput, **2.3×** lower p99 |
+| **Single-client SQLite DO write** (`c=1`, 1t) | **1.40 ms** p50 / **4.16 ms** p99 | 4.89 ms p50 / 9.35 ms p99 | **3.5×** faster p50, **2.2×** lower p99 |
+| **Cold SQLite cell start** (50 fresh DOs, 1t) | **8.66 ms** p50 / **22.96 ms** p99 | 19.21 ms p50 / 28.58 ms p99 | **2.2×** faster p50, **−20%** p99 |
+| **Idle serving RSS** (`VmRSS`, 4-thread process) | **62.1 MB** | 92.7 MB | **−33%** |
+| **Resident SQLite cells** (2,000 cells) | **831.3 MB** (`~0.38 MB/cell`) | 758.1 MB | Conservative **~2,500 cells / 8 GB node** |
+| **Stateless Worker** (`c=32`, 1t) | 55,914 req/s | 73,101 req/s | celld is faster on this row |
+| **`workerd-diff` parity** | **420 / 420** cases, 0 skips vs `workerd 1.20261211.1` | Not published in celld docs | Differential suite runs directly against Cloudflare's `workerd` |
+| **Fleet density & cost** | **~$0.02/resident cell-month** ($48 / 8 GB node at 2,500 cells/node) | — | **86×** cheaper at 1k cells, **216×** at 10k–100k vs Cloudflare DO |
+
+For completeness: at 2,000 resident cells Cello's process RSS is higher than celld 0.6.3's (831.3 MB vs 758.1 MB), while Cello's idle RSS is lower and its 100–500 cell range is 11%–21% lower. Fleet durability is output-gated with RPO=0; a follower-replicated write measures `~25 ms` p99, and a 10-node fleet holding 10,000 resident cells and 20,000 WebSockets saw `~11 s` tail failover after 2 nodes were killed.
+
+## What Cello adds
+
+On top of the celld foundation, per the [Workspace & Origin](https://github.com/ryuzcorp/cello/blob/main/README.md#workspace--origin) section and the [Changelog](/changelog):
+
+- **Performance & memory density.** End-to-end write/replication and V8 isolate work (#405), bounded allocator arenas and isolate/SQLite/LTX footprint reductions (#406): 3.3× concurrent DO write throughput, 2.2× faster cold cell start, 62.1 MB idle RSS, and `~0.38 MB/cell` at 2,000 resident cells.
+- **Service coverage.** Workers Cache API (`caches.default` and named caches, per-node in memory), service-backed Workers AI (`ai` binding over `POST /ai/<action>`), and outbound Email (`send_email` / `cloudflare:email` over `POST https://<service>/send`, no inbound `email` handler).
+- **Security & operations.** Fail-closed binding and socket isolation (unsupported bindings and compatibility flags are refused at deploy), Landlock-confined `cello deploy` reads on Linux, deploy-time secrets with `cello secret list|put|delete`, staged activation with `cello invoke`, and OTLP telemetry.
+- **Limits & storage efficiency.** Per-invocation `limits.cpu_ms` and `limits.subrequests`, plus S3 request-cost optimizations (lease-renewal coalescing, HEAD ETag verification on bucket reads, shared uploads for concurrent cell writes).
+- **Verification.** A 420-case `workerd` differential conformance suite against pinned `workerd 1.20261211.1` with zero skips, a TLA+ coordination model, deterministic fault simulation across millions of seeded schedules, and a live multi-VM `SIGKILL`/partition chaos lab. Details in [Testing & benchmarks](/concepts/testing).
+
+## Migration note
+
+Cello accepts your existing `wrangler.json` / `wrangler.jsonc`; unknown keys stop the deploy, and unsupported bindings or flags fail loudly rather than silently in production. The deployment and state model matches celld: one bucket you own (S3-compatible including R2 and Tigris, GCS, or Azure Blob), nodes pointed at that bucket, and cells stored as SQLite + LTX in the bucket. See [Deploy an application](/guides/deploy) and [Cloudflare compatibility](/reference/cloudflare-compat).
+
+Coming from celld itself, the documented path in [Upgrade Cello](/guides/upgrade) is a **stop-all** move to Cello 0.2.0+: stop every celld node, swap the binary or image while keeping the same bucket and data directories, rename `CELLD_*` environment variables to `CELLO_*` one-to-one (Cello refuses to start if any `CELLD_*` remains), and start Cello against the same bucket. Cello reads existing celld-formatted data (runtime pool names, stored stubs, R2 metadata envelopes/cursors, telemetry stamps, container image references) and writes `cello`-prefixed spellings on new writes. Mixed celld/Cello peer traffic is unsupported, `__CELLO_*__`-style internals and `.celld/dev` local state do not carry over, and `celld.*` telemetry/health metric names become `cello.*`. No export/import pass is needed.
+
+## When to stay on celld — and when to choose each
+
+- **Stay on celld** if you run a pinned celld 0.6.3 deployment that already meets your throughput, latency, and memory targets; you don't need Cache API, AI/Email bindings, deploy-time secrets, Landlock confinement, staged activation with `cello invoke`, OTLP telemetry, `limits.cpu_ms`/`limits.subrequests`, or newer `workerd` compatibility; and you accept that celld is archived with no further releases or upstream security fixes — so you own maintenance.
+- **Choose Cello** if you want continued releases on the same self-hosted Durable Objects architecture: higher DO write throughput and lower write latency, lower idle RSS, active `workerd` compatibility tracking, security hardening, and fleet operations features. Start from [Install](/install) or the [15-minute Quickstart](/quickstart).
+- **If you need Cloudflare's own single-process runtime rather than a self-hosted fleet**, compare against `workerd` in [Cello vs workerd](/blog/cello-vs-workerd).

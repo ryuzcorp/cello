@@ -1,0 +1,55 @@
+---
+title: "Cello vs workerd: runtime vs fleet"
+description: "workerd is Cloudflare's open-source Workers runtime; Cello is a self-hosted fleet with ownership, RPO=0 durability, and failover for the same Worker and Durable Object model."
+date: 2026-12-18
+---
+
+**Verdict:** these are different layers, not competitors. `workerd` is the open-source Workers runtime that Cloudflare uses at the edge and ships for local development and testing. Cello is a self-hosted fleet that runs a workerd-compatible Worker and Durable Object model across your own Linux nodes, with bucket-backed ownership, RPO=0 durability, and automatic failover. If you just need the Workers runtime locally or on Cloudflare's edge, use `workerd`. If you need to operate stateful Workers and Durable Objects as a multi-node fleet on hardware you control, that is the layer Cello adds.
+
+## What workerd gives you
+
+`workerd` is Cloudflare's JavaScript/Wasm runtime, open source under Apache-2.0 and built from the same core code that powers Cloudflare Workers ([workerd docs](https://workerd.dev/docs/), [introduction](https://github.com/cloudflare/workerd)). It is server-first and event-driven, offers web-standard APIs, isolates several Workers as nanoservices in one process, and honors Workers compatibility dates.
+
+Its documented posture is runtime, not hosted platform:
+
+- **Single instance:** it reads a Wrangler project, serves Workers and Durable Objects, and keeps each Durable Object's SQLite database on local disk (`.cloudflare/state/workerd/v1`). It is the runtime behind Miniflare and Wrangler's local development and test tooling ([Cloudflare blog](https://blog.cloudflare.com/workerd-open-source-workers-runtime/), [Miniflare meets workerd](https://blog.cloudflare.com/miniflare-and-workerd/)).
+- **Cluster mode is experimental:** the current docs describe a `--experimental` cluster where several instances share an object-store bucket, elect a leader per object, forward requests to that leader, and acknowledge writes only after a bucket upload; a crashed leader's objects become available again after its lease expires (about 20 seconds in the documented example), while graceful SIGTERM hands off within 8 seconds ([run a cluster](https://workerd.dev/docs/cluster/), [guarantees](https://workerd.dev/docs/guarantees/)). In the documented Los Angeles VM test, one write took about half a second.
+- **Not a hardened sandbox:** the docs and announcement both state that untrusted code needs a VM around it ([security](https://workerd.dev/docs/security/)).
+
+`workerd` is therefore the isolate engine class and local test runtime. Cloudflare's production edge adds security, deployment, orchestration, and fleet layers on top; those layers are not part of the open-source runtime ([announcement](https://blog.cloudflare.com/workerd-open-source-workers-runtime/)).
+
+## What Cello adds around a workerd-class engine
+
+Cello builds on the Apache-2.0 `celld` foundation and implements its own Workers and Durable Object runtime, verified against Cloudflare's `workerd` as the reference oracle. Around that engine, Cello provides the distributed fleet layer:
+
+- **Cells and ownership:** every Durable Object is a single-writer cell with its own SQLite database. Ownership lives in a per-cell record (`cells/<cell>/own.json`) with a monotonically increasing epoch; nodes acquire cells via conditional create/CAS and fence stale epochs. Nodes publish leases in the bucket and self-fence (exit code `3`) if their lease lapses. There is no etcd, ZooKeeper, Raft cluster, or separate control plane — nodes discover each other through the bucket ([durability contract](/concepts/durability)).
+- **RPO=0 durability with two postures:** an output gate holds every HTTP response, streamed chunk, outbound R2 mutation, and TCP write until a durability proof covers every committed write.
+  - **Fleet posture (default):** one or two peers fsync the write to disk while a bucket upload races in parallel; `~25 ms` writes in the lab fleet, and each acknowledged write lives on three nodes in a 3+ node fleet.
+  - **Bucket posture:** direct object-store round trip (`~600 ms` in the lab), with optional group-commit batching.
+- **Takeover recovery:** each node session publishes a conditional node-log record. A successor folds open logs into per-cell prefixes, waits a 3-TTL witness grace (at least 20 s), and writes an explicit loss record if no witness survives rather than silently losing data.
+- **Fleet operations:** atomic bucket-backed deploys, cron triggers coordinated once per schedule across the fleet, alarm discovery hints under `wake/`, and capacity documented at 10 nodes holding 10,000 resident cells plus 20,000 WebSockets with `~11 s` tail failover after losing 2 nodes ([testing & benchmarks](/concepts/testing)).
+- **Bucket contract:** your own S3-compatible, R2, Tigris, GCS, or Azure Blob bucket must provide conditional create, CAS, read-after-write consistency, and exact ranged reads; every node runs a startup probe and refuses to boot on a violation.
+- **Cost and density:** `62.1 MB` idle RSS and `~$0.02/resident cell-month` at a conservative 2,500 cells per 8 GB node.
+
+## Head-to-head numbers
+
+Measured on Linux x86_64 (AMD Ryzen AI MAX+ 395, release binaries) with an identical `wrangler.json` and SQLite Durable Object app over HTTP/1.1 keep-alive loopback; `workerd 2026-12-11` / V8 16.0.141.12. Full methodology and tables are in [Testing & benchmarks](/concepts/testing).
+
+| Benchmark | Cello 0.5.1 | workerd (2026-12-11) | Frame |
+| --- | --- | --- | --- |
+| **Stateless Worker throughput (`c=32`, 1 thread)** | **55,914 req/s** | 50,356 req/s | +11% vs workerd; isolate engine throughput at parity |
+| **Concurrent SQLite DO writes (`c=16`, 1 thread)** | **5,073 req/s** (`8.70 ms` p99, RPO=0 output-gated) | 1,016 req/s (`25.2 ms` p99) | 5.0x throughput, 2.9x lower p99; fleet durability path vs local single-node runtime |
+| **Idle serving RSS (`0` cells)** | **62.1 MB** | 66.7 MB | Leaner than workerd at idle |
+| **Workerd conformance** | **420 / 420** differential cases | reference oracle | Zero skips against `workerd 1.20261211.1` |
+
+The DO write comparison is **not an engine-vs-engine result**: Cello's number includes its RPO=0 output-gated durability path (follower replication in the lab fleet), while a plain local `workerd` instance has no distributed fleet layer or bucket durability to maintain. Read it as the cost of serving stateful Durable Objects through Cello's fleet path versus workerd's single-node runtime path. The stateless Worker number and 420/420 differential suite are the closer read on raw compatibility and execution.
+
+The conformance suite runs the same Workers and Durable Objects programs against Cello and Cloudflare's `workerd` and asserts identical outputs across Workers, SQL, KV, streams, alarms, WebSockets, web crypto, fetch, RPC, Worker Loader, and web globals. See [Cloudflare compatibility](/reference/cloudflare-compat).
+
+## When to choose which
+
+- **Use plain `workerd` or Miniflare** for local development, unit/integration tests, and CI where you want the reference Workers runtime. Also use Cloudflare's Workers platform when you want Cloudflare's edge network to run your code: `workerd` is the runtime inside that platform, not something you deploy to its edge.
+- **Use a single `workerd` instance** as a self-hosted web server on one box if your workload tolerates local disk state and you want no fleet coordination. Its experimental cluster mode is documented as experimental; evaluate it accordingly.
+- **Use Cello** when you need stateful Workers and Durable Objects running on your own Linux fleet with single-writer ownership, RPO=0 acknowledged writes, automatic failover, bucket-owned durable state, and predictable per-cell fleet cost — and when handing the existing Wrangler project to a fleet without rewriting it is the goal. Run workerd in a VM if your workload is untrusted code; Cello assumes you trust the Workers you deploy.
+
+Cello is not a replacement for the `workerd` runtime project, and `workerd` is not a self-hosted fleet. Pick the layer your workload actually needs.

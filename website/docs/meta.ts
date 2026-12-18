@@ -12,5 +12,6 @@ export default defineMeta({
     "reference",
     "project",
     "changelog",
+    "blog",
   ],
 });
