@@ -93,6 +93,12 @@ Head-to-head benchmarks run on Linux x86_64 (AMD Ryzen AI MAX+ 395, release bina
 curl -fsSL https://cello.ryuzcorp.com/install.sh | sh
 ```
 
+### mise (Linux amd64 / arm64)
+
+```sh
+mise use -g github:ryuzcorp/cello
+```
+
 ### Docker (includes pinned `esbuild`, SLSA provenance)
 
 ```sh
