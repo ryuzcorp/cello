@@ -146,15 +146,17 @@ fn op_webcrypto_chacha(
     let Ok(cipher) = chacha20poly1305::ChaCha20Poly1305::new_from_slice(&key) else {
         return;
     };
-    let nonce = chacha20poly1305::Nonce::from_slice(&iv);
+    let Ok(nonce) = chacha20poly1305::Nonce::try_from(&iv[..]) else {
+        return;
+    };
     let payload = Payload {
         msg: &data,
         aad: &aad,
     };
     let result = if encrypting {
-        cipher.encrypt(nonce, payload)
+        cipher.encrypt(&nonce, payload)
     } else {
-        cipher.decrypt(nonce, payload)
+        cipher.decrypt(&nonce, payload)
     };
     if let Ok(out) = result {
         webcrypto_return_bytes(scope, rv, &out);

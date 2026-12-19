@@ -14,7 +14,21 @@
 //! store failure never newly fails a handshake — it only forgoes the private
 //! roots this module exists to trust.
 
+use std::sync::Arc;
+use std::sync::LazyLock;
 use std::sync::OnceLock;
+
+/// The ring cryptography provider this build of rustls uses. rustls 0.23.49
+/// deprecates its ring provider in favor of aws-lc-rs's post-quantum support;
+/// Cello builds rustls with the ring provider only, so this is the only
+/// available ring provider constructor.
+pub fn crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    static PROVIDER: LazyLock<Arc<rustls::crypto::CryptoProvider>> = LazyLock::new(|| {
+        #[allow(deprecated)]
+        Arc::new(rustls::crypto::ring::default_provider())
+    });
+    PROVIDER.clone()
+}
 
 /// Read the platform store now, without the process cache. The cached
 /// accessors below call this once; tests call it directly so each case can

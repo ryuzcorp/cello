@@ -21,7 +21,7 @@ pub const OVERLOAD_HEADER: &str = "x-cello-overload";
 use crate::bucket::Bucket;
 use anyhow::{anyhow, Context};
 use hmac::{Hmac, Mac};
-use rand::RngCore;
+use rand::Rng;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -159,7 +159,7 @@ impl PeerAuth {
         crate::machine::validate_node_name(target).context("invalid peer authentication target")?;
         let timestamp = now_ms()?;
         let mut nonce = [0_u8; 16];
-        rand::rngs::OsRng.fill_bytes(&mut nonce);
+        crate::OsRng.fill_bytes(&mut nonce);
         let nonce = encode_hex(&nonce);
         let body_hash = sha256_hex_parts(body);
         let canonical = CanonicalRequest {
@@ -280,8 +280,8 @@ impl PeerAuth {
             "{DOMAIN}\n{PROTOCOL_VERSION}\n{method}\n{path_and_query}\n{body_hash}\n\
              {source}\n{target}\n{timestamp}\n{nonce}"
         );
-        let mut mac =
-            <Hmac<Sha256> as Mac>::new_from_slice(&self.key).expect("HMAC accepts a 32-byte key");
+        let mut mac = <Hmac<Sha256> as hmac::KeyInit>::new_from_slice(&self.key)
+            .expect("HMAC accepts a 32-byte key");
         mac.update(canonical.as_bytes());
         mac
     }
@@ -292,7 +292,7 @@ pub async fn load_or_create(bucket: &Bucket) -> anyhow::Result<[u8; 32]> {
         return Ok(key);
     }
     let mut key = [0_u8; 32];
-    rand::rngs::OsRng.fill_bytes(&mut key);
+    crate::OsRng.fill_bytes(&mut key);
     let stored = StoredSecret {
         version: SECRET_VERSION,
         key: encode_hex(&key),

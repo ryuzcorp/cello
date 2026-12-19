@@ -12,7 +12,7 @@
 //! with another execution backend.
 
 use crate::host_services::HostServices;
-use rand::{CryptoRng, RngCore};
+use rand::rand_core::{TryCryptoRng, TryRng};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fmt;
@@ -314,7 +314,7 @@ pub fn select_start(branches: u32) -> u32 {
     // process-wide state separate, so branch ordering cannot capture a
     // short-lived runtime that another operation later tries to use.
     let state = SELECT_STATE
-        .get_or_init(|| AtomicU64::new(rand::rngs::OsRng.next_u64()))
+        .get_or_init(|| AtomicU64::new(rand::Rng::next_u64(&mut crate::OsRng)))
         .fetch_add(0x9e37_79b9_7f4a_7c15, Ordering::Relaxed)
         .wrapping_add(0x9e37_79b9_7f4a_7c15);
     (mix_select(state) % u64::from(branches)) as u32
@@ -625,6 +625,7 @@ pub use crate::__cello_domain_select_biased as select_biased;
 
 pub mod rng {
     use super::*;
+    use rand::Rng as _;
 
     /// A random stream for one production consumer.
     pub struct Stream {
@@ -637,24 +638,22 @@ pub mod rng {
         }
     }
 
-    impl RngCore for Stream {
-        fn next_u32(&mut self) -> u32 {
-            rand::rngs::OsRng.next_u32()
+    impl TryRng for Stream {
+        type Error = core::convert::Infallible;
+
+        fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
+            Ok(crate::OsRng.next_u32())
         }
 
-        fn next_u64(&mut self) -> u64 {
-            rand::rngs::OsRng.next_u64()
+        fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
+            Ok(crate::OsRng.next_u64())
         }
 
-        fn fill_bytes(&mut self, destination: &mut [u8]) {
-            rand::rngs::OsRng.fill_bytes(destination);
-        }
-
-        fn try_fill_bytes(&mut self, destination: &mut [u8]) -> Result<(), rand::Error> {
-            self.fill_bytes(destination);
+        fn try_fill_bytes(&mut self, destination: &mut [u8]) -> Result<(), Self::Error> {
+            crate::OsRng.fill_bytes(destination);
             Ok(())
         }
     }
 
-    impl CryptoRng for Stream {}
+    impl TryCryptoRng for Stream {}
 }

@@ -29,7 +29,7 @@ use std::time::Duration;
 
 use anyhow::anyhow;
 use cello_ltx::client::epochs::EpochChain;
-use cello_ltx::object_store::ObjectStore;
+use cello_ltx::object_store::{ObjectStore, ObjectStoreExt};
 use cello_ltx::replica;
 use cello_ltx::replica_compactor::{CompactionResult, ReplicaCompactor};
 use cello_ltx::Db;

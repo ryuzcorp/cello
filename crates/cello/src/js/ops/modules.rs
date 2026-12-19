@@ -563,6 +563,17 @@ fn internals_module<'s>(scope: &mut v8::PinScope<'s, '_>) -> v8::Local<'s, v8::M
     module
 }
 
+/// V8 15.8 aborts the process if a synthetic module's evaluation steps
+/// return anything other than a Promise. The steps run synchronously, so
+/// success is an already-resolved Promise.
+fn synthetic_module_success<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+) -> Option<v8::Local<'s, v8::Value>> {
+    let resolver = v8::PromiseResolver::new(scope)?;
+    resolver.resolve(scope, v8::undefined(scope).into())?;
+    Some(resolver.get_promise(scope).into())
+}
+
 fn internals_evaluation_steps<'s>(
     context: v8::Local<'s, v8::Context>,
     module: v8::Local<'s, v8::Module>,
@@ -571,7 +582,7 @@ fn internals_evaluation_steps<'s>(
     let internals = internals(scope);
     let default = v8::String::new(scope, "default").unwrap();
     module.set_synthetic_module_export(scope, default, internals.into())?;
-    Some(v8::undefined(scope).into())
+    synthetic_module_success(scope)
 }
 
 /// Compile a host-generated stub that imports `cello:internals` and register
@@ -1873,7 +1884,7 @@ fn evaluate_cjs_module<'s>(
     let value = evaluate_cjs_body(scope, &instance.body, &instance.url, exports, module_object)?;
     let default = v8::String::new(scope, "default").unwrap();
     module.set_synthetic_module_export(scope, default, value)?;
-    Some(v8::undefined(scope).into())
+    synthetic_module_success(scope)
 }
 
 fn evaluate_cjs_body<'s>(

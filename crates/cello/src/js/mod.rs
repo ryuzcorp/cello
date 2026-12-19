@@ -14306,9 +14306,10 @@ fn op_urlpattern_parse(
     let base = (!base.is_undefined()).then(|| base.to_rust_string_lossy(scope));
     let options = urlpattern::UrlPatternOptions {
         ignore_case: args.get(2).boolean_value(scope),
+        regex_syntax: urlpattern::RegexSyntax::EcmaScript,
     };
     let pattern = quirks::process_construct_pattern_input(input, base.as_deref())
-        .and_then(|init| quirks::parse_pattern(init, options));
+        .and_then(|init| quirks::parse_pattern::<quirks::EcmaRegexp>(init, options));
     let p = match pattern {
         Ok(p) => p,
         Err(e) => {

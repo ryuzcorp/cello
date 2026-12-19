@@ -34,7 +34,6 @@ use hyper::Request;
 use hyper::Response;
 use hyper::StatusCode;
 use hyper_util::rt::TokioIo;
-use rand::RngCore;
 
 use super::*;
 use cello::js::HttpChunkStream;
@@ -772,7 +771,7 @@ pub(crate) fn park_upgrade(upgrade: hyper::upgrade::OnUpgrade) -> u64 {
     // The single-use consume at claim already defeats replay; randomness
     // defeats guessing. Same f64-safe nonzero space as socket ids.
     loop {
-        let id = rand::rngs::OsRng.next_u64() & 0x1FFF_FFFF_FFFF;
+        let id = rand::random::<u64>() & 0x1FFF_FFFF_FFFF;
         if id == 0 {
             continue;
         }

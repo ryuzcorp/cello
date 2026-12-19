@@ -336,6 +336,7 @@ static VTABLE: v8::RustAllocatorVtable<BackingStoreBudget> = v8::RustAllocatorVt
     allocate_uninitialized,
     free,
     drop: drop_budget,
+    max_allocation_size: None,
 };
 
 /// The isolate's allocator: V8 holds a `shared_ptr` to it for the isolate's

@@ -1874,7 +1874,7 @@ fi
         .expect("a Dockerfile behind an in-tree link still builds");
         assert_eq!(
             reference,
-            crate::container::image_reference(&format!("{:x}", Sha256::digest(content)))
+            crate::container::image_reference(&hex::encode(Sha256::digest(content)))
         );
     }
 
@@ -1894,7 +1894,7 @@ fi
         .expect("an identical image under the tag is the lost race's winner");
         assert_eq!(
             reference,
-            crate::container::image_reference(&format!("{:x}", Sha256::digest(content)))
+            crate::container::image_reference(&hex::encode(Sha256::digest(content)))
         );
     }
 

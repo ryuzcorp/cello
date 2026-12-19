@@ -54,7 +54,6 @@ use object_store::GetOptions;
 use object_store::GetRange;
 use object_store::MultipartUpload;
 use object_store::ObjectMeta;
-use object_store::ObjectStore;
 use object_store::PutMode;
 use object_store::PutMultipartOptions;
 use object_store::PutOptions;
@@ -62,6 +61,7 @@ use object_store::PutPayload;
 use object_store::RetryConfig;
 use object_store::StaticCredentialProvider;
 use object_store::UpdateVersion;
+use object_store::{ObjectStore, ObjectStoreExt};
 use std::borrow::Cow;
 use std::sync::Arc;
 use std::time::Duration;
@@ -377,7 +377,7 @@ pub fn cas_write_did_not_commit(error: &anyhow::Error) -> bool {
                 | Error::NotFound { .. }
                 | Error::InvalidPath { .. }
                 | Error::NotSupported { .. }
-                | Error::NotImplemented
+                | Error::NotImplemented { .. }
                 | Error::UnknownConfigurationKey { .. }
         )
     })
@@ -2237,7 +2237,7 @@ impl Bucket {
         format!(
             "probe/{kind}-{nanos}-{}-{:016x}",
             crate::asyncrt::process_tag(),
-            rand::RngCore::next_u64(&mut crate::asyncrt::rng("cas_probe"))
+            rand::Rng::next_u64(&mut crate::asyncrt::rng("cas_probe"))
         )
     }
 
@@ -2388,7 +2388,7 @@ fn is_unsupported_operation(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| {
         if matches!(
             cause.downcast_ref::<Error>(),
-            Some(Error::NotSupported { .. } | Error::NotImplemented)
+            Some(Error::NotSupported { .. } | Error::NotImplemented { .. })
         ) {
             return true;
         }

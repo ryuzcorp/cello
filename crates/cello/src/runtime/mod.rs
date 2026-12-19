@@ -756,7 +756,7 @@ impl std::ops::Deref for RuntimeManager {
 /// The engine's part of `Generation::build`: V8 starts once per process.
 pub(crate) fn init_engine() {
     cello_cache::register_rng_fill(|label, buf| {
-        use rand::RngCore as _;
+        use rand::Rng as _;
         crate::asyncrt::rng(label).fill_bytes(buf);
     });
     init_v8();

@@ -81,7 +81,9 @@ impl TlsServer {
                 .expect("fixture holds a private key")
         };
         let config = std::sync::Arc::new(
-            rustls::ServerConfig::builder()
+            rustls::ServerConfig::builder_with_provider(cello::tls_roots::crypto_provider())
+                .with_safe_default_protocol_versions()
+                .expect("ring provider supports the default TLS protocol versions")
                 .with_no_client_auth()
                 .with_single_cert(certs, key)
                 .expect("fixture cert and key agree"),

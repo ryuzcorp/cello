@@ -30,7 +30,7 @@
 //! invocation is alive stays usable however long it stays quiet.
 
 use cello_logic::isolate::HeapId;
-use rand::RngCore as _;
+use rand::Rng as _;
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::sync::OnceLock;

@@ -8,7 +8,7 @@
 //! CPU ticks, page size — which is per-platform and therefore duplicated
 //! behind `cfg` for each one.
 use cello_logic::OwnershipOnEvict;
-use rand::RngCore as _;
+use rand::Rng as _;
 
 /// Validate one node name before it enters a storage key, a local path, or a
 /// peer message. All three surfaces use this same restricted identity.

@@ -50,7 +50,7 @@ const CRATE_VERSION: &str = env!("CARGO_PKG_VERSION");
 fn sha256_hex(raw: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(raw.as_bytes());
-    format!("{:x}", hasher.finalize())
+    hex::encode(hasher.finalize())
 }
 
 /// sha256 over the canonical JSON bytes. `serde_json::Map` is a `BTreeMap`

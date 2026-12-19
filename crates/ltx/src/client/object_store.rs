@@ -37,7 +37,7 @@ use object_store::client::HttpRequestBody;
 use object_store::path::Path as ObjPath;
 use object_store::{
     Attribute, AttributeValue, Attributes, ClientOptions, GetOptions, GetRange, ObjectStore,
-    PutMultipartOptions, PutOptions, PutPayload, RetryConfig,
+    ObjectStoreExt, PutMultipartOptions, PutOptions, PutPayload, RetryConfig,
 };
 
 use crate::paged::RangeReader;
@@ -1575,7 +1575,9 @@ impl S3RangeReader {
             .body(HttpRequestBody::empty())
             .map_err(|e| Error::Other(format!("paged: build request: {e}").into()))?;
         let credential = self.credential.read().unwrap().clone();
-        AwsAuthorizer::new(&credential, "s3", &self.region).authorize(&mut signed, None);
+        AwsAuthorizer::new(&credential, "s3", &self.region)
+            .try_authorize(&mut signed, None)
+            .map_err(|e| Error::Other(format!("paged: sign request: {e}").into()))?;
         let mut headers = std::mem::take(signed.headers_mut());
         headers.remove(http::header::HOST);
         self.transport.get(url, headers, offset, len)
@@ -1647,6 +1649,7 @@ pub fn refresh_aws_credential(
 mod tests {
     use super::*;
     use object_store::memory::InMemory;
+    use object_store::CopyOptions;
 
     fn sample_ltx_bytes(min_txid: u64, max_txid: u64) -> Vec<u8> {
         let mut header = ltx::Header {
@@ -1841,7 +1844,11 @@ mod tests {
             ) -> object_store::Result<object_store::GetResult> {
                 unimplemented!()
             }
-            async fn delete(&self, _location: &ObjPath) -> object_store::Result<()> {
+            fn delete_stream(
+                &self,
+                _locations: futures_util::stream::BoxStream<'static, object_store::Result<ObjPath>>,
+            ) -> futures_util::stream::BoxStream<'static, object_store::Result<ObjPath>>
+            {
                 unimplemented!()
             }
             fn list(
@@ -1859,13 +1866,11 @@ mod tests {
             ) -> object_store::Result<object_store::ListResult> {
                 unimplemented!()
             }
-            async fn copy(&self, _from: &ObjPath, _to: &ObjPath) -> object_store::Result<()> {
-                unimplemented!()
-            }
-            async fn copy_if_not_exists(
+            async fn copy_opts(
                 &self,
                 _from: &ObjPath,
                 _to: &ObjPath,
+                _options: CopyOptions,
             ) -> object_store::Result<()> {
                 unimplemented!()
             }

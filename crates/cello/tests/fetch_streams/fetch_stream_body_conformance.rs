@@ -204,7 +204,7 @@ fn serve_sink(mut reader: BufReader<TcpStream>, headers: &[(String, String)], up
         "received": upstream.sink_received.load(Ordering::SeqCst),
         "contentLength": content_length,
         "chunked": chunked,
-        "sha256": format!("{:x}", digest.finalize()),
+        "sha256": hex::encode(digest.finalize()),
     })
     .to_string();
     let _ = reader.get_mut().write_all(
@@ -410,7 +410,7 @@ fn fetch_streams_a_stream_request_body_within_a_fixed_window() {
         }
         assert_eq!(
             sink["sha256"],
-            format!("{:x}", expected.finalize()),
+            hex::encode(expected.finalize()),
             "{mode}: {json}"
         );
         // Both bodies have a known length: the passthrough source's

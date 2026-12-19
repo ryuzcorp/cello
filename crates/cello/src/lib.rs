@@ -25,6 +25,29 @@ macro_rules! diagnostic {
     }};
 }
 
+/// OS-backed infallible RNG. rand 0.10 exposes `SysRng` as a fallible
+/// `TryRng`; this wrapper keeps the infallible `Rng + CryptoRng` shape the
+/// process used when `OsRng` filled that role.
+pub(crate) struct OsRng;
+
+impl rand_core::TryRng for OsRng {
+    type Error = core::convert::Infallible;
+
+    fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
+        Ok(getrandom::u32().expect("OS random source unavailable"))
+    }
+
+    fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
+        Ok(getrandom::u64().expect("OS random source unavailable"))
+    }
+
+    fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), Self::Error> {
+        getrandom::fill(dst).expect("OS random source unavailable");
+        Ok(())
+    }
+}
+
+impl rand_core::TryCryptoRng for OsRng {}
 pub mod actor;
 pub mod cli;
 pub mod container;

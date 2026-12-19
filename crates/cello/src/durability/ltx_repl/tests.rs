@@ -11,6 +11,7 @@ mod evict_trim_tests {
     type ListStream = std::pin::Pin<
         Box<dyn futures_util::Stream<Item = StoreResult<ObjectMeta>> + Send + 'static>,
     >;
+    use cello_ltx::object_store::CopyOptions;
     use cello_ltx::object_store::GetOptions;
     use cello_ltx::object_store::GetResult;
     use cello_ltx::object_store::ListResult;
@@ -21,6 +22,7 @@ mod evict_trim_tests {
     use cello_ltx::object_store::PutPayload;
     use cello_ltx::object_store::PutResult;
     use cello_ltx::object_store::Result as StoreResult;
+    use futures_util::StreamExt as _;
     use std::sync::atomic::AtomicBool;
     use std::sync::atomic::AtomicU64;
     use std::sync::atomic::AtomicUsize;
@@ -38,16 +40,16 @@ mod evict_trim_tests {
         puts: AtomicUsize,
         lists: AtomicUsize,
         heads: AtomicUsize,
-        deletes: AtomicUsize,
+        deletes: Arc<AtomicUsize>,
         fail_puts: AtomicBool,
-        fail_deletes: AtomicBool,
+        fail_deletes: Arc<AtomicBool>,
         /// Counted deletes at or past this total fail. `u64::MAX` (the
         /// default) fails nothing; `set_fail_after(n)` lets the next `n`
         /// succeed.
-        fail_after: AtomicU64,
+        fail_after: Arc<AtomicU64>,
         /// While set, deletes under the prefix park until `release_deletes`.
-        hold_deletes: AtomicBool,
-        deletes_released: Notify,
+        hold_deletes: Arc<AtomicBool>,
+        deletes_released: Arc<Notify>,
         /// While set, GETs under the prefix park until `release_gets`, so a
         /// restore can be held mid-flight.
         hold_gets: AtomicBool,
@@ -71,12 +73,12 @@ mod evict_trim_tests {
                 puts: AtomicUsize::new(0),
                 lists: AtomicUsize::new(0),
                 heads: AtomicUsize::new(0),
-                deletes: AtomicUsize::new(0),
+                deletes: Arc::new(AtomicUsize::new(0)),
                 fail_puts: AtomicBool::new(false),
-                fail_deletes: AtomicBool::new(false),
-                fail_after: AtomicU64::new(u64::MAX),
-                hold_deletes: AtomicBool::new(false),
-                deletes_released: Notify::new(),
+                fail_deletes: Arc::new(AtomicBool::new(false)),
+                fail_after: Arc::new(AtomicU64::new(u64::MAX)),
+                hold_deletes: Arc::new(AtomicBool::new(false)),
+                deletes_released: Arc::new(Notify::new()),
                 hold_gets: AtomicBool::new(false),
                 gets_entered: Notify::new(),
                 gets_released: Notify::new(),
@@ -206,6 +208,9 @@ mod evict_trim_tests {
             options: GetOptions,
         ) -> StoreResult<GetResult> {
             if self.under(location) {
+                if options.head {
+                    self.heads.fetch_add(1, Ordering::SeqCst);
+                }
                 loop {
                     let released = self.gets_released.notified();
                     if !self.hold_gets.load(Ordering::SeqCst) {
@@ -223,37 +228,55 @@ mod evict_trim_tests {
             self.inner.get_opts(location, options).await
         }
 
-        async fn head(&self, location: &ObjPath) -> StoreResult<ObjectMeta> {
-            if self.under(location) {
-                self.heads.fetch_add(1, Ordering::SeqCst);
-            }
-            self.inner.head(location).await
-        }
-
-        async fn delete(&self, location: &ObjPath) -> StoreResult<()> {
-            if self.fail_deletes.load(Ordering::SeqCst) {
-                return Err(cello_ltx::object_store::Error::Generic {
-                    store: "CountingStore",
-                    source: "injected delete failure".into(),
-                });
-            }
-            if self.under(location) {
-                loop {
-                    let released = self.deletes_released.notified();
-                    if !self.hold_deletes.load(Ordering::SeqCst) {
-                        break;
+        fn delete_stream(
+            &self,
+            locations: futures_util::stream::BoxStream<'static, StoreResult<ObjPath>>,
+        ) -> futures_util::stream::BoxStream<'static, StoreResult<ObjPath>> {
+            let inner = self.inner.clone();
+            let prefix = self.prefix.clone();
+            let fail_deletes = self.fail_deletes.clone();
+            let fail_after = self.fail_after.clone();
+            let hold_deletes = self.hold_deletes.clone();
+            let deletes_released = self.deletes_released.clone();
+            let deletes = self.deletes.clone();
+            locations
+                .then(move |location| {
+                    let inner = inner.clone();
+                    let prefix = prefix.clone();
+                    let fail_deletes = fail_deletes.clone();
+                    let fail_after = fail_after.clone();
+                    let hold_deletes = hold_deletes.clone();
+                    let deletes_released = deletes_released.clone();
+                    let deletes = deletes.clone();
+                    async move {
+                        let location = location?;
+                        if fail_deletes.load(Ordering::SeqCst) {
+                            return Err(cello_ltx::object_store::Error::Generic {
+                                store: "CountingStore",
+                                source: "injected delete failure".into(),
+                            });
+                        }
+                        if location.as_ref().starts_with(prefix.as_str()) {
+                            loop {
+                                let released = deletes_released.notified();
+                                if !hold_deletes.load(Ordering::SeqCst) {
+                                    break;
+                                }
+                                released.await;
+                            }
+                            let call = deletes.fetch_add(1, Ordering::SeqCst);
+                            if (call as u64) >= fail_after.load(Ordering::SeqCst) {
+                                return Err(cello_ltx::object_store::Error::Generic {
+                                    store: "CountingStore",
+                                    source: "injected delete failure".into(),
+                                });
+                            }
+                        }
+                        inner.delete(&location).await?;
+                        Ok(location)
                     }
-                    released.await;
-                }
-                let call = self.deletes.fetch_add(1, Ordering::SeqCst);
-                if (call as u64) >= self.fail_after.load(Ordering::SeqCst) {
-                    return Err(cello_ltx::object_store::Error::Generic {
-                        store: "CountingStore",
-                        source: "injected delete failure".into(),
-                    });
-                }
-            }
-            self.inner.delete(location).await
+                })
+                .boxed()
         }
 
         fn list(&self, prefix: Option<&ObjPath>) -> ListStream {
@@ -270,12 +293,13 @@ mod evict_trim_tests {
             self.inner.list_with_delimiter(prefix).await
         }
 
-        async fn copy(&self, from: &ObjPath, to: &ObjPath) -> StoreResult<()> {
-            self.inner.copy(from, to).await
-        }
-
-        async fn copy_if_not_exists(&self, from: &ObjPath, to: &ObjPath) -> StoreResult<()> {
-            self.inner.copy_if_not_exists(from, to).await
+        async fn copy_opts(
+            &self,
+            from: &ObjPath,
+            to: &ObjPath,
+            options: CopyOptions,
+        ) -> StoreResult<()> {
+            self.inner.copy_opts(from, to, options).await
         }
     }
 
@@ -2396,6 +2420,7 @@ mod evict_trim_tests {
 mod live_l0_trim_tests {
     use super::*;
     use cello_ltx::object_store::path::Path as ObjPath;
+    use cello_ltx::object_store::CopyOptions;
     use cello_ltx::object_store::GetOptions;
     use cello_ltx::object_store::GetResult;
     use cello_ltx::object_store::ListResult;
@@ -2406,6 +2431,7 @@ mod live_l0_trim_tests {
     use cello_ltx::object_store::PutPayload;
     use cello_ltx::object_store::PutResult;
     use cello_ltx::object_store::Result as StoreResult;
+    use futures_util::StreamExt as _;
     type ListStream = std::pin::Pin<
         Box<dyn futures_util::Stream<Item = StoreResult<ObjectMeta>> + Send + 'static>,
     >;
@@ -2538,18 +2564,23 @@ mod live_l0_trim_tests {
             self.inner.get_opts(location, options).await
         }
 
-        async fn head(&self, location: &ObjPath) -> StoreResult<ObjectMeta> {
-            self.inner.head(location).await
-        }
-
-        async fn delete(&self, location: &ObjPath) -> StoreResult<()> {
+        fn delete_stream(
+            &self,
+            locations: futures_util::stream::BoxStream<'static, StoreResult<ObjPath>>,
+        ) -> futures_util::stream::BoxStream<'static, StoreResult<ObjPath>> {
             if self.fail_deletes.load(Ordering::SeqCst) {
-                return Err(cello_ltx::object_store::Error::Generic {
-                    store: "FailDeletesStore",
-                    source: "injected delete failure".into(),
-                });
+                locations
+                    .map(|location| {
+                        let _ = location?;
+                        Err(cello_ltx::object_store::Error::Generic {
+                            store: "FailDeletesStore",
+                            source: "injected delete failure".into(),
+                        })
+                    })
+                    .boxed()
+            } else {
+                self.inner.delete_stream(locations)
             }
-            self.inner.delete(location).await
         }
 
         fn list(&self, prefix: Option<&ObjPath>) -> ListStream {
@@ -2560,12 +2591,13 @@ mod live_l0_trim_tests {
             self.inner.list_with_delimiter(prefix).await
         }
 
-        async fn copy(&self, from: &ObjPath, to: &ObjPath) -> StoreResult<()> {
-            self.inner.copy(from, to).await
-        }
-
-        async fn copy_if_not_exists(&self, from: &ObjPath, to: &ObjPath) -> StoreResult<()> {
-            self.inner.copy_if_not_exists(from, to).await
+        async fn copy_opts(
+            &self,
+            from: &ObjPath,
+            to: &ObjPath,
+            options: CopyOptions,
+        ) -> StoreResult<()> {
+            self.inner.copy_opts(from, to, options).await
         }
     }
 
@@ -3147,6 +3179,7 @@ mod fanout_repro_tests {
     use super::*;
     use cello_ltx::object_store::memory::InMemory;
     use cello_ltx::object_store::path::Path as ObjPath;
+    use cello_ltx::object_store::CopyOptions;
     use cello_ltx::object_store::GetOptions;
     use cello_ltx::object_store::GetResult;
     use cello_ltx::object_store::ListResult;
@@ -3350,12 +3383,11 @@ mod fanout_repro_tests {
             self.inner.get_opts(location, options).await
         }
 
-        async fn head(&self, location: &ObjPath) -> StoreResult<ObjectMeta> {
-            self.inner.head(location).await
-        }
-
-        async fn delete(&self, location: &ObjPath) -> StoreResult<()> {
-            self.inner.delete(location).await
+        fn delete_stream(
+            &self,
+            locations: futures_util::stream::BoxStream<'static, StoreResult<ObjPath>>,
+        ) -> futures_util::stream::BoxStream<'static, StoreResult<ObjPath>> {
+            self.inner.delete_stream(locations)
         }
 
         fn list(&self, prefix: Option<&ObjPath>) -> ListStream {
@@ -3366,12 +3398,13 @@ mod fanout_repro_tests {
             self.inner.list_with_delimiter(prefix).await
         }
 
-        async fn copy(&self, from: &ObjPath, to: &ObjPath) -> StoreResult<()> {
-            self.inner.copy(from, to).await
-        }
-
-        async fn copy_if_not_exists(&self, from: &ObjPath, to: &ObjPath) -> StoreResult<()> {
-            self.inner.copy_if_not_exists(from, to).await
+        async fn copy_opts(
+            &self,
+            from: &ObjPath,
+            to: &ObjPath,
+            options: CopyOptions,
+        ) -> StoreResult<()> {
+            self.inner.copy_opts(from, to, options).await
         }
     }
 

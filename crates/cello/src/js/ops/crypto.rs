@@ -14,7 +14,15 @@ fn crypto_bytes(value: &serde_json::Value, name: &str) -> Result<Vec<u8>> {
         .map_err(|_| anyhow!("invalid {name} bytes"))
 }
 
-fn rsa_jwk_uint(value: &serde_json::Value, name: &str) -> Result<rsa::BigUint> {
+fn rsa_uint_from_be(bytes: &[u8]) -> rsa::BoxedUint {
+    if bytes.is_empty() {
+        rsa::BoxedUint::zero()
+    } else {
+        rsa::BoxedUint::from_be_slice_vartime(bytes)
+    }
+}
+
+fn rsa_jwk_uint(value: &serde_json::Value, name: &str) -> Result<rsa::BoxedUint> {
     use base64::Engine;
     let encoded = value
         .get(name)
@@ -23,29 +31,29 @@ fn rsa_jwk_uint(value: &serde_json::Value, name: &str) -> Result<rsa::BigUint> {
     let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .decode(encoded)
         .map_err(|_| anyhow!("invalid RSA JWK {name}"))?;
-    Ok(rsa::BigUint::from_bytes_be(&bytes))
+    Ok(rsa_uint_from_be(&bytes))
 }
 
 /// Workerd's RSA import validation: modulus bit length is reported per full
 /// byte (`RSA_size() * 8`), must be 256..=16k, and the strict-crypto
 /// exponent allowlist applies to imported keys. The even-modulus and p == q
 /// refusals below stay stricter than workerd.
-fn validate_rsa_jwk_params(n: &rsa::BigUint, e: &rsa::BigUint) -> Result<()> {
-    let modulus_length = n.bits().div_ceil(8) * 8;
+fn validate_rsa_jwk_params(n: &rsa::BoxedUint, e: &rsa::BoxedUint) -> Result<()> {
+    let modulus_length = (n.bit_width_vartime() as usize).div_ceil(8) * 8;
     if !modulus_length.is_multiple_of(8) || !(256..=16384).contains(&modulus_length) {
         return Err(anyhow!(
             "The modulus length must be a multiple of 8 and between 256 and \
              16k, but {modulus_length} was requested."
         ));
     }
-    if e.bits() > 32 {
+    if e.bit_width_vartime() > 32 {
         return Err(anyhow!(
             "The \"publicExponent\" must be either 3 or 65537, but got a \
              number larger than 2^32."
         ));
     }
     let mut exponent: u32 = 0;
-    for &byte in &e.to_bytes_be() {
+    for &byte in e.to_be_bytes_trimmed_vartime().iter() {
         exponent = (exponent << 8) | u32::from(byte);
     }
     if !matches!(exponent, 3 | 17 | 37 | 65537) {
@@ -56,9 +64,9 @@ fn validate_rsa_jwk_params(n: &rsa::BigUint, e: &rsa::BigUint) -> Result<()> {
     Ok(())
 }
 
-fn rsa_jwk_encode(value: &rsa::BigUint) -> String {
+fn rsa_jwk_encode(value: &rsa::BoxedUint) -> String {
     use base64::Engine;
-    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(value.to_bytes_be())
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(value.to_be_bytes_trimmed_vartime())
 }
 
 const RSA_MAX_MODULUS_BITS: usize = 16384;
@@ -71,18 +79,18 @@ fn verify_rsa_algorithm_id(algorithm: &rsa::pkcs8::AlgorithmIdentifierRef<'_>) -
     Ok(())
 }
 
-fn rsa_public_key_from_pkcs1_value(key: rsa::pkcs1::RsaPublicKey<'_>) -> Result<rsa::RsaPublicKey> {
-    let n = rsa::BigUint::from_bytes_be(key.modulus.as_bytes());
-    let e = rsa::BigUint::from_bytes_be(key.public_exponent.as_bytes());
-    rsa::RsaPublicKey::new_with_max_size(n, e, RSA_MAX_MODULUS_BITS).map_err(Into::into)
+fn rsa_public_key_from_pkcs1_value(key: rsa::pkcs1::RsaPublicKeyRef<'_>) -> Result<rsa::PublicKey> {
+    let n = rsa_uint_from_be(key.modulus.as_bytes());
+    let e = rsa_uint_from_be(key.public_exponent.as_bytes());
+    rsa::PublicKey::new_with_size_limits(n, e, 0..=RSA_MAX_MODULUS_BITS).map_err(Into::into)
 }
 
-fn rsa_public_key_from_pkcs1(der: &[u8]) -> Result<rsa::RsaPublicKey> {
-    let key = rsa::pkcs1::RsaPublicKey::try_from(der)?;
+fn rsa_public_key_from_pkcs1(der: &[u8]) -> Result<rsa::PublicKey> {
+    let key = rsa::pkcs1::RsaPublicKeyRef::try_from(der)?;
     rsa_public_key_from_pkcs1_value(key)
 }
 
-fn rsa_public_key_from_spki(der: &[u8]) -> Result<rsa::RsaPublicKey> {
+fn rsa_public_key_from_spki(der: &[u8]) -> Result<rsa::PublicKey> {
     use rsa::pkcs8::der::Decode;
     let spki = rsa::pkcs8::SubjectPublicKeyInfoRef::from_der(der)?;
     verify_rsa_algorithm_id(&spki.algorithm)?;
@@ -90,37 +98,37 @@ fn rsa_public_key_from_spki(der: &[u8]) -> Result<rsa::RsaPublicKey> {
         .subject_public_key
         .as_bytes()
         .ok_or_else(|| anyhow!("invalid RSA public key"))?;
-    let key = rsa::pkcs1::RsaPublicKey::try_from(body)?;
+    let key = rsa::pkcs1::RsaPublicKeyRef::try_from(body)?;
     rsa_public_key_from_pkcs1_value(key)
 }
 
 fn rsa_private_key_from_pkcs1_value(
-    key: rsa::pkcs1::RsaPrivateKey<'_>,
-) -> Result<rsa::RsaPrivateKey> {
+    key: rsa::pkcs1::RsaPrivateKeyRef<'_>,
+) -> Result<rsa::PrivateKey> {
     if key.version() != rsa::pkcs1::Version::TwoPrime {
         return Err(anyhow!("multi-prime RSA keys are not supported"));
     }
-    let n = rsa::BigUint::from_bytes_be(key.modulus.as_bytes());
-    let e = rsa::BigUint::from_bytes_be(key.public_exponent.as_bytes());
-    let d = rsa::BigUint::from_bytes_be(key.private_exponent.as_bytes());
-    let p = rsa::BigUint::from_bytes_be(key.prime1.as_bytes());
-    let q = rsa::BigUint::from_bytes_be(key.prime2.as_bytes());
-    if n.bits() > RSA_MAX_MODULUS_BITS {
+    let n = rsa_uint_from_be(key.modulus.as_bytes());
+    let e = rsa_uint_from_be(key.public_exponent.as_bytes());
+    let d = rsa_uint_from_be(key.private_exponent.as_bytes());
+    let p = rsa_uint_from_be(key.prime1.as_bytes());
+    let q = rsa_uint_from_be(key.prime2.as_bytes());
+    if n.bit_width_vartime() as usize > RSA_MAX_MODULUS_BITS {
         return Err(anyhow!("invalid RSA private key"));
     }
-    rsa::RsaPrivateKey::from_components(n, e, d, vec![p, q]).map_err(Into::into)
+    rsa::PrivateKey::from_components_with_wide_primes(n, e, d, vec![p, q]).map_err(Into::into)
 }
 
-fn rsa_private_key_from_pkcs1(der: &[u8]) -> Result<rsa::RsaPrivateKey> {
-    let key = rsa::pkcs1::RsaPrivateKey::try_from(der)?;
+fn rsa_private_key_from_pkcs1(der: &[u8]) -> Result<rsa::PrivateKey> {
+    let key = rsa::pkcs1::RsaPrivateKeyRef::try_from(der)?;
     rsa_private_key_from_pkcs1_value(key)
 }
 
-fn rsa_private_key_from_pkcs8(der: &[u8]) -> Result<rsa::RsaPrivateKey> {
+fn rsa_private_key_from_pkcs8(der: &[u8]) -> Result<rsa::PrivateKey> {
     use rsa::pkcs8::der::Decode;
-    let info = rsa::pkcs8::PrivateKeyInfo::from_der(der)?;
+    let info = rsa::pkcs8::PrivateKeyInfoRef::from_der(der)?;
     verify_rsa_algorithm_id(&info.algorithm)?;
-    let key = rsa::pkcs1::RsaPrivateKey::try_from(info.private_key)?;
+    let key = rsa::pkcs1::RsaPrivateKeyRef::try_from(info.private_key)?;
     rsa_private_key_from_pkcs1_value(key)
 }
 
@@ -168,7 +176,7 @@ fn random_rsa_prime(bits: usize, rng: &mut RsaOsRng) -> Result<crypto_bigint::Bo
     .ok_or_else(|| anyhow!("RSA prime generation failed"))
 }
 
-fn generate_rsa_key(bits: usize) -> Result<rsa::RsaPrivateKey> {
+fn generate_rsa_key(bits: usize) -> Result<rsa::PrivateKey> {
     use rsa::traits::PublicKeyParts;
     if bits < 128 || !bits.is_multiple_of(2) {
         return Err(anyhow!("unsupported RSA modulus length {bits}"));
@@ -185,41 +193,21 @@ fn generate_rsa_key(bits: usize) -> Result<rsa::RsaPrivateKey> {
         if p == q {
             continue;
         }
-        let p = rsa::BigUint::from_bytes_be(&p.to_be_bytes_trimmed_vartime());
-        let q = rsa::BigUint::from_bytes_be(&q.to_be_bytes_trimmed_vartime());
-        let Ok(key) = rsa::RsaPrivateKey::from_p_q(p, q, rsa::BigUint::from(65537u32)) else {
+        let Ok(key) = rsa::PrivateKey::from_p_q(p, q, rsa::BoxedUint::from(65537u64)) else {
             continue;
         };
-        if key.n().bits() == bits {
+        if key.n().as_ref().bit_width_vartime() as usize == bits {
             return Ok(key);
         }
     }
 }
 
-fn rsa_oaep_padding(hash: &str, label: Vec<u8>) -> Result<rsa::Oaep> {
-    let label = if label.is_empty() {
-        None
-    } else {
-        Some(
-            String::from_utf8(label)
-                .map_err(|_| anyhow!("RSA-OAEP labels must contain UTF-8 bytes"))?,
-        )
-    };
-    macro_rules! padding {
-        ($digest:ty) => {
-            match label {
-                Some(label) => rsa::Oaep::new_with_label::<$digest, _>(label),
-                None => rsa::Oaep::new::<$digest>(),
-            }
-        };
+fn rsa_oaep_label(label: Vec<u8>) -> Result<Option<Vec<u8>>> {
+    if label.is_empty() {
+        return Ok(None);
     }
-    Ok(match hash {
-        "SHA-1" => padding!(sha1::Sha1),
-        "SHA-256" => padding!(sha2::Sha256),
-        "SHA-384" => padding!(sha2::Sha384),
-        "SHA-512" => padding!(sha2::Sha512),
-        other => return Err(anyhow!("unsupported RSA-OAEP hash {other}")),
-    })
+    std::str::from_utf8(&label).map_err(|_| anyhow!("RSA-OAEP labels must contain UTF-8 bytes"))?;
+    Ok(Some(label))
 }
 
 fn digest_bytes(hash: &str, data: &[u8]) -> Result<Vec<u8>> {
@@ -328,7 +316,7 @@ fn x25519_material(der: &[u8], private: bool) -> Result<[u8; 32]> {
     use rsa::pkcs8::der::Decode;
 
     let raw = if private {
-        let info = rsa::pkcs8::PrivateKeyInfo::from_der(der)
+        let info = rsa::pkcs8::PrivateKeyInfoRef::from_der(der)
             .map_err(|_| anyhow!("invalid X25519 private key"))?;
         if info.algorithm.oid != X25519_OID {
             return Err(anyhow!("not an X25519 private key"));
@@ -336,7 +324,8 @@ fn x25519_material(der: &[u8], private: bool) -> Result<[u8; 32]> {
         // RFC 8410 wraps the scalar in a second OCTET STRING inside the
         // PKCS#8 privateKey field, so that header comes off before the
         // length test.
-        rsa::pkcs8::der::asn1::OctetStringRef::from_der(info.private_key)
+        info.private_key
+            .decode_into::<&rsa::pkcs8::der::asn1::OctetStringRef>()
             .map_err(|_| anyhow!("invalid X25519 private key"))?
             .as_bytes()
             .to_vec()
@@ -422,20 +411,20 @@ const PBES2_ITERATIONS: u32 = 2048;
 /// The cipher name arrives lower-cased from `node_crypto.js`, which is also
 /// where an unwritable cipher is refused. A name that reaches the fallback
 /// arm here is a bug on that side, not caller input.
-fn pbes2_parameters<'a>(
+fn pbes2_parameters(
     cipher: &str,
-    salt: &'a [u8],
-    iv: &'a [u8; 16],
-) -> Result<pkcs8::pkcs5::pbes2::Parameters<'a>> {
+    salt: &[u8],
+    iv: &[u8; 16],
+) -> Result<pkcs8::pkcs5::pbes2::Parameters> {
     use pkcs8::pkcs5::pbes2::{EncryptionScheme, Parameters, Pbkdf2Params};
 
     let encryption = match cipher {
-        "aes-128-cbc" => EncryptionScheme::Aes128Cbc { iv },
-        "aes-192-cbc" => EncryptionScheme::Aes192Cbc { iv },
-        "aes-256-cbc" => EncryptionScheme::Aes256Cbc { iv },
+        "aes-128-cbc" => EncryptionScheme::Aes128Cbc { iv: *iv },
+        "aes-192-cbc" => EncryptionScheme::Aes192Cbc { iv: *iv },
+        "aes-256-cbc" => EncryptionScheme::Aes256Cbc { iv: *iv },
         other => return Err(anyhow!("unsupported cipher {other}")),
     };
-    let kdf = Pbkdf2Params::hmac_with_sha256(PBES2_ITERATIONS, salt)
+    let kdf = Pbkdf2Params::hmac_sha256(PBES2_ITERATIONS, salt)
         .map_err(|_| anyhow!("invalid PBKDF2 parameters"))?;
     Ok(Parameters {
         kdf: kdf.into(),
@@ -450,7 +439,7 @@ fn describe_key(der: &[u8], private: bool) -> Result<ParsedKey> {
     use rsa::traits::PublicKeyParts;
 
     let (algorithm, curve) = if private {
-        let info = rsa::pkcs8::PrivateKeyInfo::from_der(der)
+        let info = rsa::pkcs8::PrivateKeyInfoRef::from_der(der)
             .map_err(|_| anyhow!("invalid PKCS#8 private key"))?;
         (info.algorithm.oid, info.algorithm.parameters_oid().ok())
     } else {
@@ -466,18 +455,24 @@ fn describe_key(der: &[u8], private: bool) -> Result<ParsedKey> {
             let (modulus, exponent) = if private {
                 let key = rsa_private_key_from_pkcs8(der)
                     .map_err(|_| anyhow!("invalid RSA private key"))?;
-                (key.n().bits().div_ceil(8) * 8, key.e().clone())
+                (
+                    (key.n().as_ref().bit_width_vartime() as usize).div_ceil(8) * 8,
+                    key.e().clone(),
+                )
             } else {
                 let key =
                     rsa_public_key_from_spki(der).map_err(|_| anyhow!("invalid RSA public key"))?;
-                (key.n().bits().div_ceil(8) * 8, key.e().clone())
+                (
+                    (key.n().as_ref().bit_width_vartime() as usize).div_ceil(8) * 8,
+                    key.e().clone(),
+                )
             };
             Ok(ParsedKey {
                 kind: "rsa",
                 der: der.to_vec(),
                 details: serde_json::json!({
                     "modulusLength": modulus,
-                    "publicExponent": exponent.to_string(),
+                    "publicExponent": exponent.to_string_radix_vartime(10),
                 }),
             })
         }
@@ -505,7 +500,12 @@ fn describe_key(der: &[u8], private: bool) -> Result<ParsedKey> {
             use dsa::pkcs8::DecodePrivateKey;
             use dsa::pkcs8::DecodePublicKey;
             use dsa::Components;
-            let sizes = |components: &Components| (components.p().bits(), components.q().bits());
+            let sizes = |components: &Components| {
+                (
+                    components.p().as_ref().bit_width_vartime(),
+                    components.q().as_ref().bit_width_vartime(),
+                )
+            };
             let (modulus, divisor) = if private {
                 let key = dsa::SigningKey::from_pkcs8_der(der)
                     .map_err(|_| anyhow!("invalid DSA private key"))?;
@@ -587,20 +587,26 @@ fn normalize_key(der: &[u8], structure: &str) -> Result<(Vec<u8>, bool)> {
             let mut reader =
                 SliceReader::new(der).map_err(|_| anyhow!("invalid DSA private key"))?;
             let key = reader
-                .sequence(|seq| {
+                .sequence(|seq| -> Result<_, dsa::pkcs8::der::Error> {
                     let _version = UintRef::decode(seq)?;
-                    let mut field = || -> Result<rsa::BigUint, dsa::pkcs8::der::Error> {
-                        Ok(rsa::BigUint::from_bytes_be(
-                            UintRef::decode(seq)?.as_bytes(),
-                        ))
+                    let mut field = || -> Result<Vec<u8>, dsa::pkcs8::der::Error> {
+                        Ok(UintRef::decode(seq)?.as_bytes().to_vec())
                     };
                     let (p, q, g, y, x) = (field()?, field()?, field()?, field()?, field()?);
-                    let bad = || dsa::pkcs8::der::Tag::Sequence.value_error();
-                    let components =
-                        dsa::Components::from_components(p, q, g).map_err(|_| bad())?;
-                    let verifying =
-                        dsa::VerifyingKey::from_components(components, y).map_err(|_| bad())?;
-                    dsa::SigningKey::from_components(verifying, x).map_err(|_| bad())
+                    let bad = || {
+                        dsa::pkcs8::der::Error::from(dsa::pkcs8::der::Tag::Sequence.value_error())
+                    };
+                    let p_uint = dsa::BoxedUint::from_be_slice_vartime(&p);
+                    let q_uint = dsa::BoxedUint::from_be_slice_vartime(&q);
+                    let g_uint = dsa::BoxedUint::from_be_slice_vartime(&g);
+                    let precision = p_uint.bits_precision();
+                    let y_uint = dsa::BoxedUint::from_be_slice(&y, precision).map_err(|_| bad())?;
+                    let x_uint = dsa::BoxedUint::from_be_slice(&x, precision).map_err(|_| bad())?;
+                    let components = dsa::Components::from_components(p_uint, q_uint, g_uint)
+                        .map_err(|_| bad())?;
+                    let verifying = dsa::VerifyingKey::from_components(components, y_uint)
+                        .map_err(|_| bad())?;
+                    dsa::SigningKey::from_components(verifying, x_uint).map_err(|_| bad())
                 })
                 .map_err(|_| anyhow!("invalid DSA private key"))?;
             Ok((key.to_pkcs8_der()?.as_bytes().to_vec(), true))
@@ -707,7 +713,8 @@ fn key_from_jwk(jwk: &serde_json::Value, want_private: bool, webcrypto: bool) ->
                 let dp = rsa_jwk_uint(jwk, "dp")?;
                 let dq = rsa_jwk_uint(jwk, "dq")?;
                 let qi = rsa_jwk_uint(jwk, "qi")?;
-                let mut key = rsa::RsaPrivateKey::from_components(n, e, d, vec![p, q])?;
+                let mut key =
+                    rsa::PrivateKey::from_components_with_wide_primes(n, e, d, vec![p, q])?;
                 key.precompute()?;
                 let missing_crt = || anyhow!("RSA key has no CRT parameters");
                 if key.dp().ok_or_else(missing_crt)? != &dp {
@@ -721,7 +728,7 @@ fn key_from_jwk(jwk: &serde_json::Value, want_private: bool, webcrypto: bool) ->
                 }
                 Ok(key.to_pkcs8_der()?.as_bytes().to_vec())
             } else {
-                let key = rsa::RsaPublicKey::new_with_max_size(n, e, 16384)?;
+                let key = rsa::PublicKey::new_with_size_limits(n, e, 0..=RSA_MAX_MODULUS_BITS)?;
                 Ok(key.to_public_key_der()?.as_bytes().to_vec())
             }
         }
@@ -777,8 +784,8 @@ fn key_from_jwk(jwk: &serde_json::Value, want_private: bool, webcrypto: bool) ->
                         // different keys, and signing with it would produce
                         // signatures nobody can verify against the x/y the
                         // caller believes they imported.
-                        use $c::elliptic_curve::sec1::ToEncodedPoint;
-                        let point = key.public_key().to_encoded_point(false);
+                        use $c::elliptic_curve::sec1::ToSec1Point;
+                        let point = key.public_key().to_sec1_point(false);
                         if point.x().map(|v| v.as_slice()) != Some(x.as_slice())
                             || point.y().map(|v| v.as_slice()) != Some(y.as_slice())
                         {
@@ -917,7 +924,7 @@ fn crypto_operation(operation: &str, args: &serde_json::Value) -> Result<serde_j
             if !hash.eq_ignore_ascii_case("SHA-256") && !hash.eq_ignore_ascii_case("SHA256") {
                 return Err(anyhow!("unsupported HMAC hash"));
             }
-            let mut mac = <hmac::Hmac<sha2::Sha256> as hmac::Mac>::new_from_slice(&key)
+            let mut mac = <hmac::Hmac<sha2::Sha256> as hmac::KeyInit>::new_from_slice(&key)
                 .map_err(|_| anyhow!("invalid HMAC key"))?;
             mac.update(&data);
             Ok(serde_json::json!({ "bytes": mac.finalize().into_bytes().to_vec() }))
@@ -1037,7 +1044,7 @@ fn crypto_operation(operation: &str, args: &serde_json::Value) -> Result<serde_j
                         // PKCS#1 v1.5 produces the same signature with or
                         // without randomness. The RNG blinds the private-key
                         // operation, so its timing does not expose the key.
-                        .try_sign_with_rng(&mut rand::rngs::OsRng, &data)
+                        .try_sign_with_rng(&mut crate::OsRng, &data)
                         .map_err(|_| anyhow!("RSA signing failed"))?
                         .to_vec()
                 };
@@ -1092,11 +1099,11 @@ fn crypto_operation(operation: &str, args: &serde_json::Value) -> Result<serde_j
             macro_rules! verify {
                 ($c:ident) => {{
                     use $c::ecdsa::signature::hazmat::PrehashVerifier;
-                    use $c::elliptic_curve::sec1::ToEncodedPoint;
+                    use $c::elliptic_curve::sec1::ToSec1Point;
                     use $c::pkcs8::DecodePublicKey;
                     let public = $c::PublicKey::from_public_key_der(&key)
                         .map_err(|_| anyhow!("invalid {crv} SPKI key"))?;
-                    let point = public.to_encoded_point(false);
+                    let point = public.to_sec1_point(false);
                     let key = $c::ecdsa::VerifyingKey::from_sec1_bytes(point.as_bytes())
                         .map_err(|_| anyhow!("invalid {crv} verifying key"))?;
                     $c::ecdsa::DerSignature::try_from(signature.as_slice())
@@ -1138,9 +1145,12 @@ fn crypto_operation(operation: &str, args: &serde_json::Value) -> Result<serde_j
             macro_rules! verify {
                 ($hash:ty) => {{
                     let key = rsa::pkcs1v15::VerifyingKey::<$hash>::new(key);
-                    rsa::pkcs1v15::Signature::try_from(signature.as_slice())
-                        .map(|signature| key.verify(&data, &signature).is_ok())
-                        .unwrap_or(false)
+                    rsa::pkcs1v15::Signature::from_bytes_with_max_len(
+                        signature.as_slice(),
+                        RSA_MAX_MODULUS_BITS.div_ceil(8),
+                    )
+                    .map(|signature| key.verify(&data, &signature).is_ok())
+                    .unwrap_or(false)
                 }};
             }
             let ok = match hash.as_str() {
@@ -1172,7 +1182,7 @@ fn crypto_operation(operation: &str, args: &serde_json::Value) -> Result<serde_j
             macro_rules! sign {
                 ($hash:ty) => {
                     rsa::pss::SigningKey::<$hash>::new_with_salt_len(key, salt_len)
-                        .sign_with_rng(&mut rand::rngs::OsRng, &data)
+                        .sign_with_rng(&mut crate::OsRng, &data)
                         .to_vec()
                 };
             }
@@ -1203,9 +1213,12 @@ fn crypto_operation(operation: &str, args: &serde_json::Value) -> Result<serde_j
             macro_rules! verify {
                 ($hash:ty) => {{
                     let key = rsa::pss::VerifyingKey::<$hash>::new_with_salt_len(key, salt_len);
-                    rsa::pss::Signature::try_from(signature.as_slice())
-                        .map(|signature| key.verify(&data, &signature).is_ok())
-                        .unwrap_or(false)
+                    rsa::pss::Signature::from_bytes_with_max_len(
+                        signature.as_slice(),
+                        RSA_MAX_MODULUS_BITS.div_ceil(8),
+                    )
+                    .map(|signature| key.verify(&data, &signature).is_ok())
+                    .unwrap_or(false)
                 }};
             }
             let ok = match hash.as_str() {
@@ -1226,11 +1239,23 @@ fn crypto_operation(operation: &str, args: &serde_json::Value) -> Result<serde_j
                 .unwrap_or("SHA-256");
             let key =
                 rsa_public_key_from_spki(&key).map_err(|_| anyhow!("invalid RSA public key"))?;
-            let bytes = key.encrypt(
-                &mut rand::rngs::OsRng,
-                rsa_oaep_padding(hash, label)?,
-                &data,
-            )?;
+            let label = rsa_oaep_label(label)?;
+            macro_rules! encrypt {
+                ($digest:ty) => {{
+                    let padding = match label.clone() {
+                        Some(label) => rsa::Oaep::<$digest>::new_with_label(label),
+                        None => rsa::Oaep::<$digest>::new(),
+                    };
+                    key.encrypt(&mut crate::OsRng, padding, &data)?
+                }};
+            }
+            let bytes = match hash {
+                "SHA-1" => encrypt!(sha1::Sha1),
+                "SHA-256" => encrypt!(sha2::Sha256),
+                "SHA-384" => encrypt!(sha2::Sha384),
+                "SHA-512" => encrypt!(sha2::Sha512),
+                other => return Err(anyhow!("unsupported RSA-OAEP hash {other}")),
+            };
             Ok(serde_json::json!({ "bytes": bytes }))
         }
         "rsa-oaep-decrypt" => {
@@ -1243,14 +1268,26 @@ fn crypto_operation(operation: &str, args: &serde_json::Value) -> Result<serde_j
                 .unwrap_or("SHA-256");
             let key =
                 rsa_private_key_from_pkcs8(&key).map_err(|_| anyhow!("invalid RSA private key"))?;
+            let label = rsa_oaep_label(label)?;
             // The plain decrypt API omits RSA blinding. Use the randomized
             // API so repeated attacker-controlled ciphertexts do not expose
             // the private key through operation timing.
-            let bytes = key.decrypt_blinded(
-                &mut rand::rngs::OsRng,
-                rsa_oaep_padding(hash, label)?,
-                &data,
-            )?;
+            macro_rules! decrypt {
+                ($digest:ty) => {{
+                    let padding = match label.clone() {
+                        Some(label) => rsa::Oaep::<$digest>::new_with_label(label),
+                        None => rsa::Oaep::<$digest>::new(),
+                    };
+                    key.decrypt_blinded(&mut crate::OsRng, padding, &data)?
+                }};
+            }
+            let bytes = match hash {
+                "SHA-1" => decrypt!(sha1::Sha1),
+                "SHA-256" => decrypt!(sha2::Sha256),
+                "SHA-384" => decrypt!(sha2::Sha384),
+                "SHA-512" => decrypt!(sha2::Sha512),
+                other => return Err(anyhow!("unsupported RSA-OAEP hash {other}")),
+            };
             Ok(serde_json::json!({ "bytes": bytes }))
         }
         // AES key wrap (RFC 3394) for Web Crypto's AES-KW `wrapKey` and
@@ -1355,17 +1392,22 @@ fn crypto_operation(operation: &str, args: &serde_json::Value) -> Result<serde_j
                     if text.contains("ENCRYPTED PRIVATE KEY") {
                         let passphrase = passphrase
                             .ok_or_else(|| anyhow!("Passphrase required for encrypted key"))?;
-                        use pkcs8::DecodePrivateKey as _;
-                        let document =
-                            pkcs8::SecretDocument::from_pkcs8_encrypted_pem(text, &passphrase)
+                        let (_, document) = pkcs8::SecretDocument::from_pem(text)
+                            .map_err(|_| anyhow!("invalid PEM key"))?;
+                        let sealed =
+                            pkcs8::EncryptedPrivateKeyInfoRef::try_from(document.as_bytes())
                                 .map_err(|_| anyhow!("Failed to decrypt private key"))?;
+                        let document = sealed
+                            .decrypt(&passphrase)
+                            .map_err(|_| anyhow!("Failed to decrypt private key"))?;
                         (document.as_bytes().to_vec(), true)
                     } else {
                         let (label, document) = rsa::pkcs8::Document::from_pem(text)
                             .map_err(|_| anyhow!("invalid PEM key"))?;
                         normalize_key(document.as_bytes(), pem_structure(label)?)?
                     }
-                } else if let Ok(sealed) = pkcs8::EncryptedPrivateKeyInfo::try_from(key.as_slice())
+                } else if let Ok(sealed) =
+                    pkcs8::EncryptedPrivateKeyInfoRef::try_from(key.as_slice())
                 {
                     // An encrypted PKCS#8 blob is its own structure, so it is
                     // recognized before the sniffer runs: the sniffer would
@@ -1397,10 +1439,10 @@ fn crypto_operation(operation: &str, args: &serde_json::Value) -> Result<serde_j
                 use rsa::traits::PublicKeyParts;
                 let (n, e) = if is_private {
                     let key = rsa_private_key_from_pkcs8(&der)?;
-                    (key.n().clone(), key.e().clone())
+                    (key.n().as_ref().clone(), key.e().clone())
                 } else {
                     let key = rsa_public_key_from_spki(&der)?;
-                    (key.n().clone(), key.e().clone())
+                    (key.n().as_ref().clone(), key.e().clone())
                 };
                 validate_rsa_jwk_params(&n, &e)?;
             }
@@ -1420,7 +1462,7 @@ fn crypto_operation(operation: &str, args: &serde_json::Value) -> Result<serde_j
                 "rsa" => {
                     let key = rsa_private_key_from_pkcs8(&der)
                         .map_err(|_| anyhow!("invalid RSA private key"))?;
-                    rsa::RsaPublicKey::from(&key)
+                    rsa::PublicKey::from(&key)
                         .to_public_key_der()?
                         .as_bytes()
                         .to_vec()
@@ -1467,7 +1509,7 @@ fn crypto_operation(operation: &str, args: &serde_json::Value) -> Result<serde_j
                 .get("type")
                 .and_then(serde_json::Value::as_str)
                 .ok_or_else(|| anyhow!("missing key type"))?;
-            let mut rng = rand::rngs::OsRng;
+            let mut rng = crate::OsRng;
             let (private, public) = match kind {
                 "rsa" => {
                     let bits = args
@@ -1477,13 +1519,14 @@ fn crypto_operation(operation: &str, args: &serde_json::Value) -> Result<serde_j
                         as usize;
                     let mut key = generate_rsa_key(bits)?;
                     key.precompute()?;
-                    let public = rsa::RsaPublicKey::from(&key);
+                    let public = rsa::PublicKey::from(&key);
                     (
                         key.to_pkcs8_der()?.as_bytes().to_vec(),
                         public.to_public_key_der()?.as_bytes().to_vec(),
                     )
                 }
                 "ec" => {
+                    use p256::elliptic_curve::Generate as _;
                     // The JS layer maps Node's curve aliases and rejects
                     // anything not in EC_CURVES before reaching here.
                     let crv = args
@@ -1492,7 +1535,7 @@ fn crypto_operation(operation: &str, args: &serde_json::Value) -> Result<serde_j
                         .unwrap_or("P-256");
                     macro_rules! generate {
                         ($c:ident) => {{
-                            let key = $c::SecretKey::random(&mut rng);
+                            let key = $c::SecretKey::generate_from_rng(&mut rng);
                             (
                                 $c::pkcs8::EncodePrivateKey::to_pkcs8_der(&key)?
                                     .as_bytes()
@@ -1511,7 +1554,7 @@ fn crypto_operation(operation: &str, args: &serde_json::Value) -> Result<serde_j
                     // `rand_core` feature is off); the seed is 32 random
                     // bytes either way.
                     let mut seed = [0u8; 32];
-                    rand::RngCore::fill_bytes(&mut rng, &mut seed);
+                    rand::Rng::fill_bytes(&mut rng, &mut seed);
                     let key = ed25519_dalek::SigningKey::from_bytes(&seed);
                     (
                         key.to_pkcs8_der()?.as_bytes().to_vec(),
@@ -1519,7 +1562,7 @@ fn crypto_operation(operation: &str, args: &serde_json::Value) -> Result<serde_j
                     )
                 }
                 "x25519" => {
-                    let secret = x25519_dalek::StaticSecret::random_from_rng(rng);
+                    let secret = x25519_dalek::StaticSecret::random_from_rng(&mut rng);
                     let public = x25519_dalek::PublicKey::from(&secret);
                     (
                         x25519_pkcs8(&secret.to_bytes()),
@@ -1564,17 +1607,17 @@ fn crypto_operation(operation: &str, args: &serde_json::Value) -> Result<serde_j
                 if !private {
                     return Err(anyhow!("only a private key can be encrypted"));
                 }
-                let info = pkcs8::PrivateKeyInfo::try_from(der.as_slice())
+                let info = pkcs8::PrivateKeyInfoRef::try_from(der.as_slice())
                     .map_err(|_| anyhow!("invalid PKCS#8 private key"))?;
                 let cipher = args
                     .get("cipher")
                     .and_then(serde_json::Value::as_str)
                     .ok_or_else(|| anyhow!("an encrypted export needs a cipher"))?;
-                use rand::RngCore as _;
+                use rand::Rng as _;
                 let mut salt = [0u8; PBES2_SALT_LEN];
                 let mut iv = [0u8; 16];
-                rand::rngs::OsRng.fill_bytes(&mut salt);
-                rand::rngs::OsRng.fill_bytes(&mut iv);
+                crate::OsRng.fill_bytes(&mut salt);
+                crate::OsRng.fill_bytes(&mut iv);
                 let params = pbes2_parameters(cipher, &salt, &iv)?;
                 let document = info
                     .encrypt_with_params(params, &passphrase)
@@ -1603,10 +1646,10 @@ fn crypto_operation(operation: &str, args: &serde_json::Value) -> Result<serde_j
                     ("RSA PUBLIC KEY", key.to_pkcs1_der()?.as_bytes().to_vec())
                 }
                 ("sec1", "ec") if private => {
-                    use p256::elliptic_curve::sec1::ToEncodedPoint;
+                    use p256::elliptic_curve::sec1::ToSec1Point;
                     use p256::pkcs8::DecodePrivateKey;
                     let key = p256::SecretKey::from_pkcs8_der(&der)?;
-                    let _ = key.public_key().to_encoded_point(false);
+                    let _ = key.public_key().to_sec1_point(false);
                     ("EC PRIVATE KEY", key.to_sec1_der()?.to_vec())
                 }
                 (structure, kind) => {
@@ -1646,11 +1689,11 @@ fn crypto_operation(operation: &str, args: &serde_json::Value) -> Result<serde_j
                     let crv = ec_jwk_crv(&parsed)?;
                     macro_rules! export_raw {
                         ($c:ident) => {{
-                            use $c::elliptic_curve::sec1::ToEncodedPoint;
+                            use $c::elliptic_curve::sec1::ToSec1Point;
                             use $c::pkcs8::DecodePublicKey;
                             let key = $c::PublicKey::from_public_key_der(&der)
                                 .map_err(|_| anyhow!("invalid {crv} public key"))?;
-                            key.to_encoded_point(false).as_bytes().to_vec()
+                            key.to_sec1_point(false).as_bytes().to_vec()
                         }};
                     }
                     ec_curve!(crv, export_raw)
@@ -1674,7 +1717,7 @@ fn crypto_operation(operation: &str, args: &serde_json::Value) -> Result<serde_j
                     let key = rsa_public_key_from_spki(&der)?;
                     serde_json::json!({
                         "kty": "RSA",
-                        "n": rsa_jwk_encode(key.n()),
+                        "n": rsa_jwk_encode(key.n().as_ref()),
                         "e": rsa_jwk_encode(key.e()),
                     })
                 }
@@ -1686,11 +1729,11 @@ fn crypto_operation(operation: &str, args: &serde_json::Value) -> Result<serde_j
                     let missing = || anyhow!("RSA key has no CRT parameters");
                     serde_json::json!({
                         "kty": "RSA",
-                        "n": rsa_jwk_encode(key.n()),
+                        "n": rsa_jwk_encode(key.n().as_ref()),
                         "e": rsa_jwk_encode(key.e()),
                         "d": rsa_jwk_encode(key.d()),
-                        "p": rsa_jwk_encode(&key.primes()[0]),
-                        "q": rsa_jwk_encode(&key.primes()[1]),
+                        "p": rsa_jwk_encode(key.primes()[0].as_ref()),
+                        "q": rsa_jwk_encode(key.primes()[1].as_ref()),
                         "dp": rsa_jwk_encode(key.dp().ok_or_else(missing)?),
                         "dq": rsa_jwk_encode(key.dq().ok_or_else(missing)?),
                         "qi": rsa_jwk_encode(&key.crt_coefficient().ok_or_else(missing)?),
@@ -1700,10 +1743,10 @@ fn crypto_operation(operation: &str, args: &serde_json::Value) -> Result<serde_j
                     let crv = ec_jwk_crv(&parsed)?;
                     macro_rules! export {
                         ($c:ident) => {{
-                            use $c::elliptic_curve::sec1::ToEncodedPoint;
+                            use $c::elliptic_curve::sec1::ToSec1Point;
                             use $c::pkcs8::DecodePublicKey;
                             let key = $c::PublicKey::from_public_key_der(&der)?;
-                            let point = key.to_encoded_point(false);
+                            let point = key.to_sec1_point(false);
                             serde_json::json!({
                                 "kty": "EC",
                                 "crv": crv,
@@ -1718,10 +1761,10 @@ fn crypto_operation(operation: &str, args: &serde_json::Value) -> Result<serde_j
                     let crv = ec_jwk_crv(&parsed)?;
                     macro_rules! export {
                         ($c:ident) => {{
-                            use $c::elliptic_curve::sec1::ToEncodedPoint;
+                            use $c::elliptic_curve::sec1::ToSec1Point;
                             use $c::pkcs8::DecodePrivateKey;
                             let key = $c::SecretKey::from_pkcs8_der(&der)?;
-                            let point = key.public_key().to_encoded_point(false);
+                            let point = key.public_key().to_sec1_point(false);
                             serde_json::json!({
                                 "kty": "EC",
                                 "crv": crv,
@@ -1920,7 +1963,7 @@ pub(super) fn op_webcrypto_hmac_sign(
     };
     macro_rules! sign {
         ($digest:ty) => {{
-            let Ok(mut mac) = <hmac::Hmac<$digest> as hmac::Mac>::new_from_slice(&key) else {
+            let Ok(mut mac) = <hmac::Hmac<$digest> as hmac::KeyInit>::new_from_slice(&key) else {
                 return;
             };
             mac.update(&data);
@@ -1957,23 +2000,7 @@ trait EagerDigest {
     fn hkdf_into(ikm: &[u8], salt: &[u8], info: &[u8], out: &mut [u8]) -> Option<()>;
 }
 
-impl<D> EagerDigest for D
-where
-    D: hmac::digest::core_api::CoreProxy + hmac::digest::OutputSizeUser,
-    D::Core: hmac::digest::HashMarker
-        + hmac::digest::core_api::UpdateCore
-        + hmac::digest::core_api::FixedOutputCore
-        + hmac::digest::core_api::BufferKindUser<BufferKind = hmac::digest::block_buffer::Eager>
-        + Default
-        + Clone
-        + Sync,
-    <D::Core as hmac::digest::core_api::BlockSizeUser>::BlockSize:
-        hmac::digest::typenum::IsLess<hmac::digest::typenum::U256>,
-    hmac::digest::typenum::Le<
-        <D::Core as hmac::digest::core_api::BlockSizeUser>::BlockSize,
-        hmac::digest::typenum::U256,
-    >: hmac::digest::typenum::NonZero,
-{
+impl<D: hmac::EagerHash> EagerDigest for D {
     fn pbkdf2_into(password: &[u8], salt: &[u8], iterations: u32, out: &mut [u8]) {
         pbkdf2::pbkdf2_hmac::<D>(password, salt, iterations, out);
     }
@@ -2124,10 +2151,7 @@ fn scrypt_kdf(
         // Node derives an empty key; the crate refuses an empty output.
         return Some(Vec::new());
     }
-    // `Params` also carries a PHC hash length the raw `scrypt()` never
-    // reads, and the constructor only accepts 10..=64 for it, so the key
-    // length stays out of here: any placeholder in range behaves the same.
-    let params = scrypt::Params::new(n.trailing_zeros() as u8, r, p, 32).ok()?;
+    let params = scrypt::Params::new(n.trailing_zeros() as u8, r, p).ok()?;
     let mut out = vec![0u8; keylen];
     scrypt::scrypt(password, salt, &params, &mut out).ok()?;
     Some(out)
@@ -2310,7 +2334,7 @@ pub(super) fn op_webcrypto_hmac_verify(
     };
     macro_rules! verify {
         ($digest:ty) => {{
-            let Ok(mut mac) = <hmac::Hmac<$digest> as hmac::Mac>::new_from_slice(&key) else {
+            let Ok(mut mac) = <hmac::Hmac<$digest> as hmac::KeyInit>::new_from_slice(&key) else {
                 return;
             };
             mac.update(&data);
@@ -2381,10 +2405,9 @@ fn webcrypto_aes_gcm_with<C>(
     encrypting: bool,
 ) -> Option<Vec<u8>>
 where
-    C: aes::cipher::BlockCipher
-        + aes::cipher::BlockEncrypt
+    C: aes::cipher::BlockCipherEncrypt
         + aes::cipher::KeyInit
-        + aes::cipher::BlockSizeUser<BlockSize = aes::cipher::generic_array::typenum::U16>,
+        + aes::cipher::BlockSizeUser<BlockSize = aes::cipher::consts::U16>,
 {
     if iv.len() == 12 {
         return webcrypto_aes_gcm_96::<C>(key, iv, additional_data, data, tag_size, encrypting);
@@ -2397,7 +2420,7 @@ where
     let cipher = <C as KeyInit>::new_from_slice(key).ok()?;
 
     // H = E_K(0^128) keys GHASH; J0 is the initial counter block.
-    let mut h = ghash::Block::default();
+    let mut h = ghash::Key::default();
     cipher.encrypt_block(&mut h);
     let ghash = ghash::GHash::new(&h);
     let mut j0 = ghash::Block::default();
@@ -2461,21 +2484,20 @@ fn webcrypto_aes_gcm_96<C>(
     encrypting: bool,
 ) -> Option<Vec<u8>>
 where
-    C: aes::cipher::BlockCipher
-        + aes::cipher::BlockEncrypt
+    C: aes::cipher::BlockCipherEncrypt
         + aes::cipher::KeyInit
-        + aes::cipher::BlockSizeUser<BlockSize = aes::cipher::generic_array::typenum::U16>,
+        + aes::cipher::BlockSizeUser<BlockSize = aes::cipher::consts::U16>,
 {
     use aes_gcm::aead::consts::{U12, U13, U14, U15, U16};
-    use aes_gcm::aead::{AeadInPlace, KeyInit};
+    use aes_gcm::aead::{AeadInOut, KeyInit};
     use subtle::ConstantTimeEq;
 
-    let nonce = aes_gcm::Nonce::<U12>::from_slice(iv);
+    let nonce = aes_gcm::Nonce::<U12>::try_from(iv).ok()?;
     if encrypting {
         let cipher = aes_gcm::AesGcm::<C, U12, U16>::new_from_slice(key).ok()?;
         let mut out = data.to_vec();
         let tag = cipher
-            .encrypt_in_place_detached(nonce, additional_data, &mut out)
+            .encrypt_inout_detached(&nonce, additional_data, out.as_mut_slice().into())
             .ok()?;
         out.extend_from_slice(&tag[..tag_size]);
         return Some(out);
@@ -2487,10 +2509,15 @@ where
         macro_rules! open {
             ($tag_size:ty) => {{
                 let cipher = aes_gcm::AesGcm::<C, U12, $tag_size>::new_from_slice(key).ok()?;
-                let tag = aes_gcm::Tag::<$tag_size>::clone_from_slice(provided);
+                let tag = aes_gcm::Tag::<$tag_size>::try_from(provided).ok()?;
                 let mut out = body.to_vec();
                 cipher
-                    .decrypt_in_place_detached(nonce, additional_data, &mut out, &tag)
+                    .decrypt_inout_detached(
+                        &nonce,
+                        additional_data,
+                        out.as_mut_slice().into(),
+                        &tag,
+                    )
                     .ok()?;
                 Some(out)
             }};
@@ -2516,7 +2543,7 @@ where
     let gcm = aes_gcm::AesGcm::<C, U12, U16>::new_from_slice(key).ok()?;
     let mut check = plaintext.clone();
     let tag = gcm
-        .encrypt_in_place_detached(nonce, additional_data, &mut check)
+        .encrypt_inout_detached(&nonce, additional_data, check.as_mut_slice().into())
         .ok()?;
     if tag[..tag_size].ct_eq(provided).unwrap_u8() == 0 {
         return None;
@@ -2530,8 +2557,8 @@ where
 /// below that anyway).
 fn ctr32_apply<C>(cipher: &C, j0: &ghash::Block, buffer: &mut [u8]) -> Option<()>
 where
-    C: aes::cipher::BlockEncrypt
-        + aes::cipher::BlockSizeUser<BlockSize = aes::cipher::generic_array::typenum::U16>,
+    C: aes::cipher::BlockCipherEncrypt
+        + aes::cipher::BlockSizeUser<BlockSize = aes::cipher::consts::U16>,
 {
     let mut counter = *j0;
     let mut block = ghash::Block::default();
@@ -2620,7 +2647,7 @@ fn webcrypto_aes_block_mode(
         return Ok(out);
     }
     use cbc::cipher::block_padding::Pkcs7;
-    use cbc::cipher::{BlockDecryptMut, BlockEncryptMut, KeyIvInit};
+    use cbc::cipher::{BlockModeDecrypt, BlockModeEncrypt, KeyIvInit};
     if iv.len() != 16 {
         return Err(anyhow!("AES-CBC requires a 16-byte IV"));
     }
@@ -2629,11 +2656,11 @@ fn webcrypto_aes_block_mode(
             if encrypting {
                 cbc::Encryptor::<$aes>::new_from_slices(key, iv)
                     .map_err(|_| anyhow!("invalid AES-CBC key or IV"))?
-                    .encrypt_padded_vec_mut::<Pkcs7>(data)
+                    .encrypt_padded_vec::<Pkcs7>(data)
             } else {
                 cbc::Decryptor::<$aes>::new_from_slices(key, iv)
                     .map_err(|_| anyhow!("invalid AES-CBC key or IV"))?
-                    .decrypt_padded_vec_mut::<Pkcs7>(data)
+                    .decrypt_padded_vec::<Pkcs7>(data)
                     .map_err(|_| anyhow!("AES-CBC decryption failed"))?
             }
         }};
@@ -2651,17 +2678,18 @@ fn webcrypto_aes_block_mode(
 /// block API is the RFC 3394 primitive directly; ECB never appears because
 /// no multi-block mode is built here.
 fn aes_kw_block(key: &[u8], block: &mut [u8; 16], encrypt: bool) -> Result<()> {
-    use aes::cipher::{BlockDecrypt, BlockEncrypt, KeyInit};
+    use aes::cipher::{BlockCipherDecrypt, BlockCipherEncrypt, KeyInit};
     macro_rules! run {
         ($aes:ty) => {{
             let cipher = <$aes>::new_from_slice(key)
                 .map_err(|_| anyhow!("AES-KW requires a 128-, 192- or 256-bit key"))?;
-            let block = aes::cipher::generic_array::GenericArray::from_mut_slice(block);
+            let mut input = aes::Block::from(*block);
             if encrypt {
-                cipher.encrypt_block(block);
+                cipher.encrypt_block(&mut input);
             } else {
-                cipher.decrypt_block(block);
+                cipher.decrypt_block(&mut input);
             }
+            block.copy_from_slice(&input);
         }};
     }
     match key.len() {

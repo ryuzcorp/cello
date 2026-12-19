@@ -19,7 +19,7 @@
 //! context: every op answers a foreign id exactly as a missing one.
 
 use super::*;
-use rand::RngCore;
+use rand::Rng;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -55,7 +55,7 @@ fn next_id() -> u64 {
     // a sequential counter lets any event drive any socket by reassignment.
     const F64_SAFE: u64 = 0x1FFF_FFFF_FFFF; // 2^53 - 1
     loop {
-        let id = rand::rngs::OsRng.next_u64() & F64_SAFE;
+        let id = crate::OsRng.next_u64() & F64_SAFE;
         if id != 0 && !registry().lock().unwrap().contains_key(&id) {
             return id;
         }
@@ -106,7 +106,9 @@ fn build_tls_connector(extra_root: Option<Vec<u8>>) -> tokio_rustls::TlsConnecto
     if let Some(der) = extra_root {
         let _ = roots.add(rustls::pki_types::CertificateDer::from(der));
     }
-    let config = rustls::ClientConfig::builder()
+    let config = rustls::ClientConfig::builder_with_provider(crate::tls_roots::crypto_provider())
+        .with_safe_default_protocol_versions()
+        .expect("ring provider supports the default TLS protocol versions")
         .with_root_certificates(roots)
         .with_no_client_auth();
     tokio_rustls::TlsConnector::from(Arc::new(config))

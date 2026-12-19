@@ -3258,7 +3258,7 @@ fn container_logs_path(id: &str) -> String {
 fn container_name(node: &str, scope: &str) -> String {
     use sha2::Digest;
     let digest = sha2::Sha256::digest(format!("{node}\n{scope}").as_bytes());
-    format!("cello-{:x}", digest)[..30].to_string()
+    format!("cello-{}", hex::encode(digest))[..30].to_string()
 }
 
 #[cfg(test)]

@@ -11,7 +11,7 @@ use anyhow::{anyhow, Context};
 use cello_logic::PresenceSnapshot;
 use fastwebsockets::{Frame, OpCode};
 use hyper::header::HeaderMap;
-use rand::RngCore;
+use rand::Rng;
 use rusqlite::{types::ValueRef, Connection, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -1405,7 +1405,6 @@ fn preview_table(connection: &Connection, table: &str) -> anyhow::Result<serde_j
     ))?;
     let columns = statement
         .column_names()
-        .iter()
         .take(MAX_EXPLORER_COLUMNS)
         .map(|name| truncate_utf8(name, 200).0)
         .collect::<Vec<_>>();
@@ -1808,7 +1807,7 @@ pub async fn apply_deployment(
             ));
         }
         let index_bytes = response.bytes().await?;
-        let index_hash = format!("{:x}", Sha256::digest(&index_bytes));
+        let index_hash = hex::encode(Sha256::digest(&index_bytes));
         if index_hash != assets.sha256 {
             return Err(anyhow!("asset index checksum mismatch"));
         }
@@ -1867,7 +1866,7 @@ pub async fn apply_deployment(
             if body.len() as u64 != *bytes {
                 return Err(anyhow!("asset blob {sha256} size mismatch"));
             }
-            let hash = format!("{:x}", Sha256::digest(&body));
+            let hash = hex::encode(Sha256::digest(&body));
             if hash != *sha256 {
                 return Err(anyhow!("asset blob {sha256} checksum mismatch"));
             }
@@ -1915,7 +1914,7 @@ pub async fn apply_deployment(
         if bytes.len() != expected_bytes {
             return Err(anyhow!("module {} size mismatch", module.name));
         }
-        let hash = format!("{:x}", Sha256::digest(&bytes));
+        let hash = hex::encode(Sha256::digest(&bytes));
         if hash != module.sha256 {
             return Err(anyhow!("module {} checksum mismatch", module.name));
         }
@@ -2662,7 +2661,7 @@ fn restrict_permissions(_path: &Path) -> anyhow::Result<()> {
 
 fn random_instance_id() -> String {
     let mut bytes = [0_u8; 16];
-    rand::rngs::OsRng.fill_bytes(&mut bytes);
+    crate::OsRng.fill_bytes(&mut bytes);
     let suffix = bytes
         .iter()
         .map(|byte| format!("{byte:02x}"))

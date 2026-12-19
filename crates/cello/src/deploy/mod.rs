@@ -1453,7 +1453,7 @@ async fn staged_secret_mutation(
                 .get(&key)
                 .await?
                 .with_context(|| format!("read active deployment asset index {key}"))?;
-            let digest = format!("{:x}", Sha256::digest(&body));
+            let digest = hex::encode(Sha256::digest(&body));
             anyhow::ensure!(
                 digest == reference.sha256,
                 "active deployment asset index {key} checksum mismatch"
@@ -2066,7 +2066,7 @@ fn build_inner_with_snapshot(
     modules.extend(wasm_modules);
     let asset_reference = built_assets.as_ref().map(|assets| AssetManifestRef {
         index: "assets.json".to_string(),
-        sha256: format!("{:x}", Sha256::digest(&assets.index)),
+        sha256: hex::encode(Sha256::digest(&assets.index)),
         file_count: assets.file_count,
         total_bytes: assets.total_bytes,
     });
@@ -2088,7 +2088,7 @@ fn build_inner_with_snapshot(
             .map(|(name, bytes)| ModuleRef {
                 name: name.clone(),
                 bytes: bytes.len(),
-                sha256: format!("{:x}", Sha256::digest(bytes)),
+                sha256: hex::encode(Sha256::digest(bytes)),
                 kind: wasm_names.contains(name).then_some(ModuleKind::Wasm),
             })
             .collect(),
@@ -2354,7 +2354,7 @@ fn resolve_image_cli(
         ],
         "inspect container image",
     )?;
-    let key = format!("{:x}", Sha256::digest(&content));
+    let key = hex::encode(Sha256::digest(&content));
     let reference = crate::container::image_reference(&key);
     if let Err(tag_error) = run_engine(&["tag", &id, &reference], "tag container image") {
         // Two deploys of one image tag the same content reference at once.
@@ -2379,7 +2379,7 @@ fn resolve_image_cli(
             Ok(existing) => existing,
             Err(_) => return Err(tag_error),
         };
-        if format!("{:x}", Sha256::digest(&existing)) != key {
+        if hex::encode(Sha256::digest(&existing)) != key {
             return Err(tag_error).with_context(|| {
                 format!("the container image tag {reference} names a different image")
             });
@@ -4149,7 +4149,7 @@ fn is_confirmed_lost_race(error: &anyhow::Error) -> bool {
 pub(crate) fn encode_pointer(pointer: &DeployPointer) -> anyhow::Result<Vec<u8>> {
     let mut value = serde_json::to_value(pointer)?;
     let mut nonce = [0_u8; 16];
-    rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut nonce);
+    rand::Rng::fill_bytes(&mut crate::OsRng, &mut nonce);
     let revision = nonce
         .iter()
         .map(|byte| format!("{byte:02x}"))
@@ -5850,7 +5850,7 @@ fn local_default_name(root: &Path) -> String {
             stem = "app".to_string();
         }
     }
-    let hash = format!("{:x}", Sha256::digest(root.as_os_str().as_encoded_bytes()));
+    let hash = hex::encode(Sha256::digest(root.as_os_str().as_encoded_bytes()));
     format!("{stem}-{}", &hash[..12])
 }
 
@@ -6322,7 +6322,7 @@ fn build_assets(project: &ProjectAssets) -> anyhow::Result<BuiltAssets> {
         if body.len() as u64 != metadata.len() {
             bail!("asset changed while being read: {}", path.display());
         }
-        let sha256 = format!("{:x}", Sha256::digest(&body));
+        let sha256 = hex::encode(Sha256::digest(&body));
         blobs.entry(sha256.clone()).or_insert(body);
         entries.insert(
             asset_path,

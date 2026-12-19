@@ -2046,7 +2046,7 @@ mod compat_load_tests {
                 modules: vec![ModuleRef {
                     name: "index.js".to_string(),
                     bytes: src.len(),
-                    sha256: format!("{:x}", Sha256::digest(src.as_bytes())),
+                    sha256: hex::encode(Sha256::digest(src.as_bytes())),
                     kind: None,
                 }],
                 assets: None,

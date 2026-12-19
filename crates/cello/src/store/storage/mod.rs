@@ -734,6 +734,9 @@ fn allowed_sql_pragma(name: &str, value: Option<&str>) -> bool {
 
 fn authorize_sql(context: rusqlite::hooks::AuthContext<'_>) -> rusqlite::hooks::Authorization {
     use rusqlite::hooks::{AuthAction, Authorization};
+    if SQL_AUTHORIZER_DISABLED.with(|depth| depth.get() > 0) {
+        return Authorization::Allow;
+    }
 
     // Only DDL/schema-capable actions can move SQLite's `schema_version`;
     // skipping SELECT/INSERT/UPDATE/DELETE prepares avoids cross-cell
@@ -894,25 +897,35 @@ fn authorize_sql(context: rusqlite::hooks::AuthContext<'_>) -> rusqlite::hooks::
     }
 }
 
-fn without_sql_authorizer<T>(connection: &Connection, callback: impl FnOnce() -> T) -> T {
-    use rusqlite::hooks::{AuthContext, Authorization};
+thread_local! {
+    /// Nesting depth of internal SQLite work that bypasses `authorize_sql`.
+    /// rusqlite 0.44 removed and re-added the native authorizer when toggling
+    /// its hook, which needs `&mut Connection` and recompiles every cached
+    /// statement; the flag keeps the same allow-all window without either.
+    static SQL_AUTHORIZER_DISABLED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
 
-    connection.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
-    let result = callback();
-    connection.authorizer(Some(authorize_sql));
-    result
+fn without_sql_authorizer_guard<T>(callback: impl FnOnce() -> T) -> T {
+    struct Restore;
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            SQL_AUTHORIZER_DISABLED.with(|depth| depth.set(depth.get().saturating_sub(1)));
+        }
+    }
+    SQL_AUTHORIZER_DISABLED.with(|depth| depth.set(depth.get().saturating_add(1)));
+    let _restore = Restore;
+    callback()
+}
+
+fn without_sql_authorizer<T>(_connection: &Connection, callback: impl FnOnce() -> T) -> T {
+    without_sql_authorizer_guard(callback)
 }
 
 fn without_sql_authorizer_mut<T>(
     connection: &mut Connection,
     callback: impl FnOnce(&mut Connection) -> T,
 ) -> T {
-    use rusqlite::hooks::{AuthContext, Authorization};
-
-    connection.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
-    let result = callback(connection);
-    connection.authorizer(Some(authorize_sql));
-    result
+    without_sql_authorizer_guard(|| callback(connection))
 }
 
 /// Install sqlite-vec on one cell connection. Other SQLite users in the
@@ -1030,7 +1043,7 @@ pub(crate) fn open_at_epoch(
 
 fn finish_open(
     scope: &str,
-    c: Connection,
+    mut c: Connection,
     epoch: u64,
     activation: u64,
     replicated_wake: bool,
@@ -1069,7 +1082,7 @@ fn finish_open(
             rusqlite::ffi::sqlite3_limit(database, category, limit);
         }
     }
-    c.authorizer(Some(authorize_sql));
+    c.authorizer(Some(authorize_sql))?;
     // Keep rusqlite's uncapped built-in statement cache compact (16 slots cover
     // KV/pragma hot paths); user SQL statements ride the byte-budgeted
     // `SqlStatementCache` (128 KiB).
@@ -1423,11 +1436,7 @@ fn read_legacy_facet_image(
 /// Returns the number of copied tables.
 fn replay_legacy_facet_image(connection: &Connection, image: &[u8]) -> anyhow::Result<usize> {
     let mut source = Connection::open_in_memory()?;
-    source.deserialize(
-        rusqlite::DatabaseName::Main,
-        owned_sqlite_data(image)?,
-        true,
-    )?;
+    source.deserialize("main", owned_sqlite_data(image)?, true)?;
     let transaction = connection.unchecked_transaction()?;
     let mut statement = source.prepare(
         "SELECT type, name, sql FROM sqlite_master
@@ -2117,7 +2126,7 @@ pub fn sql_exec(scope: &str, query: &str, binds: &[serde_json::Value]) -> Result
                 ));
             }
             let mut stmt = c.prepare_cached(query).map_err(|e| e.to_string())?;
-            let cols: Vec<String> = stmt.column_names().iter().map(|s| s.to_string()).collect();
+            let cols: Vec<String> = stmt.column_names().map(|s| s.to_string()).collect();
             let n = cols.len();
             let params =
                 rusqlite::params_from_iter(binds.iter().map(|v| json_to_sql(v, boolean_text)));
@@ -4047,7 +4056,7 @@ fn d1_rollback_after_commit_failure(scope: &str, connection: &Connection) -> Res
         if let rusqlite::Error::SqliteFailure(sqlite, _) = &error {
             // SAFETY: the handle belongs to this live connection.
             let database = unsafe { connection.handle() };
-            d1_critical_transaction_failure(scope, database, sqlite.extended_code)
+            d1_critical_transaction_failure(scope, database, sqlite.extended_code.get())
         } else {
             error.to_string()
         }
@@ -4068,7 +4077,7 @@ fn d1_transaction_control(
         without_sql_authorizer(connection, || connection.execute_batch(operation.sql())).map_err(
             |error| {
                 let code = match &error {
-                    rusqlite::Error::SqliteFailure(sqlite, _) => Some(sqlite.extended_code),
+                    rusqlite::Error::SqliteFailure(sqlite, _) => Some(sqlite.extended_code.get()),
                     _ => None,
                 };
                 (code.unwrap_or(rusqlite::ffi::SQLITE_ERROR), Some(error))
@@ -5552,7 +5561,7 @@ pub fn transaction_control(
                             scope,
                             database,
                             true,
-                            failure.extended_code,
+                            failure.extended_code.get(),
                             "control storage transaction",
                         )
                         .to_string();
@@ -5624,7 +5633,7 @@ fn with_application_storage_write<T>(
                 else {
                     return None;
                 };
-                Some(failure.extended_code)
+                Some(failure.extended_code.get())
             });
             if let Some(result_code) = result_code {
                 // SAFETY: the handle belongs to this live connection.

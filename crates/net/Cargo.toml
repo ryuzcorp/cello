@@ -19,7 +19,7 @@ futures-util.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
-reqwest = { workspace = true, features = ["rustls-tls", "stream", "json"] }
+reqwest = { workspace = true, features = ["rustls-no-provider", "stream", "json"] }
 rustls.workspace = true
 rustls-native-certs.workspace = true
 rustls-webpki.workspace = true

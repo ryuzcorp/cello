@@ -89,9 +89,12 @@ pub struct Connection {
 fn tls_config() -> &'static tokio_rustls::TlsConnector {
     static CONFIG: OnceLock<tokio_rustls::TlsConnector> = OnceLock::new();
     CONFIG.get_or_init(|| {
-        let config = rustls::ClientConfig::builder()
-            .with_root_certificates(crate::tls_roots::root_store())
-            .with_no_client_auth();
+        let config =
+            rustls::ClientConfig::builder_with_provider(crate::tls_roots::crypto_provider())
+                .with_safe_default_protocol_versions()
+                .expect("ring provider supports the default TLS protocol versions")
+                .with_root_certificates(crate::tls_roots::root_store())
+                .with_no_client_auth();
         tokio_rustls::TlsConnector::from(std::sync::Arc::new(config))
     })
 }

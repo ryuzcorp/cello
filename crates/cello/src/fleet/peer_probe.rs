@@ -8,7 +8,7 @@
 
 use anyhow::{anyhow, Context};
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
-use rand::RngCore;
+use rand::Rng;
 use serde::{Deserialize, Serialize};
 use std::sync::OnceLock;
 
@@ -34,7 +34,7 @@ pub struct PeerProbeResponse {
 impl PeerProbeSigner {
     fn generate() -> Self {
         let mut secret = [0_u8; 32];
-        rand::rngs::OsRng.fill_bytes(&mut secret);
+        crate::OsRng.fill_bytes(&mut secret);
         Self::from_secret(secret)
     }
 
@@ -200,7 +200,7 @@ fn probe_payload(node: &str, advertise: &str, challenge: &str) -> String {
 
 fn random_challenge() -> String {
     let mut challenge = [0_u8; CHALLENGE_BYTES];
-    rand::rngs::OsRng.fill_bytes(&mut challenge);
+    crate::OsRng.fill_bytes(&mut challenge);
     encode_hex(&challenge)
 }
 

@@ -15,7 +15,7 @@ use crate::asyncrt;
 use crate::engine_api::WsTarget;
 use crate::js::IoContext;
 use anyhow::Result;
-use rand::RngCore;
+use rand::Rng;
 use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::sync::atomic::AtomicBool;
@@ -1203,7 +1203,7 @@ pub(crate) fn ws_release_unanswered(id: u64, scope: &str) {
 fn random_socket_number() -> u64 {
     const F64_SAFE: u64 = 0x1FFF_FFFF_FFFF; // 2^53 - 1
     loop {
-        let id = rand::rngs::OsRng.next_u64() & F64_SAFE;
+        let id = crate::OsRng.next_u64() & F64_SAFE;
         if id != 0 {
             return id;
         }

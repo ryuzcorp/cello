@@ -1,4 +1,5 @@
 use super::*;
+use object_store::{CopyOptions, ObjectStoreExt};
 
 /// The paginated store serves operator cell walks, never blob listings,
 /// so the listing tests stub it out.
@@ -34,7 +35,7 @@ struct ContentEtagStore {
 #[cfg(test)]
 fn content_etag(bytes: &Bytes) -> String {
     use sha2::Digest as _;
-    format!("content-{:x}", sha2::Sha256::digest(bytes))
+    format!("content-{}", hex::encode(sha2::Sha256::digest(bytes)))
 }
 
 #[cfg(test)]
@@ -70,6 +71,7 @@ impl ObjectStore for ContentEtagStore {
                 Ok(object_store::PutResult {
                     e_tag: Some(token),
                     version: None,
+                    extensions: Default::default(),
                 })
             }
             PutMode::Update(update) => {
@@ -100,16 +102,10 @@ impl ObjectStore for ContentEtagStore {
                 Ok(object_store::PutResult {
                     e_tag: Some(token),
                     version: None,
+                    extensions: Default::default(),
                 })
             }
         }
-    }
-
-    async fn put_multipart(
-        &self,
-        location: &Path,
-    ) -> object_store::Result<Box<dyn MultipartUpload>> {
-        self.inner.put_multipart(location).await
     }
 
     async fn put_multipart_opts(
@@ -144,23 +140,15 @@ impl ObjectStore for ContentEtagStore {
             },
             range: 0..len,
             attributes: Attributes::default(),
+            extensions: Default::default(),
         })
     }
 
-    async fn head(&self, location: &Path) -> object_store::Result<ObjectMeta> {
-        let meta = self.inner.head(location).await?;
-        let bytes = self.inner.get(location).await?.bytes().await?;
-        Ok(ObjectMeta {
-            location: meta.location,
-            last_modified: meta.last_modified,
-            size: meta.size,
-            e_tag: Some(content_etag(&bytes)),
-            version: None,
-        })
-    }
-
-    async fn delete(&self, location: &Path) -> object_store::Result<()> {
-        self.inner.delete(location).await
+    fn delete_stream(
+        &self,
+        locations: BoxStream<'static, object_store::Result<Path>>,
+    ) -> BoxStream<'static, object_store::Result<Path>> {
+        self.inner.delete_stream(locations)
     }
 
     fn list(
@@ -177,12 +165,13 @@ impl ObjectStore for ContentEtagStore {
         self.inner.list_with_delimiter(prefix).await
     }
 
-    async fn copy(&self, from: &Path, to: &Path) -> object_store::Result<()> {
-        self.inner.copy(from, to).await
-    }
-
-    async fn copy_if_not_exists(&self, from: &Path, to: &Path) -> object_store::Result<()> {
-        self.inner.copy_if_not_exists(from, to).await
+    async fn copy_opts(
+        &self,
+        from: &Path,
+        to: &Path,
+        options: CopyOptions,
+    ) -> object_store::Result<()> {
+        self.inner.copy_opts(from, to, options).await
     }
 }
 
@@ -291,12 +280,11 @@ mod multipart_upload_tests {
             self.inner.get_opts(location, options).await
         }
 
-        async fn head(&self, location: &Path) -> object_store::Result<ObjectMeta> {
-            self.inner.head(location).await
-        }
-
-        async fn delete(&self, location: &Path) -> object_store::Result<()> {
-            self.inner.delete(location).await
+        fn delete_stream(
+            &self,
+            locations: BoxStream<'static, object_store::Result<Path>>,
+        ) -> BoxStream<'static, object_store::Result<Path>> {
+            self.inner.delete_stream(locations)
         }
 
         fn list(
@@ -313,12 +301,13 @@ mod multipart_upload_tests {
             self.inner.list_with_delimiter(prefix).await
         }
 
-        async fn copy(&self, from: &Path, to: &Path) -> object_store::Result<()> {
-            self.inner.copy(from, to).await
-        }
-
-        async fn copy_if_not_exists(&self, from: &Path, to: &Path) -> object_store::Result<()> {
-            self.inner.copy_if_not_exists(from, to).await
+        async fn copy_opts(
+            &self,
+            from: &Path,
+            to: &Path,
+            options: CopyOptions,
+        ) -> object_store::Result<()> {
+            self.inner.copy_opts(from, to, options).await
         }
     }
 
@@ -446,12 +435,11 @@ mod multipart_upload_tests {
             self.inner.get_opts(location, options).await
         }
 
-        async fn head(&self, location: &Path) -> object_store::Result<ObjectMeta> {
-            self.inner.head(location).await
-        }
-
-        async fn delete(&self, location: &Path) -> object_store::Result<()> {
-            self.inner.delete(location).await
+        fn delete_stream(
+            &self,
+            locations: BoxStream<'static, object_store::Result<Path>>,
+        ) -> BoxStream<'static, object_store::Result<Path>> {
+            self.inner.delete_stream(locations)
         }
 
         fn list(
@@ -468,12 +456,13 @@ mod multipart_upload_tests {
             self.inner.list_with_delimiter(prefix).await
         }
 
-        async fn copy(&self, from: &Path, to: &Path) -> object_store::Result<()> {
-            self.inner.copy(from, to).await
-        }
-
-        async fn copy_if_not_exists(&self, from: &Path, to: &Path) -> object_store::Result<()> {
-            self.inner.copy_if_not_exists(from, to).await
+        async fn copy_opts(
+            &self,
+            from: &Path,
+            to: &Path,
+            options: CopyOptions,
+        ) -> object_store::Result<()> {
+            self.inner.copy_opts(from, to, options).await
         }
     }
 
@@ -1071,13 +1060,6 @@ pub(crate) mod cas_conflict_tests {
             self.inner.put_opts(location, payload, opts).await
         }
 
-        async fn put_multipart(
-            &self,
-            location: &Path,
-        ) -> object_store::Result<Box<dyn MultipartUpload>> {
-            self.inner.put_multipart(location).await
-        }
-
         async fn put_multipart_opts(
             &self,
             location: &Path,
@@ -1094,12 +1076,11 @@ pub(crate) mod cas_conflict_tests {
             self.inner.get_opts(location, options).await
         }
 
-        async fn head(&self, location: &Path) -> object_store::Result<ObjectMeta> {
-            self.inner.head(location).await
-        }
-
-        async fn delete(&self, location: &Path) -> object_store::Result<()> {
-            self.inner.delete(location).await
+        fn delete_stream(
+            &self,
+            locations: BoxStream<'static, object_store::Result<Path>>,
+        ) -> BoxStream<'static, object_store::Result<Path>> {
+            self.inner.delete_stream(locations)
         }
 
         fn list(
@@ -1116,12 +1097,13 @@ pub(crate) mod cas_conflict_tests {
             self.inner.list_with_delimiter(prefix).await
         }
 
-        async fn copy(&self, from: &Path, to: &Path) -> object_store::Result<()> {
-            self.inner.copy(from, to).await
-        }
-
-        async fn copy_if_not_exists(&self, from: &Path, to: &Path) -> object_store::Result<()> {
-            self.inner.copy_if_not_exists(from, to).await
+        async fn copy_opts(
+            &self,
+            from: &Path,
+            to: &Path,
+            options: CopyOptions,
+        ) -> object_store::Result<()> {
+            self.inner.copy_opts(from, to, options).await
         }
     }
 
@@ -1210,13 +1192,6 @@ pub(crate) mod cas_conflict_tests {
             self.inner.put_opts(location, payload, opts).await
         }
 
-        async fn put_multipart(
-            &self,
-            location: &Path,
-        ) -> object_store::Result<Box<dyn MultipartUpload>> {
-            self.inner.put_multipart(location).await
-        }
-
         async fn put_multipart_opts(
             &self,
             location: &Path,
@@ -1233,12 +1208,11 @@ pub(crate) mod cas_conflict_tests {
             self.inner.get_opts(location, options).await
         }
 
-        async fn head(&self, location: &Path) -> object_store::Result<ObjectMeta> {
-            self.inner.head(location).await
-        }
-
-        async fn delete(&self, location: &Path) -> object_store::Result<()> {
-            self.inner.delete(location).await
+        fn delete_stream(
+            &self,
+            locations: BoxStream<'static, object_store::Result<Path>>,
+        ) -> BoxStream<'static, object_store::Result<Path>> {
+            self.inner.delete_stream(locations)
         }
 
         fn list(
@@ -1255,12 +1229,13 @@ pub(crate) mod cas_conflict_tests {
             self.inner.list_with_delimiter(prefix).await
         }
 
-        async fn copy(&self, from: &Path, to: &Path) -> object_store::Result<()> {
-            self.inner.copy(from, to).await
-        }
-
-        async fn copy_if_not_exists(&self, from: &Path, to: &Path) -> object_store::Result<()> {
-            self.inner.copy_if_not_exists(from, to).await
+        async fn copy_opts(
+            &self,
+            from: &Path,
+            to: &Path,
+            options: CopyOptions,
+        ) -> object_store::Result<()> {
+            self.inner.copy_opts(from, to, options).await
         }
     }
 

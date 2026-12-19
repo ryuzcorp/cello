@@ -17,7 +17,7 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::Response;
 use futures_util::StreamExt;
 use percent_encoding::percent_decode_str;
-use rand::RngCore;
+use rand::Rng;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -155,7 +155,7 @@ impl AssetResolver {
                 bucket.name
             )
         })?;
-        let sha256 = format!("{:x}", Sha256::digest(&bytes));
+        let sha256 = hex::encode(Sha256::digest(&bytes));
         if sha256 != reference.sha256 {
             return Err(anyhow!("asset index checksum mismatch"));
         }
@@ -609,7 +609,7 @@ impl AssetResolver {
             .get(&index_key)
             .await?
             .with_context(|| format!("read {index_key}"))?;
-        let sha256 = format!("{:x}", Sha256::digest(&bytes));
+        let sha256 = hex::encode(Sha256::digest(&bytes));
         if sha256 != reference.sha256 {
             return Err(anyhow!("fallback asset index checksum mismatch"));
         }
@@ -681,7 +681,7 @@ impl AssetResolver {
         tokio::fs::create_dir_all(parent)
             .await
             .with_context(|| format!("create asset cache shard {}", parent.display()))?;
-        let mut random = rand::rngs::OsRng;
+        let mut random = crate::OsRng;
         let temporary = parent.join(format!(".{}.{}.tmp", std::process::id(), random.next_u64()));
         let key = asset_blob_key(&entry.sha256)
             .ok_or_else(|| anyhow!("invalid asset digest for {resolved_path}"))?;
@@ -740,7 +740,7 @@ impl AssetResolver {
                 anyhow::bail!("asset {resolved_path} has the wrong bucket size");
             }
             file.sync_all().await?;
-            anyhow::Ok(format!("{:x}", hasher.finalize()))
+            anyhow::Ok(hex::encode(hasher.finalize()))
         }
         .await;
         drop(file);
