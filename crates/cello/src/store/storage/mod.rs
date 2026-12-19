@@ -638,6 +638,13 @@ fn statement_timed_out() -> bool {
     STATEMENT_TIMED_OUT.get()
 }
 
+/// Whether this thread is still inside an armed deadline that has fired.
+/// The raw flag can outlive an armed run, so the deadline slot must still be
+/// set before an error is excused from the critical-failure classification.
+fn statement_timed_out_armed() -> bool {
+    STATEMENT_DEADLINE.get().is_some() && STATEMENT_TIMED_OUT.get()
+}
+
 /// The catchable error a timed-out statement reports. Names the armed
 /// budget, not a freshly read knob: the value is captured when the run arms
 /// its deadline, so a mid-run knob change (or removal) cannot mislabel the
@@ -3551,7 +3558,14 @@ fn d1_sqlite_failure(
     result_code: i32,
     skipped: usize,
 ) -> String {
-    let _ = sqlite_operation_failure(scope, database, started_in_transaction, result_code, "d1");
+    // A statement stopped by CELLO_SQL_STATEMENT_MS is an expected timeout,
+    // not a critical engine failure: inside a batch transaction SQLite rolls
+    // the transaction back when an interrupted write returns, and that
+    // rollback must leave the cell healthy for the catchable timeout error.
+    if !statement_timed_out_armed() {
+        let _ =
+            sqlite_operation_failure(scope, database, started_in_transaction, result_code, "d1");
+    }
     // SAFETY: database is the live handle owned by the scope's Connection,
     // and the error state it holds is read before the statement is finalized.
     unsafe {
@@ -3908,15 +3922,37 @@ unsafe fn d1_run_statements(
     }
 }
 
-unsafe fn d1_run_prepared(
+struct D1PreparedRun {
+    columns: Vec<String>,
+    stepped: D1Stepped,
+    readonly: bool,
+    rows_read: Option<u64>,
+}
+
+struct D1PreparedDeadline {
+    started: std::time::Instant,
+    deadline: Option<std::time::Instant>,
+    timeout_ms: Option<u128>,
+}
+
+/// Run one prepared statement with the connection's statement deadline armed.
+/// The caller supplies the deadline and the message budget so an expired one
+/// refuses without stepping and every reported timeout names the budget the
+/// statement was actually bounded by.
+unsafe fn d1_run_prepared_with_deadline(
     scope: &str,
     connection: &Connection,
     sql: &str,
     params: &[serde_json::Value],
     keep: usize,
     budget: &mut usize,
-    started: std::time::Instant,
+    timing: D1PreparedDeadline,
 ) -> Result<D1PreparedResult, D1Failure> {
+    let D1PreparedDeadline {
+        started,
+        deadline,
+        timeout_ms,
+    } = timing;
     let mut binds = Vec::with_capacity(params.len());
     for value in params {
         binds.push(d1_bind_value(value)?);
@@ -3929,67 +3965,43 @@ unsafe fn d1_run_prepared(
     reset_statement_row_id(scope, connection);
     let row_id_before = connection.last_insert_rowid();
     let schema_before = d1_schema_version(connection);
-    let mut statement = std::ptr::null_mut();
-    let mut tail = std::ptr::null();
-    let prepare =
-        rusqlite::ffi::sqlite3_prepare_v2(database, source.as_ptr(), -1, &mut statement, &mut tail);
-    if prepare != rusqlite::ffi::SQLITE_OK {
-        if !statement.is_null() {
-            rusqlite::ffi::sqlite3_finalize(statement);
-        }
-        return Err(d1_error(d1_sqlite_failure(
+    let remaining = match deadline {
+        Some(deadline) => match deadline.checked_duration_since(std::time::Instant::now()) {
+            Some(remaining) => Some(remaining),
+            None => {
+                // The budget is already spent: refuse without stepping, and
+                // clear any stale timeout flag so a later unarmed failure is
+                // not rewritten as this statement's timeout.
+                STATEMENT_TIMED_OUT.set(false);
+                return Err(d1_error(statement_timeout_error(timeout_ms)));
+            }
+        },
+        None => None,
+    };
+    let result = {
+        let _deadline = StatementDeadline::arm(database, remaining);
+        d1_run_prepared_armed(
             scope,
-            database,
+            connection,
+            &source,
+            &binds,
+            keep,
+            budget,
             started_in_transaction,
-            prepare,
-            leading_trivia(sql.as_bytes()),
-        )));
-    }
-    if statement.is_null() {
-        return Err(d1_error("No SQL statements detected."));
-    }
-    if d1_tail_has_statement(database, tail) {
-        rusqlite::ffi::sqlite3_finalize(statement);
-        return Err(d1_error(
-            "A prepared SQL statement must contain only one statement.",
-        ));
-    }
-    let expected = rusqlite::ffi::sqlite3_bind_parameter_count(statement) as usize;
-    if expected != binds.len() {
-        rusqlite::ffi::sqlite3_finalize(statement);
-        return Err(d1_error(
-            "Wrong number of parameter bindings for SQL query.",
-        ));
-    }
-    for (offset, value) in binds.iter().enumerate() {
-        if let Err(code) = bind_cursor_value(statement, offset as i32 + 1, value) {
-            let failure = d1_sqlite_failure(
-                scope,
-                database,
-                started_in_transaction,
-                code,
-                leading_trivia(sql.as_bytes()),
-            );
-            rusqlite::ffi::sqlite3_finalize(statement);
-            return Err(d1_error(failure));
+        )
+    };
+    let run = match result {
+        Err(_) if deadline.is_some() && statement_timed_out() => {
+            return Err(d1_error(statement_timeout_error(timeout_ms)));
         }
-    }
-    let readonly = rusqlite::ffi::sqlite3_stmt_readonly(statement) != 0;
-    let columns = sql_cursor_columns(statement);
-    let stepped = d1_step_to_done(
-        scope,
-        database,
-        statement,
-        started_in_transaction,
-        keep,
-        budget,
-    );
-    let rows_read = stepped
-        .as_ref()
-        .ok()
-        .map(|stepped| d1_rows_read(statement, stepped.rows_read));
-    rusqlite::ffi::sqlite3_finalize(statement);
-    let stepped = stepped.map_err(d1_error)?;
+        other => other?,
+    };
+    let D1PreparedRun {
+        columns,
+        stepped,
+        readonly,
+        rows_read,
+    } = run;
     if let Some(over) = stepped.over {
         return Err(d1_error(over));
     }
@@ -4024,6 +4036,115 @@ unsafe fn d1_run_prepared(
             served_by_primary: true,
         },
     })
+}
+
+unsafe fn d1_run_prepared_armed(
+    scope: &str,
+    connection: &Connection,
+    source: &CString,
+    binds: &[rusqlite::types::Value],
+    keep: usize,
+    budget: &mut usize,
+    started_in_transaction: bool,
+) -> Result<D1PreparedRun, D1Failure> {
+    let database = connection.handle();
+    let mut statement = std::ptr::null_mut();
+    let mut tail = std::ptr::null();
+    let prepare =
+        rusqlite::ffi::sqlite3_prepare_v2(database, source.as_ptr(), -1, &mut statement, &mut tail);
+    if prepare != rusqlite::ffi::SQLITE_OK {
+        if !statement.is_null() {
+            rusqlite::ffi::sqlite3_finalize(statement);
+        }
+        return Err(d1_error(d1_sqlite_failure(
+            scope,
+            database,
+            started_in_transaction,
+            prepare,
+            leading_trivia(source.as_bytes()),
+        )));
+    }
+    if statement.is_null() {
+        return Err(d1_error("No SQL statements detected."));
+    }
+    if d1_tail_has_statement(database, tail) {
+        rusqlite::ffi::sqlite3_finalize(statement);
+        return Err(d1_error(
+            "A prepared SQL statement must contain only one statement.",
+        ));
+    }
+    let expected = rusqlite::ffi::sqlite3_bind_parameter_count(statement) as usize;
+    if expected != binds.len() {
+        rusqlite::ffi::sqlite3_finalize(statement);
+        return Err(d1_error(
+            "Wrong number of parameter bindings for SQL query.",
+        ));
+    }
+    for (offset, value) in binds.iter().enumerate() {
+        if let Err(code) = bind_cursor_value(statement, offset as i32 + 1, value) {
+            let failure = d1_sqlite_failure(
+                scope,
+                database,
+                started_in_transaction,
+                code,
+                leading_trivia(source.as_bytes()),
+            );
+            rusqlite::ffi::sqlite3_finalize(statement);
+            return Err(d1_error(failure));
+        }
+    }
+    let readonly = rusqlite::ffi::sqlite3_stmt_readonly(statement) != 0;
+    let columns = sql_cursor_columns(statement);
+    let stepped = d1_step_to_done(
+        scope,
+        database,
+        statement,
+        started_in_transaction,
+        keep,
+        budget,
+    );
+    let rows_read = stepped
+        .as_ref()
+        .ok()
+        .map(|stepped| d1_rows_read(statement, stepped.rows_read));
+    rusqlite::ffi::sqlite3_finalize(statement);
+    let stepped = stepped.map_err(d1_error)?;
+    Ok(D1PreparedRun {
+        columns,
+        stepped,
+        readonly,
+        rows_read,
+    })
+}
+
+/// Run one D1 prepared statement under a fresh `CELLO_SQL_STATEMENT_MS`
+/// budget. A batch calls this once per statement, so each gets its own
+/// bound and a timeout rolls the batch's engine transaction back through the
+/// normal batch error path.
+unsafe fn d1_run_prepared(
+    scope: &str,
+    connection: &Connection,
+    sql: &str,
+    params: &[serde_json::Value],
+    keep: usize,
+    budget: &mut usize,
+    started: std::time::Instant,
+) -> Result<D1PreparedResult, D1Failure> {
+    let timeout = statement_timeout();
+    let deadline = timeout.map(|timeout| std::time::Instant::now() + timeout);
+    d1_run_prepared_with_deadline(
+        scope,
+        connection,
+        sql,
+        params,
+        keep,
+        budget,
+        D1PreparedDeadline {
+            started,
+            deadline,
+            timeout_ms: timeout.map(|timeout| timeout.as_millis()),
+        },
+    )
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

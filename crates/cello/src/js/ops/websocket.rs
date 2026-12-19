@@ -322,21 +322,34 @@ pub(super) fn ws_capture_flush_touched(tc: &mut v8::PinScope, runtime_state: &Ac
 fn ws_emit(context: &Arc<IoContext>, id: u64, out: WsOut) {
     let mut capture = context.ws_capture.lock().unwrap();
     if !capture.is_empty() && ws_channel(id) == cello_logic::Channel::WsHibernatable {
-        capture.last_mut().unwrap().frames.capture(id, out);
-        let runtime_state = context
-            .continuation
-            .as_ref()
-            .and_then(|(_, runtime_state)| runtime_state.upgrade())
-            .expect("a WebSocket capture belongs to a live tracked context");
-        let mut touched = runtime_state.ws_capture_touched.lock().unwrap();
-        if !touched.iter().any(|candidate| {
-            candidate
-                .upgrade()
-                .is_some_and(|candidate| Arc::ptr_eq(&candidate, context))
-        }) {
-            touched.push(Arc::downgrade(context));
+        match capture.last_mut().unwrap().frames.capture(id, out) {
+            Ok(()) => {
+                let runtime_state = context
+                    .continuation
+                    .as_ref()
+                    .and_then(|(_, runtime_state)| runtime_state.upgrade())
+                    .expect("a WebSocket capture belongs to a live tracked context");
+                let mut touched = runtime_state.ws_capture_touched.lock().unwrap();
+                if !touched.iter().any(|candidate| {
+                    candidate
+                        .upgrade()
+                        .is_some_and(|candidate| Arc::ptr_eq(&candidate, context))
+                }) {
+                    touched.push(Arc::downgrade(context));
+                }
+                return;
+            }
+            Err((error, out)) => {
+                drop(capture);
+                tracing::warn!(
+                    ws_id = id,
+                    ?error,
+                    "refused to capture a WebSocket frame; sending it uncaptured"
+                );
+                ws_send_gated(context, id, out);
+                return;
+            }
         }
-        return;
     }
     drop(capture);
     ws_send_gated(context, id, out);

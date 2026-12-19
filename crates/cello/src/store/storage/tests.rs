@@ -2352,6 +2352,161 @@ mod statement_timeout_tests {
         );
         restore_statement_timeout(previous);
     }
+
+    fn d1_prepared(sql: &str, params: Vec<serde_json::Value>) -> D1PreparedRequest {
+        D1PreparedRequest {
+            sql: sql.to_string(),
+            params,
+        }
+    }
+
+    fn d1_count(db: &TestDb) -> i64 {
+        match d1_run(
+            &db.scope,
+            &D1Request::Exec {
+                sql: "SELECT count(*) FROM t".to_string(),
+                rows: true,
+            },
+        ) {
+            Ok(D1Response::Exec { results, .. }) => results[0].rows[0][0].as_i64().expect("count"),
+            Ok(_) => panic!("count answered the wrong shape"),
+            Err(failure) => panic!("count failed: {}", failure.message),
+        }
+    }
+
+    /// A batch statement past `CELLO_SQL_STATEMENT_MS` fails catchable, rolls
+    /// the whole batch transaction back, and leaves the cell usable.
+    #[test]
+    fn d1_batch_statement_timeout_rolls_back_and_recovers() {
+        let _env = ENV_SERIAL.lock().expect("env lock");
+        let db = TestDb::open("stmt-timeout-d1-batch");
+        db.exec("CREATE TABLE t(x INTEGER PRIMARY KEY)");
+        let previous = with_statement_timeout_ms("200");
+        // A fast batch still succeeds under the knob, one result per
+        // statement: short statements stay bounded but not false-positive.
+        match d1_run(
+            &db.scope,
+            &D1Request::Batch {
+                statements: vec![
+                    d1_prepared("INSERT INTO t VALUES (?)", vec![serde_json::json!(1)]),
+                    d1_prepared("SELECT x FROM t", vec![]),
+                ],
+            },
+        ) {
+            Ok(D1Response::Batch(results)) => {
+                assert_eq!(results.len(), 2);
+                assert_eq!(results[1].rows, vec![vec![serde_json::json!(1)]],);
+            }
+            Ok(_) => panic!("fast batch answered the wrong shape"),
+            Err(failure) => panic!("fast batch failed: {}", failure.message),
+        }
+        // The slow middle statement times out; the insert before it and the
+        // insert after it must not persist.
+        let error = match d1_run(
+            &db.scope,
+            &D1Request::Batch {
+                statements: vec![
+                    d1_prepared("INSERT INTO t VALUES (?)", vec![serde_json::json!(2)]),
+                    d1_prepared(SLOW_CTE, vec![]),
+                    d1_prepared("INSERT INTO t VALUES (?)", vec![serde_json::json!(3)]),
+                ],
+            },
+        ) {
+            Ok(_) => panic!("the slow batch succeeded"),
+            Err(failure) => failure.message,
+        };
+        assert!(
+            error.contains("CELLO_SQL_STATEMENT_MS"),
+            "the batch timeout must name the knob, got: {error}"
+        );
+        assert!(
+            !sql_broken(&db.scope),
+            "a timeout inside the batch transaction must not poison the cell"
+        );
+        assert_eq!(d1_count(&db), 1, "the timed-out batch rolled back whole");
+        // The cell still serves a later write.
+        db.exec("INSERT INTO t VALUES (4)");
+        assert_eq!(d1_count(&db), 2, "the cell remains usable after timeout");
+        restore_statement_timeout(previous);
+        db.exec("INSERT INTO t VALUES (5)");
+        assert_eq!(d1_count(&db), 3, "unbounded writes work again");
+    }
+
+    /// An interrupted write inside the batch transaction makes SQLite roll
+    /// the transaction back itself (autocommit returns). That expected
+    /// rollback must not enter the critical-failure poison path; the error is
+    /// still the catchable timeout and the cell keeps serving.
+    #[test]
+    fn d1_batch_write_timeout_rolls_back_without_poisoning() {
+        let _env = ENV_SERIAL.lock().expect("env lock");
+        let db = TestDb::open("stmt-timeout-d1-batch-write");
+        db.exec("CREATE TABLE t(x INTEGER PRIMARY KEY)");
+        let previous = with_statement_timeout_ms("200");
+        let slow_write = "WITH RECURSIVE c(x) AS \
+            (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 100000000) \
+            INSERT INTO t SELECT x FROM c";
+        let error = match d1_run(
+            &db.scope,
+            &D1Request::Batch {
+                statements: vec![
+                    d1_prepared("INSERT INTO t VALUES (-1)", vec![]),
+                    d1_prepared(slow_write, vec![]),
+                ],
+            },
+        ) {
+            Ok(_) => panic!("the slow write batch succeeded"),
+            Err(failure) => failure.message,
+        };
+        assert!(
+            error.contains("CELLO_SQL_STATEMENT_MS"),
+            "the write timeout must name the knob, got: {error}"
+        );
+        assert!(
+            !sql_broken(&db.scope),
+            "an interrupted transactional write timeout is not a critical failure"
+        );
+        assert_eq!(d1_count(&db), 0, "the write batch rolled back");
+        db.exec("INSERT INTO t VALUES (7)");
+        assert_eq!(d1_count(&db), 1, "the cell still accepts writes");
+        restore_statement_timeout(previous);
+    }
+
+    /// A spent deadline refuses before preparing or stepping, names the armed
+    /// budget rather than the live knob, and leaves the table untouched.
+    #[test]
+    fn d1_prepared_refuses_a_spent_deadline_without_stepping() {
+        let _env = ENV_SERIAL.lock().expect("env lock");
+        let db = TestDb::open("stmt-timeout-d1-spent");
+        db.exec("CREATE TABLE t(x INTEGER PRIMARY KEY)");
+        let previous = with_statement_timeout_ms("60000");
+        let spent = Some(std::time::Instant::now() - std::time::Duration::from_secs(1));
+        let mut budget = D1_MAX_RESULT_BYTES;
+        let failure = with(&db.scope, |connection| unsafe {
+            d1_run_prepared_with_deadline(
+                &db.scope,
+                connection,
+                "INSERT INTO t VALUES (?)",
+                &[serde_json::json!(1)],
+                D1_MAX_ROWS,
+                &mut budget,
+                D1PreparedDeadline {
+                    started: std::time::Instant::now(),
+                    deadline: spent,
+                    timeout_ms: Some(60_000),
+                },
+            )
+        })
+        .expect("cell is open")
+        .err()
+        .expect("a spent budget must refuse");
+        assert!(
+            failure.message.contains("CELLO_SQL_STATEMENT_MS (60000ms)"),
+            "the refusal must name the armed budget, got: {}",
+            failure.message
+        );
+        assert_eq!(d1_count(&db), 0, "the refused statement did not run");
+        restore_statement_timeout(previous);
+    }
 }
 
 #[cfg(test)]

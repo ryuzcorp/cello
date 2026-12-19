@@ -90,6 +90,17 @@ pub enum WsOut {
 /// batch; reconstructing a plain vector at either handoff loses send order.
 pub struct WsBatch(WsBatchState);
 
+/// Why a frame could not join a batch's captured flush.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WsBatchCaptureError {
+    /// The batch already holds uncaptured frames; capturing can only start
+    /// from an empty batch so every frame shares one ordered flush.
+    UncapturedFrames,
+    /// The batch stayed uncaptured after the transition, which is an
+    /// internal invariant failure rather than a state a caller can produce.
+    NotCaptured,
+}
+
 enum WsBatchState {
     Frames(Vec<(u64, WsOut)>),
     Captured(CapturedWsBatch),
@@ -125,9 +136,18 @@ impl WsBatch {
         self.len() == 0
     }
 
-    pub(crate) fn capture(&mut self, id: u64, out: WsOut) {
+    pub(crate) fn capture(
+        &mut self,
+        id: u64,
+        out: WsOut,
+    ) -> Result<(), (WsBatchCaptureError, WsOut)> {
         if let WsBatchState::Frames(frames) = &self.0 {
-            assert!(frames.is_empty(), "capture starts with an empty batch");
+            if !frames.is_empty() {
+                // A malformed batch must not abort the node: a release build
+                // compiles panics with `panic = "abort"`. Refuse the new
+                // frame and return it, leaving the batch as it was.
+                return Err((WsBatchCaptureError::UncapturedFrames, out));
+            }
             self.0 = WsBatchState::Captured(CapturedWsBatch {
                 registry: ws_registry(),
                 state: ws_flush_state(),
@@ -137,12 +157,13 @@ impl WsBatch {
             });
         }
         let WsBatchState::Captured(batch) = &mut self.0 else {
-            unreachable!("capture installs its ordered batch");
+            return Err((WsBatchCaptureError::NotCaptured, out));
         };
         batch
             .state
             .capture(&mut batch.flush, &mut batch.tails, id, out);
         batch.frames += 1;
+        Ok(())
     }
 
     pub(crate) fn release(self, verdict: Result<(), String>) {
@@ -2427,6 +2448,28 @@ pub(crate) fn ws_close_facet(scope: &str, reason: &str) {
     // a stopped facet, so queued inbound frames are garbage and the
     // endpoints would otherwise leak like the abandoned binds above.
     ws_pull_unregister_cell(scope);
+}
+
+#[cfg(test)]
+mod ws_batch_tests {
+    use super::*;
+
+    /// A malformed batch with uncaptured frames must refuse a new frame with
+    /// an error (returning it for the uncaptured path) instead of panicking;
+    /// `panic = "abort"` would otherwise end the node.
+    #[test]
+    fn capture_refuses_a_non_empty_uncaptured_batch() {
+        let mut batch = WsBatch::from(vec![(1, WsOut::Text("kept".to_string()))]);
+        let (error, frame) = batch
+            .capture(2, WsOut::Text("refused".to_string()))
+            .expect_err("a non-empty uncaptured batch cannot capture");
+        assert_eq!(error, WsBatchCaptureError::UncapturedFrames);
+        match frame {
+            WsOut::Text(text) => assert_eq!(text, "refused"),
+            _ => panic!("the refused frame must be returned"),
+        }
+        assert_eq!(batch.len(), 1, "the original frame stays in the batch");
+    }
 }
 
 #[cfg(test)]
