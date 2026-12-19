@@ -193,7 +193,7 @@ pub const FEATURE_SUBREQUESTS_V1: &str = "subrequests-v1";
 
 /// Workers binding for Cello's Cloudflare Artifacts-compatible service.
 /// A manifest that declares an `artifacts` binding needs a node that owns the
-/// service and its `ryuz_git` Git backend; older nodes must reject it up front.
+/// service and its `git` Git backend; older nodes must reject it up front.
 pub const FEATURE_ARTIFACTS_V1: &str = "artifacts-v1";
 
 pub const QUEUE_CONSUMER_ATTACHMENT_SCHEMA_VERSION: u32 = 1;

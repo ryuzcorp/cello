@@ -103,7 +103,7 @@ anyhow = "1"
 async-trait = "0.1"
 axum = { version = "0.8", features = ["multipart"] }
 base64 = "0.23"
-ryuz_git = { version = "0.2", default-features = false, features = ["http"] }
+git = { path = "crates/git", default-features = false, features = ["http"] }
 tower = { version = "0.5", features = ["util"] }
 bytes = "1"
 cello-cache = { path = "crates/cache" }

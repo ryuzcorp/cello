@@ -1,7 +1,7 @@
 // Copyright 2026 Ryuz Corp. Apache-2.0 license.
 
 //! Artifacts service: repository lifecycle, content reads, token auth, and
-//! the Git smart-HTTP boundary backed by `ryuz_git`.
+//! the Git smart-HTTP boundary backed by `git`.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -10,11 +10,11 @@ use std::time::Duration;
 use axum::http::{HeaderMap, StatusCode};
 use base64::Engine as _;
 use futures_util::future::join_all;
-use ryuz_git::git::local::LocalRepo;
-use ryuz_git::git::{run_git, run_git_raw, QUICK_TIMEOUT};
-use ryuz_git::http::{Access, AuthError, GitHooks, GitHttp, Grant};
-use ryuz_git::store::DynStore;
-use ryuz_git::{GitError, Layout, RefsCodec, StorageMode, Wal, WalConfig, WalError};
+use git::git::local::LocalRepo;
+use git::git::{run_git, run_git_raw, QUICK_TIMEOUT};
+use git::http::{Access, AuthError, GitHooks, GitHttp, Grant};
+use git::store::DynStore;
+use git::{GitError, Layout, RefsCodec, StorageMode, Wal, WalConfig, WalError};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -22,7 +22,7 @@ use super::meta::{
     authorize_meta, create_token_record, now_iso, now_unix, parse_ttl, revoke_in_meta, token_info,
     validate_branch_name, validate_namespace, validate_repo_name, ArtifactsError, ArtifactsMeta,
     CreateRepoResult, CreateTokenResult, RepoListItem, RepoMeta, TokenInfo, TokenListResult,
-    INITIAL_TOKEN_TTL,
+    INITIAL_TOKEN_TTL, REPO_STATUS_CREATING, REPO_STATUS_FORKING, REPO_STATUS_IMPORTING,
 };
 use super::store::BucketStore;
 use crate::bucket::Bucket;
@@ -65,10 +65,13 @@ impl GitHooks for ArtifactsHooks {
             .map_err(|_| AuthError::new(StatusCode::INTERNAL_SERVER_ERROR, "metadata unavailable"))?
             .map(|(meta, _)| meta)
             .ok_or_else(|| AuthError::not_found("repository not found"))?;
+        if !meta.is_ready() {
+            return Err(AuthError::not_found("repository not found"));
+        }
         authorize_meta(&meta, need, headers)
     }
 
-    async fn refs_moved(&self, repo: &str, _outcome: &ryuz_git::RecordOutcome) {
+    async fn refs_moved(&self, repo: &str, _outcome: &git::RecordOutcome) {
         let Some((namespace, name)) = repo.split_once('/') else {
             return;
         };
@@ -111,6 +114,7 @@ struct CopiedRepoSpec {
     default_branch: String,
     source: Option<String>,
     bare: std::path::PathBuf,
+    pending_status: &'static str,
     failure: (&'static str, u16),
 }
 
@@ -216,7 +220,7 @@ impl ArtifactsService {
         let config = Arc::new(config);
         let hooks = ArtifactsHooks { meta: meta.clone() };
         let git = Arc::new(GitHttp::new(store, config, Arc::new(RefsCodec), hooks));
-        let router = ryuz_git::http::router(git.clone());
+        let router = git::http::router(git.clone());
         Self {
             meta,
             public_url,
@@ -247,11 +251,41 @@ impl ArtifactsService {
 
     async fn require_repo(&self, namespace: &str, name: &str) -> Result<RepoMeta, ArtifactsError> {
         validate_repo_name(name)?;
-        self.meta
+        let meta = self
+            .meta
             .read(namespace, name)
             .await?
             .map(|(meta, _)| meta)
-            .ok_or_else(|| ArtifactsError::not_found(format!("repository {name:?} was not found")))
+            .ok_or_else(|| {
+                ArtifactsError::not_found(format!("repository {name:?} was not found"))
+            })?;
+        meta.ensure_ready()?;
+        Ok(meta)
+    }
+
+    /// Purge a failed create/import/fork only while its metadata record still
+    /// belongs to this operation. A failed cleanup leaves the delete tombstone
+    /// for a later public delete to recover after its claim goes stale.
+    async fn cleanup_failed_repo(&self, namespace: &str, name: &str, id: &str) {
+        let slug = Self::repo_slug(namespace, name);
+        let claim = match self.meta.claim_delete(namespace, name, Some(id)).await {
+            Ok(Some(claim)) => claim,
+            Ok(None) => return,
+            Err(error) => {
+                tracing::warn!(repo = %slug, %error, "artifacts: failed to claim repository cleanup");
+                return;
+            }
+        };
+        match self.wal().purge(&slug).await {
+            Ok(()) => {
+                if let Err(error) = self.meta.finish_delete(namespace, name, &claim).await {
+                    tracing::warn!(repo = %slug, %error, "artifacts: failed to finish repository cleanup");
+                }
+            }
+            Err(error) => {
+                tracing::warn!(repo = %slug, %error, "artifacts: repository cleanup purge failed");
+            }
+        }
     }
 
     async fn bare(&self, namespace: &str, name: &str) -> Result<PathBuf, ArtifactsError> {
@@ -284,14 +318,22 @@ impl ArtifactsService {
             last_push_at: None,
             source: None,
             read_only: opts.read_only,
+            status: REPO_STATUS_CREATING.to_string(),
+            pending_since: Some(now_unix()),
+            deleting: false,
+            deleting_at: None,
+            deleting_token: None,
             tokens: vec![token_record],
         };
         self.meta.write_new(namespace, &meta).await?;
         let slug = Self::repo_slug(namespace, name);
         let wal = self.wal();
         if let Err(error) = initialize_repo_wal(&wal, &slug, &default_branch).await {
-            let _ = self.meta.delete(namespace, name).await;
-            let _ = wal.purge(&slug).await;
+            self.cleanup_failed_repo(namespace, name, &meta.id).await;
+            return Err(error);
+        }
+        if let Err(error) = self.meta.mark_ready(namespace, name, &meta.id).await {
+            self.cleanup_failed_repo(namespace, name, &meta.id).await;
             return Err(error);
         }
         let remote = self.remote(namespace, &meta);
@@ -352,14 +394,18 @@ impl ArtifactsService {
     pub async fn delete_repo(&self, namespace: &str, name: &str) -> Result<Value, ArtifactsError> {
         validate_namespace(namespace)?;
         validate_repo_name(name)?;
-        let existed = self.meta.delete(namespace, name).await?;
-        if existed {
-            let slug = Self::repo_slug(namespace, name);
-            if let Err(error) = self.wal().purge(&slug).await {
-                tracing::warn!(repo = %slug, %error, "artifacts: purge failed after metadata delete");
-            }
+        let Some(claim) = self.meta.claim_delete(namespace, name, None).await? else {
+            return Ok(json!(false));
+        };
+        let slug = Self::repo_slug(namespace, name);
+        if let Err(error) = self.wal().purge(&slug).await {
+            tracing::warn!(repo = %slug, %error, "artifacts: repository purge failed");
+            return Err(ArtifactsError::upstream(format!(
+                "repository purge failed: {error:#}"
+            )));
         }
-        Ok(json!(existed))
+        let removed = self.meta.finish_delete(namespace, name, &claim).await?;
+        Ok(json!(removed))
     }
 
     pub async fn create_token(
@@ -373,6 +419,7 @@ impl ArtifactsService {
         let mut created: Option<CreateTokenResult> = None;
         self.meta
             .update(namespace, name, |meta| {
+                meta.ensure_ready()?;
                 let (record, result) = create_token_record(&scope, ttl)?;
                 meta.tokens.push(record);
                 created = Some(result.clone());
@@ -407,6 +454,7 @@ impl ArtifactsService {
         let mut revoked = false;
         self.meta
             .update(namespace, name, |meta| {
+                meta.ensure_ready()?;
                 revoked = revoke_in_meta(meta, token_or_id)?;
                 Ok(())
             })
@@ -448,15 +496,16 @@ impl ArtifactsService {
         let port = parsed.port_or_known_default().unwrap_or(443);
         let host_for_check = host.trim_start_matches('[').trim_end_matches(']');
         let policy = crate::egress::EgressPolicy::public();
+        let mut pinned_addresses: Option<Vec<std::net::IpAddr>> = None;
         if let Ok(ip) = host_for_check.parse::<std::net::IpAddr>() {
-            if let Err(refusal) = policy.check_endpoint(host_for_check, ip, port).await {
+            if let Err(refusal) = policy.check_public_ip(host_for_check, ip) {
                 return Err(ArtifactsError::invalid_url(format!(
                     "import source must be a public host: {refusal}"
                 )));
             }
         } else {
-            match policy.check_host_all(host_for_check, port).await {
-                Ok(_) => {}
+            match policy.check_public_host(host_for_check).await {
+                Ok(addresses) => pinned_addresses = Some(addresses),
                 Err(crate::egress::HostCheckError::Refused(refusal)) => {
                     return Err(ArtifactsError::invalid_url(format!(
                         "import source must be a public host: {refusal}"
@@ -518,7 +567,25 @@ impl ArtifactsService {
             .map_err(|error| ArtifactsError::internal(format!("temp dir: {error}")))?;
         let bare = temp.path().join("source.git");
         let bare_arg = path_arg(&bare)?;
-        let mut args: Vec<String> = vec!["clone".into(), "--bare".into()];
+        // Git performs its own DNS lookup and follows redirects by default.
+        // Pin libcurl to the addresses the public-only preflight approved,
+        // refuse redirects, and allow only HTTPS for the clone.
+        let mut args: Vec<String> = vec![
+            "-c".into(),
+            "http.followRedirects=false".into(),
+            "-c".into(),
+            "protocol.allow=never".into(),
+            "-c".into(),
+            "protocol.https.allow=always".into(),
+        ];
+        if let Some(addresses) = pinned_addresses.as_deref() {
+            if let Some(pin) = curlopt_resolve(host_for_check, port, addresses) {
+                args.push("-c".into());
+                args.push(format!("http.curloptResolve={pin}"));
+            }
+        }
+        args.push("clone".into());
+        args.push("--bare".into());
         if let Some(branch) = &branch {
             args.push("--branch".into());
             args.push(branch.clone());
@@ -533,7 +600,12 @@ impl ArtifactsService {
         let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
         run_git(
             &arg_refs,
-            &[("GIT_TERMINAL_PROMPT", "0"), ("GIT_CONFIG_NOSYSTEM", "1")],
+            &[
+                ("GIT_TERMINAL_PROMPT", "0"),
+                ("GIT_CONFIG_NOSYSTEM", "1"),
+                ("GIT_CONFIG_GLOBAL", "/dev/null"),
+                ("GIT_ALLOW_PROTOCOL", "https"),
+            ],
             Duration::from_secs(300),
         )
         .await
@@ -551,6 +623,7 @@ impl ArtifactsService {
                 default_branch,
                 source: source_label,
                 bare,
+                pending_status: REPO_STATUS_IMPORTING,
                 failure: ("IMPORT_FAILED", 10301),
             },
         )
@@ -646,6 +719,7 @@ impl ArtifactsService {
                 default_branch,
                 source: source_label,
                 bare: target_bare,
+                pending_status: REPO_STATUS_FORKING,
                 failure: ("FORK_FAILED", 10300),
             },
         )
@@ -664,6 +738,7 @@ impl ArtifactsService {
             default_branch,
             source,
             bare,
+            pending_status,
             failure,
         } = spec;
         validate_branch_name(&default_branch)?;
@@ -679,6 +754,11 @@ impl ArtifactsService {
             last_push_at: None,
             source,
             read_only,
+            status: pending_status.to_string(),
+            pending_since: Some(now_unix()),
+            deleting: false,
+            deleting_at: None,
+            deleting_token: None,
             tokens: vec![token_record],
         };
         self.meta.write_new(namespace, &meta).await?;
@@ -687,17 +767,16 @@ impl ArtifactsService {
         let has_refs = match bare_has_refs(&bare).await {
             Ok(has_refs) => has_refs,
             Err(error) => {
-                let _ = self.meta.delete(namespace, &name).await;
-                let _ = wal.purge(&slug).await;
+                self.cleanup_failed_repo(namespace, &name, &meta.id).await;
                 return Err(error);
             }
         };
         let imported = if has_refs {
-            ryuz_git::import::import_repo(
+            git::import::import_repo(
                 &wal,
                 &slug,
                 &bare,
-                &ryuz_git::import::ImportOptions {
+                &git::import::ImportOptions {
                     verify: true,
                     ..Default::default()
                 },
@@ -711,8 +790,11 @@ impl ArtifactsService {
             initialize_repo_wal(&wal, &slug, &meta.default_branch).await
         };
         if let Err(error) = imported {
-            let _ = self.meta.delete(namespace, &name).await;
-            let _ = wal.purge(&slug).await;
+            self.cleanup_failed_repo(namespace, &name, &meta.id).await;
+            return Err(error);
+        }
+        if let Err(error) = self.meta.mark_ready(namespace, &name, &meta.id).await {
+            self.cleanup_failed_repo(namespace, &name, &meta.id).await;
             return Err(error);
         }
         let remote = self.remote(namespace, &meta);
@@ -1207,11 +1289,26 @@ impl ArtifactsService {
     }
 }
 
+fn curlopt_resolve(host: &str, port: u16, addresses: &[std::net::IpAddr]) -> Option<String> {
+    if addresses.is_empty() {
+        return None;
+    }
+    let addresses = addresses
+        .iter()
+        .map(|ip| match ip {
+            std::net::IpAddr::V4(ip) => ip.to_string(),
+            std::net::IpAddr::V6(ip) => format!("[{ip}]"),
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    Some(format!("+{}:{port}:{addresses}", host.to_ascii_lowercase()))
+}
+
 fn map_clone_error(error: &GitError) -> ArtifactsError {
     let message = error.to_string();
     let lower = message.to_ascii_lowercase();
     if lower.contains("remote branch") && lower.contains("not found") {
-        ArtifactsError::invalid_input(
+        ArtifactsError::branch_not_found(
             "the requested branch does not exist in the source repository",
         )
     } else if lower.contains("authentication failed")
@@ -1240,7 +1337,7 @@ fn map_clone_error(error: &GitError) -> ArtifactsError {
 
 fn map_wal(error: WalError) -> ArtifactsError {
     match error {
-        WalError::Store(ryuz_git::StoreError::NotFound { .. }) => {
+        WalError::Store(git::StoreError::NotFound { .. }) => {
             ArtifactsError::not_found(error.to_string())
         }
         WalError::Git(GitError::InvalidInput(_)) => {
@@ -1330,7 +1427,7 @@ async fn initialize_repo_wal(
             .map_err(map_git)?;
         if let Some((mut manifest, version)) = wal.load_manifest(slug).await.map_err(map_wal)? {
             manifest.head = Some(format!("refs/heads/{default_branch}"));
-            wal.write_manifest(slug, &manifest, ryuz_git::PutMode::Update(version))
+            wal.write_manifest(slug, &manifest, git::PutMode::Update(version))
                 .await
                 .map_err(map_wal)?;
         }
@@ -1802,8 +1899,107 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pending_repository_refuses_reads_delete_and_create_until_ready() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let service = ArtifactsService::new(
+            crate::bucket::Bucket::for_test(),
+            temp.path().join("artifacts"),
+            "http://127.0.0.1".to_string(),
+        );
+        let (record, _) = create_token_record("write", Some(60)).expect("token");
+        let now = now_iso();
+        let pending = RepoMeta {
+            id: super::super::meta::new_repo_id(),
+            name: "demo".into(),
+            description: None,
+            default_branch: "main".into(),
+            created_at: now.clone(),
+            updated_at: now,
+            last_push_at: None,
+            source: None,
+            read_only: false,
+            status: REPO_STATUS_CREATING.to_string(),
+            pending_since: Some(now_unix()),
+            deleting: false,
+            deleting_at: None,
+            deleting_token: None,
+            tokens: vec![record],
+        };
+        service
+            .meta
+            .write_new("default", &pending)
+            .await
+            .expect("write pending repo");
+
+        let error = service
+            .call("default", "get", &json!({"name": "demo"}))
+            .await
+            .expect_err("pending repo must not be readable");
+        assert_eq!(error.code, "CREATE_IN_PROGRESS");
+        let list = service
+            .call("default", "list", &json!({}))
+            .await
+            .expect("list");
+        assert_eq!(list["repos"][0]["status"], "importing");
+        assert_eq!(
+            service
+                .call("default", "delete", &json!({"name": "demo"}))
+                .await
+                .expect("delete pending"),
+            false
+        );
+
+        // A delete tombstone keeps the name reserved until metadata removal,
+        // so a concurrent create cannot reuse the WAL slug during purge.
+        let claim = service
+            .meta
+            .claim_delete("default", "demo", Some(&pending.id))
+            .await
+            .expect("claim pending cleanup")
+            .expect("cleanup claim");
+        let (replacement_record, _) = create_token_record("write", Some(60)).expect("token");
+        let mut replacement = pending.clone();
+        replacement.id = super::super::meta::new_repo_id();
+        replacement.tokens = vec![replacement_record];
+        replacement.status = REPO_STATUS_FORKING.to_string();
+        let error = service
+            .meta
+            .write_new("default", &replacement)
+            .await
+            .expect_err("deleting repo must keep its name reserved");
+        assert_eq!(error.code, "ALREADY_EXISTS");
+        assert!(service
+            .meta
+            .finish_delete("default", "demo", &claim)
+            .await
+            .expect("finish delete"));
+        service
+            .meta
+            .write_new("default", &pending)
+            .await
+            .expect("recreate after tombstone removal");
+        service
+            .meta
+            .mark_ready("default", "demo", &pending.id)
+            .await
+            .expect("mark ready");
+        let got = service
+            .call("default", "get", &json!({"name": "demo"}))
+            .await
+            .expect("ready repo");
+        assert_eq!(got["name"], "demo");
+        assert_eq!(
+            service
+                .call("default", "delete", &json!({"name": "demo"}))
+                .await
+                .expect("delete ready"),
+            true
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn binding_lifecycle_and_git_smart_http_round_trip() {
-        // `ryuz_git` publishes push bundles through `PutBody::File`, which
+        // `git` publishes push bundles through `PutBody::File`, which
         // reads through the injected whole-node filesystem and therefore
         // needs the process execution domain installed.
         let _ = crate::asyncrt::shared_test_runtime();
@@ -2178,6 +2374,8 @@ mod tests {
         for (url, code) in [
             ("http://github.com/example/repo.git", "INVALID_INPUT"),
             ("https://127.0.0.1/example/repo.git", "INVALID_URL"),
+            ("https://10.0.0.1/example/repo.git", "INVALID_URL"),
+            ("https://169.254.169.254/latest/meta-data", "INVALID_URL"),
             (
                 "https://user:secret@github.com/example/repo.git",
                 "REMOTE_AUTH_REQUIRED",
