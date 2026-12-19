@@ -37,6 +37,19 @@ const MAX_TREE_DEPTH: usize = 64;
 /// object must fit comfortably within one isolate's heap. Larger files stay
 /// reachable through Git or `readTree` + streaming clients.
 const MAX_CONTENT_READ_BYTES: u64 = 32 * 1024 * 1024;
+const PENDING_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(60);
+
+struct PendingHeartbeat {
+    task: Option<crate::asyncrt::TaskHandle<()>>,
+}
+
+impl Drop for PendingHeartbeat {
+    fn drop(&mut self) {
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
+}
 
 #[derive(Clone)]
 pub struct ArtifactsHooks {
@@ -263,6 +276,32 @@ impl ArtifactsService {
         Ok(meta)
     }
 
+    /// Keep `pending_since` fresh while a create/import/fork is doing durable
+    /// WAL work so the stale-pending delete recovery cannot interrupt it.
+    fn start_pending_heartbeat(&self, namespace: &str, name: &str, id: &str) -> PendingHeartbeat {
+        let meta = self.meta.clone();
+        let namespace = namespace.to_string();
+        let name = name.to_string();
+        let id = id.to_string();
+        let task = crate::asyncrt::spawn(async move {
+            loop {
+                crate::asyncrt::sleep(PENDING_HEARTBEAT_INTERVAL).await;
+                match meta.touch_pending(&namespace, &name, &id).await {
+                    Ok(true) => {}
+                    Ok(false) => break,
+                    Err(error) => {
+                        tracing::warn!(
+                            repo = %format!("{namespace}/{name}"),
+                            %error,
+                            "artifacts: pending repository heartbeat failed"
+                        );
+                    }
+                }
+            }
+        });
+        PendingHeartbeat { task: Some(task) }
+    }
+
     /// Purge a failed create/import/fork only while its metadata record still
     /// belongs to this operation. A failed cleanup leaves the delete tombstone
     /// for a later public delete to recover after its claim goes stale.
@@ -326,6 +365,7 @@ impl ArtifactsService {
             tokens: vec![token_record],
         };
         self.meta.write_new(namespace, &meta).await?;
+        let _heartbeat = self.start_pending_heartbeat(namespace, name, &meta.id);
         let slug = Self::repo_slug(namespace, name);
         let wal = self.wal();
         if let Err(error) = initialize_repo_wal(&wal, &slug, &default_branch).await {
@@ -762,6 +802,7 @@ impl ArtifactsService {
             tokens: vec![token_record],
         };
         self.meta.write_new(namespace, &meta).await?;
+        let _heartbeat = self.start_pending_heartbeat(namespace, &name, &meta.id);
         let slug = Self::repo_slug(namespace, &name);
         let wal = self.wal();
         let has_refs = match bare_has_refs(&bare).await {
@@ -1930,6 +1971,11 @@ mod tests {
             .write_new("default", &pending)
             .await
             .expect("write pending repo");
+        assert!(service
+            .meta
+            .touch_pending("default", "demo", &pending.id)
+            .await
+            .expect("touch pending"));
 
         let error = service
             .call("default", "get", &json!({"name": "demo"}))
@@ -1983,6 +2029,11 @@ mod tests {
             .mark_ready("default", "demo", &pending.id)
             .await
             .expect("mark ready");
+        assert!(!service
+            .meta
+            .touch_pending("default", "demo", &pending.id)
+            .await
+            .expect("ready repo stops heartbeat"));
         let got = service
             .call("default", "get", &json!({"name": "demo"}))
             .await

@@ -575,8 +575,52 @@ impl ArtifactsMeta {
         ))
     }
 
+    /// Refresh a pending operation's liveness so a public delete does not
+    /// reclaim a long import/fork while it is still running.
+    pub async fn touch_pending(
+        &self,
+        namespace: &str,
+        name: &str,
+        id: &str,
+    ) -> Result<bool, ArtifactsError> {
+        validate_namespace(namespace)?;
+        validate_repo_name(name)?;
+        let key = self.repo_key(namespace, name);
+        for _ in 0..16 {
+            let Some((bytes, version)) = self
+                .bucket
+                .get(&key)
+                .await
+                .map_err(|error| ArtifactsError::internal(format!("{error:#}")))?
+            else {
+                return Ok(false);
+            };
+            let mut meta: RepoMeta = serde_json::from_slice(&bytes).map_err(|error| {
+                ArtifactsError::internal(format!("corrupt repo record: {error}"))
+            })?;
+            if meta.id != id || meta.deleting || meta.status == REPO_STATUS_READY {
+                return Ok(false);
+            }
+            meta.pending_since = Some(now_unix());
+            meta.updated_at = now_iso();
+            let body = serde_json::to_vec(&meta)
+                .map_err(|error| ArtifactsError::internal(error.to_string()))?;
+            match self.bucket.put_cas(&key, body, Some(&version)).await {
+                Ok(Some(_)) => return Ok(true),
+                Ok(None) => continue,
+                Err(error) => return Err(ArtifactsError::internal(format!("{error:#}"))),
+            }
+        }
+        Err(ArtifactsError::internal(
+            "repository metadata changed concurrently; retry",
+        ))
+    }
+
     /// Remove the metadata tombstone owned by `claim`. A stale claim takeover
     /// replaces the token, so an old owner cannot delete the newer deletion.
+    /// The version-checked touch before the unconditional delete closes the
+    /// window where a stale takeover could otherwise replace the tombstone
+    /// between our read and the delete.
     pub async fn finish_delete(
         &self,
         namespace: &str,
@@ -586,7 +630,7 @@ impl ArtifactsMeta {
         validate_namespace(namespace)?;
         validate_repo_name(name)?;
         let key = self.repo_key(namespace, name);
-        let Some((bytes, _)) = self
+        let Some((bytes, version)) = self
             .bucket
             .get(&key)
             .await
@@ -594,13 +638,22 @@ impl ArtifactsMeta {
         else {
             return Ok(false);
         };
-        let meta: RepoMeta = serde_json::from_slice(&bytes)
+        let mut meta: RepoMeta = serde_json::from_slice(&bytes)
             .map_err(|error| ArtifactsError::internal(format!("corrupt repo record: {error}")))?;
         if meta.id != claim.id
             || !meta.deleting
             || meta.deleting_token.as_deref() != Some(claim.token.as_str())
         {
             return Ok(false);
+        }
+        meta.deleting_at = Some(now_unix());
+        meta.updated_at = now_iso();
+        let body = serde_json::to_vec(&meta)
+            .map_err(|error| ArtifactsError::internal(error.to_string()))?;
+        match self.bucket.put_cas(&key, body, Some(&version)).await {
+            Ok(Some(_)) => {}
+            Ok(None) => return Ok(false),
+            Err(error) => return Err(ArtifactsError::internal(format!("{error:#}"))),
         }
         self.bucket
             .delete(&key)
