@@ -31,6 +31,7 @@ use. An unsupported feature that stays silent is a defect.
 | [D1](../services/d1.md) | **Yes** | See the service page |
 | [Workflows](../services/workflows.md) | **Yes** | See the service page |
 | [R2](../services/r2.md) | **Yes** | See the service page |
+| [Artifacts](../services/artifacts.md) | **Partial** | Workers binding and Git smart HTTP; no REST control plane, browser `/content` routes, or namespace control plane |
 | [Cache](../services/cache.md) | **Yes** | Per-node and in-memory; no `fetch()` integration; purge by URL, not by tag |
 | [Workers AI](../services/workers-ai.md) | **Yes** | Service-backed `ai` binding; calls use the proxy wire `POST /ai/<action>` |
 | Vectorize | **No** | Not implemented |
@@ -268,9 +269,11 @@ Known reflection-only differences:
 
 Only the binding types in the [services table](#services) are available.
 The `ai` binding (`run`, `models`, `toMarkdown`), the `send_email` binding
-with `cloudflare:email`'s `EmailMessage`, and the `version_metadata` binding
-are configured in Wrangler JSON; see [Workers AI](../services/workers-ai.md),
-[Email](../services/email.md), and the [configuration section](#wrangler-configuration).
+with `cloudflare:email`'s `EmailMessage`, the `version_metadata` binding, and
+the `artifacts` binding are configured in Wrangler JSON; see
+[Workers AI](../services/workers-ai.md), [Email](../services/email.md),
+[Artifacts](../services/artifacts.md), and the
+[configuration section](#wrangler-configuration).
 
 Every binding method converts its options argument the way workerd does: an
 absent or `null` argument means no options, any object is read for its
@@ -1264,8 +1267,8 @@ The accepted top-level keys:
 - `durable_objects` and `migrations`
 - `assets`, `services`, `triggers`, and `vars`
 - `ai`, `send_email`, and `version_metadata`
-- `d1_databases`, `kv_namespaces`, `queues`, `workflows`, and
-  `r2_buckets`
+- `d1_databases`, `kv_namespaces`, `queues`, `workflows`,
+  `r2_buckets`, and `artifacts`
 - `worker_loaders` and `containers`
 - `define` and `rules`
 - `limits`
@@ -1299,7 +1302,11 @@ allow-lists locally with workerd's `email from ... not allowed` / `email to
 JSON `{ "from", "to": [string], "raw": base64 }`; non-2xx rejects with the
 response's `error`/`message` (as `code`/`message`). `version_metadata` is
 `{ "binding", "id", "tag", "timestamp" }` and exposes `{ id, tag, timestamp }`
-on that binding name.
+on that binding name. `artifacts` is an array of `{ "binding", "namespace" }`
+objects: the binding exposes the Cloudflare Artifacts Workers API over
+repositories stored in the fleet bucket, and authenticated Git smart HTTP is
+served at `/git/<namespace>/<repo>.git`. `remote: true` is refused because
+Cello has no remote Cloudflare Artifacts service; omit it or set it to false.
 
 `define` and `rules` go to the esbuild run. Each `define` value is a
 JavaScript expression, as in Wrangler. A rule `type` must be `Text`,

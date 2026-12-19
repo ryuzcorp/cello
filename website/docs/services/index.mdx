@@ -22,6 +22,7 @@ Support levels:
 | [D1](/services/d1) | **Full** | Shared SQLite databases backed by Durable Object cells, prepared statements, `batch()`, and Wrangler-matched `cello d1` migration CLI. |
 | [KV](/services/kv) | **Full** | Key-value namespaces with TTLs, expiration, metadata, cursor listing, and `cello kv` CLI. |
 | [R2](/services/r2) | **Full** | Object storage bindings (`get`, `put`, `delete`, `head`, `list`, multipart uploads, range & conditional reads) stored under your fleet bucket or external prefix. |
+| [Artifacts](/services/artifacts) | **Partial** | Git repositories stored in your fleet bucket: the Artifacts Workers binding (create, import, fork, tokens, commit/ref/tree/blob/file reads) and authenticated Git smart HTTP. No REST control plane or browser `/content` routes. |
 | [Queues](/services/queues) | **Full** | Durable producer/consumer queues with batching, retries, backoff, and dead-letter queues with redrive. |
 | [Workflows](/services/workflows) | **Full** | Multi-step durable execution with `step.do`, `step.sleep`, `step.sleepUntil`, and `waitForEvent`. |
 | [Cron Triggers](/services/cron-triggers) | **Full** | Cluster-coordinated `scheduled()` triggers that fire once per schedule across the fleet. |
@@ -89,6 +90,9 @@ See [Cloudflare compatibility](/reference/cloudflare-compat) for the complete AP
   </Card>
   <Card title="R2" icon="hard-drive" href="/services/r2">
     S3-style object storage bindings stored under your fleet bucket with streaming reads.
+  </Card>
+  <Card title="Artifacts" icon="git-branch" href="/services/artifacts">
+    Git repositories behind a Workers binding and authenticated Git smart HTTP.
   </Card>
   <Card title="Cache API" icon="gauge" href="/services/cache">
     Standard `caches.default` and named caches scoped per deployment.

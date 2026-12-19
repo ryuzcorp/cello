@@ -1038,6 +1038,7 @@ impl Generation {
                     r2_bindings: Vec::new(),
                     d1_bindings: Vec::new(),
                     kv_bindings: Vec::new(),
+                    artifacts_bindings: Vec::new(),
                     queue_bindings: Vec::new(),
                     queue_consumers: Vec::new(),
                     workflow_bindings: Vec::new(),

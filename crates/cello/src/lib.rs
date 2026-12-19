@@ -49,6 +49,7 @@ impl rand_core::TryRng for OsRng {
 
 impl rand_core::TryCryptoRng for OsRng {}
 pub mod actor;
+pub mod artifacts;
 pub mod cli;
 pub mod container;
 pub mod deploy;

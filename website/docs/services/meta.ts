@@ -12,6 +12,7 @@ export default defineMeta({
     "d1",
     "kv",
     "r2",
+    "artifacts",
     "cache",
     "queues",
     "workflows",

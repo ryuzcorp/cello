@@ -139,6 +139,7 @@ const HARNESS: &str = concat!(
     include_str!("../shims/harness/06_queues_d1.js"),
     include_str!("../shims/harness/07_workflows.js"),
     include_str!("../shims/harness/08_globals_events.js"),
+    include_str!("../shims/harness/09_artifacts.js"),
     include_str!("../shims/services/kv.js")
 );
 
@@ -851,6 +852,7 @@ pub(super) fn build_env(scope: &mut v8::PinScope, config: &WorkerConfig) -> Resu
     let r2_bindings = config.r2_bindings.as_slice();
     let d1_bindings = config.d1_bindings.as_slice();
     let kv_bindings = config.kv_bindings.as_slice();
+    let artifacts_bindings = config.artifacts_bindings.as_slice();
     let queue_bindings = config.queue_bindings.as_slice();
     let workflow_bindings = config.workflow_bindings.as_slice();
     let vars = config.vars.as_slice();
@@ -899,6 +901,12 @@ pub(super) fn build_env(scope: &mut v8::PinScope, config: &WorkerConfig) -> Resu
             lines.push_str(&format!(
                 "e[{:?}] = __cello.__makeD1Database({:?});\n",
                 name, database
+            ));
+        }
+        for (binding, namespace) in artifacts_bindings {
+            lines.push_str(&format!(
+                "e[{:?}] = __cello.__makeArtifactsBinding({:?});\n",
+                binding, namespace
             ));
         }
         for binding in workflow_bindings {

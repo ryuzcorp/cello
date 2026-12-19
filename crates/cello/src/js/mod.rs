@@ -2830,6 +2830,8 @@ pub struct WorkerConfig {
     /// the config's `id` verbatim, and it addresses the namespace's cells; see
     /// [[kv]].
     kv_bindings: Vec<(String, String)>,
+    /// `artifacts`: (environment name, Artifacts namespace).
+    artifacts_bindings: Vec<(String, String)>,
     queue_bindings: Vec<QueueBinding>,
     pub(crate) queue_consumers: Vec<QueueConsumerRegistration>,
     /// This script declared a consumer in its own manifest. The deployment-
@@ -2971,6 +2973,7 @@ impl WorkerConfig {
             r2_bindings,
             d1_bindings,
             kv_bindings,
+            artifacts_bindings,
             queue_bindings,
             queue_consumers,
             workflow_bindings,
@@ -3024,6 +3027,7 @@ impl WorkerConfig {
             r2_bindings,
             d1_bindings,
             kv_bindings,
+            artifacts_bindings,
             queue_bindings,
             queue_consumers,
             declares_queue_consumer,
@@ -8901,6 +8905,7 @@ ops! { OP_NAMES, install_op_functions,
         "__r2_mp_part" => r2_ops::op_r2_mp_part,
         "__r2_mp_complete" => r2_ops::op_r2_mp_complete,
         "__r2_mp_abort" => r2_ops::op_r2_mp_abort,
+        "__artifacts_call" => artifacts_ops::op_artifacts_call,
         "__asset_fetch" => op_asset_fetch,
         "__http_stream_read" => op_http_stream_read,
         "__http_stream_cancel" => op_http_stream_cancel,
@@ -9932,6 +9937,7 @@ fn op_loader_load(
             // ambient bindings are exactly what Code Mode withholds.
             d1_bindings: Vec::new(),
             kv_bindings: Vec::new(),
+            artifacts_bindings: Vec::new(),
             queue_bindings: Vec::new(),
             queue_consumers: Vec::new(),
             workflow_bindings: Vec::new(),
@@ -14191,6 +14197,8 @@ fn op_heap_over_admission_share(
 // `cello r2` writes an object a binding then reads, so the operator command
 // calls the very functions the ops call rather than a second implementation
 // of the object record.
+#[path = "ops/artifacts.rs"]
+mod artifacts_ops;
 #[path = "ops/cache_ops.rs"]
 mod cache_ops;
 #[path = "ops/r2_ops.rs"]
@@ -17184,6 +17192,7 @@ mod bundle_tree_tests {
             r2_bindings: Vec::new(),
             d1_bindings: Vec::new(),
             kv_bindings: Vec::new(),
+            artifacts_bindings: Vec::new(),
             queue_bindings: Vec::new(),
             queue_consumers: Vec::new(),
             workflow_bindings: Vec::new(),
@@ -17493,6 +17502,7 @@ mod code_generation_tests {
             r2_bindings: Vec::new(),
             d1_bindings: Vec::new(),
             kv_bindings: Vec::new(),
+            artifacts_bindings: Vec::new(),
             queue_bindings: Vec::new(),
             queue_consumers: Vec::new(),
             workflow_bindings: Vec::new(),
@@ -18120,6 +18130,7 @@ export function meta() {
                     r2_bindings: Vec::new(),
                     d1_bindings: Vec::new(),
                     kv_bindings: Vec::new(),
+                    artifacts_bindings: Vec::new(),
                     queue_bindings: Vec::new(),
                     queue_consumers: Vec::new(),
                     workflow_bindings: Vec::new(),
@@ -18163,6 +18174,7 @@ export function meta() {
                 r2_bindings: Vec::new(),
                 d1_bindings: Vec::new(),
                 kv_bindings: Vec::new(),
+                artifacts_bindings: Vec::new(),
                 queue_bindings: Vec::new(),
                 queue_consumers: Vec::new(),
                 workflow_bindings: Vec::new(),
@@ -18196,6 +18208,7 @@ export function meta() {
                 r2_bindings: Vec::new(),
                 d1_bindings: Vec::new(),
                 kv_bindings: Vec::new(),
+                artifacts_bindings: Vec::new(),
                 queue_bindings: Vec::new(),
                 queue_consumers: Vec::new(),
                 workflow_bindings: Vec::new(),
@@ -18229,6 +18242,7 @@ export function meta() {
                 r2_bindings: Vec::new(),
                 d1_bindings: Vec::new(),
                 kv_bindings: Vec::new(),
+                artifacts_bindings: Vec::new(),
                 queue_bindings: Vec::new(),
                 queue_consumers: Vec::new(),
                 workflow_bindings: Vec::new(),

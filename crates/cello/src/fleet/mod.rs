@@ -1534,6 +1534,14 @@ async fn load_worker_at_pointer(
             timestamp: binding.get("timestamp")?.as_str()?.to_string(),
         })
     });
+    let artifacts_bindings = bindings(&manifest, "artifacts")
+        .filter_map(|binding| {
+            Some((
+                binding.get("name")?.as_str()?.to_string(),
+                binding.get("namespace")?.as_str()?.to_string(),
+            ))
+        })
+        .collect();
     // The `worker_loaders` key of the deployed config. Every entry becomes a
     // binding of its own, because each loader caches the Workers it loaded.
     let loader_bindings = bindings(&manifest, "worker_loader")
@@ -1598,6 +1606,7 @@ async fn load_worker_at_pointer(
             r2_bindings,
             d1_bindings,
             kv_bindings,
+            artifacts_bindings,
             queue_bindings,
             queue_consumers: manifest.queue_consumers,
             workflow_bindings,

@@ -1,6 +1,6 @@
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
 //
-// Modified by Ryuz Corp (Cello): tenant egress policy; refused-dial test holds its port (0077). Apache-2.0.
+// Modified by Ryuz Corp (Cello): tenant egress policy; refused-dial test holds its port (0077); public-only host check for Artifacts imports. Apache-2.0.
 
 // Tenant egress policy for Worker-initiated outbound connections.
 // It dials sockets and reads the wall clock for its DNS cache, like
@@ -325,6 +325,16 @@ impl EgressPolicy {
 
     pub fn is_open(&self) -> bool {
         self.mode == EgressMode::Open
+    }
+
+    /// A public-only policy with no host, port, or subnet exceptions. Used by
+    /// host-side fetches (such as Artifacts repository imports) that must not
+    /// reach loopback, private, link-local, or metadata endpoints.
+    pub fn public() -> Self {
+        Self {
+            mode: EgressMode::Public,
+            allow: Vec::new(),
+        }
     }
 }
 
@@ -755,6 +765,33 @@ impl EgressPolicy {
             ip,
             reason,
         })
+    }
+
+    /// Resolve a hostname and require every resolved address to pass the
+    /// policy. Unlike `check_host`, a mixed public/private answer is refused
+    /// rather than narrowed to the public subset.
+    pub async fn check_host_all(
+        &self,
+        host: &str,
+        port: u16,
+    ) -> Result<Vec<IpAddr>, HostCheckError> {
+        let addrs = resolve_host(host).await.map_err(HostCheckError::Resolve)?;
+        if self.is_open() {
+            return Ok(addrs);
+        }
+        for &ip in &addrs {
+            if let Some(reason) = denied_reason(ip) {
+                if self.allowlisted(ip, port).await || is_container_ip(ip) {
+                    continue;
+                }
+                return Err(HostCheckError::Refused(EgressRefusal {
+                    host: host.to_string(),
+                    ip,
+                    reason,
+                }));
+            }
+        }
+        Ok(addrs)
     }
 
     /// Resolve a hostname and check every address precisely for this
