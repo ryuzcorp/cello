@@ -80,7 +80,10 @@ pub fn parse(value: Option<&str>) -> anyhow::Result<Option<OperatorToken>> {
         ));
     }
     let bearer = format!("Bearer {value}");
-    let bearer = reqwest::header::HeaderValue::from_str(&bearer)
+    // http 1.6 rejects non-ASCII through `HeaderValue::from_str`, while HTTP
+    // accepts obs-text bytes in field values; build from bytes to keep the
+    // token's wire form byte-identical.
+    let bearer = reqwest::header::HeaderValue::from_bytes(bearer.as_bytes())
         .with_context(|| format!("{ENV_VAR} cannot travel in an Authorization header"))?;
     Ok(Some(OperatorToken { bearer }))
 }
@@ -119,6 +122,17 @@ pub fn authenticate_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn install_crypto_provider() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            // reqwest is built with rustls-no-provider; the binary installs
+            // the ring provider at startup, so unit tests do it here before
+            // constructing a client.
+            #[allow(deprecated)] // rustls 0.23.49 deprecates ring in favor of aws-lc.
+            let _ = rustls::crypto::ring::default_provider().install_default();
+        });
+    }
 
     fn headers(authorization: Option<&str>) -> axum::http::HeaderMap {
         let mut headers = axum::http::HeaderMap::new();
@@ -221,6 +235,7 @@ mod tests {
 
     #[test]
     fn authenticate_with_injects_the_bearer_header() {
+        install_crypto_provider();
         let token = parse(Some("fleet-secret")).expect("parse").expect("token");
         let request = authenticate_with(
             Some(&token),
@@ -239,6 +254,7 @@ mod tests {
 
     #[test]
     fn authenticate_with_without_a_token_sends_no_header() {
+        install_crypto_provider();
         let request =
             authenticate_with(None, reqwest::Client::new().get("http://127.0.0.1:9/state"))
                 .build()

@@ -803,65 +803,47 @@ impl CellJob {
 
 /// Trust the shared tenant roots for `fetch()`: Mozilla's plus the OS store
 /// and `SSL_CERT_FILE`, exactly what worker sockets and outbound WebSockets
-/// verify against (denoland/celld#230). `reqwest` cannot take a
-/// `RootCertStore`, so each cached native anchor is added as a certificate;
-/// an anchor one parser rejects is skipped, as the rustls clients skip what
-/// they cannot add.
-///
-/// The skip must happen before `reqwest` sees the bytes: under `rustls-tls`
-/// `Certificate::from_der` only stores them, and the X.509 parse runs inside
-/// `ClientBuilder::build()`, where one malformed anchor fails every tenant
-/// client at once. Gate on the same parse `root_store()` uses so a bad
-/// anchor costs at most a debug line, never all of `fetch()`.
-fn tenant_anchor(der: &[u8]) -> Option<reqwest::Certificate> {
-    if rustls::RootCertStore::empty()
-        .add(rustls::pki_types::CertificateDer::from(der))
-        .is_err()
-    {
-        tracing::debug!("skipping a native TLS anchor rustls rejects");
-        return None;
-    }
-    reqwest::Certificate::from_der(der).ok()
+/// verify against (denoland/celld#230). reqwest 0.13's built-in rustls
+/// verifier only carries platform roots, so a host whose `SSL_CERT_FILE`
+/// replaces the native store would lose Mozilla's anchors; hand reqwest a
+/// preconfigured config built from the same `RootCertStore` instead.
+fn tenant_tls_config() -> rustls::ClientConfig {
+    let mut config =
+        rustls::ClientConfig::builder_with_provider(crate::tls_roots::crypto_provider())
+            .with_safe_default_protocol_versions()
+            .expect("ring provider supports the default TLS protocol versions")
+            .with_root_certificates(crate::tls_roots::root_store())
+            .with_no_client_auth();
+    // reqwest's preconfigured TLS path does not populate ALPN from its
+    // HttpVersionPref; keep the default http/2 + http/1.1 negotiation.
+    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    config
 }
 
 fn tenant_tls(builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
-    let mut builder = builder;
-    for der in crate::tls_roots::native_der() {
-        if let Some(cert) = tenant_anchor(der) {
-            builder = builder.add_root_certificate(cert);
-        }
-    }
-    builder
+    static CONFIG: std::sync::LazyLock<rustls::ClientConfig> =
+        std::sync::LazyLock::new(tenant_tls_config);
+    builder.tls_backend_preconfigured(CONFIG.clone())
 }
 
 #[cfg(test)]
 mod tenant_tls_tests {
-    use super::tenant_anchor;
+    use super::{tenant_tls, tenant_tls_config};
 
-    fn fixture_ca_der() -> Vec<u8> {
-        const PEM: &str = include_str!("../../testdata/test-ca-230.pem");
-        let mut reader = std::io::BufReader::new(PEM.as_bytes());
-        let cert = rustls_pemfile::certs(&mut reader)
-            .next()
-            .expect("fixture holds a certificate")
-            .expect("fixture certificate parses");
-        cert.to_vec()
-    }
-
-    /// Under `rustls-tls` `Certificate::from_der` stores bytes without
-    /// parsing, so the rustls parse must be the gate: garbage DER never
-    /// reaches `add_root_certificate` (where it would fail `build()` for
-    /// every tenant client at once), while the real anchor still does.
+    /// The tenant `fetch()` client uses the shared root store (Mozilla plus
+    /// the native store) through a preconfigured rustls backend, so setting
+    /// `SSL_CERT_FILE` cannot displace Mozilla's anchors.
     #[test]
-    fn rustls_rejected_anchors_never_reach_reqwest() {
-        assert!(
-            tenant_anchor(b"not-a-certificate").is_none(),
-            "garbage DER must be skipped before add_root_certificate"
+    fn tenant_client_uses_shared_roots_and_http_alpn() {
+        let config = tenant_tls_config();
+        assert!(crate::tls_roots::root_store().roots.len() > 100);
+        assert_eq!(
+            config.alpn_protocols,
+            vec![b"h2".to_vec(), b"http/1.1".to_vec()]
         );
-        assert!(
-            tenant_anchor(&fixture_ca_der()).is_some(),
-            "the fixture anchor must still reach the tenant client"
-        );
+        tenant_tls(reqwest::Client::builder())
+            .build()
+            .expect("tenant client builds with the shared roots");
     }
 }
 
@@ -12733,7 +12715,19 @@ fn op_fetch(
             {
                 continue;
             }
-            rb = rb.header(name, value);
+            // http 1.6 made `HeaderValue::from_str`/`TryFrom<String>` enforce
+            // ASCII, while the wire preserves obs-text bytes. Build the value
+            // from bytes explicitly so non-ASCII cookie/header values survive
+            // the outbound subrequest byte-for-byte.
+            let header_value = match reqwest::header::HeaderValue::from_bytes(value.as_bytes()) {
+                Ok(header_value) => header_value,
+                Err(error) => {
+                    let error = format!("fetch: {error}");
+                    finish(false, None, Some(error.clone()));
+                    return Err(error);
+                }
+            };
+            rb = rb.header(name, header_value);
         }
         if let Some(body) = body {
             rb = match body {

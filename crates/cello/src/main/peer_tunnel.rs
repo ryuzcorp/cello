@@ -511,7 +511,12 @@ fn inner_request(
         {
             continue;
         }
-        inner = inner.header(name.as_str(), value.as_str());
+        // http 1.6 rejects non-ASCII through `HeaderValue::from_str`; peer
+        // forwarding carries the wire bytes (obs-text), so parse from bytes.
+        inner = inner.header(
+            name.as_str(),
+            hyper::header::HeaderValue::from_bytes(value.as_bytes())?,
+        );
     }
     inner = inner.header(SCOPE_HEADER, control.scope.as_str());
     if let Some(name) = &control.name {

@@ -261,6 +261,20 @@ fn rsa_jwk_strict_refusals() {
 }
 
 #[test]
+fn rsa_pss_invalid_salt_length_is_operation_error() {
+    let out = fetch_fixture_path_with_flags(&[], "/rsa-pss-salt");
+    assert_str(&out, &["max"], "OK:128");
+    for key in ["tooLarge", "huge"] {
+        let value = text(&out, &[key]);
+        assert!(
+            value.starts_with("ERR:OperationError:"),
+            "{key} must reject with OperationError, got {value:?}"
+        );
+    }
+    assert_str(&out, &["after"], "OK:128");
+}
+
+#[test]
 fn modern_algorithms_enabled() {
     let out = fetch_fixture(true);
 

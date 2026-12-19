@@ -2640,13 +2640,18 @@
         }
       }
       const slots = _keySlots(key);
-      const result = _extra(operation, {
+      const params = {
         key: Array.from(slots.material?.bytes || []),
         data: Array.from(bytes),
         // RSA carries its hash on the key; the others ignore the field.
         hash: _hashName(slots.algorithm?.hash),
         saltLength: Number(algorithm?.saltLength),
-      });
+      };
+      // Web Crypto reports an unusable RSA-PSS salt length as an
+      // OperationError; the host op rejects it before touching the encoder.
+      const result = name === "RSA-PSS"
+        ? _extraDom(operation, params, "OperationError")
+        : _extra(operation, params);
       return Uint8Array.from(result.bytes).buffer;
     }
 

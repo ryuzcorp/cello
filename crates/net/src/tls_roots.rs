@@ -114,10 +114,17 @@ mod tests {
     fn child() {
         use std::io::Write as _;
         let found = load_native_der().contains(&test_ca_der());
+        // A private SSL_CERT_FILE must not displace Mozilla's compiled-in
+        // anchors from the shared store.
+        let mozilla = root_store().roots.len() > 100;
         // Start on a fresh line: libtest prints `test <name> ... ` with no
         // trailing newline before the test runs, so without this the
         // report would share that line (notably with RUST_TEST_THREADS=1).
-        writeln!(std::io::stdout().lock(), "\nready found={found}").expect("report to the parent");
+        writeln!(
+            std::io::stdout().lock(),
+            "\nready found={found} mozilla={mozilla}"
+        )
+        .expect("report to the parent");
     }
 
     /// The parent half: point a child at the fixture CA without touching
@@ -153,8 +160,8 @@ mod tests {
             if let Some(start) = line.find("ready ") {
                 assert_eq!(
                     line[start + "ready ".len()..].trim(),
-                    "found=true",
-                    "the loader must surface the SSL_CERT_FILE anchor"
+                    "found=true mozilla=true",
+                    "the shared store must keep the SSL_CERT_FILE anchor and Mozilla roots"
                 );
                 break;
             }

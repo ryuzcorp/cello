@@ -71,6 +71,27 @@ fn rsa_jwk_encode(value: &rsa::BoxedUint) -> String {
 
 const RSA_MAX_MODULUS_BITS: usize = 16384;
 
+fn rsa_pss_salt_len(args: &serde_json::Value) -> Result<usize> {
+    let raw = args
+        .get("saltLength")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    usize::try_from(raw).map_err(|_| anyhow!("RSA-PSS salt length is too large"))
+}
+
+fn rsa_pss_validate_salt_len(modulus_bits: usize, hash_len: usize, salt_len: usize) -> Result<()> {
+    let em_len = modulus_bits.saturating_sub(1).div_ceil(8);
+    let max = em_len
+        .checked_sub(hash_len + 2)
+        .ok_or_else(|| anyhow!("RSA key is too small for RSA-PSS with this hash"))?;
+    if salt_len > max {
+        return Err(anyhow!(
+            "RSA-PSS salt length exceeds the maximum for this key and hash"
+        ));
+    }
+    Ok(())
+}
+
 fn verify_rsa_algorithm_id(algorithm: &rsa::pkcs8::AlgorithmIdentifierRef<'_>) -> Result<()> {
     algorithm.assert_algorithm_oid(RSA_ENCRYPTION_OID)?;
     if algorithm.parameters_any()? != rsa::pkcs8::der::asn1::Null.into() {
@@ -1167,29 +1188,31 @@ fn crypto_operation(operation: &str, args: &serde_json::Value) -> Result<serde_j
         "rsa-pss-sign" => {
             use rsa::signature::RandomizedSigner;
             use rsa::signature::SignatureEncoding;
+            use rsa::traits::PublicKeyParts;
             let key = crypto_bytes(args, "key")?;
             let data = crypto_bytes(args, "data")?;
-            let salt_len = args
-                .get("saltLength")
-                .and_then(serde_json::Value::as_u64)
-                .unwrap_or(0) as usize;
+            let salt_len = rsa_pss_salt_len(args)?;
             let hash = args
                 .get("hash")
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or("SHA-256");
             let key =
                 rsa_private_key_from_pkcs8(&key).map_err(|_| anyhow!("invalid RSA private key"))?;
+            let modulus_bits = key.n().as_ref().bit_width_vartime() as usize;
             macro_rules! sign {
-                ($hash:ty) => {
-                    rsa::pss::SigningKey::<$hash>::new_with_salt_len(key, salt_len)
-                        .sign_with_rng(&mut crate::OsRng, &data)
+                ($hash:ty, $hash_len:expr) => {{
+                    rsa_pss_validate_salt_len(modulus_bits, $hash_len, salt_len)?;
+                    let signing = rsa::pss::SigningKey::<$hash>::new_with_salt_len(key, salt_len);
+                    signing
+                        .try_sign_with_rng(&mut crate::OsRng, &data)
+                        .map_err(|_| anyhow!("RSA-PSS signing failed"))?
                         .to_vec()
-                };
+                }};
             }
             let bytes = match hash {
-                "SHA-256" => sign!(sha2::Sha256),
-                "SHA-384" => sign!(sha2::Sha384),
-                "SHA-512" => sign!(sha2::Sha512),
+                "SHA-256" => sign!(sha2::Sha256, 32),
+                "SHA-384" => sign!(sha2::Sha384, 48),
+                "SHA-512" => sign!(sha2::Sha512, 64),
                 other => return Err(anyhow!("unsupported RSA sign hash {other}")),
             };
             Ok(serde_json::json!({ "bytes": bytes }))
@@ -1207,7 +1230,8 @@ fn crypto_operation(operation: &str, args: &serde_json::Value) -> Result<serde_j
             let salt_len = args
                 .get("saltLength")
                 .and_then(serde_json::Value::as_u64)
-                .unwrap_or(0) as usize;
+                .unwrap_or(0);
+            let salt_len = usize::try_from(salt_len).unwrap_or(usize::MAX);
             let key =
                 rsa_public_key_from_spki(&key).map_err(|_| anyhow!("invalid RSA SPKI key"))?;
             macro_rules! verify {

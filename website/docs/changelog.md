@@ -1,7 +1,17 @@
 ---
 title: Changelog
-description: What shipped in each Cello release, from v0.6.3-ryuzcorp.4 to v0.5.1.
+description: What shipped in each Cello release, from v0.6.3-ryuzcorp.4 to v0.5.2.
 ---
+
+## v0.5.2
+
+0.5.2 is a dependency-refresh release: the direct Rust dependencies and website docs toolchain are upgraded to current compatible releases, resolving all 27 open Dependabot alerts. No configuration key, stored manifest field, storage format, or wire protocol changes; the engine manifest is re-stamped to `cello_version: "0.5.2"`.
+
+### Dependencies and security
+
+- **RSA 0.10 / Marvin timing advisory.** Upgraded `rsa` 0.9 → 0.10 (fixes GHSA-c38w-74pg-36hr / CVE-2023-49092), moving RSA arithmetic to `crypto-bigint`; removed the obsolete `num-bigint-dig` profile entries. Node/WebCrypto RSA key generation, JWK/DER import-export, signing and OAEP behavior is preserved.
+- **Rust workspace refresh.** Latest stable releases across the workspace, including RustCrypto (`aes`/`aes-gcm`/`cbc`/`ctr`/`ghash`, `chacha20poly1305`, `ed25519-dalek` 3, `dsa` 0.7, `p256`/`p384`/`p521` 0.14, `x25519-dalek` 3, `pkcs8` 0.11, `sha2` 0.11), `rand` 0.10, `reqwest` 0.13, `axum` 0.8, `rusqlite` 0.44, `object_store` 0.14, `parquet` 60, `v8` 158.1, `tikv-jemallocator` 0.8, `urlpattern` 0.6, and the remaining workspace and transitive lock entries.
+- **Website/docs dependencies.** Bumped `@fontsource-variable/geist`/`geist-mono` 5.3.1, `coatx` 0.1.0-beta.3, and `blume` 2.3.2; regenerated `package-lock.json` with minimal overrides for transitive `postcss-selector-parser`, `path-to-regexp`, `css-what` and `tar`. Babel stays on 7.x because `@stylexjs/babel-plugin@0.19.2` is built against Babel 7. Resolves the 26 website dev advisories; `npm audit` is clean.
 
 ## v0.5.1
 

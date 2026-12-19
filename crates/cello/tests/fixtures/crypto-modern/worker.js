@@ -187,6 +187,22 @@ export default {
           new Uint8Array([1]))),
       });
     }
+    if (url.pathname === "/rsa-pss-salt") {
+      const pair = await crypto.subtle.generateKey(
+        { name: "RSA-PSS", modulusLength: 1024,
+          publicExponent: new Uint8Array([1, 0, 1]), hash: "SHA-256" },
+        false, ["sign", "verify"]);
+      const sign = (saltLength) => crypto.subtle.sign(
+        { name: "RSA-PSS", saltLength }, pair.privateKey,
+        new Uint8Array([1, 2, 3]));
+      const out = {
+        max: await attempt(async () => (await sign(94)).byteLength),
+        tooLarge: await attempt(() => sign(95)),
+        huge: await attempt(() => sign(Number.MAX_SAFE_INTEGER)),
+      };
+      out.after = await attempt(async () => (await sign(32)).byteLength);
+      return Response.json(out);
+    }
     const out = {};
     const modern = typeof crypto.subtle.encapsulateBits === "function";
     out.flags = {
