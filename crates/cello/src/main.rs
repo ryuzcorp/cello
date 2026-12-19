@@ -3677,6 +3677,32 @@ async fn internal_log(request: Request<Incoming>, app: AppHandle, path: String) 
     }
 }
 
+/// Install the node's Artifacts service on the fleet bucket. The Git mirrors
+/// live under the node's data directory; repository metadata, tokens and WAL
+/// objects live in the bucket so every node sees the same repositories.
+fn install_artifacts(client: &cello::bucket::Bucket, data_dir: &std::path::Path, listen: &str) {
+    let public_url = std::env::var("CELLO_ARTIFACTS_URL")
+        .or_else(|_| std::env::var("CELLO_PUBLIC_URL"))
+        .unwrap_or_else(|_| format!("http://{listen}"));
+    let service = cello::artifacts::ArtifactsService::new(
+        client.clone(),
+        data_dir.join("artifacts"),
+        public_url,
+    );
+    cello::artifacts::install_service(service);
+}
+
+/// `BINDING=namespace` pairs for the local-script Artifacts binding.
+fn local_artifacts_bindings() -> Vec<(String, String)> {
+    std::env::var("CELLO_LOCAL_ARTIFACTS_BINDINGS")
+        .unwrap_or_default()
+        .split(',')
+        .filter_map(|value| value.split_once('='))
+        .map(|(name, namespace)| (name.trim().to_string(), namespace.trim().to_string()))
+        .filter(|(name, namespace)| !name.is_empty() && !namespace.is_empty())
+        .collect()
+}
+
 async fn handle_public(
     request: Request<Incoming>,
     app: AppHandle,
@@ -3717,6 +3743,10 @@ async fn handle_public(
             response(StatusCode::OK, "{\"ok\":true}")
         }
         "/.well-known/cello/health" => response(StatusCode::SERVICE_UNAVAILABLE, "{\"ok\":false}"),
+        _ if path.starts_with("/git/") => match cello::artifacts::serve_git(request).await {
+            Some(response) => asset_response(response),
+            None => response(StatusCode::NOT_FOUND, "{\"error\":\"not_found\"}"),
+        },
         _ if app.runtime.is_some() => handle_ingress(request, app, connection).await,
         _ => response(StatusCode::NOT_FOUND, "{\"error\":\"not_found\"}"),
     };
@@ -4774,6 +4804,7 @@ async fn async_main(
             // rather than providing it, so a binding gets the store the node
             // already holds credentials for instead of a second one.
             cello::js::set_r2_store(client.clone());
+            install_artifacts(&client, &data_dir, &listen);
             // Cello treats replication as a node service, not as a property
             // of today's manifest. Start it even for a stateless deployment
             // so a later deployment can introduce cells without changing the
@@ -4944,6 +4975,7 @@ async fn async_main(
                 r2_bindings,
                 d1_bindings,
                 kv_bindings,
+                artifacts_bindings: local_artifacts_bindings(),
                 queue_bindings,
                 queue_consumers: Vec::new(),
                 workflow_bindings,
@@ -4967,6 +4999,7 @@ async fn async_main(
                     flusher: wake.clone(),
                 });
                 cello::js::set_r2_store(client.clone());
+                install_artifacts(&client, &data_dir, &listen);
                 let bucket_ownership = Arc::new(
                     BucketOwnership::new(
                         client.clone(),

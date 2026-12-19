@@ -126,6 +126,7 @@ pub const SUPPORTED_DEPLOYMENT_FEATURES: &[&str] = &[
     FEATURE_SEND_EMAIL_V1,
     FEATURE_VERSION_METADATA_V1,
     FEATURE_SUBREQUESTS_V1,
+    FEATURE_ARTIFACTS_V1,
 ];
 
 pub const FEATURE_ASSETS_V1: &str = "assets-v1";
@@ -189,6 +190,11 @@ pub const FEATURE_VERSION_METADATA_V1: &str = "version-metadata-v1";
 /// A deployment with `limits.subrequests`. Required because an older node
 /// would ignore the key and serve with no subrequest cap.
 pub const FEATURE_SUBREQUESTS_V1: &str = "subrequests-v1";
+
+/// Workers binding for Cello's Cloudflare Artifacts-compatible service.
+/// A manifest that declares an `artifacts` binding needs a node that owns the
+/// service and its `ryuz_git` Git backend; older nodes must reject it up front.
+pub const FEATURE_ARTIFACTS_V1: &str = "artifacts-v1";
 
 pub const QUEUE_CONSUMER_ATTACHMENT_SCHEMA_VERSION: u32 = 1;
 

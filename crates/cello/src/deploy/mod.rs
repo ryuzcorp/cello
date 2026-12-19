@@ -18,11 +18,11 @@ use crate::note;
 use crate::protocol::{
     asset_blob_key, AssetConfig, AssetEntry, AssetIndex, AssetManifestRef, ComponentRef,
     DeployPointer, Manifest, ModuleKind, ModuleRef, QueueConsumerAttachment, QueueConsumerConfig,
-    QueueConsumerDeployment, Rollout, RunWorkerFirst, FEATURE_AI_V1, FEATURE_ASSETS_V1,
-    FEATURE_CONTAINERS_V1, FEATURE_CRON_V1, FEATURE_D1_V1, FEATURE_KV_V1, FEATURE_QUEUES_V1,
-    FEATURE_R2_V1, FEATURE_SECRET_TEXT_V1, FEATURE_SEND_EMAIL_V1, FEATURE_SQLITE_VEC_V1,
-    FEATURE_SUBREQUESTS_V1, FEATURE_VERSION_METADATA_V1, FEATURE_WASM_V1, FEATURE_WORKFLOWS_V1,
-    QUEUE_CONSUMER_ATTACHMENT_SCHEMA_VERSION,
+    QueueConsumerDeployment, Rollout, RunWorkerFirst, FEATURE_AI_V1, FEATURE_ARTIFACTS_V1,
+    FEATURE_ASSETS_V1, FEATURE_CONTAINERS_V1, FEATURE_CRON_V1, FEATURE_D1_V1, FEATURE_KV_V1,
+    FEATURE_QUEUES_V1, FEATURE_R2_V1, FEATURE_SECRET_TEXT_V1, FEATURE_SEND_EMAIL_V1,
+    FEATURE_SQLITE_VEC_V1, FEATURE_SUBREQUESTS_V1, FEATURE_VERSION_METADATA_V1, FEATURE_WASM_V1,
+    FEATURE_WORKFLOWS_V1, QUEUE_CONSUMER_ATTACHMENT_SCHEMA_VERSION,
 };
 use anyhow::{anyhow, bail, Context};
 use flate2::write::GzEncoder;
@@ -61,6 +61,7 @@ const SUPPORTED_KEYS: &[&str] = &[
     "queues",
     "workflows",
     "r2_buckets",
+    "artifacts",
     "worker_loaders",
     "containers",
     "limits",
@@ -2155,6 +2156,9 @@ fn build_inner_with_snapshot(
             }
             if has_binding_kind("version_metadata") {
                 features.push(FEATURE_VERSION_METADATA_V1.to_string());
+            }
+            if has_binding_kind("artifacts") {
+                features.push(FEATURE_ARTIFACTS_V1.to_string());
             }
             if project
                 .metadata
@@ -5183,6 +5187,51 @@ fn read_project_source(
             "bucket_name": bucket_name,
         }));
     }
+    // Cloudflare Artifacts: repositories live in Cello's Artifacts service on
+    // the fleet bucket, with Git smart HTTP served from the deployment origin.
+    let artifacts = match object.get("artifacts") {
+        None => &[][..],
+        Some(Value::Array(entries)) => entries.as_slice(),
+        Some(_) => bail!("config `artifacts` must be an array"),
+    };
+    for entry in artifacts {
+        let Value::Object(entry) = entry else {
+            bail!("artifacts binding must be an object");
+        };
+        if let Some(key) = entry
+            .keys()
+            .find(|key| !matches!(key.as_str(), "binding" | "namespace" | "remote"))
+        {
+            bail!("config `artifacts` declares `{key}`, which cello does not model");
+        }
+        let binding = entry
+            .get("binding")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow!("artifacts binding has no `binding`"))?;
+        if !valid_binding(binding) {
+            bail!("invalid artifacts binding name: {binding:?}");
+        }
+        let namespace = entry
+            .get("namespace")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow!("artifacts binding {binding} has no `namespace`"))?;
+        crate::artifacts::meta::validate_namespace(namespace)
+            .map_err(|error| anyhow!("artifacts binding {binding}: {error}"))?;
+        if entry
+            .get("remote")
+            .is_some_and(|remote| remote != &Value::Bool(false))
+        {
+            bail!(
+                "artifacts binding {binding} sets `remote`, but Cello serves Artifacts locally \
+                 from the deployment origin; remove `remote` or set it to false"
+            );
+        }
+        bindings.push(json!({
+            "type": "artifacts",
+            "name": binding,
+            "namespace": namespace,
+        }));
+    }
     // `worker_loaders` is how a Dynamic Workers project asks for a Worker
     // Loader. workerd declares the loaders in a `List(Binding)`, so a config
     // can name more than one, and each one holds its own cache of the Workers
@@ -5368,6 +5417,7 @@ fn read_project_source(
             || has_ai
             || has_send_email
             || has_version_metadata
+            || !artifacts.is_empty()
             || !r2_binding_names.is_empty()
             || !worker_loaders.is_empty())
     {

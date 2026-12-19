@@ -32,6 +32,7 @@ Telemetry variables (`CELLO_OTEL*`, `OTEL_*`) live on the [telemetry](../guides/
 | `CELLO_UNSAFE_PUBLIC_ADVERTISE` | `0` | Set to `1` to permit a literal public IP in `CELLO_ADVERTISE`. It does not resolve a DNS name or restrict the internal listener. |
 | `CELLO_OPERATOR_TOKEN` | unset | A bearer token the whole fleet shares. When set, every internal-listener route requires `Authorization: Bearer <token>` and answers 401 without it. Set but empty: the node refuses to start. |
 | `CELLO_TRUST_FORWARDED_HEADERS` | `0` | Set to `1` to trust `X-Forwarded-Host` and `X-Forwarded-Proto`. Same as `--trust-forwarded-headers`. |
+| `CELLO_ARTIFACTS_URL` | `http://<public listener>` | The public origin placed in Artifacts repository `remote` URLs. Set it behind a reverse proxy or TLS terminator; `CELLO_PUBLIC_URL` is also accepted. |
 | `CELLO_NODE` | generated, pinned to `node-id` in the data dir | An explicit node-session ID: 1 to 128 ASCII letters, numbers, dots, dashes, or underscores, but not `.` or `..`. |
 | `CELLO_WATCH` | platform temp dir | The local work directory for SQLite and replication. Set it to a persistent directory to keep the node ID across restarts. |
 | `CELLO_ESBUILD` | `esbuild` on `PATH` | The path of the esbuild executable: the self-contained release binary, since on Linux it runs with reads confined to the project and its read roots. |

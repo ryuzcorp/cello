@@ -63,6 +63,80 @@ mod deploy_tests {
         }
     }
 
+    #[test]
+    fn artifacts_binding_parses_and_gates_the_deployment_feature() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("wrangler.json");
+        std::fs::write(
+            &config,
+            r#"{
+              "name": "artifacts-app",
+              "main": "index.js",
+              "no_bundle": true,
+              "compatibility_date": "2026-01-01",
+              "artifacts": [
+                { "binding": "ARTIFACTS", "namespace": "default" }
+              ]
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("index.js"),
+            "export default { fetch() { return new Response('ok'); } }",
+        )
+        .unwrap();
+        let project = read_project(&config, dir.path(), &VarOverrides::None, false)
+            .expect("artifacts config parses");
+        assert!(secret_binding(&project, "ARTIFACTS", "artifacts").is_some());
+        let built = build(&plain_deploy_options(&config)).expect("artifacts build");
+        assert!(built
+            .manifest
+            .required_features
+            .iter()
+            .any(|feature| feature == FEATURE_ARTIFACTS_V1));
+
+        std::fs::write(
+            &config,
+            r#"{
+              "name": "artifacts-app",
+              "main": "index.js",
+              "no_bundle": true,
+              "compatibility_date": "2026-01-01",
+              "artifacts": [
+                { "binding": "ARTIFACTS", "namespace": "default", "remote": true }
+              ]
+            }"#,
+        )
+        .unwrap();
+        let error = match read_project(&config, dir.path(), &VarOverrides::None, false) {
+            Ok(_) => panic!("remote Artifacts bindings are refused"),
+            Err(error) => error,
+        };
+        assert!(format!("{error:#}").contains("remote"), "{error:#}");
+
+        std::fs::write(
+            &config,
+            r#"{
+              "name": "artifacts-app",
+              "main": "index.js",
+              "no_bundle": true,
+              "compatibility_date": "2026-01-01",
+              "artifacts": [
+                { "binding": "ARTIFACTS", "namespace": "bad/namespace" }
+              ]
+            }"#,
+        )
+        .unwrap();
+        let error = match read_project(&config, dir.path(), &VarOverrides::None, false) {
+            Ok(_) => panic!("invalid Artifacts namespaces are refused"),
+            Err(error) => error,
+        };
+        assert!(
+            format!("{error:#}").contains("invalid Artifacts namespace"),
+            "{error:#}"
+        );
+    }
+
     fn deploy_secrets_project(dir: &Path, extra_config: &str) -> PathBuf {
         std::fs::write(
             dir.join("wrangler.json"),

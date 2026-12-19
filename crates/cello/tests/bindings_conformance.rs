@@ -75,6 +75,73 @@ export default {
       return Response.json({ received: body });
     }
     if (path === "/helper") return Response.json({ ok: true });
+    if (path === "/artifacts") {
+      const created = await env.ARTIFACTS.create("bindings-demo", {
+        description: "binding test",
+        setDefaultBranch: "main",
+      });
+      using repo = await env.ARTIFACTS.get("bindings-demo");
+      const info = await repo.info();
+      const token = await repo.createToken("read", 3600);
+      const listed = await env.ARTIFACTS.list({ limit: 10 });
+      const duplicate = await capture(() =>
+        env.ARTIFACTS.create("bindings-demo"),
+      );
+      const missing = await capture(() =>
+        env.ARTIFACTS.get("missing-repo"),
+      );
+      const refs = await repo.listRefs();
+      const tree = await repo.readTree({ ref: "main" });
+      const deleted = await env.ARTIFACTS.delete("bindings-demo");
+      return Response.json({
+        created: {
+          name: created.name,
+          defaultBranch: created.defaultBranch,
+          remote: created.remote,
+          hasToken: created.token.startsWith("art_v2_x_"),
+        },
+        info: {
+          name: info.name,
+          defaultBranch: info.defaultBranch,
+          description: info.description,
+          remote: info.remote,
+        },
+        token: {
+          scope: token.scope,
+          hasPlaintext: token.plaintext.startsWith("art_v2_x_"),
+          hasExpiresAt: typeof token.expiresAt === "string",
+        },
+        listed: {
+          total: listed.total,
+          hasReady: listed.repos.some(
+            (repo) => repo.name === "bindings-demo" && repo.status === "ready",
+          ),
+        },
+        duplicate: { code: duplicate.code },
+        missing: { code: missing.code },
+        refs: refs.head.target,
+        refsCount: refs.refs.length,
+        tree,
+        deleted,
+      });
+    }
+    if (path === "/artifacts-git-create") {
+      const created = await env.ARTIFACTS.create("bindings-git-demo");
+      return Response.json({
+        name: created.name,
+        token: created.token,
+        remote: created.remote,
+      });
+    }
+    if (path === "/artifacts-git-check") {
+      using repo = await env.ARTIFACTS.get("bindings-git-demo");
+      const log = await repo.log({ ref: "main" });
+      const file = await repo.readFile({ ref: "main", path: "hello.txt" });
+      const refs = await repo.listRefs();
+      const fileText = file === null ? null : await file.text();
+      const deleted = await env.ARTIFACTS.delete("bindings-git-demo");
+      return Response.json({ log, fileText, refs, deleted });
+    }
     if (path === "/email") {
       const message = new EmailMessage(
         "from@example.com",
@@ -268,6 +335,9 @@ fn ai_email_metadata_and_subrequest_bindings() {
             "tag": "tag-1",
             "timestamp": "2026-12-17T00:00:00Z"
         },
+        "artifacts": [
+            { "binding": "ARTIFACTS", "namespace": "default" }
+        ],
         "durable_objects": {
             "bindings": [{ "name": "OBJECT", "class_name": "Counter" }]
         },
@@ -326,6 +396,82 @@ fn ai_email_metadata_and_subrequest_bindings() {
     assert_eq!(email["serviceError"]["message"], "recipient declined");
     assert_eq!(email["serviceError"]["code"], "E_RECIPIENT_NOT_ALLOWED");
     assert_eq!(email["serviceError"]["status"], 403);
+
+    let artifacts = get_json(&server, "/artifacts");
+    assert_eq!(artifacts["created"]["name"], "bindings-demo");
+    assert_eq!(artifacts["created"]["defaultBranch"], "main");
+    assert_eq!(artifacts["created"]["hasToken"], true);
+    assert!(artifacts["created"]["remote"]
+        .as_str()
+        .is_some_and(|remote| remote.ends_with("/git/default/bindings-demo.git")));
+    assert_eq!(artifacts["info"]["name"], "bindings-demo");
+    assert_eq!(artifacts["info"]["description"], "binding test");
+    assert_eq!(artifacts["info"]["remote"], artifacts["created"]["remote"]);
+    assert_eq!(artifacts["token"]["scope"], "read");
+    assert_eq!(artifacts["token"]["hasPlaintext"], true);
+    assert_eq!(artifacts["token"]["hasExpiresAt"], true);
+    assert_eq!(artifacts["listed"]["total"], 1);
+    assert_eq!(artifacts["listed"]["hasReady"], true);
+    assert_eq!(artifacts["duplicate"]["code"], "ALREADY_EXISTS");
+    assert_eq!(artifacts["missing"]["code"], "NOT_FOUND");
+    assert_eq!(artifacts["refs"], "refs/heads/main");
+    assert_eq!(artifacts["refsCount"], 0);
+    assert!(artifacts["tree"].is_null());
+    assert_eq!(artifacts["deleted"], true);
+
+    // The Artifacts binding's remote URL must serve Git smart HTTP from the
+    // node's public ingress, not just from the in-process router.
+    let created = get_json(&server, "/artifacts-git-create");
+    let token = created["token"].as_str().expect("git token").to_string();
+    let remote = created["remote"].as_str().expect("git remote").to_string();
+    assert!(
+        remote.contains("/git/default/bindings-git-demo.git"),
+        "{remote}"
+    );
+    let remote_path = remote
+        .split_once("://")
+        .and_then(|(_, rest)| rest.split_once('/'))
+        .map(|(_, path)| path)
+        .expect("remote has a path");
+    let local_remote = format!("http://127.0.0.1:{}/{remote_path}", server.port());
+    let git_work = tempfile::TempDir::new().expect("git workdir");
+    let git = |args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .current_dir(git_work.path())
+            .args(args)
+            .output()
+            .expect("run git");
+        assert!(
+            output.status.success(),
+            "git {args:?} failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    git(&["init", "-b", "main"]);
+    std::fs::write(git_work.path().join("hello.txt"), "from git\n").unwrap();
+    git(&["add", "hello.txt"]);
+    git(&[
+        "-c",
+        "user.name=Binding Test",
+        "-c",
+        "user.email=test@example.com",
+        "commit",
+        "-m",
+        "binding git commit",
+    ]);
+    git(&["remote", "add", "origin", &local_remote]);
+    let auth = format!("http.extraHeader=Authorization: Bearer {token}");
+    git(&["-c", &auth, "push", "origin", "main"]);
+
+    let checked = get_json(&server, "/artifacts-git-check");
+    assert_eq!(checked["fileText"], "from git\n");
+    assert_eq!(checked["log"].as_array().unwrap().len(), 1);
+    assert_eq!(checked["log"][0]["message"], "binding git commit");
+    assert_eq!(checked["refs"]["head"]["target"], "refs/heads/main");
+    assert_eq!(checked["refs"]["head"]["hash"], checked["log"][0]["hash"]);
+    assert_eq!(checked["refs"]["refs"][0]["shortName"], "main");
+    assert_eq!(checked["deleted"], true);
 
     let ai = get_json(&server, "/ai");
     assert_eq!(
