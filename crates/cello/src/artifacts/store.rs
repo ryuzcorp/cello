@@ -1,6 +1,6 @@
 // Copyright 2026 Ryuz Corp. Apache-2.0 license.
 
-//! `ryuz_git::ObjectStore` adapter over Cello's fleet `Bucket`.
+//! `git::ObjectStore` adapter over Cello's fleet `Bucket`.
 //!
 //! The WAL needs conditional writes, a cheap versioned read/head path, range
 //! reads, and prefix listings. Cello's bucket already provides each primitive
@@ -13,7 +13,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use futures_util::stream;
 use futures_util::StreamExt as _;
-use ryuz_git::store::{
+use git::store::{
     BoxStream, ByteStream, GetOptions, GetResult, ObjectMeta, ObjectStore, PutBody, PutMode,
     PutOptions, StoreError, Version,
 };
@@ -132,18 +132,36 @@ impl ObjectStore for BucketStore {
         let size = u64::try_from(bytes.len()).unwrap_or_default();
         let token = match opts.mode {
             PutMode::Overwrite => {
-                self.bucket
-                    .put(key, bytes)
-                    .await
-                    .map_err(|error| store_error("artifacts put", error))?;
-                self.bucket
-                    .head(key)
-                    .await
-                    .map_err(|error| store_error("artifacts put head", error))?
-                    .map(|(_, token)| token)
-                    .ok_or_else(|| {
-                        StoreError::Other(anyhow::anyhow!("artifacts put left no object {key}"))
-                    })?
+                // The bucket's unconditional PUT does not return a version;
+                // a post-put HEAD can race another overwriter. Loop on CAS so
+                // the returned version is the one this write produced.
+                let mut written = None;
+                for _ in 0..16 {
+                    let current = self
+                        .bucket
+                        .head(key)
+                        .await
+                        .map_err(|error| store_error("artifacts put head", error))?
+                        .map(|(_, token)| token);
+                    let expected = current.as_deref();
+                    match self
+                        .bucket
+                        .put_cas(key, bytes.clone(), expected)
+                        .await
+                        .map_err(|error| store_error("artifacts put", error))?
+                    {
+                        Some(token) => {
+                            written = Some(token);
+                            break;
+                        }
+                        None => continue,
+                    }
+                }
+                written.ok_or_else(|| {
+                    StoreError::Other(anyhow::anyhow!(
+                        "artifacts overwrite contended repeatedly for {key}"
+                    ))
+                })?
             }
             PutMode::Create => match self
                 .bucket
@@ -192,16 +210,39 @@ impl ObjectStore for BucketStore {
 
     async fn delete(&self, key: &str, if_version: Option<Version>) -> Result<(), StoreError> {
         if let Some(expected) = if_version {
-            let Some((_, current)) = self
+            // object_store has no conditional delete. Fence the expected
+            // version with a CAS tombstone first so an update holding the old
+            // version cannot land before the delete, then remove the key; a
+            // crash between the two leaves an invalid record for readers.
+            match self
                 .bucket
-                .head(key)
+                .put_cas(
+                    key,
+                    Bytes::from_static(br#"{"cello":"deleted"}"#),
+                    Some(expected.as_str()),
+                )
                 .await
-                .map_err(|error| store_error("artifacts delete head", error))?
-            else {
-                return Err(StoreError::not_found(key));
-            };
-            if expected.as_str() != current {
-                return Err(StoreError::precondition(key, Some(current)));
+                .map_err(|error| store_error("artifacts delete fence", error))?
+            {
+                Some(_) => {
+                    self.bucket
+                        .delete(key)
+                        .await
+                        .map_err(|error| store_error("artifacts delete", error))?;
+                    return Ok(());
+                }
+                None => {
+                    let current = self
+                        .bucket
+                        .head(key)
+                        .await
+                        .map_err(|error| store_error("artifacts delete head", error))?
+                        .map(|(_, token)| token);
+                    return match current {
+                        Some(current) => Err(StoreError::precondition(key, Some(current))),
+                        None => Err(StoreError::not_found(key)),
+                    };
+                }
             }
         }
         self.bucket

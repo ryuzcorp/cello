@@ -5,7 +5,7 @@
 //! A binding is a capability over one Artifacts namespace. Repository
 //! metadata and repo-scoped tokens live in the fleet bucket under the
 //! `artifacts/` prefix; Git objects, manifests and smart HTTP are served by
-//! `ryuz_git` on the same bucket. The binding returns a JSON envelope with an
+//! `git` on the same bucket. The binding returns a JSON envelope with an
 //! explicit error `{code, numericCode, message}` so the JS shim can throw an
 //! `ArtifactsError` carrying Cloudflare's error code without losing it in a
 //! generic V8 exception.

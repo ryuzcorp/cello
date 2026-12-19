@@ -8,7 +8,7 @@
 //! cannot silently overwrite each other.
 
 use axum::http::HeaderMap;
-use ryuz_git::http::{auth::credentials, Access, AuthError, Credentials, Grant};
+use git::http::{auth::credentials, Access, AuthError, Credentials, Grant};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -20,6 +20,18 @@ pub const MIN_TOKEN_TTL: u64 = 60;
 pub const MAX_TOKEN_TTL: u64 = 31_536_000;
 pub const INITIAL_TOKEN_TTL: u64 = 30 * 24 * 60 * 60;
 pub const TOKEN_ROUTE: &str = "x";
+
+pub const REPO_STATUS_READY: &str = "ready";
+pub const REPO_STATUS_CREATING: &str = "creating";
+pub const REPO_STATUS_IMPORTING: &str = "importing";
+pub const REPO_STATUS_FORKING: &str = "forking";
+
+/// A pending create/import/fork older than this may be reclaimed by a public
+/// delete after the initiating node crashed.
+const PENDING_STALE_SECS: u64 = 300;
+/// A delete claim older than this may be retried after the deleting node
+/// crashed between claiming the tombstone and removing it.
+const DELETING_STALE_SECS: u64 = 60;
 
 #[derive(Clone, Debug)]
 pub struct ArtifactsError {
@@ -59,6 +71,22 @@ impl ArtifactsError {
 
     pub fn already_exists(message: impl Into<String>) -> Self {
         Self::new("ALREADY_EXISTS", 10201, message)
+    }
+
+    pub fn branch_not_found(message: impl Into<String>) -> Self {
+        Self::new("BRANCH_NOT_FOUND", 10105, message)
+    }
+
+    pub fn create_in_progress(message: impl Into<String>) -> Self {
+        Self::new("CREATE_IN_PROGRESS", 10304, message)
+    }
+
+    pub fn import_in_progress(message: impl Into<String>) -> Self {
+        Self::new("IMPORT_IN_PROGRESS", 10302, message)
+    }
+
+    pub fn fork_in_progress(message: impl Into<String>) -> Self {
+        Self::new("FORK_IN_PROGRESS", 10303, message)
     }
 
     pub fn memory_limit(message: impl Into<String>) -> Self {
@@ -172,8 +200,33 @@ pub struct RepoMeta {
     pub last_push_at: Option<String>,
     pub source: Option<String>,
     pub read_only: bool,
+    /// Lifecycle state; legacy records without the field are ready.
+    #[serde(default = "default_repo_status")]
+    pub status: String,
+    /// Unix timestamp when a pending create/import/fork started, for stale
+    /// operation recovery.
+    #[serde(default)]
+    pub pending_since: Option<u64>,
+    /// Set by a delete claim while the WAL is being purged. Metadata remains
+    /// present until the purge finishes so a new repo cannot reclaim the slug.
+    #[serde(default)]
+    pub deleting: bool,
+    #[serde(default)]
+    pub deleting_at: Option<u64>,
+    #[serde(default)]
+    pub deleting_token: Option<String>,
     #[serde(default)]
     pub tokens: Vec<TokenRecord>,
+}
+
+fn default_repo_status() -> String {
+    REPO_STATUS_READY.to_string()
+}
+
+#[derive(Clone, Debug)]
+pub struct RepoDeleteClaim {
+    pub id: String,
+    pub token: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -216,10 +269,8 @@ pub struct RepoListItem {
     pub last_push_at: Option<String>,
     pub source: Option<String>,
     pub read_only: bool,
-    /// Artifacts list results always report lifecycle state. Cello commits
-    /// imports and forks before returning, so every listed repository is
-    /// immediately ready.
-    pub status: &'static str,
+    /// Cloudflare's list surface reports `ready`, `importing`, or `forking`.
+    pub status: String,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -260,6 +311,31 @@ pub struct TokenListResult {
 }
 
 impl RepoMeta {
+    pub fn ensure_ready(&self) -> Result<(), ArtifactsError> {
+        if self.deleting {
+            return Err(ArtifactsError::not_found("repository is being deleted"));
+        }
+        match self.status.as_str() {
+            REPO_STATUS_READY => Ok(()),
+            REPO_STATUS_CREATING => Err(ArtifactsError::create_in_progress(
+                "repository is still being created",
+            )),
+            REPO_STATUS_IMPORTING => Err(ArtifactsError::import_in_progress(
+                "repository is still being imported",
+            )),
+            REPO_STATUS_FORKING => Err(ArtifactsError::fork_in_progress(
+                "repository is still being forked",
+            )),
+            other => Err(ArtifactsError::internal(format!(
+                "unknown repository status {other:?}"
+            ))),
+        }
+    }
+
+    pub fn is_ready(&self) -> bool {
+        self.status == REPO_STATUS_READY && !self.deleting
+    }
+
     pub fn info(&self, remote: String) -> RepoPublic {
         RepoPublic {
             id: self.id.clone(),
@@ -286,7 +362,12 @@ impl RepoMeta {
             last_push_at: self.last_push_at.clone(),
             source: self.source.clone(),
             read_only: self.read_only,
-            status: "ready",
+            status: match self.status.as_str() {
+                REPO_STATUS_READY => "ready",
+                REPO_STATUS_FORKING => "forking",
+                _ => "importing",
+            }
+            .to_string(),
         }
     }
 
@@ -384,6 +465,11 @@ impl ArtifactsMeta {
             let mut meta: RepoMeta = serde_json::from_slice(&bytes).map_err(|error| {
                 ArtifactsError::internal(format!("corrupt repo record: {error}"))
             })?;
+            if meta.deleting {
+                return Err(ArtifactsError::not_found(format!(
+                    "repository {name:?} is being deleted"
+                )));
+            }
             let outcome = mutate(&mut meta)?;
             meta.updated_at = now_iso();
             let body = serde_json::to_vec(&meta)
@@ -399,23 +485,128 @@ impl ArtifactsMeta {
         ))
     }
 
-    pub async fn delete(&self, namespace: &str, name: &str) -> Result<bool, ArtifactsError> {
+    pub async fn mark_ready(
+        &self,
+        namespace: &str,
+        name: &str,
+        id: &str,
+    ) -> Result<(), ArtifactsError> {
+        self.update(namespace, name, |meta| {
+            if meta.id != id {
+                return Err(ArtifactsError::not_found(format!(
+                    "repository {name:?} changed during creation"
+                )));
+            }
+            meta.status = REPO_STATUS_READY.to_string();
+            meta.pending_since = None;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Atomically turn the metadata record into a delete tombstone. The
+    /// metadata key stays present while the caller purges the WAL, so a
+    /// concurrent create cannot reuse the slug until the purge finishes.
+    ///
+    /// `expected_id` limits the claim to one repository instance (cleanup of a
+    /// failed create/import/fork); `None` is the public delete path, which
+    /// refuses fresh pending operations and serializes concurrent deletes.
+    pub async fn claim_delete(
+        &self,
+        namespace: &str,
+        name: &str,
+        expected_id: Option<&str>,
+    ) -> Result<Option<RepoDeleteClaim>, ArtifactsError> {
         validate_namespace(namespace)?;
         validate_repo_name(name)?;
         let key = self.repo_key(namespace, name);
-        let existed = self
+        let now = now_unix();
+        for _ in 0..16 {
+            let Some((bytes, version)) = self
+                .bucket
+                .get(&key)
+                .await
+                .map_err(|error| ArtifactsError::internal(format!("{error:#}")))?
+            else {
+                return Ok(None);
+            };
+            let mut meta: RepoMeta = serde_json::from_slice(&bytes).map_err(|error| {
+                ArtifactsError::internal(format!("corrupt repo record: {error}"))
+            })?;
+            match expected_id {
+                Some(id) => {
+                    if meta.id != id || meta.deleting {
+                        return Ok(None);
+                    }
+                }
+                None => {
+                    if meta.deleting {
+                        let stale = meta
+                            .deleting_at
+                            .is_none_or(|at| now.saturating_sub(at) >= DELETING_STALE_SECS);
+                        if !stale {
+                            return Ok(None);
+                        }
+                    } else if meta.status != REPO_STATUS_READY {
+                        let stale = meta
+                            .pending_since
+                            .is_none_or(|at| now.saturating_sub(at) >= PENDING_STALE_SECS);
+                        if !stale {
+                            return Ok(None);
+                        }
+                    }
+                }
+            }
+            let token = new_delete_token();
+            meta.deleting = true;
+            meta.deleting_at = Some(now);
+            meta.deleting_token = Some(token.clone());
+            meta.updated_at = now_iso();
+            let body = serde_json::to_vec(&meta)
+                .map_err(|error| ArtifactsError::internal(error.to_string()))?;
+            match self.bucket.put_cas(&key, body, Some(&version)).await {
+                Ok(Some(_)) => return Ok(Some(RepoDeleteClaim { id: meta.id, token })),
+                Ok(None) => continue,
+                Err(error) => return Err(ArtifactsError::internal(format!("{error:#}"))),
+            }
+        }
+        Err(ArtifactsError::internal(
+            "repository metadata changed concurrently; retry",
+        ))
+    }
+
+    /// Remove the metadata tombstone owned by `claim`. A stale claim takeover
+    /// replaces the token, so an old owner cannot delete the newer deletion.
+    pub async fn finish_delete(
+        &self,
+        namespace: &str,
+        name: &str,
+        claim: &RepoDeleteClaim,
+    ) -> Result<bool, ArtifactsError> {
+        validate_namespace(namespace)?;
+        validate_repo_name(name)?;
+        let key = self.repo_key(namespace, name);
+        let Some((bytes, _)) = self
             .bucket
-            .head(&key)
+            .get(&key)
             .await
             .map_err(|error| ArtifactsError::internal(format!("{error:#}")))?
-            .is_some();
-        if existed {
-            self.bucket
-                .delete(&key)
-                .await
-                .map_err(|error| ArtifactsError::internal(format!("{error:#}")))?;
+        else {
+            return Ok(false);
+        };
+        let meta: RepoMeta = serde_json::from_slice(&bytes)
+            .map_err(|error| ArtifactsError::internal(format!("corrupt repo record: {error}")))?;
+        if meta.id != claim.id
+            || !meta.deleting
+            || meta.deleting_token.as_deref() != Some(claim.token.as_str())
+        {
+            return Ok(false);
         }
-        Ok(existed)
+        self.bucket
+            .delete(&key)
+            .await
+            .map_err(|error| ArtifactsError::internal(format!("{error:#}")))?;
+        Ok(true)
     }
 
     pub async fn list(&self, namespace: &str) -> Result<Vec<RepoMeta>, ArtifactsError> {
@@ -443,6 +634,9 @@ impl ArtifactsMeta {
             let meta: RepoMeta = serde_json::from_slice(&bytes).map_err(|error| {
                 ArtifactsError::internal(format!("corrupt repo record: {error}"))
             })?;
+            if meta.deleting {
+                continue;
+            }
             repos.push(meta);
         }
         repos.sort_by(|left, right| {
@@ -459,6 +653,12 @@ pub fn new_repo_id() -> String {
     let mut bytes = [0u8; 12];
     getrandom::fill(&mut bytes).expect("OS CSPRNG unavailable");
     format!("repo_{}", hex::encode(bytes))
+}
+
+fn new_delete_token() -> String {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).expect("OS CSPRNG unavailable");
+    hex::encode(bytes)
 }
 
 pub fn create_token_record(
@@ -652,6 +852,11 @@ mod tests {
                 last_push_at: None,
                 source: None,
                 read_only,
+                status: REPO_STATUS_READY.to_string(),
+                pending_since: None,
+                deleting: false,
+                deleting_at: None,
+                deleting_token: None,
                 tokens: vec![record],
             },
             created,
@@ -665,6 +870,30 @@ mod tests {
             HeaderValue::from_str(&format!("Bearer {token}")).unwrap(),
         );
         headers
+    }
+
+    #[test]
+    fn pending_and_deleting_metadata_are_not_ready() {
+        let (mut meta, _) = repo_with("write", false);
+        assert!(meta.is_ready());
+        meta.status = REPO_STATUS_IMPORTING.to_string();
+        assert_eq!(
+            meta.ensure_ready().expect_err("pending").code,
+            "IMPORT_IN_PROGRESS"
+        );
+        meta.status = REPO_STATUS_FORKING.to_string();
+        assert_eq!(
+            meta.ensure_ready().expect_err("forking").code,
+            "FORK_IN_PROGRESS"
+        );
+        meta.status = REPO_STATUS_CREATING.to_string();
+        assert_eq!(
+            meta.ensure_ready().expect_err("creating").code,
+            "CREATE_IN_PROGRESS"
+        );
+        meta.deleting = true;
+        assert_eq!(meta.ensure_ready().expect_err("deleting").code, "NOT_FOUND");
+        assert!(!meta.is_ready());
     }
 
     #[test]

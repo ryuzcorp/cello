@@ -9,7 +9,7 @@ description: Manage Git repositories through a Cloudflare Artifacts-compatible W
 An `artifacts` binding gives a Worker the Cloudflare Artifacts Workers API.
 Repositories, commit history and objects live in the fleet bucket under
 `artifacts/`; Git smart HTTP is served from the same origin at
-`/git/<namespace>/<repo>.git`. Git storage uses `ryuz_git`'s compare-and-swap
+`/git/<namespace>/<repo>.git`. Git storage uses `git`'s compare-and-swap
 WAL, so a push is durable before the client sees success.
 
 Every Artifacts call requires a configured fleet bucket (or `cello dev`'s
@@ -74,8 +74,8 @@ so returned `remote` values use the public origin.
   initial write token (`token`, `remote`, `defaultBranch`). `opts` accepts
   `description`, `readOnly`, and `setDefaultBranch`.
 - `get(name)` — returns a disposable `ArtifactsRepo` capability.
-- `list({ limit?, cursor? })` — lists repositories in the namespace. Every
-  entry includes `status: "ready"`.
+- `list({ limit?, cursor? })` — lists repositories in the namespace. Entries
+  include `status` (`ready`, `importing`, or `forking`).
 - `import({ source, target })` — imports a public HTTPS Git repository
   (`source.url`, optional `source.branch` and `source.depth`).
 - `delete(name)` — deletes a repository and its Git objects.
@@ -120,6 +120,6 @@ git -c http.extraHeader="Authorization: Bearer $TOKEN" clone "$REMOTE" repo
 | Namespaces | Namespaces are created implicitly by the first repository; there is no namespace control plane or jurisdiction setting. |
 | Imports | HTTPS only, public hosts only, and no credentials in the source URL. Shallow clones by `depth` are supported. |
 | Token format | Cello tokens look like `art_v2_x_<secret>?expires=<unix>`; treat them as opaque. |
-| Lifecycle status | `create`, `import`, and `fork` finish before returning, so listed repositories are always `ready`. |
+| Lifecycle status | `create`, `import`, and `fork` finish before returning. While an operation is in flight, `get` reports `CREATE_IN_PROGRESS`, `IMPORT_IN_PROGRESS`, or `FORK_IN_PROGRESS`, and `list` reports the matching pending status. |
 | Control plane and browser `/content` routes | Not implemented; use the Workers binding and Git smart HTTP. |
 | Repository size | Content reads load the selected object into the request; list or read large files through Git instead. |

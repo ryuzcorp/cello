@@ -767,23 +767,21 @@ impl EgressPolicy {
         })
     }
 
-    /// Resolve a hostname and require every resolved address to pass the
-    /// policy. Unlike `check_host`, a mixed public/private answer is refused
-    /// rather than narrowed to the public subset.
-    pub async fn check_host_all(
-        &self,
-        host: &str,
-        port: u16,
-    ) -> Result<Vec<IpAddr>, HostCheckError> {
+    /// Resolve a hostname and require every resolved address to be public.
+    /// Neither allowlist entries nor this node's container exemptions apply.
+    /// Returns the resolved addresses so the caller can pin the actual dial.
+    pub async fn check_public_host(&self, host: &str) -> Result<Vec<IpAddr>, HostCheckError> {
         let addrs = resolve_host(host).await.map_err(HostCheckError::Resolve)?;
+        if addrs.is_empty() {
+            return Err(HostCheckError::Resolve(format!(
+                "{host} resolved to no addresses"
+            )));
+        }
         if self.is_open() {
             return Ok(addrs);
         }
         for &ip in &addrs {
             if let Some(reason) = denied_reason(ip) {
-                if self.allowlisted(ip, port).await || is_container_ip(ip) {
-                    continue;
-                }
                 return Err(HostCheckError::Refused(EgressRefusal {
                     host: host.to_string(),
                     ip,
@@ -792,6 +790,22 @@ impl EgressPolicy {
             }
         }
         Ok(addrs)
+    }
+
+    /// Public-only verdict for a literal IP endpoint. Container and allowlist
+    /// exemptions are intentionally ignored.
+    pub fn check_public_ip(&self, host: &str, ip: IpAddr) -> Result<(), EgressRefusal> {
+        if self.is_open() {
+            return Ok(());
+        }
+        match denied_reason(ip) {
+            None => Ok(()),
+            Some(reason) => Err(EgressRefusal {
+                host: host.to_string(),
+                ip,
+                reason,
+            }),
+        }
     }
 
     /// Resolve a hostname and check every address precisely for this
@@ -1477,6 +1491,32 @@ mod tests {
             .check_endpoint("h", ip("192.168.1.1"), 80)
             .await
             .is_err());
+    }
+
+    #[tokio::test]
+    async fn public_only_checks_ignore_allowlist_and_container_exemptions() {
+        let policy = public("10.0.0.0/8");
+        assert!(policy.check_public_ip("h", ip("10.0.0.1")).is_err());
+        assert!(policy.check_public_ip("h", ip("127.0.0.1")).is_err());
+        policy.check_public_ip("h", ip("93.184.216.34")).unwrap();
+
+        set_test_dns(
+            "egress-public-1.test",
+            vec![ip("10.0.0.2"), ip("93.184.216.34")],
+        );
+        assert!(policy
+            .check_public_host("egress-public-1.test")
+            .await
+            .is_err());
+        set_test_dns("egress-public-1.test", vec![ip("93.184.216.34")]);
+        assert_eq!(
+            policy
+                .check_public_host("egress-public-1.test")
+                .await
+                .unwrap(),
+            vec![ip("93.184.216.34")]
+        );
+        clear_test_dns("egress-public-1.test");
     }
 
     #[tokio::test]

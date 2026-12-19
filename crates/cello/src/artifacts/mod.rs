@@ -4,7 +4,7 @@
 //!
 //! Cello runs Artifacts on the fleet bucket it already owns. Git object
 //! storage, compare-and-swap manifests, packs/bundles and the smart-HTTP
-//! protocol are provided by `ryuz_git`; this module adds the Artifacts service
+//! protocol are provided by `git`; this module adds the Artifacts service
 //! model on top: namespace/repository metadata, repo-scoped tokens, content
 //! reads, imports and forks, plus the Workers binding bridge.
 
@@ -34,7 +34,7 @@ pub fn service() -> Option<&'static ArtifactsService> {
 /// Serve a Git smart-HTTP request from the public ingress.
 ///
 /// The public remote URL is `{origin}/git/{namespace}/{repo}.git`. The
-/// `ryuz_git` router expects the repository path at the root, so strip the
+/// `git` router expects the repository path at the root, so strip the
 /// `/git` prefix before dispatching. Returns `None` when no Artifacts service
 /// is installed or the path is not a Git route.
 pub async fn serve_git(request: hyper::Request<hyper::body::Incoming>) -> Option<Response> {
