@@ -192,6 +192,11 @@ impl<T> Unpin for TaskHandle<T> {}
 impl<T> TaskHandle<T> {
     /// Detach the task from its join handle.
     pub fn detach(self) {}
+
+    /// Cancel the task without awaiting its output.
+    pub fn abort(&self) {
+        self.inner.abort();
+    }
 }
 
 impl<T> Future for TaskHandle<T> {

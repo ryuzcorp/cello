@@ -120,6 +120,6 @@ git -c http.extraHeader="Authorization: Bearer $TOKEN" clone "$REMOTE" repo
 | Namespaces | Namespaces are created implicitly by the first repository; there is no namespace control plane or jurisdiction setting. |
 | Imports | HTTPS only, public hosts only, and no credentials in the source URL. Shallow clones by `depth` are supported. |
 | Token format | Cello tokens look like `art_v2_x_<secret>?expires=<unix>`; treat them as opaque. |
-| Lifecycle status | `create`, `import`, and `fork` finish before returning. While an operation is in flight, `get` reports `CREATE_IN_PROGRESS`, `IMPORT_IN_PROGRESS`, or `FORK_IN_PROGRESS`, and `list` reports the matching pending status. |
+| Lifecycle status | `create`, `import`, and `fork` finish before returning. While an operation is in flight, `get` reports `CREATE_IN_PROGRESS`, `IMPORT_IN_PROGRESS`, or `FORK_IN_PROGRESS`, and `list` reports `importing` or `forking`. |
 | Control plane and browser `/content` routes | Not implemented; use the Workers binding and Git smart HTTP. |
 | Repository size | Content reads load the selected object into the request; list or read large files through Git instead. |
