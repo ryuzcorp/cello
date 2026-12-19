@@ -818,6 +818,7 @@ async fn fetch_source<C: ManifestCodec>(
         "fetch".into(),
         "--force".into(),
         "--no-auto-gc".into(),
+        "--update-shallow".into(),
     ];
     args.push(path_str(source)?.to_string());
     let only = wal.config().only_refs.clone();

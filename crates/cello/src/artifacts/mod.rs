@@ -31,6 +31,29 @@ pub fn service() -> Option<&'static ArtifactsService> {
     SERVICE.get()
 }
 
+/// Whether a request path is one of the Git smart-HTTP routes served from
+/// the public ingress. Non-matching `/git/...` paths stay available to the
+/// Worker itself.
+pub fn is_git_route(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("/git/") else {
+        return false;
+    };
+    const SUFFIXES: [&str; 4] = [
+        "/info/refs",
+        "/git-upload-pack",
+        "/git-receive-pack",
+        "/info/lfs/objects/batch",
+    ];
+    if SUFFIXES
+        .iter()
+        .any(|suffix| rest.len() > suffix.len() && rest.ends_with(suffix))
+    {
+        return true;
+    }
+    rest.rsplit_once("/lfs/objects/")
+        .is_some_and(|(repo, oid)| !repo.is_empty() && !oid.is_empty() && !oid.contains('/'))
+}
+
 /// Serve a Git smart-HTTP request from the public ingress.
 ///
 /// The public remote URL is `{origin}/git/{namespace}/{repo}.git`. The
@@ -64,7 +87,31 @@ pub async fn serve_git(request: hyper::Request<hyper::body::Incoming>) -> Option
 
 #[cfg(test)]
 mod tests {
+    use super::is_git_route;
     use super::meta::*;
+
+    #[test]
+    fn git_routes_match_only_smart_http_endpoints() {
+        for path in [
+            "/git/default/demo.git/info/refs",
+            "/git/default/demo.git/git-upload-pack",
+            "/git/default/demo.git/git-receive-pack",
+            "/git/default/demo.git/info/lfs/objects/batch",
+            "/git/default/demo.git/lfs/objects/abc123",
+        ] {
+            assert!(is_git_route(path), "{path}");
+        }
+        for path in [
+            "/git/status",
+            "/git/default/demo.git",
+            "/git/default/demo.git/",
+            "/git/default/demo.git/lfs/objects/",
+            "/git/default/demo.git/lfs/objects/a/b",
+            "/other/info/refs",
+        ] {
+            assert!(!is_git_route(path), "{path}");
+        }
+    }
 
     #[test]
     fn repo_names_and_namespaces_follow_the_artifacts_charset() {

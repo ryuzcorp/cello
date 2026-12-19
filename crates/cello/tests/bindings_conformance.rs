@@ -83,6 +83,13 @@ export default {
       using repo = await env.ARTIFACTS.get("bindings-demo");
       const info = await repo.info();
       const token = await repo.createToken("read", 3600);
+      const badScope = await capture(() => repo.createToken(123, 3600));
+      const forgedBinding = await capture(
+        () => new env.ARTIFACTS.constructor("other"),
+      );
+      const forgedRepo = await capture(
+        () => new repo.constructor("other", "bindings-demo"),
+      );
       const listed = await env.ARTIFACTS.list({ limit: 10 });
       const duplicate = await capture(() =>
         env.ARTIFACTS.create("bindings-demo"),
@@ -111,6 +118,9 @@ export default {
           hasPlaintext: token.plaintext.startsWith("art_v2_x_"),
           hasExpiresAt: typeof token.expiresAt === "string",
         },
+        badScope: { code: badScope.code },
+        forgedBinding: { ok: forgedBinding.ok, name: forgedBinding.name },
+        forgedRepo: { ok: forgedRepo.ok, name: forgedRepo.name },
         listed: {
           total: listed.total,
           hasReady: listed.repos.some(
@@ -410,6 +420,11 @@ fn ai_email_metadata_and_subrequest_bindings() {
     assert_eq!(artifacts["token"]["scope"], "read");
     assert_eq!(artifacts["token"]["hasPlaintext"], true);
     assert_eq!(artifacts["token"]["hasExpiresAt"], true);
+    assert_eq!(artifacts["badScope"]["code"], "INVALID_INPUT");
+    assert_eq!(artifacts["forgedBinding"]["ok"], false);
+    assert_eq!(artifacts["forgedBinding"]["name"], "TypeError");
+    assert_eq!(artifacts["forgedRepo"]["ok"], false);
+    assert_eq!(artifacts["forgedRepo"]["name"], "TypeError");
     assert_eq!(artifacts["listed"]["total"], 1);
     assert_eq!(artifacts["listed"]["hasReady"], true);
     assert_eq!(artifacts["duplicate"]["code"], "ALREADY_EXISTS");
@@ -435,12 +450,16 @@ fn ai_email_metadata_and_subrequest_bindings() {
         .expect("remote has a path");
     let local_remote = format!("http://127.0.0.1:{}/{remote_path}", server.port());
     let git_work = tempfile::TempDir::new().expect("git workdir");
+    let git_home = tempfile::TempDir::new().expect("git home");
     let git = |args: &[&str]| {
-        let output = std::process::Command::new("git")
-            .current_dir(git_work.path())
-            .args(args)
-            .output()
-            .expect("run git");
+        let mut command = std::process::Command::new("git");
+        command.current_dir(git_work.path()).args(args);
+        common::apply_hermetic_env(
+            &mut command,
+            git_home.path(),
+            [("GIT_CONFIG_NOSYSTEM", "1")],
+        );
+        let output = command.output().expect("run git");
         assert!(
             output.status.success(),
             "git {args:?} failed:\nstdout: {}\nstderr: {}",

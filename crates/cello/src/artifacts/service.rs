@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use axum::http::{HeaderMap, StatusCode};
 use base64::Engine as _;
-use futures_util::future::join_all;
+use futures_util::stream::{self, StreamExt as _};
 use git::git::local::LocalRepo;
 use git::git::{run_git, run_git_raw, QUICK_TIMEOUT};
 use git::http::{Access, AuthError, GitHooks, GitHttp, Grant};
@@ -20,7 +20,7 @@ use serde_json::{json, Value};
 
 use super::meta::{
     authorize_meta, create_token_record, now_iso, now_unix, parse_ttl, revoke_in_meta, token_info,
-    validate_branch_name, validate_namespace, validate_repo_name, ArtifactsError, ArtifactsMeta,
+    validate_branch_name, validate_namespace, validate_repo_slug, ArtifactsError, ArtifactsMeta,
     CreateRepoResult, CreateTokenResult, RepoListItem, RepoMeta, TokenInfo, TokenListResult,
     INITIAL_TOKEN_TTL, REPO_STATUS_CREATING, REPO_STATUS_FORKING, REPO_STATUS_IMPORTING,
 };
@@ -38,6 +38,7 @@ const MAX_TREE_DEPTH: usize = 64;
 /// reachable through Git or `readTree` + streaming clients.
 const MAX_CONTENT_READ_BYTES: u64 = 32 * 1024 * 1024;
 const PENDING_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(60);
+const COMMIT_METADATA_CONCURRENCY: usize = 8;
 
 struct PendingHeartbeat {
     task: Option<crate::asyncrt::TaskHandle<()>>,
@@ -263,7 +264,7 @@ impl ArtifactsService {
     }
 
     async fn require_repo(&self, namespace: &str, name: &str) -> Result<RepoMeta, ArtifactsError> {
-        validate_repo_name(name)?;
+        validate_repo_slug(namespace, name)?;
         let meta = self
             .meta
             .read(namespace, name)
@@ -322,6 +323,13 @@ impl ArtifactsService {
                 }
             }
             Err(error) => {
+                if let Err(release_error) = self
+                    .meta
+                    .release_delete_claim(namespace, name, &claim)
+                    .await
+                {
+                    tracing::warn!(repo = %slug, %release_error, "artifacts: failed to release cleanup claim");
+                }
                 tracing::warn!(repo = %slug, %error, "artifacts: repository cleanup purge failed");
             }
         }
@@ -338,8 +346,7 @@ impl ArtifactsService {
         name: &str,
         opts: RepoOptions,
     ) -> Result<CreateRepoResult, ArtifactsError> {
-        validate_namespace(namespace)?;
-        validate_repo_name(name)?;
+        validate_repo_slug(namespace, name)?;
         let default_branch = opts
             .set_default_branch
             .clone()
@@ -432,13 +439,19 @@ impl ArtifactsService {
     }
 
     pub async fn delete_repo(&self, namespace: &str, name: &str) -> Result<Value, ArtifactsError> {
-        validate_namespace(namespace)?;
-        validate_repo_name(name)?;
+        validate_repo_slug(namespace, name)?;
         let Some(claim) = self.meta.claim_delete(namespace, name, None).await? else {
             return Ok(json!(false));
         };
         let slug = Self::repo_slug(namespace, name);
         if let Err(error) = self.wal().purge(&slug).await {
+            if let Err(release_error) = self
+                .meta
+                .release_delete_claim(namespace, name, &claim)
+                .await
+            {
+                tracing::warn!(repo = %slug, %release_error, "artifacts: failed to release delete claim");
+            }
             tracing::warn!(repo = %slug, %error, "artifacts: repository purge failed");
             return Err(ArtifactsError::upstream(format!(
                 "repository purge failed: {error:#}"
@@ -586,7 +599,7 @@ impl ArtifactsService {
             .get("name")
             .and_then(Value::as_str)
             .ok_or_else(|| ArtifactsError::invalid_input("import target.name is required"))?;
-        validate_repo_name(name)?;
+        validate_repo_slug(namespace, name)?;
         let target_opts = target.get("opts").cloned().unwrap_or(Value::Null);
         let description = target_opts
             .get("description")
@@ -682,7 +695,7 @@ impl ArtifactsService {
             .get("name")
             .and_then(Value::as_str)
             .ok_or_else(|| ArtifactsError::invalid_input("fork requires name"))?;
-        validate_repo_name(name)?;
+        validate_repo_slug(namespace, name)?;
         let opts = params.get("opts").cloned().unwrap_or(Value::Null);
         let description = opts
             .get("description")
@@ -719,10 +732,21 @@ impl ArtifactsService {
         let target_arg = path_arg(&target_bare)?;
         let mut args: Vec<String> = vec!["clone".into(), "--bare".into(), "--no-hardlinks".into()];
         // An empty source has no default branch to pass to `clone --branch`;
-        // clone it bare and let the per-repository default branch stand.
-        if default_branch_only && has_default_branch {
-            args.push("--branch".into());
-            args.push(source_meta.default_branch.clone());
+        // clone it bare and let the per-repository default branch stand. A
+        // non-empty default-only fork requires the configured default branch;
+        // silently copying every branch would violate defaultBranchOnly.
+        if default_branch_only {
+            if source_has_refs && !has_default_branch {
+                return Err(ArtifactsError::branch_not_found(format!(
+                    "source repository has no branch {:?}",
+                    source_meta.default_branch
+                )));
+            }
+            if has_default_branch {
+                args.push("--single-branch".into());
+                args.push("--branch".into());
+                args.push(source_meta.default_branch.clone());
+            }
         }
         args.push("--".into());
         args.push(source_arg);
@@ -992,8 +1016,14 @@ impl ArtifactsService {
             .filter(|line| !line.is_empty())
             .map(str::to_string)
             .collect();
-        let futures = hashes.iter().map(|hash| read_commit_metadata(&bare, hash));
-        let results = join_all(futures).await;
+        let results: Vec<Result<Option<CommitMetadata>, ArtifactsError>> = stream::iter(hashes)
+            .map(|hash| {
+                let bare = bare.clone();
+                async move { read_commit_metadata(&bare, &hash).await }
+            })
+            .buffered(COMMIT_METADATA_CONCURRENCY)
+            .collect()
+            .await;
         let mut commits = Vec::with_capacity(results.len());
         for result in results {
             if let Some(commit) = result? {
@@ -1222,7 +1252,15 @@ impl ArtifactsService {
             "create_token" => {
                 let name =
                     name.ok_or_else(|| ArtifactsError::invalid_input("createToken requires name"))?;
-                let scope = request.get("scope").and_then(Value::as_str);
+                let scope = match request.get("scope") {
+                    None => None,
+                    Some(Value::String(scope)) => Some(scope.as_str()),
+                    Some(_) => {
+                        return Err(ArtifactsError::invalid_input(
+                            "token scope must be \"read\" or \"write\"",
+                        ))
+                    }
+                };
                 let ttl = parse_ttl(request.get("ttl"))?;
                 self.create_token(namespace, name, scope, ttl).await
             }
@@ -1461,17 +1499,20 @@ async fn initialize_repo_wal(
     default_branch: &str,
 ) -> Result<(), ArtifactsError> {
     wal.init_repo(slug).await.map_err(map_wal)?;
+    let Some((mut manifest, version)) = wal.load_manifest(slug).await.map_err(map_wal)? else {
+        return Err(ArtifactsError::internal(
+            "repository manifest disappeared during initialization",
+        ));
+    };
     if default_branch != "main" {
         let bare = wal.mirror_path(slug);
         set_symbolic_head(&bare, default_branch)
             .await
             .map_err(map_git)?;
-        if let Some((mut manifest, version)) = wal.load_manifest(slug).await.map_err(map_wal)? {
-            manifest.head = Some(format!("refs/heads/{default_branch}"));
-            wal.write_manifest(slug, &manifest, git::PutMode::Update(version))
-                .await
-                .map_err(map_wal)?;
-        }
+        manifest.head = Some(format!("refs/heads/{default_branch}"));
+        wal.write_manifest(slug, &manifest, git::PutMode::Update(version))
+            .await
+            .map_err(map_wal)?;
     }
     Ok(())
 }
@@ -1513,6 +1554,24 @@ async fn clone_head_branch(bare: &std::path::Path) -> Option<String> {
     (!branch.is_empty()).then(|| branch.to_string())
 }
 
+fn is_missing_rev(error: &GitError) -> bool {
+    matches!(
+        error,
+        GitError::Subprocess { status, stderr, .. }
+            if status == "exit status: 1" && stderr.trim().is_empty()
+    )
+}
+
+fn is_missing_object(error: &GitError) -> bool {
+    matches!(
+        error,
+        GitError::Subprocess { status, stderr, .. }
+            if status == "exit status: 128"
+                && (stderr.contains("could not get object info")
+                    || stderr.contains("Not a valid object name"))
+    )
+}
+
 async fn resolve_spec(
     bare: &std::path::Path,
     spec: &str,
@@ -1532,7 +1591,7 @@ async fn resolve_spec(
             let value = out.trim();
             Ok((!value.is_empty()).then(|| value.to_string()))
         }
-        Err(GitError::Subprocess { .. }) => Ok(None),
+        Err(error) if is_missing_rev(&error) => Ok(None),
         Err(error) => Err(map_git(error)),
     }
 }
@@ -1541,7 +1600,7 @@ async fn object_type(bare: &std::path::Path, oid: &str) -> Result<Option<String>
     let git_dir = format!("--git-dir={}", bare.display());
     match run_git(&[&git_dir, "cat-file", "-t", oid], &[], QUICK_TIMEOUT).await {
         Ok(out) => Ok(Some(out.trim().to_string())),
-        Err(GitError::Subprocess { .. }) => Ok(None),
+        Err(error) if is_missing_object(&error) => Ok(None),
         Err(error) => Err(map_git(error)),
     }
 }
@@ -2003,6 +2062,22 @@ mod tests {
             .await
             .expect("claim pending cleanup")
             .expect("cleanup claim");
+        assert!(service
+            .meta
+            .release_delete_claim("default", "demo", &claim)
+            .await
+            .expect("release failed purge claim"));
+        assert!(!service
+            .meta
+            .finish_delete("default", "demo", &claim)
+            .await
+            .expect("released claim cannot finish delete"));
+        let claim = service
+            .meta
+            .claim_delete("default", "demo", None)
+            .await
+            .expect("reclaim released delete")
+            .expect("released delete is immediately retryable");
         let (replacement_record, _) = create_token_record("write", Some(60)).expect("token");
         let mut replacement = pending.clone();
         replacement.id = super::super::meta::new_repo_id();
@@ -2039,6 +2114,21 @@ mod tests {
             .await
             .expect("ready repo");
         assert_eq!(got["name"], "demo");
+        let long_namespace = "a".repeat(63);
+        let error = service
+            .call(&long_namespace, "create", &json!({"name": "b".repeat(65)}))
+            .await
+            .expect_err("overlong slug must be refused before metadata");
+        assert_eq!(error.code, "INVALID_INPUT");
+        let bad_scope = service
+            .call(
+                "default",
+                "create_token",
+                &json!({"name": "demo", "scope": 7, "ttl": 60}),
+            )
+            .await
+            .expect_err("non-string token scope must be rejected");
+        assert_eq!(bad_scope.code, "INVALID_INPUT");
         assert_eq!(
             service
                 .call("default", "delete", &json!({"name": "demo"}))
@@ -2046,6 +2136,102 @@ mod tests {
                 .expect("delete ready"),
             true
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn shallow_import_and_missing_git_diagnostics() {
+        let _ = crate::asyncrt::shared_test_runtime();
+        let temp = tempfile::tempdir().expect("tempdir");
+        let source = temp.path().join("source");
+        std::fs::create_dir(&source).unwrap();
+        git_ok(&source, &["init", "-b", "main"]).await;
+        std::fs::write(source.join("first.txt"), "one\n").unwrap();
+        git_ok(&source, &["add", "first.txt"]).await;
+        git_ok(
+            &source,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-m",
+                "first",
+            ],
+        )
+        .await;
+        std::fs::write(source.join("second.txt"), "two\n").unwrap();
+        git_ok(&source, &["add", "second.txt"]).await;
+        git_ok(
+            &source,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-m",
+                "second",
+            ],
+        )
+        .await;
+
+        let shallow = temp.path().join("shallow.git");
+        let source_url = format!("file://{}", source.display());
+        git_ok(
+            temp.path(),
+            &[
+                "clone",
+                "--bare",
+                "--depth=1",
+                &source_url,
+                shallow.to_str().unwrap(),
+            ],
+        )
+        .await;
+        let service = ArtifactsService::new(
+            crate::bucket::Bucket::for_test(),
+            temp.path().join("artifacts"),
+            "http://127.0.0.1".to_string(),
+        );
+        let imported = service
+            .finish_copied_repo(
+                "default",
+                CopiedRepoSpec {
+                    name: "shallow".to_string(),
+                    description: None,
+                    read_only: false,
+                    default_branch: "main".to_string(),
+                    source: None,
+                    bare: shallow.clone(),
+                    pending_status: REPO_STATUS_IMPORTING,
+                    failure: ("IMPORT_FAILED", 10301),
+                },
+            )
+            .await
+            .expect("shallow WAL import");
+        assert_eq!(imported["name"], "shallow");
+        let log = service
+            .call(
+                "default",
+                "log",
+                &json!({"name": "shallow", "opts": {"ref": "main"}}),
+            )
+            .await
+            .expect("shallow log");
+        assert_eq!(log.as_array().unwrap().len(), 1);
+
+        let missing_repo = temp.path().join("missing.git");
+        assert!(resolve_spec(&missing_repo, "HEAD").await.is_err());
+        assert!(object_type(&missing_repo, &"0".repeat(40)).await.is_err());
+        assert!(resolve_spec(&shallow, "missing-ref")
+            .await
+            .expect("missing ref")
+            .is_none());
+        assert!(object_type(&shallow, &"0".repeat(40))
+            .await
+            .expect("missing object")
+            .is_none());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2112,6 +2298,8 @@ mod tests {
         git_ok(&seed, &["remote", "add", "origin", &remote]).await;
         let auth = format!("http.extraHeader=Authorization: Bearer {token}");
         git_ok(&seed, &["-c", &auth, "push", "-u", "origin", "main"]).await;
+        git_ok(&seed, &["branch", "topic"]).await;
+        git_ok(&seed, &["-c", &auth, "push", "origin", "topic"]).await;
 
         let info = service
             .call("default", "info", &json!({"name": "demo"}))
@@ -2338,6 +2526,45 @@ mod tests {
             .await
             .expect("fork log");
         assert_eq!(fork_log.as_array().unwrap().len(), 1);
+        let fork_refs = service
+            .call(
+                "default",
+                "list_refs",
+                &json!({"name": "forked", "opts": {"prefix": "refs/heads/"}}),
+            )
+            .await
+            .expect("fork refs");
+        let fork_names: Vec<&str> = fork_refs["refs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(fork_names, vec!["refs/heads/main"]);
+        let fork_all = service
+            .call(
+                "default",
+                "fork",
+                &json!({"name": "demo", "target": "forked-all", "opts": {"defaultBranchOnly": false}}),
+            )
+            .await
+            .expect("fork all branches");
+        assert_eq!(fork_all["name"], "forked-all");
+        let fork_all_refs = service
+            .call(
+                "default",
+                "list_refs",
+                &json!({"name": "forked-all", "opts": {"prefix": "refs/heads/"}}),
+            )
+            .await
+            .expect("fork all refs");
+        let fork_all_names: Vec<&str> = fork_all_refs["refs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(fork_all_names, vec!["refs/heads/main", "refs/heads/topic"]);
 
         // A custom default branch is persisted in the empty manifest and
         // survives the first push. Forking an empty repository keeps it.
@@ -2408,6 +2635,20 @@ mod tests {
                 .call("default", "delete", &json!({"name": "custom-copy"}))
                 .await
                 .expect("delete custom copy"),
+            true
+        );
+        assert_eq!(
+            service
+                .call("default", "delete", &json!({"name": "forked"}))
+                .await
+                .expect("delete forked"),
+            true
+        );
+        assert_eq!(
+            service
+                .call("default", "delete", &json!({"name": "forked-all"}))
+                .await
+                .expect("delete forked-all"),
             true
         );
 
