@@ -407,7 +407,7 @@ dependencies = [
 
 [[package]]
 name = "cello"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "adler2",
  "aes",
@@ -505,7 +505,7 @@ dependencies = [
 
 [[package]]
 name = "cello-cache"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "chrono",
  "httpdate",
@@ -515,11 +515,11 @@ dependencies = [
 
 [[package]]
 name = "cello-logic"
-version = "0.5.2"
+version = "0.5.3"
 
 [[package]]
 name = "cello-ltx"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "async-trait",
  "bytes",
@@ -540,7 +540,7 @@ dependencies = [
 
 [[package]]
 name = "cello-net"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -567,7 +567,7 @@ dependencies = [
 
 [[package]]
 name = "cello-security"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "anyhow",
  "axum",

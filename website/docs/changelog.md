@@ -1,7 +1,16 @@
 ---
 title: Changelog
-description: What shipped in each Cello release, from v0.6.3-ryuzcorp.4 to v0.5.2.
+description: What shipped in each Cello release, from v0.6.3-ryuzcorp.4 to v0.5.3.
 ---
+
+## v0.5.3
+
+0.5.3 fixes two runtime reliability issues: WebSocket batch capture no longer panics on a broken invariant, and D1 batch statements now respect the configured per-statement SQL deadline. No configuration key, stored manifest field, storage format, or wire protocol changes; the engine manifest is re-stamped to `cello_version: "0.5.3"`.
+
+### Runtime fixes
+
+- **WebSocket batch capture.** `WsBatch::capture` now returns the refused frame and a capture error instead of hitting `unreachable!` (which aborted the whole node under `panic = "abort"`). The WebSocket emitter logs the refusal and sends the frame uncaptured, preserving connection progress.
+- **D1 batch statement deadlines.** Each statement in a D1 batch now gets its own `CELLO_SQL_STATEMENT_MS` deadline. Statement timeouts surface as the existing catchable timeout error and keep batch rollback semantics intact.
 
 ## v0.5.2
 
