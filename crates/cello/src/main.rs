@@ -3743,10 +3743,15 @@ async fn handle_public(
             response(StatusCode::OK, "{\"ok\":true}")
         }
         "/.well-known/cello/health" => response(StatusCode::SERVICE_UNAVAILABLE, "{\"ok\":false}"),
-        _ if path.starts_with("/git/") => match cello::artifacts::serve_git(request).await {
-            Some(response) => asset_response(response),
-            None => response(StatusCode::NOT_FOUND, "{\"error\":\"not_found\"}"),
-        },
+        _ if path.starts_with("/git/")
+            && cello::artifacts::service().is_some()
+            && cello::artifacts::is_git_route(&path) =>
+        {
+            match cello::artifacts::serve_git(request).await {
+                Some(response) => asset_response(response),
+                None => response(StatusCode::NOT_FOUND, "{\"error\":\"not_found\"}"),
+            }
+        }
         _ if app.runtime.is_some() => handle_ingress(request, app, connection).await,
         _ => response(StatusCode::NOT_FOUND, "{\"error\":\"not_found\"}"),
     };

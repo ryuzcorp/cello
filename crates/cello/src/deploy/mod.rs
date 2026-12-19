@@ -1875,6 +1875,10 @@ impl Built {
                         let bucket = binding.get("bucket_name").and_then(Value::as_str)?;
                         Some((format!("env.{name} (R2)"), bucket.to_string()))
                     }
+                    Some("artifacts") => {
+                        let namespace = binding.get("namespace").and_then(Value::as_str)?;
+                        Some((format!("env.{name} (Artifacts)"), namespace.to_string()))
+                    }
                     Some("worker_loader") => Some((
                         format!("env.{name} (Worker Loader)"),
                         "Dynamic Workers".to_string(),

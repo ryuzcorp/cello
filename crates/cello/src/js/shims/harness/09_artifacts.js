@@ -11,6 +11,8 @@ class ArtifactsError extends Error {
   }
 }
 
+const __artifactsConstructionKey = Symbol("Artifacts");
+
 const __artifactsDecode = (base64) => {
   const binary = atob(base64);
   const bytes = new Uint8Array(binary.length);
@@ -33,7 +35,10 @@ class ArtifactsRepo {
   #namespace;
   #name;
 
-  constructor(namespace, name) {
+  constructor(key, namespace, name) {
+    if (key !== __artifactsConstructionKey) {
+      throw new TypeError("Illegal constructor");
+    }
     this.#namespace = namespace;
     this.#name = name;
   }
@@ -136,7 +141,10 @@ if (typeof Symbol.asyncDispose === "symbol") {
 class Artifacts {
   #namespace;
 
-  constructor(namespace) {
+  constructor(key, namespace) {
+    if (key !== __artifactsConstructionKey) {
+      throw new TypeError("Illegal constructor");
+    }
     this.#namespace = namespace;
   }
 
@@ -148,7 +156,7 @@ class Artifacts {
 
   async get(name) {
     await __artifactsRequest(this.#namespace, "get", { name });
-    return new ArtifactsRepo(this.#namespace, name);
+    return new ArtifactsRepo(__artifactsConstructionKey, this.#namespace, name);
   }
 
   async list(opts) {
@@ -167,4 +175,5 @@ class Artifacts {
   }
 }
 
-__cello.__makeArtifactsBinding = (namespace) => new Artifacts(namespace);
+__cello.__makeArtifactsBinding = (namespace) =>
+  new Artifacts(__artifactsConstructionKey, namespace);

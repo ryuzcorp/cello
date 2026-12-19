@@ -149,6 +149,15 @@ pub fn validate_namespace(namespace: &str) -> Result<(), ArtifactsError> {
     }
 }
 
+pub fn validate_repo_slug(namespace: &str, name: &str) -> Result<(), ArtifactsError> {
+    validate_namespace(namespace)?;
+    validate_repo_name(name)?;
+    let slug = format!("{namespace}/{name}");
+    git::validate_slug(&slug).map_err(|error| {
+        ArtifactsError::invalid_input(format!("invalid repository slug {slug:?}: {error}"))
+    })
+}
+
 pub fn validate_repo_name(name: &str) -> Result<(), ArtifactsError> {
     let valid = (1..=100).contains(&name.len())
         && name
@@ -169,17 +178,21 @@ pub fn validate_repo_name(name: &str) -> Result<(), ArtifactsError> {
 }
 
 pub fn validate_branch_name(branch: &str) -> Result<(), ArtifactsError> {
+    let components_valid = branch.split('/').all(|component| {
+        !component.is_empty() && !component.starts_with('.') && !component.ends_with(".lock")
+    });
     if branch.is_empty()
         || branch.len() > 255
         || branch.starts_with('-')
-        || branch.starts_with('.')
-        || branch.ends_with('/')
+        || branch.ends_with('.')
+        || branch == "HEAD"
         || branch.contains("..")
-        || branch.contains("//")
+        || branch.contains("@{")
         || branch.chars().any(char::is_control)
         || branch
             .chars()
             .any(|c| matches!(c, ' ' | '~' | '^' | ':' | '?' | '*' | '[' | '\\'))
+        || !components_valid
     {
         return Err(ArtifactsError::invalid_input(format!(
             "invalid branch name {branch:?}"
@@ -541,10 +554,11 @@ impl ArtifactsMeta {
                 }
                 None => {
                     if meta.deleting {
+                        let orphaned = meta.deleting_token.is_none();
                         let stale = meta
                             .deleting_at
                             .is_none_or(|at| now.saturating_sub(at) >= DELETING_STALE_SECS);
-                        if !stale {
+                        if !orphaned && !stale {
                             return Ok(None);
                         }
                     } else if meta.status != REPO_STATUS_READY {
@@ -566,6 +580,51 @@ impl ArtifactsMeta {
                 .map_err(|error| ArtifactsError::internal(error.to_string()))?;
             match self.bucket.put_cas(&key, body, Some(&version)).await {
                 Ok(Some(_)) => return Ok(Some(RepoDeleteClaim { id: meta.id, token })),
+                Ok(None) => continue,
+                Err(error) => return Err(ArtifactsError::internal(format!("{error:#}"))),
+            }
+        }
+        Err(ArtifactsError::internal(
+            "repository metadata changed concurrently; retry",
+        ))
+    }
+
+    /// Mark the tombstone as safe to reclaim immediately after this owner's
+    /// purge failed. The metadata stays present, so the name cannot be reused
+    /// until a retry claims it and removes the WAL successfully.
+    pub async fn release_delete_claim(
+        &self,
+        namespace: &str,
+        name: &str,
+        claim: &RepoDeleteClaim,
+    ) -> Result<bool, ArtifactsError> {
+        validate_namespace(namespace)?;
+        validate_repo_name(name)?;
+        let key = self.repo_key(namespace, name);
+        for _ in 0..16 {
+            let Some((bytes, version)) = self
+                .bucket
+                .get(&key)
+                .await
+                .map_err(|error| ArtifactsError::internal(format!("{error:#}")))?
+            else {
+                return Ok(false);
+            };
+            let mut meta: RepoMeta = serde_json::from_slice(&bytes).map_err(|error| {
+                ArtifactsError::internal(format!("corrupt repo record: {error}"))
+            })?;
+            if meta.id != claim.id
+                || !meta.deleting
+                || meta.deleting_token.as_deref() != Some(claim.token.as_str())
+            {
+                return Ok(false);
+            }
+            meta.deleting_token = None;
+            meta.updated_at = now_iso();
+            let body = serde_json::to_vec(&meta)
+                .map_err(|error| ArtifactsError::internal(error.to_string()))?;
+            match self.bucket.put_cas(&key, body, Some(&version)).await {
+                Ok(Some(_)) => return Ok(true),
                 Ok(None) => continue,
                 Err(error) => return Err(ArtifactsError::internal(format!("{error:#}"))),
             }
@@ -923,6 +982,45 @@ mod tests {
             HeaderValue::from_str(&format!("Bearer {token}")).unwrap(),
         );
         headers
+    }
+
+    #[test]
+    fn branch_names_follow_git_check_ref_format_and_slugs_fit_the_wal_limit() {
+        for valid in ["main", "feature/topic", "release.v1_x", "@"] {
+            validate_branch_name(valid).unwrap_or_else(|error| panic!("{valid}: {error}"));
+        }
+        for invalid in [
+            "feature/.hidden",
+            "release.lock",
+            "release.",
+            "/topic",
+            "topic/",
+            "a..b",
+            "a@{b",
+            "a b",
+            "a~b",
+            "a^b",
+            "a:b",
+            "a?b",
+            "a*b",
+            "a[b",
+            "a\\b",
+            "HEAD",
+            "-topic",
+            ".hidden",
+            "topic/.x",
+            "topic/ok.lock/ok",
+            "topic//x",
+        ] {
+            assert!(
+                validate_branch_name(invalid).is_err(),
+                "{invalid:?} must be rejected"
+            );
+        }
+        let namespace = "a".repeat(63);
+        validate_repo_slug(&namespace, &"b".repeat(64)).expect("128-byte slug fits");
+        let error = validate_repo_slug(&namespace, &"b".repeat(65)).unwrap_err();
+        assert_eq!(error.code, "INVALID_INPUT");
     }
 
     #[test]

@@ -39,6 +39,22 @@ pub(super) fn op_artifacts_call(
     let Some(event) = event_context(scope) else {
         return retired_event_throw(scope);
     };
+    let declared = super::binding_policy::caller_config(scope).is_some_and(|config| {
+        config
+            .artifacts_bindings
+            .iter()
+            .any(|(_, bound)| bound == &namespace)
+    });
+    if !declared {
+        let body = error_envelope(&ArtifactsError::new(
+            "GATE_DENIED",
+            10004,
+            format!("Artifacts namespace {namespace:?} is not bound in this Worker"),
+        ));
+        let id = asyncrt::enqueue(async move { Ok::<String, String>(body) });
+        rv.set(promise_for(scope, id));
+        return;
+    }
     // Lifecycle, token and write operations are durable state changes; they
     // take the same output gate as R2 writes. Content and metadata reads do
     // not need a write gate because they commit nothing.

@@ -54,7 +54,7 @@ pub(super) const DO_GRANT_MAX_SCOPES: usize = 4096;
 /// The configuration this isolate was built from: the calling script's
 /// identity and declared bindings. `None` for an isolate built outside
 /// `load_config`, which every check treats as no declaration at all.
-fn caller_config(scope: &mut v8::PinScope) -> Option<Arc<WorkerConfig>> {
+pub(crate) fn caller_config(scope: &mut v8::PinScope) -> Option<Arc<WorkerConfig>> {
     scope
         .get_slot::<Arc<BundleFs>>()
         .map(|bundle| bundle.config.clone())
