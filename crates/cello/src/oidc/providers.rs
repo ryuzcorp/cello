@@ -359,9 +359,19 @@ fn strip_headers(
     headers: &[(String, String)],
     should_strip: impl Fn(&str) -> bool,
 ) -> Vec<(String, String)> {
+    let connection_nominated = headers
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case("connection"))
+        .flat_map(|(_, value)| value.split(','))
+        .map(|token| token.trim().to_ascii_lowercase())
+        .filter(|token| !token.is_empty())
+        .collect::<Vec<_>>();
     headers
         .iter()
-        .filter(|(name, _)| !should_strip(&name.to_ascii_lowercase()))
+        .filter(|(name, _)| {
+            let lower = name.to_ascii_lowercase();
+            !connection_nominated.contains(&lower) && !should_strip(&lower)
+        })
         .cloned()
         .collect()
 }
@@ -442,7 +452,12 @@ fn derive_aws_target(host: &str, configured_region: &str) -> Result<AwsTarget, P
                 "the AWS service cannot be derived from this hostname",
             ));
         }
-        (labels[index - 1].to_string(), region.to_string())
+        let service_index = if labels[index - 1] == "dualstack" && index >= 2 {
+            index - 2
+        } else {
+            index - 1
+        };
+        (labels[service_index].to_string(), region.to_string())
     } else {
         (
             labels[labels.len() - 1].to_string(),
@@ -824,7 +839,6 @@ async fn exchange_aws(
         });
     }
     let code = xml_tag(&text, "Code").unwrap_or_else(|| format!("HTTP_{status}"));
-    let request_id = xml_tag(&text, "RequestId").unwrap_or_default();
     match code.as_str() {
         "AccessDenied" | "IDPRejectedClaim" => Err(ProviderError::new(
             "aws_assume_role_denied",
@@ -842,15 +856,15 @@ async fn exchange_aws(
         )),
         _ if status == 429 || status >= 500 => Err(ProviderError::new(
             "aws_unavailable",
-            format!("AWS STS returned {code} ({request_id})"),
+            format!("AWS STS returned HTTP {status}"),
         )),
         _ if (400..500).contains(&status) => Err(ProviderError::new(
             "aws_assume_role_failed",
-            format!("AWS STS returned {code} (request {request_id})"),
+            format!("AWS STS returned HTTP {status}"),
         )),
         _ => Err(ProviderError::new(
             "aws_unavailable",
-            format!("AWS STS returned HTTP {status} {code}"),
+            format!("AWS STS returned HTTP {status}"),
         )),
     }
 }
@@ -886,7 +900,9 @@ async fn exchange_gcp(
     endpoints: &ProviderEndpoints,
 ) -> Result<Credential, ProviderError> {
     let sts_endpoint = format!("{}/v1/token", endpoints.gcp_sts_base.trim_end_matches('/'));
-    let effective_scope = if scopes.is_empty() {
+    // Impersonation calls need a cloud-platform token from STS; custom scopes
+    // are sent to generateAccessToken instead.
+    let effective_scope = if service_account.is_some() || scopes.is_empty() {
         GCP_DEFAULT_SCOPE.to_string()
     } else {
         scopes.join(" ")
@@ -1052,9 +1068,14 @@ async fn exchange_gcp(
     if !(200..300).contains(&status) {
         return Err(gcp_iam_error(status, body.as_ref(), &bytes));
     }
+    let body = body.ok_or_else(|| {
+        ProviderError::new(
+            "gcp_unavailable",
+            "IAM Credentials returned an unreadable token response",
+        )
+    })?;
     let token = body
-        .as_ref()
-        .and_then(|value| value.get("accessToken"))
+        .get("accessToken")
         .and_then(Value::as_str)
         .filter(|token| !token.is_empty())
         .map(str::to_string)
@@ -1064,12 +1085,36 @@ async fn exchange_gcp(
                 "IAM Credentials returned no access token",
             )
         })?;
-    let now = crate::asyncrt::mono_now();
-    Ok(Credential {
-        kind: CredentialKind::Bearer { token },
-        issued_at: now,
-        refresh_at: now + Duration::from_secs(55 * 60),
-        expires_at: now + Duration::from_secs(60 * 60),
+    let expire_time = body
+        .get("expireTime")
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            ProviderError::new(
+                "gcp_unavailable",
+                "IAM Credentials returned no token expiry",
+            )
+        })?;
+    let expires_at_unix = chrono::DateTime::parse_from_rfc3339(expire_time)
+        .map_err(|_| {
+            ProviderError::new(
+                "gcp_unavailable",
+                "IAM Credentials returned an invalid token expiry",
+            )
+        })?
+        .timestamp();
+    let now_unix = i64::try_from(unix_now_secs()).unwrap_or(i64::MAX);
+    if expires_at_unix <= now_unix {
+        return Err(ProviderError::new(
+            "gcp_unavailable",
+            "IAM Credentials returned an already expired token",
+        ));
+    }
+    let lifetime = u64::try_from(expires_at_unix - now_unix).unwrap_or(0);
+    lifetime_credential(token, lifetime, crate::asyncrt::mono_now()).map_err(|_| {
+        ProviderError::new(
+            "gcp_unavailable",
+            "IAM Credentials returned an invalid token lifetime",
+        )
     })
 }
 
@@ -1625,6 +1670,17 @@ mod tests {
                 .code,
             "aws_host_not_allowed"
         );
+        let dualstack = authorize_request(
+            &binding,
+            "GET",
+            "https://bucket.s3.dualstack.eu-west-1.amazonaws.com/key",
+            &[],
+        )
+        .unwrap();
+        let target = dualstack.aws.as_ref().unwrap();
+        assert_eq!(target.service, "s3");
+        assert_eq!(target.region, "eu-west-1");
+        assert!(target.is_s3);
         assert_eq!(
             authorize_request(&binding, "GET", "https://example.com/", &[])
                 .unwrap_err()
@@ -1654,8 +1710,11 @@ mod tests {
         assert_eq!(canonical_query(&url), "marker=a%2Fb&prefix=%20&uploads=");
         assert_eq!(normalize_header_value("  a   b\tc "), "a b c");
         assert_eq!(
-            hmac_sha256(b"key", b"The quick brown fox jumps over the lazy dog"),
-            hmac_sha256(b"key", b"The quick brown fox jumps over the lazy dog")
+            hex::encode(hmac_sha256(
+                b"key",
+                b"The quick brown fox jumps over the lazy dog"
+            )),
+            "f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8"
         );
         assert_eq!(civil_from_days(0), (1970, 1, 1));
         assert_eq!(civil_from_days(20_513), (2026, 3, 1));
@@ -2075,6 +2134,28 @@ mod tests {
             .message
             .contains("sub=worker:0123456789abcdef0123456789abcdef"));
         assert!(error.message.contains("aud=sts.amazonaws.com"));
+
+        let (base, _handle) = mock_server(vec![mock_reply(
+            500,
+            r#"<ErrorResponse><Error><Code>EchoedTokenValue</Code><Message>jwt-token</Message></Error><RequestId>req-secret</RequestId></ErrorResponse>"#,
+        )])
+        .await;
+        let endpoints = ProviderEndpoints {
+            aws_sts_base: base,
+            ..ProviderEndpoints::production()
+        };
+        let error = exchange_credentials(
+            &test_client(),
+            &aws_binding(),
+            &identity(),
+            "jwt-token",
+            &endpoints,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, "aws_unavailable");
+        assert!(!error.message.contains("EchoedTokenValue"));
+        assert!(!error.message.contains("req-secret"));
     }
 
     #[tokio::test]
@@ -2118,11 +2199,26 @@ mod tests {
         assert!(requests[0].contains("\"audience\":\"//iam.googleapis.com/projects/123456789012/locations/global/workloadIdentityPools/workers/providers/cello\""));
         assert!(requests[0].contains("\"subjectToken\":\"jwt-token\""));
 
+        let now_secs = crate::asyncrt::wall_ms().max(0) as u64 / 1_000;
+        let expire_secs = now_secs + 1800;
+        let days = expire_secs / 86_400;
+        let day_secs = expire_secs % 86_400;
+        let (year, month, day) = civil_from_days(days as i64);
+        let expire_time = format!(
+            "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+            day_secs / 3600,
+            (day_secs % 3600) / 60,
+            day_secs % 60
+        );
         let (base, handle) = mock_server(vec![
             mock_reply(200, r#"{"access_token":"sts-token","expires_in":3600}"#),
             mock_reply(
                 200,
-                r#"{"accessToken":"impersonated-token","expireTime":"2030-01-01T00:00:00Z"}"#,
+                serde_json::json!({
+                    "accessToken": "impersonated-token",
+                    "expireTime": expire_time,
+                })
+                .to_string(),
             ),
         ])
         .await;
@@ -2155,6 +2251,10 @@ mod tests {
             CredentialKind::Bearer { ref token } if token == "impersonated-token"
         ));
         let requests = handle.await.unwrap();
+        assert!(
+            requests[0].contains("\"scope\":\"https://www.googleapis.com/auth/cloud-platform\"")
+        );
+        assert!(!requests[0].contains("\"scope\":\"https://www.googleapis.com/auth/bigquery\""));
         assert!(requests[1].starts_with(
             "POST /v1/projects/-/serviceAccounts/analytics@my-project.iam.gserviceaccount.com:generateAccessToken HTTP/1.1"
         ));
@@ -2162,6 +2262,32 @@ mod tests {
             .to_ascii_lowercase()
             .contains("authorization: bearer sts-token\r\n"));
         assert!(requests[1].contains("\"scope\":[\"https://www.googleapis.com/auth/bigquery\"]"));
+        let lifetime = credential
+            .expires_at
+            .saturating_duration_since(credential.issued_at);
+        assert!(
+            lifetime >= Duration::from_secs(1_790) && lifetime <= Duration::from_secs(1_810),
+            "IAM expiry should come from expireTime, got {lifetime:?}"
+        );
+
+        let (base, _handle) = mock_server(vec![
+            mock_reply(200, r#"{"access_token":"sts-token","expires_in":3600}"#),
+            mock_reply(
+                200,
+                r#"{"accessToken":"old-token","expireTime":"2000-01-01T00:00:00Z"}"#,
+            ),
+        ])
+        .await;
+        let endpoints = ProviderEndpoints {
+            gcp_sts_base: base.clone(),
+            gcp_iamcredentials_base: base,
+            ..ProviderEndpoints::production()
+        };
+        let error =
+            exchange_credentials(&test_client(), &gcp, &identity(), "jwt-token", &endpoints)
+                .await
+                .unwrap_err();
+        assert_eq!(error.code, "gcp_unavailable");
     }
 
     #[tokio::test]
@@ -2402,10 +2528,11 @@ mod tests {
     fn non_aws_providers_strip_host_and_hop_by_hop_headers() {
         let headers = vec![
             ("Host".into(), "attacker.example".into()),
-            ("Connection".into(), "keep-alive".into()),
+            ("Connection".into(), "keep-alive, X-Nominated".into()),
             ("Content-Length".into(), "4".into()),
             ("Transfer-Encoding".into(), "chunked".into()),
             ("Proxy-Authorization".into(), "secret".into()),
+            ("X-Nominated".into(), "secret".into()),
             ("X-Trace".into(), "keep".into()),
         ];
         let gcp = FederatedCredentialBinding {

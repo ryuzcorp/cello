@@ -914,20 +914,23 @@ pub(crate) fn resolve_storage_location(
 /// mirroring Cloudflare's deploy output. A bucketless dry run has no stable
 /// fleet account id, so it reports nothing rather than inventing one.
 fn report_oidc_identity(built: &deploy::Built, store: Option<&Bucket>) -> anyhow::Result<()> {
-    let uses_oidc = built
+    let mut uses_oidc_tokens = false;
+    let mut uses_federated = false;
+    if let Some(bindings) = built
         .manifest
         .raw_metadata
         .get("bindings")
         .and_then(serde_json::Value::as_array)
-        .is_some_and(|bindings| {
-            bindings.iter().any(|binding| {
-                matches!(
-                    binding.get("type").and_then(serde_json::Value::as_str),
-                    Some("oidc_tokens" | "federated_credentials")
-                )
-            })
-        });
-    if !uses_oidc {
+    {
+        for binding in bindings {
+            match binding.get("type").and_then(serde_json::Value::as_str) {
+                Some("oidc_tokens") => uses_oidc_tokens = true,
+                Some("federated_credentials") => uses_federated = true,
+                _ => {}
+            }
+        }
+    }
+    if !uses_oidc_tokens && !uses_federated {
         return Ok(());
     }
     let account_id = match store {
@@ -943,7 +946,14 @@ fn report_oidc_identity(built: &deploy::Built, store: Option<&Bucket>) -> anyhow
     );
     note!("OIDC identity for this Worker:");
     match crate::oidc::deploy_issuer(&account_id)? {
-        Some(issuer) => note!("  Issuer:  {issuer}"),
+        Some(issuer) => {
+            if uses_oidc_tokens {
+                note!("  Issuer (oidc_tokens):            {issuer}");
+            }
+            if uses_federated {
+                note!("  Issuer (federated_credentials):  {issuer}/federated");
+            }
+        }
         None => note!(
             "  Issuer:  (set CELLO_PUBLIC_URL or CELLO_OIDC_ISSUER so nodes publish the issuer URL)"
         ),

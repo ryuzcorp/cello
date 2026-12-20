@@ -177,7 +177,19 @@ impl OidcService {
                     return Ok(key);
                 }
                 Err(error) => {
-                    return Err(error).with_context(|| format!("store OIDC signing key {key_name}"))
+                    // put_cas can commit before returning an error (for
+                    // example, a missing CAS token in the response). Confirm
+                    // the authoritative stored key before failing startup;
+                    // never sign with an unconfirmed local key.
+                    if let Ok(Some((bytes, _))) = bucket.get(&key_name).await {
+                        if let Ok(key) = decode_stored_key(alg, &bytes) {
+                            let key = Arc::new(key);
+                            keys.insert(alg, key.clone());
+                            return Ok(key);
+                        }
+                    }
+                    return Err(error)
+                        .with_context(|| format!("store OIDC signing key {key_name}"));
                 }
             }
         }
@@ -186,41 +198,22 @@ impl OidcService {
         Ok(key)
     }
 
-    async fn load_existing_key(
-        &self,
-        alg: OidcSigningAlg,
-    ) -> anyhow::Result<Option<Arc<SigningKey>>> {
-        let mut keys = self.keys.lock().await;
-        if let Some(key) = keys.get(&alg) {
-            return Ok(Some(key.clone()));
+    async fn jwks_json(&self) -> anyhow::Result<(Value, bool)> {
+        // Publish both algorithms before returning a cacheable JWKS. The
+        // response is cacheable for five minutes, so a verifier must never
+        // cache a one-algorithm document and then meet a token signed by the
+        // other algorithm's newly created key.
+        self.ensure_key(OidcSigningAlg::Es256).await?;
+        let mut complete = true;
+        if let Err(error) = self.ensure_key(OidcSigningAlg::Rs256).await {
+            // A malformed or unreadable RS256 object must not hide a healthy
+            // ES256 key. Serve the available key with revalidation required.
+            tracing::warn!(
+                %error,
+                "OIDC RS256 signing key is unavailable; publishing ES256-only JWKS"
+            );
+            complete = false;
         }
-        let Some(bucket) = &self.bucket else {
-            return Ok(None);
-        };
-        let key_name = key_file(alg);
-        let Some((bytes, _)) = bucket
-            .get(&key_name)
-            .await
-            .with_context(|| format!("read OIDC signing key {}", key_name))?
-        else {
-            return Ok(None);
-        };
-        let key = Arc::new(decode_stored_key(alg, &bytes)?);
-        keys.insert(alg, key.clone());
-        Ok(Some(key))
-    }
-
-    async fn jwks_json(&self) -> anyhow::Result<Value> {
-        if self
-            .load_existing_key(OidcSigningAlg::Es256)
-            .await?
-            .is_none()
-        {
-            // A node that started before any OIDC deployment still needs a
-            // published ES256 key for verifiers to configure against.
-            let _ = self.ensure_key(OidcSigningAlg::Es256).await?;
-        }
-        let _ = self.load_existing_key(OidcSigningAlg::Rs256).await?;
         let keys = self.keys.lock().await;
         let mut jwks = Vec::with_capacity(keys.len());
         for alg in [OidcSigningAlg::Es256, OidcSigningAlg::Rs256] {
@@ -228,7 +221,7 @@ impl OidcService {
                 jwks.push(key.public_jwk.clone());
             }
         }
-        Ok(json!({ "keys": jwks }))
+        Ok((json!({ "keys": jwks }), complete))
     }
 
     pub async fn issue_token(
@@ -467,9 +460,16 @@ impl OidcService {
             if !matches!(method, "GET" | "HEAD") {
                 return Some(PublicOidcResponse::method_not_allowed());
             }
-            let body = match self.jwks_json().await {
-                Ok(value) => match serde_json::to_string(&value) {
-                    Ok(body) => body,
+            let (body, cache_control) = match self.jwks_json().await {
+                Ok((value, complete)) => match serde_json::to_string(&value) {
+                    Ok(body) => (
+                        body,
+                        if complete {
+                            "public, max-age=300"
+                        } else {
+                            "no-cache"
+                        },
+                    ),
                     Err(error) => {
                         tracing::error!(%error, "serialize OIDC JWKS failed");
                         return Some(PublicOidcResponse::internal_error());
@@ -480,7 +480,11 @@ impl OidcService {
                     return Some(PublicOidcResponse::internal_error());
                 }
             };
-            return Some(PublicOidcResponse::json(method, body));
+            return Some(PublicOidcResponse::json_with_cache(
+                method,
+                body,
+                cache_control,
+            ));
         };
         if !matches!(method, "GET" | "HEAD") {
             return Some(PublicOidcResponse::method_not_allowed());
@@ -515,15 +519,21 @@ pub struct PublicOidcResponse {
     pub content_type: &'static str,
     pub body: String,
     pub head_only: bool,
+    pub cache_control: &'static str,
 }
 
 impl PublicOidcResponse {
     fn json(method: &str, body: String) -> Self {
+        Self::json_with_cache(method, body, "public, max-age=300")
+    }
+
+    fn json_with_cache(method: &str, body: String, cache_control: &'static str) -> Self {
         Self {
             status: 200,
             content_type: "application/json",
             body,
             head_only: method == "HEAD",
+            cache_control,
         }
     }
 
@@ -533,6 +543,7 @@ impl PublicOidcResponse {
             content_type: "application/json",
             body: r#"{"error":"method_not_allowed"}"#.to_string(),
             head_only: false,
+            cache_control: "no-store",
         }
     }
 
@@ -542,6 +553,7 @@ impl PublicOidcResponse {
             content_type: "application/json",
             body: r#"{"error":"oidc_unavailable"}"#.to_string(),
             head_only: false,
+            cache_control: "no-store",
         }
     }
 }
@@ -721,7 +733,15 @@ pub async fn install(bucket: Option<Bucket>, listen: &str) -> anyhow::Result<()>
         account_id,
         ProviderEndpoints::production(),
     )?);
-    service.ensure_key(OidcSigningAlg::Es256).await?;
+    if let Err(error) = service.ensure_key(OidcSigningAlg::Es256).await {
+        // An unavailable or malformed signing key must not stop unrelated
+        // Workers from starting. OIDC endpoints fail closed until the key
+        // state is repaired; the next request retries initialization.
+        tracing::error!(
+            %error,
+            "preload OIDC ES256 key failed; OIDC endpoints will fail until repaired"
+        );
+    }
     install_service(service);
     Ok(())
 }
@@ -966,13 +986,22 @@ mod tests {
         assert_eq!(payload["nbf"].as_u64().unwrap(), issued);
         assert!(payload.get("preview_id").is_none());
 
-        let jwks = service.jwks_json().await.unwrap();
+        let (jwks, complete) = service.jwks_json().await.unwrap();
+        assert!(complete);
         let keys = jwks["keys"].as_array().unwrap();
-        assert_eq!(keys.len(), 1);
-        assert_eq!(keys[0]["kid"], header["kid"]);
-        assert_eq!(keys[0]["kty"], "EC");
-        assert_eq!(keys[0]["alg"], "ES256");
-        assert_eq!(keys[0]["crv"], "P-256");
+        assert_eq!(keys.len(), 2);
+        let es = keys
+            .iter()
+            .find(|key| key["alg"] == "ES256")
+            .expect("ES256 key is published");
+        assert_eq!(es["kid"], header["kid"]);
+        assert_eq!(es["kty"], "EC");
+        assert_eq!(es["crv"], "P-256");
+        let rs = keys
+            .iter()
+            .find(|key| key["alg"] == "RS256")
+            .expect("RS256 key is published with the JWKS");
+        assert_eq!(rs["kty"], "RSA");
 
         use base64::Engine as _;
         let decode = |value: &Value| {
@@ -980,8 +1009,8 @@ mod tests {
                 .decode(value.as_str().unwrap())
                 .unwrap()
         };
-        let x = decode(&keys[0]["x"]);
-        let y = decode(&keys[0]["y"]);
+        let x = decode(&es["x"]);
+        let y = decode(&es["y"]);
         let mut sec1 = vec![0x04];
         sec1.extend_from_slice(&x);
         sec1.extend_from_slice(&y);
@@ -1029,7 +1058,10 @@ mod tests {
             .unwrap();
         assert_eq!(jwks.status, 200);
         let jwks: Value = serde_json::from_str(&jwks.body).unwrap();
-        assert_eq!(jwks["keys"].as_array().unwrap().len(), 1);
+        let keys = jwks["keys"].as_array().unwrap();
+        assert_eq!(keys.len(), 2);
+        assert!(keys.iter().any(|key| key["alg"] == "ES256"));
+        assert!(keys.iter().any(|key| key["alg"] == "RS256"));
 
         assert!(service
             .public_response("GET", "/not/ours/.well-known/openid-configuration")

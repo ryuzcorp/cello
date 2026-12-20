@@ -355,7 +355,7 @@ fn oidc_http_response(reply: cello::oidc::PublicOidcResponse) -> HttpReply {
         Bytes::from(reply.body)
     };
     let cache_control = if status == StatusCode::OK {
-        "public, max-age=300"
+        reply.cache_control
     } else {
         "no-store"
     };
