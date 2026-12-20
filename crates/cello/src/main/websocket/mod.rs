@@ -976,7 +976,15 @@ pub(crate) async fn outbound_websocket_task(
         );
     }
     let timeout = std::time::Duration::from_secs(10);
-    let connected = tokio::time::timeout(timeout, cello::ws_client::connect(&url, handshake)).await;
+    let connected = if want_response {
+        tokio::time::timeout(timeout, cello::ws_client::connect(&url, handshake)).await
+    } else {
+        tokio::time::timeout(
+            timeout,
+            cello::ws_client::connect_discarding_body(&url, handshake),
+        )
+        .await
+    };
     let connection = match connected {
         Ok(Ok(connection)) => connection,
         Ok(Err(cello::ws_client::Error::Declined(declined))) => {

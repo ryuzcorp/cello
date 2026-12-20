@@ -23,6 +23,7 @@ use fastwebsockets::Role;
 use fastwebsockets::WebSocket;
 use http_body_util::BodyExt;
 use http_body_util::Empty;
+use http_body_util::Limited;
 use hyper::header::HeaderMap;
 use hyper::header::HeaderValue;
 use hyper::header::CONNECTION;
@@ -107,25 +108,55 @@ fn accept_key(key: &str) -> String {
     base64::engine::general_purpose::STANDARD.encode(digest.finalize())
 }
 
+/// A declined upgrade's body is attacker-controlled bytes from a server the
+/// tenant chose to dial. Cap it well under the caller's timeout budget: at
+/// 1 Gbit/s a 10-second window could otherwise pin ~1 GiB of host memory
+/// per socket. Overflow (or any collection error) surfaces as a declinature
+/// with an empty body rather than failing the handshake handling.
+pub(crate) const MAX_DECLINED_BODY_BYTES: usize = 1 << 20;
+
 /// Open a WebSocket to `url`, sending `extra` alongside the handshake headers.
 ///
 /// The tenant egress policy judges the resolved address before the dial.
 /// The caller owns the timeout: nothing here bounds how long a server may take
-/// to answer.
+/// to answer. A declined upgrade's body is collected up to
+/// [`MAX_DECLINED_BODY_BYTES`].
 pub async fn connect(url: &str, extra: HeaderMap) -> Result<Connection, Error> {
-    connect_with_policy(url, extra, Some(crate::egress::EgressPolicy::global())).await
+    connect_with_policy(
+        url,
+        extra,
+        Some(crate::egress::EgressPolicy::global()),
+        true,
+    )
+    .await
+}
+
+/// Open a WebSocket to `url` without collecting a declined upgrade's body.
+///
+/// For callers that never surface the response (the Worker did not ask for
+/// it): the bytes are dropped instead of buffered, so a hostile server
+/// cannot trade them for host memory at all.
+pub async fn connect_discarding_body(url: &str, extra: HeaderMap) -> Result<Connection, Error> {
+    connect_with_policy(
+        url,
+        extra,
+        Some(crate::egress::EgressPolicy::global()),
+        false,
+    )
+    .await
 }
 
 /// Open a WebSocket for cello's own control traffic. Never subject to
 /// the tenant policy: the node must always reach its control plane.
 pub async fn connect_internal(url: &str, extra: HeaderMap) -> Result<Connection, Error> {
-    connect_with_policy(url, extra, None).await
+    connect_with_policy(url, extra, None, true).await
 }
 
 async fn connect_with_policy(
     url: &str,
     extra: HeaderMap,
     policy: Option<Arc<crate::egress::EgressPolicy>>,
+    want_body: bool,
 ) -> Result<Connection, Error> {
     let url = url::Url::parse(url).context("parse WebSocket URL")?;
     // `fetch("http://…", { headers: { Upgrade: "websocket" } })` is the
@@ -209,12 +240,15 @@ async fn connect_with_policy(
     if response.status() != StatusCode::SWITCHING_PROTOCOLS {
         let status = response.status();
         let headers = response.headers().clone();
-        let body = response
-            .into_body()
-            .collect()
-            .await
-            .map(|body| body.to_bytes().to_vec())
-            .unwrap_or_default();
+        let body = if want_body {
+            Limited::new(response.into_body(), MAX_DECLINED_BODY_BYTES)
+                .collect()
+                .await
+                .map(|body| body.to_bytes().to_vec())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         return Err(Error::Declined(Box::new(Declined {
             status,
             headers,
@@ -242,3 +276,97 @@ async fn connect_with_policy(
 
 trait Stream: AsyncRead + AsyncWrite + Send + Unpin {}
 impl<S: AsyncRead + AsyncWrite + Send + Unpin> Stream for S {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::AsyncReadExt;
+    use tokio::io::AsyncWriteExt;
+
+    /// One declined handshake: read the request head, then answer `status`
+    /// with `body_len` bytes. Returns the `ws://` URL to dial.
+    async fn declined_server(status: u16, body_len: usize) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}/socket", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") {
+                if stream.read_exact(&mut byte).await.is_err() || head.len() > 65536 {
+                    return;
+                }
+                head.extend_from_slice(&byte);
+            }
+            let reason = match status {
+                200 => "OK",
+                401 => "Unauthorized",
+                _ => "Error",
+            };
+            let header = format!(
+                "HTTP/1.1 {status} {reason}\r\ncontent-length: {body_len}\r\nconnection: close\r\n\r\n"
+            );
+            if stream.write_all(header.as_bytes()).await.is_err() {
+                return;
+            }
+            let chunk = vec![b'x'; 65536];
+            let mut remaining = body_len;
+            while remaining > 0 {
+                let n = remaining.min(chunk.len());
+                if stream.write_all(&chunk[..n]).await.is_err() {
+                    return;
+                }
+                remaining -= n;
+            }
+        });
+        url
+    }
+
+    fn declined_body(error: Error) -> Vec<u8> {
+        match error {
+            Error::Declined(declined) => {
+                assert_eq!(declined.status, StatusCode::OK);
+                declined.body
+            }
+            Error::Failed(error) => panic!("handshake failed: {error:?}"),
+        }
+    }
+
+    async fn declined_result(url: &str, want_body: bool) -> Error {
+        match connect_with_policy(url, HeaderMap::new(), None, want_body).await {
+            Ok(_) => panic!("a declined handshake must not connect"),
+            Err(error) => error,
+        }
+    }
+
+    /// A server that refuses the upgrade cannot make the node hold an
+    /// unbounded body: the collected declinature is capped at 1 MiB.
+    #[tokio::test]
+    async fn declined_handshake_body_is_capped() {
+        let url = declined_server(200, 2 * MAX_DECLINED_BODY_BYTES).await;
+        let body = declined_body(declined_result(&url, true).await);
+        assert_eq!(body.len(), 0, "over-cap body must surface empty");
+    }
+
+    /// A small refusal still reaches the caller intact.
+    #[tokio::test]
+    async fn small_declined_body_is_kept() {
+        let url = declined_server(401, 137).await;
+        match declined_result(&url, true).await {
+            Error::Declined(declined) => {
+                assert_eq!(declined.status, StatusCode::UNAUTHORIZED);
+                assert_eq!(declined.body.len(), 137);
+            }
+            Error::Failed(error) => panic!("handshake failed: {error:?}"),
+        }
+    }
+
+    /// When the caller does not want the response, nothing is buffered at
+    /// all, however much the server sends.
+    #[tokio::test]
+    async fn unwanted_declined_body_is_not_collected() {
+        let url = declined_server(200, 2 * MAX_DECLINED_BODY_BYTES).await;
+        let body = declined_body(declined_result(&url, false).await);
+        assert!(body.is_empty(), "unwanted body must not be collected");
+    }
+}

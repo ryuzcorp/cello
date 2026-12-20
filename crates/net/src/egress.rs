@@ -412,8 +412,10 @@ pub fn log_target_parts(url: &str) -> Option<(String, String, u16)> {
 /// report. IPv4-mapped IPv6 addresses are judged by their embedded IPv4
 /// address, as are the transition forms that embed one (NAT64
 /// `64:ff9b::/96`, 6to4 `2002::/16`, Teredo `2001::/32`, and
-/// IPv4-compatible `::/96`); the metadata address is named explicitly
-/// even though it also falls under link-local.
+/// IPv4-compatible `::/96`); the RFC 8215 local-use NAT64 prefix
+/// `64:ff9b:1::/48` is denied whole, since its encoding is
+/// operator-chosen and undecodable here; the metadata address is named
+/// explicitly even though it also falls under link-local.
 fn denied_reason(ip: IpAddr) -> Option<&'static str> {
     match ip {
         IpAddr::V4(addr) => denied_reason_v4(addr, false),
@@ -432,6 +434,14 @@ fn denied_reason(ip: IpAddr) -> Option<&'static str> {
                 Some("IPv6 unique-local addresses are blocked")
             } else if o[0] == 0xfe && o[1] & 0xc0 == 0x80 {
                 Some("link-local addresses are blocked")
+            } else if o[0..6] == [0x00, 0x64, 0xff, 0x9b, 0x00, 0x01] {
+                // The RFC 8215 local-use NAT64 prefix `64:ff9b:1::/48`:
+                // operator-configured rather than well-known, so no
+                // embedded IPv4 can be decoded from it, and behind such a
+                // gateway an attacker-controlled name could otherwise reach
+                // private or metadata IPv4 addresses through it. Deny the
+                // whole /48: it is never a legitimate public destination.
+                Some("NAT64 local-use addresses are blocked")
             } else if let Some(embedded) = embedded_ipv4(&o) {
                 denied_reason_embedded(embedded)
             } else {
@@ -1358,6 +1368,12 @@ mod tests {
             // 10.0.0.1 (!0x0a000001) and 127.0.1.1 (!0x7f000101).
             "2001::8000:0:f5ff:fffe",
             "2001::8000:0:80ff:fefe",
+            // The RFC 8215 local-use NAT64 prefix, whatever it embeds:
+            // the encoding is operator-chosen, so every address in it
+            // is refused rather than decoded.
+            "64:ff9b:1::a9fe:a9fe",
+            "64:ff9b:1::0808:0808",
+            "64:ff9b:1:ffff:ffff:ffff:ffff:ffff",
         ];
         for text in denied {
             assert!(denied_reason(ip(text)).is_some(), "{text} must be denied");
@@ -1435,6 +1451,10 @@ mod tests {
         assert_eq!(
             denied_reason(ip("::10.0.0.1")),
             Some("IPv4-compatible private addresses are blocked")
+        );
+        assert_eq!(
+            denied_reason(ip("64:ff9b:1::a9fe:a9fe")),
+            Some("NAT64 local-use addresses are blocked")
         );
     }
 
