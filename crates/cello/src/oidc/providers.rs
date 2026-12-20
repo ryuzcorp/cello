@@ -199,6 +199,7 @@ pub(crate) fn authorize_request(
                 let cleaned = strip_headers(headers, |name| {
                     is_forbidden_forward_header(name) || name == "x-serverless-authorization"
                 });
+                strip_query_params(&mut parsed, is_gcp_credential_query);
                 Ok(AuthorizedRequest {
                     url: parsed.to_string(),
                     headers: cleaned,
@@ -242,12 +243,7 @@ pub(crate) fn authorize_request(
                                 | "x-goog-iam-authorization-token"
                         )
                 });
-                strip_query_params(&mut parsed, |name| {
-                    matches!(
-                        name,
-                        "access_token" | "key" | "oauth_token" | "signature" | "googleaccessid"
-                    ) || name.starts_with("x-goog-")
-                });
+                strip_query_params(&mut parsed, is_gcp_credential_query);
                 Ok(AuthorizedRequest {
                     url: parsed.to_string(),
                     headers: cleaned,
@@ -334,6 +330,13 @@ fn valid_https_url(url: &Url) -> bool {
         && url.username().is_empty()
         && url.password().is_none()
         && url.port_or_known_default() == Some(443)
+}
+
+fn is_gcp_credential_query(name: &str) -> bool {
+    matches!(
+        name,
+        "access_token" | "key" | "oauth_token" | "signature" | "googleaccessid"
+    ) || name.starts_with("x-goog-")
 }
 
 fn is_forbidden_forward_header(name: &str) -> bool {
@@ -2195,7 +2198,7 @@ mod tests {
         let authorized = authorize_request(
             &gcp,
             "GET",
-            "https://orders-123456789012.us-central1.run.app/private",
+            "https://orders-123456789012.us-central1.run.app/private?access_token=caller&keep=1",
             &[
                 ("Authorization".into(), "caller-auth".into()),
                 ("X-Serverless-Authorization".into(), "old".into()),
@@ -2204,6 +2207,8 @@ mod tests {
         .unwrap();
         assert_eq!(authorized.headers.len(), 1);
         assert_eq!(authorized.headers[0].0, "Authorization");
+        assert!(!authorized.url.contains("access_token"));
+        assert!(authorized.url.contains("keep=1"));
         let mut headers = authorized.headers.clone();
         apply_credentials(&gcp, &authorized, &credential, "GET", &mut headers, false).unwrap();
         assert!(headers

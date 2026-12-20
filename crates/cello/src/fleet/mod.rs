@@ -941,7 +941,7 @@ fn report_oidc_identity(built: &deploy::Built, store: Option<&Bucket>) -> anyhow
         "worker:{}",
         crate::oidc::worker_id_for(&account_id, &built.script_name)
     );
-    note!("OIDC tokens for this Worker:");
+    note!("OIDC identity for this Worker:");
     match crate::oidc::deploy_issuer(&account_id)? {
         Some(issuer) => note!("  Issuer:  {issuer}"),
         None => note!(
