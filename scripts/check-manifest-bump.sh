@@ -20,7 +20,7 @@
 # content identical (a mechanical refactor, or a bare re-stamp) needs no bump. A
 # manifest that is new at <head> needs no bump either.
 #
-# The manifest-drift CI job runs this on the merge base with origin/main.
+# The lint CI job runs this on the merge base with origin/main.
 set -eu
 
 base=${1:?usage: check-manifest-bump.sh <base> <head>}
