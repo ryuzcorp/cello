@@ -363,12 +363,12 @@ export const cases = [
   // `background-settle` settles one from a `waitUntil` job as the handler
   // claims the next. The old code deadlocked both until the block limit
   // reset the object.
-  // #384: close()/Symbol.dispose landed in workerd after the pinned
-  // 2026-11-21 build (commit 6bf27f0, 2026-11-23); run on wd-new 1.20261211+.
+  // #384: close()/Symbol.dispose landed in workerd after the 2026-11-21
+  // build (commit 6bf27f0, 2026-11-23); needs workerd 1.20261211+.
   { name: "do/sql-cursor-close", fixture: "do", path: "/sql-cursor-close", minWorkerd: "1.20261211.1" },
   { name: "do/sql-cursor-rows-written", fixture: "do", path: "/sql-cursor-rows-written", minWorkerd: "1.20261211.1" },
-  // #395: rpc_dispose_cancels_call is newer than the pinned workerd build;
-  // the cases pin the flag/opt-out against wd-new 1.20261211+.
+  // #395: rpc_dispose_cancels_call is newer than workerd 1.20261121.1
+  // (the previous pin); the cases pin the flag/opt-out at 1.20261211+.
   { name: "rpc-dispose/pending", fixture: "rpc-dispose", path: "/pending?id=flag", minWorkerd: "1.20261211.1" },
   { name: "rpc-dispose/using", fixture: "rpc-dispose", path: "/using?id=flag-using", minWorkerd: "1.20261211.1" },
   { name: "rpc-dispose/after", fixture: "rpc-dispose", path: "/after?id=flag-after", minWorkerd: "1.20261211.1" },
@@ -605,14 +605,14 @@ export const cases = [
   // #388, #389, #392: Temporal, the Node 24 process identity, and bundled
   // Wasm frame URLs. The flag fixture exercises the explicit switches at
   // 2026-11-01; the date fixture checks the 2026-11-24 default and the
-  // still-off Temporal/Wasm surfaces. (pinned workerd caps dates at
+  // still-off Temporal/Wasm surfaces. (workerd 1.20261121.1 capped dates at
   // 2026-11-28, so the 2026-12-01 defaults are covered in Cello tests.)
   { name: "globals-compat", fixture: "globals-compat", path: "/compat" },
   { name: "temporal-now", fixture: "globals-compat", path: "/temporal-now" },
   { name: "globals-compat-date", fixture: "globals-compat-date", path: "/compat" },
   // The 2026-12-14 fixtures need a workerd build that knows that date (and
-  // its new_module_registry default); pinned 1.20261121.1 supports only
-  // dates up to 2026-11-28, so these are skipped on the pinned binary.
+  // its new_module_registry default); workerd 1.20261121.1 supported only
+  // dates up to 2026-11-28, so these need 1.20261211.1+.
   {
     name: "wasm-source-url-new",
     fixture: "wasm-source-url-new",

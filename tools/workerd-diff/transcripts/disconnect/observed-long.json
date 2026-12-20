@@ -1,9 +1,9 @@
 {
-  "workerd": "workerd 2026-11-21",
-  "pinned": "1.20261121.1",
+  "workerd": "workerd 2026-12-11",
+  "pinned": "1.20261211.1",
   "cases": {
     "fin@2026-01-01": {
-      "dispatchedToDisconnectMs": 1205,
+      "dispatchedToDisconnectMs": 1203,
       "afterDisconnectMs": "TIMEOUT",
       "started": true,
       "signalFired": false,
@@ -11,16 +11,16 @@
         [
           0,
           "ok",
-          1003
+          1001
         ],
         [
           1,
           "ok",
-          2005
+          2002
         ]
       ],
       "laps": 2,
-      "writerClosed": "rejected@2006:undefined",
+      "writerClosed": "rejected@2002:undefined",
       "afterAwait": false,
       "signalAtEnd": null,
       "done": false
@@ -34,7 +34,7 @@
         [
           0,
           "ok",
-          1002
+          1001
         ]
       ],
       "laps": 1,
@@ -57,7 +57,7 @@
         [
           1,
           "ok",
-          2003
+          2004
         ]
       ],
       "laps": 2,
@@ -67,7 +67,7 @@
       "done": false
     },
     "rst@2026-11-18": {
-      "dispatchedToDisconnectMs": 1002,
+      "dispatchedToDisconnectMs": 1001,
       "afterDisconnectMs": "TIMEOUT",
       "started": true,
       "signalFired": true,

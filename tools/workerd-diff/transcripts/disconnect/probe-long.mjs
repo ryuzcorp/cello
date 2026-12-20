@@ -18,7 +18,9 @@ const arch = process.arch === "x64" ? "64" : process.arch;
 const workerdBin = join(diffDir, `node_modules/@cloudflare/workerd-${platform}-${arch}/bin/workerd`);
 
 const pinned = JSON.parse(readFileSync(join(diffDir, "package.json"), "utf8")).dependencies.workerd;
-const reported = execFileSync(workerdBin, ["--version"], { encoding: "utf8" }).trim();
+// Recent builds print two lines (`workerd YYYY-MM-DD`, then `v8 ...`);
+// the transcript records the first line (same split as runner.mjs).
+const reported = execFileSync(workerdBin, ["--version"], { encoding: "utf8" }).trim().split(/\r?\n/, 1)[0];
 if (!reported.endsWith(pinned.slice(2, 6) + "-" + pinned.slice(6, 8) + "-" + pinned.slice(8, 10))) {
   console.error(`pinned workerd is ${pinned}, binary reports "${reported}"`);
   process.exit(2);

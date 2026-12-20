@@ -1,4 +1,4 @@
-# Client-disconnect ground truth (workerd 1.20261121.1)
+# Client-disconnect ground truth (workerd 1.20261211.1)
 
 What workerd does when the client hangs up while a handler awaits work
 with no `waitUntil`. The probe (`probe.mjs`) boots the pinned workerd,

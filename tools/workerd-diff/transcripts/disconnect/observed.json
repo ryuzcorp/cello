@@ -1,9 +1,9 @@
 {
-  "workerd": "workerd 2026-11-21",
-  "pinned": "1.20261121.1",
+  "workerd": "workerd 2026-12-11",
+  "pinned": "1.20261211.1",
   "cases": {
     "timer": {
-      "afterDisconnectMs": 2041,
+      "afterDisconnectMs": 2035,
       "started": true,
       "signalFired": false,
       "settled": "resolved",
@@ -13,7 +13,7 @@
       "done": true
     },
     "rpc": {
-      "afterDisconnectMs": 2038,
+      "afterDisconnectMs": 2029,
       "started": true,
       "signalFired": false,
       "settled": "resolved: slow-done",
@@ -23,7 +23,7 @@
       "done": true
     },
     "fetch": {
-      "afterDisconnectMs": 2549,
+      "afterDisconnectMs": 2539,
       "started": true,
       "signalFired": false,
       "settled": "resolved: helper-slow-body",
@@ -33,7 +33,7 @@
       "done": true
     },
     "lateWait": {
-      "afterDisconnectMs": 2549,
+      "afterDisconnectMs": 2539,
       "started": true,
       "signalFired": false,
       "settled": "resolved",
@@ -64,7 +64,7 @@
       ]
     },
     "stream": {
-      "afterDisconnectMs": 3571,
+      "afterDisconnectMs": 3554,
       "started": true,
       "signalFired": false,
       "settled": null,
@@ -74,7 +74,7 @@
       "done": false
     },
     "d1": {
-      "dispatchedToDisconnectMs": 1502,
+      "dispatchedToDisconnectMs": 1508,
       "handlerEntryDelayMs": 0,
       "started": true,
       "signalFired": false,
@@ -90,24 +90,24 @@
         ],
         [
           "lap-0",
-          6
+          12
         ],
         [
           "lap-5000",
-          6241
+          5412
         ],
         [
           "lap-10000",
-          12612
+          10587
         ],
         [
           "lap-15000",
-          18956
+          15955
         ]
       ]
     },
     "doTimer": {
-      "afterDisconnectMs": 4047,
+      "afterDisconnectMs": 4039,
       "events": [
         "do-start",
         "do-timer-resolved",
@@ -119,7 +119,7 @@
     "compatibilityDate": "2026-11-18",
     "flag": "enable_request_signal",
     "timer": {
-      "afterDisconnectMs": 2037,
+      "afterDisconnectMs": 2030,
       "started": true,
       "signalFired": false,
       "settled": "resolved",
@@ -129,7 +129,7 @@
       "done": true
     },
     "stream": {
-      "afterDisconnectMs": 204,
+      "afterDisconnectMs": 206,
       "started": true,
       "signalFired": true,
       "settled": null,
@@ -155,7 +155,7 @@
         ],
         [
           "svc-signal",
-          503
+          502
         ]
       ]
     }
