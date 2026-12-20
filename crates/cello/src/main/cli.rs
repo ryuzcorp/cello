@@ -161,6 +161,7 @@ pub(crate) fn action_from_process() -> anyhow::Result<Action> {
     let mut peers = Vec::new();
     let mut read_only = false;
     let mut json = false;
+    let mut no_deployment = false;
     let mut settings = Settings {
         control_plane,
         bucket: fixture_bucket.or_else(|| cello_bucket.clone()),
@@ -252,6 +253,10 @@ pub(crate) fn action_from_process() -> anyhow::Result<Action> {
             "--read-only" if diagnose => read_only = true,
             "--json" if diagnose => json = true,
             "--no-control-plane" => settings.control_plane = false,
+            "--no-deployment" if diagnose => {
+                anyhow::bail!("--no-deployment applies to a serving node, not `diagnose`");
+            }
+            "--no-deployment" => no_deployment = true,
             other => {
                 anyhow::bail!("unknown command or option: {other}; run `cello --help` for usage")
             }
@@ -284,6 +289,17 @@ pub(crate) fn action_from_process() -> anyhow::Result<Action> {
     }
     if settings.allow_handoff_proof && !settings.require_drain_proof {
         anyhow::bail!("--drain-proof-handoff requires --require-drain-proof");
+    }
+    if no_deployment && settings.control_plane {
+        anyhow::bail!(
+            "--no-deployment and --control-plane conflict: managed mode needs its deployment"
+        );
+    }
+    if no_deployment && settings.bucket.is_none() {
+        anyhow::bail!("--no-deployment needs --bucket (or CELLO_BUCKET): without a bucket there is nothing to serve from");
+    }
+    if no_deployment {
+        settings.load_deployment = false;
     }
     if settings.dev_store.is_some() {
         anyhow::ensure!(
@@ -342,6 +358,13 @@ OPTIONS:
                          rejects --endpoint and ignores --region for both). A
                          PREFIX puts every object under it, so several fleets
                          can share one bucket
+  --no-deployment        Serve without a Worker deployment: the node joins
+                         the bucket (leases, peer key), installs Artifacts
+                         and OIDC, and serves the listeners, but never waits
+                         for a deployment pointer and runs no Workers. For a
+                         dedicated storage node (a host driving source over
+                         the internal API). Needs --bucket; conflicts with
+                         --control-plane
   --endpoint URL         Optional S3-compatible endpoint
   --region REGION        Storage region (default: AWS_REGION or us-east-1)
   --listen IP:PORT       Public Worker listener (default: 127.0.0.1:8080;

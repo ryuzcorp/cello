@@ -14,6 +14,7 @@ cello --bucket s3://YOUR-BUCKET [OPTIONS]
 | Flag | Effect |
 | --- | --- |
 | `--bucket s3://\|gs://\|az://NAME[/PREFIX]` | Fleet bucket and prefix. `gs://` and `az://` reject `--endpoint` and ignore `--region`. |
+| `--no-deployment` | Serve without a Worker deployment: the node joins the bucket, installs Artifacts and OIDC, and serves the listeners, but never waits for a deployment pointer and runs no Workers. For a dedicated storage node driven over the internal API. Needs `--bucket`; conflicts with `--control-plane`. |
 | `--endpoint URL` | S3-compatible endpoint. |
 | `--region REGION` | Storage region. |
 | `--listen IP:PORT` | Public Worker listener (default `127.0.0.1:8080`; a non-loopback address requires `--internal-listen`). |

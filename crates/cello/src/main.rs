@@ -5176,6 +5176,16 @@ async fn async_main(
             } else {
                 (None, random_peer_key())
             };
+            // A node without a Worker deployment (`--no-deployment`) still
+            // serves the host platform: install Artifacts and OIDC on the
+            // fleet bucket so the internal `/_cello/artifacts/v1` API and
+            // smart-HTTP answer without a deployment pointer. The serve
+            // loop below is shared; only the runtime stays empty.
+            if let Some(Ownership::Bucket(ownership)) = &ownership {
+                let client = ownership.bucket_client();
+                install_artifacts(&client, &data_dir, &listen);
+                cello::oidc::install(Some(client), &listen).await?;
+            }
             (None, ownership, peer_key, None, None)
         };
     // The lease names what this node serves, not the pointer: stamp the

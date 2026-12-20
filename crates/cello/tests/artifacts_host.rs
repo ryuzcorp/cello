@@ -137,6 +137,16 @@ fn host_request(
     token: Option<&str>,
     body: &Value,
 ) -> (u16, Value) {
+    host_request_port(server.internal_port(), method, path, token, body)
+}
+
+fn host_request_port(
+    internal_port: u16,
+    method: &str,
+    path: &str,
+    token: Option<&str>,
+    body: &Value,
+) -> (u16, Value) {
     let raw = serde_json::to_vec(body).expect("encode host body");
     let mut headers = vec![("content-type", "application/json")];
     let bearer;
@@ -144,19 +154,23 @@ fn host_request(
         bearer = format!("Bearer {token}");
         headers.push(("authorization", bearer.as_str()));
     }
-    let (status, _, response_body) = http(server.internal_port(), method, path, &headers, &raw);
+    let (status, _, response_body) = http(internal_port, method, path, &headers, &raw);
     let value: Value = serde_json::from_slice(&response_body).expect("host answers JSON");
     (status, value)
 }
 
 fn host_get(server: &DevServer, path: &str, token: Option<&str>) -> (u16, Value) {
+    host_get_port(server.internal_port(), path, token)
+}
+
+fn host_get_port(internal_port: u16, path: &str, token: Option<&str>) -> (u16, Value) {
     let mut headers = Vec::new();
     let bearer;
     if let Some(token) = token {
         bearer = format!("Bearer {token}");
         headers.push(("authorization", bearer.as_str()));
     }
-    let (status, _, response_body) = http(server.internal_port(), "GET", path, &headers, &[]);
+    let (status, _, response_body) = http(internal_port, "GET", path, &headers, &[]);
     let value: Value = serde_json::from_slice(&response_body).expect("host answers JSON");
     (status, value)
 }
@@ -1249,4 +1263,200 @@ fn artifacts_host_operator_push_policy_header() {
         after_delete.trim().is_empty(),
         "deleted branch is gone: {after_delete}"
     );
+}
+
+/// A raw `cello` serve node (not the dev supervisor): boots `--bucket
+/// cello-dev` on a fresh local store. Without `--no-deployment` the caller
+/// asserts on the idle behavior itself, so this never waits.
+fn spawn_serve(
+    project: &std::path::Path,
+    store: &std::path::Path,
+    extra_env: Vec<(String, String)>,
+    extra_args: &[&str],
+) -> (std::process::Child, Arc<Mutex<Vec<String>>>) {
+    // The internal dev store is a SQLite file, not a directory.
+    let database = store.join("dev-store.db");
+    let mut base = vec![
+        ("NO_COLOR".to_string(), "1".to_string()),
+        (
+            "CELLO_INTERNAL_DEV_STORE".to_string(),
+            database.to_string_lossy().into_owned(),
+        ),
+    ];
+    base.extend(extra_env);
+    let mut command = common::cello_command(project, base);
+    command
+        .arg("--bucket")
+        .arg("cello-dev")
+        .arg("--listen")
+        .arg("127.0.0.1:0")
+        .arg("--internal-listen")
+        .arg("127.0.0.1:0");
+    for argument in extra_args {
+        command.arg(argument);
+    }
+    command.stdout(std::process::Stdio::piped());
+    command.stderr(std::process::Stdio::piped());
+    let mut child = command.spawn().expect("spawn cello serve");
+    let lines: Arc<Mutex<Vec<String>>> = Arc::default();
+    let collect = Arc::clone(&lines);
+    let mut stdout = child.stdout.take().expect("piped stdout");
+    std::thread::spawn(move || {
+        use std::io::BufRead as _;
+        let mut reader = std::io::BufReader::new(&mut stdout);
+        let mut line = String::new();
+        while reader.read_line(&mut line).is_ok_and(|read| read > 0) {
+            collect
+                .lock()
+                .expect("announce lock")
+                .push(std::mem::take(&mut line));
+        }
+    });
+    // Drain stderr so a chatty child can never block on a full pipe.
+    let mut stderr = child.stderr.take().expect("piped stderr");
+    std::thread::spawn(move || {
+        let mut sink = Vec::new();
+        let _ = stderr.read_to_end(&mut sink);
+    });
+    (child, lines)
+}
+
+fn kill(child: &mut std::process::Child) {
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn announced_port(lines: &Mutex<Vec<String>>, prefix: &str) -> Option<u16> {
+    common::announced(lines, prefix)?
+        .rsplit_once(':')
+        .and_then(|(_, port)| port.parse().ok())
+}
+
+#[test]
+fn artifacts_host_no_deployment_serve() {
+    // A dedicated storage node: fresh bucket, no Worker deployment, no
+    // pointer — yet the internal host API and smart-HTTP answer.
+    let project = tempfile::TempDir::new().expect("fixture project");
+    let store = tempfile::TempDir::new().expect("local store");
+    let (mut child, lines) = spawn_serve(
+        project.path(),
+        store.path(),
+        vec![(
+            "CELLO_OPERATOR_TOKEN".to_string(),
+            OPERATOR_TOKEN.to_string(),
+        )],
+        &["--no-deployment"],
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    let (public, internal) = loop {
+        assert!(
+            child.try_wait().expect("poll child").is_none(),
+            "serve node exited during boot: {:?}",
+            lines.lock().expect("announce lock").join("\n")
+        );
+        let addresses = announced_port(&lines, "cello listening on ")
+            .zip(announced_port(&lines, "cello internal listening on "));
+        if let Some(addresses) = addresses {
+            break addresses;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "serve node did not announce: {:?}",
+            lines.lock().expect("announce lock").join("\n")
+        );
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    };
+
+    let op = Some(OPERATOR_TOKEN);
+    let (status, created) = host_request_port(
+        internal,
+        "POST",
+        "/_cello/artifacts/v1/namespaces/default/repos",
+        op,
+        &json!({"name": "storage-node"}),
+    );
+    assert_eq!(
+        status, 201,
+        "host API answers with no deployment: {created}"
+    );
+    let (status, info) = host_get_port(
+        internal,
+        "/_cello/artifacts/v1/namespaces/default/repos/storage-node",
+        op,
+    );
+    assert_eq!(status, 200, "info: {info}");
+
+    // Smart-HTTP works too: clone the empty repo, push, read it back.
+    let git_work = tempfile::TempDir::new().expect("git workdir");
+    let git_home = tempfile::TempDir::new().expect("git home");
+    git_ok(
+        git_work.path(),
+        git_home.path(),
+        &[
+            "-c",
+            &format!("http.extraHeader=Authorization: Bearer {OPERATOR_TOKEN}"),
+            "clone",
+            &format!("http://127.0.0.1:{public}/git/default/storage-node.git"),
+            "storage-node",
+        ],
+    );
+    let work = git_work.path().join("storage-node");
+    commit_file(work.as_path(), git_home.path(), "seed.txt", b"seed\n");
+    let pushed = git(
+        work.as_path(),
+        git_home.path(),
+        &[
+            "-c",
+            &format!("http.extraHeader=Authorization: Bearer {OPERATOR_TOKEN}"),
+            "push",
+            "origin",
+            "HEAD:refs/heads/main",
+        ],
+    );
+    assert!(
+        pushed.status.success(),
+        "operator push lands with no deployment: {}",
+        String::from_utf8_lossy(&pushed.stderr)
+    );
+    kill(&mut child);
+}
+
+#[test]
+fn artifacts_host_no_deployment_flag_validation() {
+    // Contradictory and meaningless combos fail fast, before any boot.
+    let project = tempfile::TempDir::new().expect("fixture project");
+    for args in [
+        vec!["--no-deployment"],
+        vec!["--control-plane", "--no-deployment"],
+    ] {
+        let mut command = common::cello_command(project.path(), common::NO_EXTRA_ENV);
+        command.args(&args);
+        let output = command.output().expect("run cello");
+        assert!(
+            !output.status.success(),
+            "--no-deployment misuse must fail: {args:?}"
+        );
+    }
+}
+
+#[test]
+fn artifacts_host_waits_for_pointer_without_flag() {
+    // The old behavior, pinned: without --no-deployment a fresh bucket
+    // idles on the deployment pointer and serves nothing.
+    let project = tempfile::TempDir::new().expect("fixture project");
+    let store = tempfile::TempDir::new().expect("local store");
+    let (mut child, lines) = spawn_serve(project.path(), store.path(), Vec::new(), &[]);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(12);
+    while std::time::Instant::now() < deadline {
+        assert!(
+            child.try_wait().expect("poll child").is_none(),
+            "node must idle, not exit"
+        );
+        assert!(
+            announced_port(&lines, "cello listening on ").is_none(),
+            "node must not serve before the pointer lands"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    kill(&mut child);
 }

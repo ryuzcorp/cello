@@ -32,6 +32,10 @@ Workers binding. No Worker-observable changes (no engine-manifest gate).
   updates and deletions) for hosts that authorized the operation
   themselves. Absent stays fast-forward-only. Refusals arrive per ref as
   `ng <ref> <reason>` instead of failing the whole push.
+- **`--no-deployment` storage-node boot.** A bucket-backed node can serve
+  the internal host API, Artifacts smart-HTTP, and OIDC without a Worker
+  deployment: it joins the bucket and serves instead of idling on the
+  deployment pointer. For dedicated storage nodes driven by a host.
 
 ## v0.7.0
 
