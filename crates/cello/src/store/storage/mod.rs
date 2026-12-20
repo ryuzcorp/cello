@@ -2589,6 +2589,14 @@ fn discard_in_use_sql_statement(
 /// from starting a SQL cursor.
 type SqlCursorStart = (u64, Vec<String>, Option<Vec<SqlValue>>, u64, bool);
 
+/// SQLite prepared zero statements: the input was empty, blank, or held only
+/// semicolons and comments. Byte-for-byte workerd's message, recorded from
+/// workerd 1.20261211.1 (`sql.exec('')`, `exec('   ')`, `exec(';')`,
+/// `exec('-- hi')` all throw `Error: SQL code did not contain a statement.`
+/// with no `SQL error: ` prefix). The cursor-start throw site passes this
+/// through verbatim and prefixes every other SQL failure.
+pub(crate) const EMPTY_STATEMENT_ERROR: &str = "SQL code did not contain a statement.";
+
 /// Prepare and step a SQL statement once. The returned cursor owns the native
 /// statement and yields at most one copied row per subsequent call.
 pub fn sql_cursor_start(
@@ -2715,7 +2723,7 @@ fn sql_cursor_start_values_with_deadline(
                         }
                     }
                     if statement.is_null() {
-                        return Err(anyhow::anyhow!("SQL code did not contain a statement"));
+                        return Err(anyhow::anyhow!(EMPTY_STATEMENT_ERROR));
                     }
 
                     let has_more = !using_cached

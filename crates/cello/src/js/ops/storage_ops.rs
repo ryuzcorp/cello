@@ -830,8 +830,18 @@ pub(super) fn op_sql_cursor_next(
 /// The prefix is `SQL error: ` and not `storage.`, because that is the prefix
 /// `SqlCursor` built in JS from the in-band `{"error": ...}` field that both
 /// ops used to answer with, and a Worker already matches on it.
+///
+/// The one exception is an input SQLite prepares zero statements from
+/// (empty, blank, or semicolon/comment-only): workerd reports that failure
+/// bare, so `storage::EMPTY_STATEMENT_ERROR` passes through verbatim.
 fn throw_sql_error(scope: &mut v8::PinScope, error: impl std::fmt::Display) {
-    let message = v8::String::new(scope, &format!("SQL error: {error}")).unwrap();
+    let error = error.to_string();
+    let text = if error == storage::EMPTY_STATEMENT_ERROR {
+        error
+    } else {
+        format!("SQL error: {error}")
+    };
+    let message = v8::String::new(scope, &text).unwrap();
     let exception = v8::Exception::error(scope, message);
     scope.throw_exception(exception);
 }

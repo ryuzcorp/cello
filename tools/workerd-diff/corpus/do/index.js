@@ -878,8 +878,11 @@ export class Probe {
           return { rows, whereTrue: where.n };
         });
         out.execMulti = await attempt(() => [...sql.exec("INSERT INTO t2 (i) VALUES (1); INSERT INTO t2 (i) VALUES (2);")]);
-        // An empty statement's message diverges (`SQL error:` prefix), a
-        // separate issue; it stays out of the gate until it matches.
+        // An empty, blank, or semicolon-only statement throws workerd's bare
+        // `SQL code did not contain a statement.` with no `SQL error:` prefix.
+        out.execEmpty = await attempt(() => sql.exec(""));
+        out.execSpaces = await attempt(() => sql.exec("   "));
+        out.execSemi = await attempt(() => sql.exec(";"));
         return report(out);
       },
       async "/alarms"() {
