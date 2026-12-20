@@ -225,7 +225,16 @@ impl GitHooks for ArtifactsHooks {
         }
         let meta = match self.resolve_hook_meta(namespace, segment).await {
             Ok(Some(meta)) => meta,
-            Ok(None) => return Err(AuthError::unauthorized()),
+            Ok(None) => {
+                // Same 401 as every other refusal (see above); the debug
+                // line names the branch server-side so an operator can tell
+                // a rewrite miss from a wrong token.
+                tracing::debug!(
+                    namespace = %namespace,
+                    "artifacts: smart-HTTP auth refused (unknown incarnation id)"
+                );
+                return Err(AuthError::unauthorized());
+            }
             Err(error) => {
                 tracing::warn!(repo = %repo, %error, "artifacts: hook metadata read failed");
                 return Err(AuthError::new(
@@ -235,6 +244,11 @@ impl GitHooks for ArtifactsHooks {
             }
         };
         if !meta.is_ready() {
+            tracing::debug!(
+                namespace = %namespace,
+                ready = false,
+                "artifacts: smart-HTTP auth refused (repository not ready)"
+            );
             return Err(AuthError::unauthorized());
         }
         // The host platform (Noite runner) holds the operator token, not a
@@ -245,6 +259,10 @@ impl GitHooks for ArtifactsHooks {
         // presented operator token grants push on any ready repo, including
         // read-only ones: the operator owns the node, not one repository.
         if operator_presented(&self.operator, headers) {
+            tracing::debug!(
+                namespace = %namespace,
+                "artifacts: smart-HTTP operator grant"
+            );
             // The policy header only gates pushes: fetches never consult it,
             // so a stale header on a clone must not fail the fetch.
             if need != Access::Push {
@@ -268,7 +286,13 @@ impl GitHooks for ArtifactsHooks {
                 )),
             };
         }
-        authorize_meta(&meta, need, headers)
+        let outcome = authorize_meta(&meta, need, headers);
+        tracing::debug!(
+            namespace = %namespace,
+            granted = outcome.is_ok(),
+            "artifacts: smart-HTTP per-repo token verdict"
+        );
+        outcome
     }
 
     async fn refs_moved(&self, repo: &str, _outcome: &git::RecordOutcome) {
@@ -359,15 +383,36 @@ impl tower::Service<axum::http::Request<axum::body::Body>> for RewriteRouter {
             if git::http::auth::credentials(request.headers()).is_some() {
                 // Queue behind the rewrite cap first; either timeout leaves
                 // the URI unrewritten and the hooks fail closed.
-                if let Ok(Ok(_permit)) =
-                    crate::asyncrt::timeout(Duration::from_secs(5), permits.acquire()).await
-                {
-                    let _ = crate::asyncrt::timeout(
-                        Duration::from_secs(5),
-                        rewrite_request_uri(&meta, request.uri_mut()),
-                    )
-                    .await;
+                match crate::asyncrt::timeout(Duration::from_secs(5), permits.acquire()).await {
+                    Ok(Ok(_permit)) => {
+                        let before = request.uri().path().to_string();
+                        let lookup_ok = crate::asyncrt::timeout(
+                            Duration::from_secs(5),
+                            rewrite_request_uri(&meta, request.uri_mut()),
+                        )
+                        .await
+                        .is_ok();
+                        let after = request.uri().path().to_string();
+                        tracing::debug!(
+                            before = %before,
+                            after = %after,
+                            lookup_ok,
+                            changed = before != after,
+                            "artifacts: pre-routing rewrite outcome"
+                        );
+                    }
+                    _ => {
+                        tracing::debug!(
+                            path = %request.uri().path(),
+                            "artifacts: pre-routing rewrite skipped (permits exhausted)"
+                        );
+                    }
                 }
+            } else {
+                tracing::debug!(
+                    path = %request.uri().path(),
+                    "artifacts: pre-routing rewrite skipped (no credentials)"
+                );
             }
             use tower::ServiceExt as _;
             inner.oneshot(request).await
