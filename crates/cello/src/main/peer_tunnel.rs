@@ -12,7 +12,14 @@
 //! metadata. Per-call control (scope, cell name, request id, capacity
 //! handoff) rides `x-cells-*` headers on the inner request; node A overwrites
 //! and node B strips them, so the reserved names cannot be smuggled by an
-//! application in either direction.
+//! application in either direction. The response direction is guarded one
+//! layer up: node B builds the peer reply through `runtime_response`, which
+//! drops every reserved peer-control name (`x-cells-*`, `x-cello-overload`)
+//! from the Worker's headers before the host adds its own markers
+//! (`x-cells-peer-version`, and only host code paths add stale-route,
+//! handler-failure or overload markers). A forged `x-cells-route-error` or
+//! `x-cells-handler-failure` in a Worker response therefore never reaches
+//! the calling node as a signal.
 //!
 //! Idle tunnels are pooled per peer and reused for sequential calls — plain
 //! h1 keep-alive inside the tunnel, never multiplexing. Without reuse every
@@ -71,7 +78,7 @@ pub(crate) const MARKERS_HEADER: &str = "x-cells-tunnel-markers";
 /// is dropped rather than obeyed. Nothing on the fetch path reads the
 /// trusted marker, but the name is reserved anyway, so a future reader
 /// cannot be smuggled one.
-const CONTROL_HEADERS: [&str; 7] = [
+pub(crate) const CONTROL_HEADERS: [&str; 7] = [
     SCOPE_HEADER,
     NAME_HEADER,
     REQUEST_ID_HEADER,

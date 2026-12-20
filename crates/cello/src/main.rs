@@ -428,19 +428,41 @@ fn operator_gate(app: &AppHandle, headers: &hyper::HeaderMap) -> Option<HttpRepl
     Some(peer_response(denied))
 }
 
+/// A Worker response header that carries a reserved peer-control name.
+///
+/// On a cross-node fetch the calling node honours `x-cells-route-error`
+/// (stale-route redispatch) and `x-cells-handler-failure` (throw away the
+/// real response) on the owner's reply, and the tunnel reserves the whole
+/// `x-cells-*` namespace plus the overload signal for host markers. A
+/// Worker's own response — or an upstream's it relays — must never set
+/// these: the owner side strips them before adding the host's markers, so
+/// only host-set signals are ever honoured. This runs on every Worker
+/// response, not just peer replies, because the names are reserved in both
+/// directions.
+fn is_reserved_peer_control_header(name: &str) -> bool {
+    name.get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("x-cells-"))
+        || name.eq_ignore_ascii_case(cello::peer_auth::OVERLOAD_HEADER)
+        || peer_tunnel::CONTROL_HEADERS
+            .iter()
+            .any(|reserved| name.eq_ignore_ascii_case(reserved))
+}
+
 /// Decides whether a Worker-set response header reaches the caller. The
 /// `connection` and `transfer-encoding` headers describe the Worker-side hop,
 /// and the host frames every body it sends, so a Worker `content-length` is
 /// stale framing it must not repeat — except on a HEAD response, where the
 /// body the host measures is empty and the Worker's value is the only
 /// representation length the client can get. RFC 9110 forbids the header on a
-/// 1xx or 204 status, so those never carry one even on a HEAD path.
+/// 1xx or 204 status, so those never carry one even on a HEAD path. Reserved
+/// peer-control names never forward: see [`is_reserved_peer_control_header`].
 fn forwards_worker_header(
     name: &str,
     preserve_representation_length: bool,
     status: StatusCode,
 ) -> bool {
-    !name.eq_ignore_ascii_case("connection")
+    !is_reserved_peer_control_header(name)
+        && !name.eq_ignore_ascii_case("connection")
         && !name.eq_ignore_ascii_case("transfer-encoding")
         && (!name.eq_ignore_ascii_case("content-length")
             || (preserve_representation_length
@@ -6956,6 +6978,94 @@ mod drain_proof_tests {
     fn incomplete_status_is_distinct() {
         assert_ne!(EXIT_DRAIN_PROOF_INCOMPLETE, 0);
         assert_ne!(EXIT_DRAIN_PROOF_INCOMPLETE, 3);
+    }
+}
+
+#[cfg(test)]
+mod worker_response_header_tests {
+    use super::*;
+
+    /// Forged peer-control signals in a Worker response must never forward:
+    /// on a cross-node fetch the caller honours `x-cells-route-error` and
+    /// `x-cells-handler-failure` on the owner's reply, so a Worker (or an
+    /// upstream it relays) could otherwise fake "owner stale" or a handler
+    /// failure. Case-insensitivity included: hyper matches ASCII-insensitive.
+    #[test]
+    fn reserved_peer_control_headers_never_forward() {
+        for name in [
+            STALE_ROUTE_HEADER,
+            cello::peer_failure::HANDLER_FAILURE_HEADER,
+            cello::peer_auth::OVERLOAD_HEADER,
+            peer_tunnel::SCOPE_HEADER,
+            peer_tunnel::OPERATOR_HEADER,
+            "X-Cells-Route-Error",
+            "x-CELLS-handler-failure",
+            "x-cells-anything-future",
+        ] {
+            assert!(
+                is_reserved_peer_control_header(name),
+                "{name:?} must be reserved"
+            );
+            assert!(
+                !forwards_worker_header(name, false, StatusCode::OK),
+                "{name:?} must not forward"
+            );
+        }
+        // Ordinary application headers are unaffected.
+        for name in ["content-type", "x-app-route", "x-cello-custom", "x-cell"] {
+            assert!(
+                !is_reserved_peer_control_header(name),
+                "{name:?} must not be reserved"
+            );
+            assert!(
+                forwards_worker_header(name, false, StatusCode::OK),
+                "{name:?} must forward"
+            );
+        }
+    }
+
+    /// The reply the owner sends a peer carries the Worker's headers minus
+    /// the forged signals: the framed response must not contain them, so the
+    /// caller's stale-route and handler-failure checks cannot fire.
+    #[test]
+    fn runtime_response_strips_forged_peer_signals() {
+        let reply = runtime_response(
+            cello::js::HttpResponse {
+                status: 200,
+                body: b"handler ran".to_vec(),
+                stream: None,
+                headers: vec![
+                    ("content-type".into(), "text/plain".into()),
+                    (STALE_ROUTE_HEADER.into(), STALE_ROUTE_VALUE.into()),
+                    (
+                        cello::peer_failure::HANDLER_FAILURE_HEADER.into(),
+                        "1".into(),
+                    ),
+                    (cello::peer_auth::OVERLOAD_HEADER.into(), "shed".into()),
+                ],
+                websocket: None,
+                write_position: None,
+                observed_position: None,
+            },
+            false,
+        );
+        let headers = reply.headers();
+        assert_eq!(
+            headers
+                .get("content-type")
+                .map(|value| value.to_str().unwrap()),
+            Some("text/plain")
+        );
+        for name in [
+            STALE_ROUTE_HEADER,
+            cello::peer_failure::HANDLER_FAILURE_HEADER,
+            cello::peer_auth::OVERLOAD_HEADER,
+        ] {
+            assert!(
+                !headers.contains_key(name),
+                "forged {name:?} must be stripped from the peer reply"
+            );
+        }
     }
 }
 
