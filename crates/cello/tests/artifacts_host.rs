@@ -1175,4 +1175,78 @@ fn artifacts_host_operator_push_policy_header() {
         "operator push to a readOnly repo must succeed: {}",
         String::from_utf8_lossy(&frozen_push.stderr)
     );
+
+    // The `any` value grants admin semantics: force-push and delete land.
+    let admin_env: Vec<(&str, &str)> = vec![
+        ("GIT_CONFIG_COUNT", "2"),
+        ("GIT_CONFIG_KEY_0", "http.extraHeader"),
+        ("GIT_CONFIG_VALUE_0", &auth),
+        ("GIT_CONFIG_KEY_1", "http.extraHeader"),
+        ("GIT_CONFIG_VALUE_1", "X-Artifacts-Push-Policy: any"),
+    ];
+    let push_admin =
+        |args: &[&str]| git_with_env(work.as_path(), git_home.path(), args, &admin_env);
+    git_ok(
+        work.as_path(),
+        git_home.path(),
+        &["reset", "--hard", &first],
+    );
+    commit_file(
+        work.as_path(),
+        git_home.path(),
+        "admin-rewrite.txt",
+        b"admin rewrite\n",
+    );
+    let admin_forced = push_admin(&["push", "--force", "origin", "HEAD:refs/heads/main"]);
+    assert!(
+        admin_forced.status.success(),
+        "force push with the admin value must succeed: {}",
+        String::from_utf8_lossy(&admin_forced.stderr)
+    );
+    let admin_tip = git_ok(
+        work.as_path(),
+        git_home.path(),
+        &[
+            "-c",
+            &format!("http.extraHeader=Authorization: Bearer {OPERATOR_TOKEN}"),
+            "ls-remote",
+            &format!("http://127.0.0.1:{}/git/default/policy.git", server.port()),
+            "refs/heads/main",
+        ],
+    );
+    let rewritten = git_ok(work.as_path(), git_home.path(), &["rev-parse", "HEAD"])
+        .trim()
+        .to_string();
+    assert!(
+        admin_tip.starts_with(&rewritten),
+        "forced tip landed: {admin_tip}"
+    );
+    git_ok(work.as_path(), git_home.path(), &["branch", "doomed"]);
+    let branch_pushed = push_admin(&["push", "origin", "refs/heads/doomed"]);
+    assert!(
+        branch_pushed.status.success(),
+        "branch create with the admin value must succeed: {}",
+        String::from_utf8_lossy(&branch_pushed.stderr)
+    );
+    let branch_deleted = push_admin(&["push", "origin", ":refs/heads/doomed"]);
+    assert!(
+        branch_deleted.status.success(),
+        "branch delete with the admin value must succeed: {}",
+        String::from_utf8_lossy(&branch_deleted.stderr)
+    );
+    let after_delete = git_ok(
+        work.as_path(),
+        git_home.path(),
+        &[
+            "-c",
+            &format!("http.extraHeader=Authorization: Bearer {OPERATOR_TOKEN}"),
+            "ls-remote",
+            &format!("http://127.0.0.1:{}/git/default/policy.git", server.port()),
+            "refs/heads/doomed",
+        ],
+    );
+    assert!(
+        after_delete.trim().is_empty(),
+        "deleted branch is gone: {after_delete}"
+    );
 }

@@ -164,12 +164,13 @@ nothing. Push bodies are capped at 32 MiB by default and configurable with
 `CELLO_ARTIFACTS_MAX_PUSH_BYTES` (bytes, `1 MiB`–`1 GiB`; a bad value
 refuses the boot).
 
-Operator pushes may carry `X-Artifacts-Push-Policy: fast-forward` to pin
-create plus fast-forward-only updates (no non-fast-forward, no deletes);
-absent or `any` is today's behavior, and the header is ignored for
-minted-token pushes. Refusals travel the standard report-status path
-(`ng <ref> <reason>` per ref), and an unknown value fails the push with
-`400`.
+Operator pushes carry a per-request push policy in
+`X-Artifacts-Push-Policy`: `fast-forward` (or an absent header) pins create
+plus fast-forward-only updates (no non-fast-forward, no deletes); `any`
+grants admin semantics (force updates and deletions allowed) for hosts that
+authorized the operation themselves. The header is ignored for minted-token
+pushes. Refusals travel the standard report-status path (`ng <ref>
+<reason>` per ref), and an unknown value fails the push with `400`.
 
 ## Push webhooks
 

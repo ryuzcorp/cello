@@ -27,6 +27,11 @@ Workers binding. No Worker-observable changes (no engine-manifest gate).
   sweep; creates/deletes announce best-effort.
 - **Configurable push cap.** `CELLO_ARTIFACTS_MAX_PUSH_BYTES` (default
   32 MiB, valid `1 MiB`–`1 GiB`); a bad value refuses the boot.
+- **Operator push-policy header.** `X-Artifacts-Push-Policy: fast-forward`
+  pins fast-forward-only pushes; `any` grants admin semantics (force
+  updates and deletions) for hosts that authorized the operation
+  themselves. Absent stays fast-forward-only. Refusals arrive per ref as
+  `ng <ref> <reason>` instead of failing the whole push.
 
 ## v0.7.0
 
