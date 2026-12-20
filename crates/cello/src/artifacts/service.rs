@@ -87,36 +87,33 @@ fn is_repo_id(segment: &str) -> bool {
 }
 
 impl ArtifactsHooks {
-    /// Resolve the second half of an id-based WAL slug (`<namespace>/<id>`)
-    /// to its repository name through the id pointer, falling back to the
-    /// segment itself when it is not an id (unrewritten passthrough).
-    async fn resolve_hook_name(
-        &self,
-        namespace: &str,
-        segment: &str,
-    ) -> Result<String, ArtifactsError> {
-        if !is_repo_id(segment) {
-            return Ok(segment.to_string());
-        }
-        if let Some(name) = self.meta.resolve_id(namespace, segment).await? {
-            return Ok(name);
-        }
-        // A name shaped exactly like an id resolves here when its pointer is
-        // missing; a stale pointer target resolves to a missing record below.
-        Ok(segment.to_string())
-    }
-
+    /// Resolve an id-based WAL slug segment (`<namespace>/<id>`) to its
+    /// repository record through the id pointer, verifying the record's id
+    /// matches the segment. Anything else resolves to `None`: a segment
+    /// that is not an id (an unrewritten name reaching the handler means
+    /// the rewrite found no such repo), a missing pointer, a stale pointer
+    /// whose record is gone, a pointer whose record carries a different id
+    /// (stale pointer after delete+recreate), or a name chosen to look like
+    /// an id. The Git handlers only ever serve incarnation ids, so refusing
+    /// here can never break a legitimate request — and it keeps a deleted
+    /// incarnation's mirror from being addressed through another record.
     async fn resolve_hook_meta(
         &self,
         namespace: &str,
         segment: &str,
     ) -> Result<Option<RepoMeta>, ArtifactsError> {
-        let name = self.resolve_hook_name(namespace, segment).await?;
-        Ok(self
+        if !is_repo_id(segment) {
+            return Ok(None);
+        }
+        let Some(name) = self.meta.resolve_id(namespace, segment).await? else {
+            return Ok(None);
+        };
+        let meta = self
             .meta
             .read(namespace, &name)
             .await?
-            .map(|(meta, _)| meta))
+            .map(|(meta, _)| meta);
+        Ok(meta.filter(|meta| meta.id == segment))
     }
 }
 
@@ -139,6 +136,11 @@ impl GitHooks for ArtifactsHooks {
         let Some((namespace, segment)) = repo.split_once('/') else {
             return Err(AuthError::unauthorized());
         };
+        // No credentials: refuse before any bucket I/O, so unauthenticated
+        // probes cannot drive fleet-bucket reads through the hooks.
+        if git::http::auth::credentials(headers).is_none() {
+            return Err(AuthError::unauthorized());
+        }
         let meta = match self.resolve_hook_meta(namespace, segment).await {
             Ok(Some(meta)) => meta,
             Ok(None) => return Err(AuthError::unauthorized()),
@@ -160,8 +162,9 @@ impl GitHooks for ArtifactsHooks {
         let Some((namespace, segment)) = repo.split_once('/') else {
             return;
         };
-        let name = match self.resolve_hook_name(namespace, segment).await {
-            Ok(name) => name,
+        let name = match self.resolve_hook_meta(namespace, segment).await {
+            Ok(Some(meta)) => meta.name,
+            Ok(None) => return,
             Err(error) => {
                 tracing::warn!(repo = %repo, %error, "artifacts: refs_moved lookup failed");
                 return;
@@ -212,7 +215,22 @@ impl tower::Service<axum::http::Request<axum::body::Body>> for RewriteRouter {
         let inner = self.inner.clone();
         let meta = self.meta.clone();
         Box::pin(async move {
-            rewrite_request_uri(&meta, request.uri_mut()).await;
+            // Requests without credentials are refused by the hooks before
+            // any bucket read, so skip the pre-routing metadata lookup for
+            // them: otherwise every unauthenticated probe would drive a
+            // fleet-bucket GET ahead of the concurrency limiter and timeout.
+            if request
+                .headers()
+                .contains_key(axum::http::header::AUTHORIZATION)
+            {
+                // Bound the pre-routing lookup; on timeout the URI stays
+                // unrewritten and the hooks fail closed with the same 401.
+                let _ = crate::asyncrt::timeout(
+                    Duration::from_secs(5),
+                    rewrite_request_uri(&meta, request.uri_mut()),
+                )
+                .await;
+            }
             use tower::ServiceExt as _;
             inner.oneshot(request).await
         })
@@ -3281,6 +3299,7 @@ mod tests {
             .await
             .expect("create");
         let token = created["token"].as_str().expect("token").to_string();
+        let hook_id = created["id"].as_str().expect("id").to_string();
 
         // Missing, malformed, not-ready, and unauthenticated probes are
         // indistinguishable: 401 with the Basic challenge, never 404 or 500.
@@ -3298,11 +3317,15 @@ mod tests {
                 .expect_err("probe must be refused");
             assert_eq!(error.status, StatusCode::UNAUTHORIZED, "repo {repo}");
         }
-        // A valid token on the existing repo still passes.
+        // A valid token on the existing repo's rewritten id slug still passes.
         service
             .git
             .hooks
-            .authorize_request("default/demo", Access::View, &bearer_headers(&token))
+            .authorize_request(
+                &format!("default/{hook_id}"),
+                Access::View,
+                &bearer_headers(&token),
+            )
             .await
             .expect("valid token");
     }
@@ -3326,8 +3349,9 @@ mod tests {
         let bare_a = first.bare("default", "demo").await.expect("bare");
         assert!(bare_a.exists(), "first incarnation mirror exists");
 
-        // The hook authorizes the rewritten id slug while the name slug
-        // passes through and resolves by name.
+        // The hook authorizes the rewritten id slug. A bare name
+        // reaching the hooks is refused: names are rewritten to ids
+        // before routing, so only id slugs are valid hook input.
         first
             .git
             .hooks
@@ -3338,6 +3362,13 @@ mod tests {
             )
             .await
             .expect("id slug authorizes");
+        let error = first
+            .git
+            .hooks
+            .authorize_request("default/demo", Access::View, &bearer_headers(&token_a))
+            .await
+            .expect_err("bare name slug must not authorize at the hook layer");
+        assert_eq!(error.status, StatusCode::UNAUTHORIZED);
         assert_eq!(
             first
                 .meta
@@ -3412,6 +3443,108 @@ mod tests {
             .await
             .expect("manifest read")
             .is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn hook_rejects_id_mismatch_and_stale_pointer() {
+        let _ = crate::asyncrt::shared_test_runtime();
+        let temp = tempfile::tempdir().expect("tempdir");
+        let bucket = crate::bucket::Bucket::for_test();
+        let service = ArtifactsService::new(
+            bucket,
+            temp.path().join("artifacts"),
+            "http://127.0.0.1".to_string(),
+        );
+        let created = service
+            .call("default", "create", &json!({"name": "demo"}))
+            .await
+            .expect("create");
+        let id = created["id"].as_str().expect("id").to_string();
+        let token = created["token"].as_str().expect("token").to_string();
+
+        // A valid token on a well-formed but unknown id slug is refused.
+        let mut other_id = id.clone();
+        let last = other_id.pop().expect("id");
+        other_id.push(if last == 'a' { 'b' } else { 'a' });
+        assert_ne!(other_id, id);
+        let error = service
+            .git
+            .hooks
+            .authorize_request(
+                &format!("default/{other_id}"),
+                Access::View,
+                &bearer_headers(&token),
+            )
+            .await
+            .expect_err("wrong id must not authorize");
+        assert_eq!(error.status, StatusCode::UNAUTHORIZED);
+
+        // A stale pointer (id -> name) whose record now carries a different
+        // id — the delete+recreate shape — must not authorize the old slug.
+        service
+            .call("default", "delete", &json!({"name": "demo"}))
+            .await
+            .expect("delete");
+        let recreated = service
+            .call("default", "create", &json!({"name": "demo"}))
+            .await
+            .expect("recreate");
+        let new_token = recreated["token"].as_str().expect("token").to_string();
+        assert_ne!(recreated["id"].as_str().expect("id"), id);
+        // Re-point the old id at the name to simulate a stale pointer left
+        // by a crashed delete, then confirm the old slug still refuses.
+        service
+            .meta
+            .write_id_pointer("default", "demo", &id)
+            .await
+            .expect("stale pointer");
+        let error = service
+            .git
+            .hooks
+            .authorize_request(
+                &format!("default/{id}"),
+                Access::View,
+                &bearer_headers(&new_token),
+            )
+            .await
+            .expect_err("stale id slug must not authorize");
+        assert_eq!(error.status, StatusCode::UNAUTHORIZED);
+        // The current incarnation's id slug still authorizes.
+        service
+            .git
+            .hooks
+            .authorize_request(
+                &format!("default/{}", recreated["id"].as_str().expect("id")),
+                Access::View,
+                &bearer_headers(&new_token),
+            )
+            .await
+            .expect("current id slug authorizes");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rewrite_skips_unauthenticated_requests() {
+        let _ = crate::asyncrt::shared_test_runtime();
+        let temp = tempfile::tempdir().expect("tempdir");
+        let service = ArtifactsService::new(
+            crate::bucket::Bucket::for_test(),
+            temp.path().join("artifacts"),
+            "http://127.0.0.1".to_string(),
+        );
+        service
+            .call("default", "create", &json!({"name": "demo"}))
+            .await
+            .expect("create");
+        // No Authorization header: the URI is left untouched so the hooks
+        // refuse it before any bucket read.
+        let router = service.router();
+        use tower::ServiceExt as _;
+        let request = axum::http::Request::builder()
+            .uri("/default/demo.git/info/refs?service=git-upload-pack")
+            .body(axum::body::Body::empty())
+            .expect("request");
+        let response = router.oneshot(request).await.expect("oneshot");
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

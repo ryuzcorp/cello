@@ -439,7 +439,7 @@ fn operator_gate(app: &AppHandle, headers: &hyper::HeaderMap) -> Option<HttpRepl
 /// only host-set signals are ever honoured. This runs on every Worker
 /// response, not just peer replies, because the names are reserved in both
 /// directions.
-fn is_reserved_peer_control_header(name: &str) -> bool {
+pub(crate) fn is_reserved_peer_control_header(name: &str) -> bool {
     name.get(..8)
         .is_some_and(|prefix| prefix.eq_ignore_ascii_case("x-cells-"))
         || name.eq_ignore_ascii_case(cello::peer_auth::OVERLOAD_HEADER)

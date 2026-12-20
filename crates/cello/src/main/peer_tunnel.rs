@@ -379,6 +379,13 @@ async fn serve_do(
                 BodyExt::boxed_unsync(http_body_util::Empty::new().map_err(|never| match never {})),
             );
             for (name, value) in &worker_headers {
+                // Reserved peer-control names never ride a tunneled 101:
+                // the calling node honours `x-cells-route-error` before
+                // the status==101 branch, so a forged marker would read as
+                // "stale route, nothing ran" and redispatch the accept.
+                if super::is_reserved_peer_control_header(name) {
+                    continue;
+                }
                 let lowered = name.to_ascii_lowercase();
                 if lowered == "content-length"
                     || lowered == "upgrade"
