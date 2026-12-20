@@ -17,7 +17,7 @@ Install Cello on Linux (`amd64` / `arm64`) with [mise](https://mise.jdx.dev) (th
     If `cello` is not on your `PATH` yet, run `mise exec -- cello --version`.
 
     - **Prereleases:** `mise use -g 'github:ryuzcorp/cello[prerelease=true]'` (mise skips prereleases by default).
-    - **Exact version:** `mise use -g github:ryuzcorp/cello@0.7.0`.
+    - **Exact version:** `mise use -g github:ryuzcorp/cello@0.8.0`.
 
     mise selects the matching release tarball for your OS and architecture, verifies it against the release's `SHA256SUMS`, and checks the GitHub artifact attestation when the release publishes one. To verify provenance explicitly, use `gh attestation verify` (see [Verify build provenance](#verify-build-provenance)). Mise's central registry does not list Cello, so use the `github:` backend shown above.
   </Tab>
@@ -74,7 +74,7 @@ Install Cello on Linux (`amd64` / `arm64`) with [mise](https://mise.jdx.dev) (th
     The installer places `cello` in `/usr/local/bin` (or `~/.local/bin` if `/usr/local/bin` is not writable). Override the install path with `CELLO_INSTALL_DIR`.
 
     - **Prereleases:** Pass `--beta` or set `CELLO_CHANNEL=beta`.
-    - **Exact version:** Set `CELLO_VERSION=0.7.0` (or `v0.7.0`).
+    - **Exact version:** Set `CELLO_VERSION=0.8.0` (or `v0.8.0`).
   </Tab>
 </Tabs>
 

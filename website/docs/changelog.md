@@ -5,11 +5,16 @@ description: What shipped in each Cello release, from v0.6.3-ryuzcorp.4 to v0.6.
 
 ## Unreleased
 
-Operator host control API and push webhooks for Artifacts: a host platform
-(such as a runner on another machine) can drive source storage without a
-Workers binding. No Worker-observable changes (no engine-manifest gate).
+## v0.8.0
 
-### New behavior
+0.8.0 lets a host platform drive storage and the data plane without a
+Workers binding: an operator host API for Artifacts with push webhooks and
+smart-HTTP access, an operator HTTP surface for D1/KV/R2/cells, the OIDC
+workload identity in `deploy --json`, and `--no-deployment` storage-node
+boot. No Worker-observable changes; the engine manifest is re-stamped to
+`cello_version: "0.8.0"` with no content moves.
+
+### New
 
 - **Artifacts host control API** (`/_cello/artifacts/v1/...` on the internal
   listener, behind the operator token). Create/info/list/delete/fork,
@@ -36,10 +41,7 @@ Workers binding. No Worker-observable changes (no engine-manifest gate).
   the internal host API, Artifacts smart-HTTP, and OIDC without a Worker
   deployment: it joins the bucket and serves instead of idling on the
   deployment pointer. For dedicated storage nodes driven by a host.
-
-### Operator HTTP data-plane API
-
-- **New `/_cello/admin/v1` operator surface.** The internal listener (same operator-token gate as every other internal route; not served publicly) now exposes what `cello d1|kv|r2|cell` do: D1 `query`/`execute`/`batch`/`schema`/`export`/`size`/`migrations pending+apply`, KV `get`/`put`/`delete`/`list`/`info`/`bulk-put`/`bulk-delete`, R2 `get` (streamed)/`head`/`put` (streamed, ingress-capped)/`delete`/`list`, and a `cells` listing. D1/KV dispatch to the owning cell with the operator-ingress marker; R2 and cells read the fleet store. Cell replies pass through verbatim. The CLIs were refactored onto the same payload builders, so the two callers cannot disagree about the protocol. No stored formats, engine manifest, or wire protocols change.
+- **Operator HTTP data-plane API.** The internal listener (same operator-token gate as every other internal route; not served publicly) now exposes what `cello d1|kv|r2|cell` do at `/_cello/admin/v1`: D1 `query`/`execute`/`batch`/`schema`/`export`/`size`/`migrations pending+apply`, KV `get`/`put`/`delete`/`list`/`info`/`bulk-put`/`bulk-delete`, R2 `get` (streamed)/`head`/`put` (streamed, ingress-capped)/`delete`/`list`, and a `cells` listing. D1/KV dispatch to the owning cell with the operator-ingress marker; R2 and cells read the fleet store. Cell replies pass through verbatim. The CLIs were refactored onto the same payload builders, so the two callers cannot disagree about the protocol. No stored formats, engine manifest, or wire protocols change.
 - **`cello deploy --json` reports the OIDC workload identity.** The deployment row carries an `oidc` object (`issuer`, `federated_issuer`, `subject`) when the deployment declares `oidc_tokens` or `federated_credentials` — `null` otherwise — computed from the same values the deploy report prints, so a host platform can record the identity without re-deriving it.
 
 ## v0.7.0
