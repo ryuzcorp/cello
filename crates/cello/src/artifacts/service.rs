@@ -3,7 +3,8 @@
 //! Artifacts service: repository lifecycle, content reads, token auth, and
 //! the Git smart-HTTP boundary backed by `git`.
 
-use std::path::PathBuf;
+use std::future::Future;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -21,8 +22,9 @@ use serde_json::{json, Value};
 use super::meta::{
     authorize_meta, create_token_record, now_iso, now_unix, parse_ttl, revoke_in_meta, token_info,
     validate_branch_name, validate_namespace, validate_repo_slug, ArtifactsError, ArtifactsMeta,
-    CreateRepoResult, CreateTokenResult, RepoListItem, RepoMeta, TokenInfo, TokenListResult,
-    INITIAL_TOKEN_TTL, REPO_STATUS_CREATING, REPO_STATUS_FORKING, REPO_STATUS_IMPORTING,
+    CreateRepoResult, CreateTokenResult, RepoDeleteClaim, RepoListItem, RepoMeta, TokenInfo,
+    TokenListResult, INITIAL_TOKEN_TTL, REPO_STATUS_CREATING, REPO_STATUS_FORKING,
+    REPO_STATUS_IMPORTING,
 };
 use super::store::BucketStore;
 use crate::bucket::Bucket;
@@ -38,7 +40,24 @@ const MAX_TREE_DEPTH: usize = 64;
 /// reachable through Git or `readTree` + streaming clients.
 const MAX_CONTENT_READ_BYTES: u64 = 32 * 1024 * 1024;
 const PENDING_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(60);
+const DELETE_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(20);
 const COMMIT_METADATA_CONCURRENCY: usize = 8;
+/// Smart-HTTP request bodies (negotiation frames and pushed packs) larger
+/// than this are refused before they are buffered. Pushes carrying more pack
+/// data than this must arrive over several smaller pushes.
+const MAX_GIT_BODY_BYTES: u64 = 32 * 1024 * 1024;
+/// Ceiling for one repository's durable objects plus a single import clone's
+/// scratch space. The import clone is killed when its temp dir passes this.
+const MAX_REPO_BYTES: u64 = 1024 * 1024 * 1024;
+/// How many import clones may run at once process-wide.
+const MAX_CONCURRENT_IMPORTS: usize = 2;
+/// `http.curloptResolve` needs git >= 2.37; older git silently ignores the
+/// pin, so imports are refused there.
+const MIN_GIT_VERSION: (u64, u64) = (2, 37);
+/// Shallow import depth ceiling; deeper histories must be fetched over Git.
+const MAX_IMPORT_DEPTH: u64 = 100;
+/// How often the import-clone watcher polls the temp dir size.
+const CLONE_POLL_INTERVAL: Duration = Duration::from_millis(200);
 
 struct PendingHeartbeat {
     task: Option<crate::asyncrt::TaskHandle<()>>,
@@ -57,6 +76,50 @@ pub struct ArtifactsHooks {
     meta: ArtifactsMeta,
 }
 
+/// Whether a smart-HTTP slug segment is an incarnation id (`repo_<24 hex>`)
+/// rather than a repository name. Anything else is looked up by name (the
+/// pre-rewrite passthrough shape), so names starting with `repo_` keep
+/// working through the by-name fallback.
+fn is_repo_id(segment: &str) -> bool {
+    segment.len() == 29
+        && segment.starts_with("repo_")
+        && segment[5..].bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+impl ArtifactsHooks {
+    /// Resolve the second half of an id-based WAL slug (`<namespace>/<id>`)
+    /// to its repository name through the id pointer, falling back to the
+    /// segment itself when it is not an id (unrewritten passthrough).
+    async fn resolve_hook_name(
+        &self,
+        namespace: &str,
+        segment: &str,
+    ) -> Result<String, ArtifactsError> {
+        if !is_repo_id(segment) {
+            return Ok(segment.to_string());
+        }
+        if let Some(name) = self.meta.resolve_id(namespace, segment).await? {
+            return Ok(name);
+        }
+        // A name shaped exactly like an id resolves here when its pointer is
+        // missing; a stale pointer target resolves to a missing record below.
+        Ok(segment.to_string())
+    }
+
+    async fn resolve_hook_meta(
+        &self,
+        namespace: &str,
+        segment: &str,
+    ) -> Result<Option<RepoMeta>, ArtifactsError> {
+        let name = self.resolve_hook_name(namespace, segment).await?;
+        Ok(self
+            .meta
+            .read(namespace, &name)
+            .await?
+            .map(|(meta, _)| meta))
+    }
+}
+
 #[async_trait::async_trait]
 impl GitHooks for ArtifactsHooks {
     async fn authorize(&self, _repo: &str, _need: Access) -> Result<Grant, AuthError> {
@@ -69,30 +132,45 @@ impl GitHooks for ArtifactsHooks {
         need: Access,
         headers: &HeaderMap,
     ) -> Result<Grant, AuthError> {
-        let Some((namespace, name)) = repo.split_once('/') else {
-            return Err(AuthError::not_found("repository not found"));
+        // Every failure below answers the same 401 (with the Basic
+        // challenge), whether the repository is missing, not ready,
+        // malformed, or the credential is wrong, so unauthenticated probes
+        // cannot enumerate namespaces or repository names.
+        let Some((namespace, segment)) = repo.split_once('/') else {
+            return Err(AuthError::unauthorized());
         };
-        let meta = self
-            .meta
-            .read(namespace, name)
-            .await
-            .map_err(|_| AuthError::new(StatusCode::INTERNAL_SERVER_ERROR, "metadata unavailable"))?
-            .map(|(meta, _)| meta)
-            .ok_or_else(|| AuthError::not_found("repository not found"))?;
+        let meta = match self.resolve_hook_meta(namespace, segment).await {
+            Ok(Some(meta)) => meta,
+            Ok(None) => return Err(AuthError::unauthorized()),
+            Err(error) => {
+                tracing::warn!(repo = %repo, %error, "artifacts: hook metadata read failed");
+                return Err(AuthError::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "metadata unavailable",
+                ));
+            }
+        };
         if !meta.is_ready() {
-            return Err(AuthError::not_found("repository not found"));
+            return Err(AuthError::unauthorized());
         }
         authorize_meta(&meta, need, headers)
     }
 
     async fn refs_moved(&self, repo: &str, _outcome: &git::RecordOutcome) {
-        let Some((namespace, name)) = repo.split_once('/') else {
+        let Some((namespace, segment)) = repo.split_once('/') else {
             return;
+        };
+        let name = match self.resolve_hook_name(namespace, segment).await {
+            Ok(name) => name,
+            Err(error) => {
+                tracing::warn!(repo = %repo, %error, "artifacts: refs_moved lookup failed");
+                return;
+            }
         };
         let now = now_iso();
         if let Err(error) = self
             .meta
-            .update(namespace, name, |meta| {
+            .update(namespace, &name, |meta| {
                 meta.last_push_at = Some(now.clone());
                 meta.updated_at = now.clone();
                 Ok(())
@@ -104,11 +182,48 @@ impl GitHooks for ArtifactsHooks {
     }
 }
 
+/// The Git smart-HTTP router with the incarnation-slug rewrite applied
+/// *before* routing. A plain axum middleware (`Router::layer`) runs after
+/// path matching and cannot change the captured `{repo}` params, so the
+/// rewrite wraps the whole router at the tower level instead.
+#[derive(Clone)]
+pub struct RewriteRouter {
+    inner: axum::Router,
+    meta: ArtifactsMeta,
+}
+
+impl tower::Service<axum::http::Request<axum::body::Body>> for RewriteRouter {
+    type Response = axum::response::Response;
+    type Error = std::convert::Infallible;
+    type Future =
+        std::pin::Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
+
+    fn poll_ready(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), Self::Error>> {
+        <axum::Router as tower::Service<axum::http::Request<axum::body::Body>>>::poll_ready(
+            &mut self.inner,
+            cx,
+        )
+    }
+
+    fn call(&mut self, mut request: axum::http::Request<axum::body::Body>) -> Self::Future {
+        let inner = self.inner.clone();
+        let meta = self.meta.clone();
+        Box::pin(async move {
+            rewrite_request_uri(&meta, request.uri_mut()).await;
+            use tower::ServiceExt as _;
+            inner.oneshot(request).await
+        })
+    }
+}
+
 pub struct ArtifactsService {
     meta: ArtifactsMeta,
     public_url: String,
     git: Arc<GitHttp<RefsCodec, ArtifactsHooks>>,
-    router: axum::Router,
+    router: RewriteRouter,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -229,12 +344,25 @@ impl ArtifactsService {
     pub fn new(bucket: Bucket, work_dir: PathBuf, public_url: String) -> Self {
         let meta = ArtifactsMeta::new(bucket.clone());
         let store: DynStore = Arc::new(BucketStore::new(bucket));
-        let config = WalConfig::new(work_dir.join("git"), Layout::new("artifacts/git"))
+        let mut config = WalConfig::new(work_dir.join("git"), Layout::new(super::meta::WAL_ROOT))
             .with_storage(StorageMode::Bundle);
+        // The generic 512 MiB default lets one unauthenticated request hold
+        // half a gigabyte before auth runs; negotiation frames are KiB-scale
+        // and pushes carry bounded packs (see MAX_GIT_BODY_BYTES).
+        config.limits.max_body_bytes = MAX_GIT_BODY_BYTES;
+        config.limits.max_repo_bytes = MAX_REPO_BYTES;
         let config = Arc::new(config);
         let hooks = ArtifactsHooks { meta: meta.clone() };
         let git = Arc::new(GitHttp::new(store, config, Arc::new(RefsCodec), hooks));
-        let router = git::http::router(git.clone());
+        // Rewrite `/<namespace>/<name>.git/...` to the incarnation's id-based
+        // WAL slug before the Git router matches the path, so every node
+        // serves, mirrors, and stores exactly one incarnation per slug. An
+        // unresolvable name passes through untouched; the hooks answer the
+        // same 401 there, so the rewrite never leaks existence.
+        let router = RewriteRouter {
+            inner: git::http::router(git.clone()),
+            meta: meta.clone(),
+        };
         Self {
             meta,
             public_url,
@@ -243,8 +371,8 @@ impl ArtifactsService {
         }
     }
 
-    pub fn router(&self) -> &axum::Router {
-        &self.router
+    pub fn router(&self) -> RewriteRouter {
+        self.router.clone()
     }
 
     pub fn public_url(&self) -> &str {
@@ -255,10 +383,61 @@ impl ArtifactsService {
         self.git.wal()
     }
 
-    fn repo_slug(namespace: &str, name: &str) -> String {
-        format!("{namespace}/{name}")
+    /// WAL slug for one repository incarnation. The id is immutable and
+    /// unique per create/import/fork, so a deleted-then-recreated name never
+    /// reuses another incarnation's bucket prefix or local mirror.
+    fn wal_slug(namespace: &str, id: &str) -> String {
+        format!("{namespace}/{id}")
     }
 
+    /// WAL slug for the caller's current incarnation of `name`.
+    async fn resolve_wal_slug(
+        &self,
+        namespace: &str,
+        name: &str,
+    ) -> Result<String, ArtifactsError> {
+        let meta = self.require_repo(namespace, name).await?;
+        Ok(Self::wal_slug(namespace, &meta.id))
+    }
+}
+
+/// Map `/ns/<name>[.git]/...` to `/ns/<repo-id>[.git]/...` using the current
+/// metadata record, so the Git router's WAL slug is the incarnation id. The
+/// URI is left untouched when the path is not a two-segment repository path
+/// or the name does not resolve.
+async fn rewrite_request_uri(meta: &ArtifactsMeta, uri: &mut axum::http::Uri) {
+    let path = uri.path().to_string();
+    let mut segments = path.split('/').skip(1);
+    let (Some(namespace), Some(second)) = (segments.next(), segments.next()) else {
+        return;
+    };
+    if namespace.is_empty() || second.is_empty() {
+        return;
+    }
+    let name = second.strip_suffix(".git").unwrap_or(second);
+    if super::meta::validate_namespace(namespace).is_err()
+        || super::meta::validate_repo_name(name).is_err()
+    {
+        return;
+    }
+    let Ok(Some((record, _))) = meta.read(namespace, name).await else {
+        return;
+    };
+    let suffix = second.strip_suffix(".git").map(|_| ".git").unwrap_or("");
+    // `rest` keeps its leading `/` (or is empty for a bare repo path), so no
+    // extra separator is added here.
+    let rest = &path[namespace.len() + second.len() + 2..];
+    let query = uri
+        .query()
+        .map(|query| format!("?{query}"))
+        .unwrap_or_default();
+    let rewritten = format!("/{}/{}{suffix}{rest}{query}", namespace, record.id);
+    if let Ok(target) = rewritten.parse() {
+        *uri = target;
+    }
+}
+
+impl ArtifactsService {
     fn remote(&self, namespace: &str, meta: &RepoMeta) -> String {
         meta.remote_url(&self.public_url, namespace)
     }
@@ -303,11 +482,44 @@ impl ArtifactsService {
         PendingHeartbeat { task: Some(task) }
     }
 
+    /// Keep `deleting_at` fresh while a purge is running so a concurrent
+    /// delete cannot take the claim over mid-purge and purge the prefix a
+    /// second time. Per-incarnation WAL prefixes already make a takeover
+    /// harmless to new data; this just avoids duplicate work.
+    fn start_delete_heartbeat(
+        &self,
+        namespace: &str,
+        name: &str,
+        claim: &RepoDeleteClaim,
+    ) -> PendingHeartbeat {
+        let meta = self.meta.clone();
+        let namespace = namespace.to_string();
+        let name = name.to_string();
+        let claim = claim.clone();
+        let task = crate::asyncrt::spawn(async move {
+            loop {
+                crate::asyncrt::sleep(DELETE_HEARTBEAT_INTERVAL).await;
+                match meta.touch_delete_claim(&namespace, &name, &claim).await {
+                    Ok(true) => {}
+                    Ok(false) => break,
+                    Err(error) => {
+                        tracing::warn!(
+                            repo = %format!("{namespace}/{name}"),
+                            %error,
+                            "artifacts: delete heartbeat failed"
+                        );
+                    }
+                }
+            }
+        });
+        PendingHeartbeat { task: Some(task) }
+    }
+
     /// Purge a failed create/import/fork only while its metadata record still
     /// belongs to this operation. A failed cleanup leaves the delete tombstone
     /// for a later public delete to recover after its claim goes stale.
     async fn cleanup_failed_repo(&self, namespace: &str, name: &str, id: &str) {
-        let slug = Self::repo_slug(namespace, name);
+        let slug = Self::wal_slug(namespace, id);
         let claim = match self.meta.claim_delete(namespace, name, Some(id)).await {
             Ok(Some(claim)) => claim,
             Ok(None) => return,
@@ -320,6 +532,8 @@ impl ArtifactsService {
             Ok(()) => {
                 if let Err(error) = self.meta.finish_delete(namespace, name, &claim).await {
                     tracing::warn!(repo = %slug, %error, "artifacts: failed to finish repository cleanup");
+                } else {
+                    self.meta.remove_id_pointer(namespace, id).await;
                 }
             }
             Err(error) => {
@@ -336,7 +550,7 @@ impl ArtifactsService {
     }
 
     async fn bare(&self, namespace: &str, name: &str) -> Result<PathBuf, ArtifactsError> {
-        let slug = Self::repo_slug(namespace, name);
+        let slug = self.resolve_wal_slug(namespace, name).await?;
         self.wal().ensure_synced(&slug).await.map_err(map_wal)
     }
 
@@ -372,8 +586,12 @@ impl ArtifactsService {
             tokens: vec![token_record],
         };
         self.meta.write_new(namespace, &meta).await?;
+        if let Err(error) = self.meta.write_id_pointer(namespace, name, &meta.id).await {
+            self.cleanup_failed_repo(namespace, name, &meta.id).await;
+            return Err(error);
+        }
         let _heartbeat = self.start_pending_heartbeat(namespace, name, &meta.id);
-        let slug = Self::repo_slug(namespace, name);
+        let slug = Self::wal_slug(namespace, &meta.id);
         let wal = self.wal();
         if let Err(error) = initialize_repo_wal(&wal, &slug, &default_branch).await {
             self.cleanup_failed_repo(namespace, name, &meta.id).await;
@@ -443,7 +661,8 @@ impl ArtifactsService {
         let Some(claim) = self.meta.claim_delete(namespace, name, None).await? else {
             return Ok(json!(false));
         };
-        let slug = Self::repo_slug(namespace, name);
+        let slug = Self::wal_slug(namespace, &claim.id);
+        let _heartbeat = self.start_delete_heartbeat(namespace, name, &claim);
         if let Err(error) = self.wal().purge(&slug).await {
             if let Err(release_error) = self
                 .meta
@@ -458,6 +677,11 @@ impl ArtifactsService {
             )));
         }
         let removed = self.meta.finish_delete(namespace, name, &claim).await?;
+        if removed {
+            // The pointer is keyed by this incarnation's id, so removing it
+            // can never strand a recreated repository's pointer.
+            self.meta.remove_id_pointer(namespace, &claim.id).await;
+        }
         Ok(json!(removed))
     }
 
@@ -529,20 +753,13 @@ impl ArtifactsService {
             .get("url")
             .and_then(Value::as_str)
             .ok_or_else(|| ArtifactsError::invalid_input("import source.url is required"))?;
-        let parsed = url::Url::parse(url)
-            .map_err(|_| ArtifactsError::invalid_input(format!("invalid import URL {url:?}")))?;
-        if parsed.scheme() != "https" || parsed.host_str().is_none() {
-            return Err(ArtifactsError::invalid_input(
-                "import source must be a public HTTPS Git URL",
-            ));
-        }
-        if !parsed.username().is_empty() || parsed.password().is_some() {
-            return Err(ArtifactsError::new(
-                "REMOTE_AUTH_REQUIRED",
-                10106,
-                "import source must not carry credentials",
-            ));
-        }
+        let parsed = validate_import_url(url)?;
+        // The normalized serialization is what git dials. The raw string is
+        // never passed to git: WHATWG parsing (which the `url` crate
+        // follows) and curl disagree on raw `\`, whitespace, and control
+        // characters in the authority, so the preflight below must see the
+        // same host git connects to. Raw differentials are refused above.
+        let normalized_url = parsed.as_str().to_string();
         let host = parsed
             .host_str()
             .ok_or_else(|| ArtifactsError::invalid_url("import source has no host"))?;
@@ -578,16 +795,22 @@ impl ArtifactsService {
         if let Some(branch) = &branch {
             validate_branch_name(branch)?;
         }
+        // Refuse imports on git too old to honor the DNS pin: the unknown
+        // `http.curloptResolve` key would be silently ignored.
+        ensure_git_curlopt_resolve().await?;
         let depth = match source.get("depth") {
-            Some(Value::Number(number)) => {
-                number.as_u64().filter(|depth| *depth > 0).ok_or_else(|| {
-                    ArtifactsError::invalid_input("import depth must be a positive integer")
-                })?
-            }
+            Some(Value::Number(number)) => number
+                .as_u64()
+                .filter(|depth| (1..=MAX_IMPORT_DEPTH).contains(depth))
+                .ok_or_else(|| {
+                    ArtifactsError::invalid_input(format!(
+                        "import depth must be between 1 and {MAX_IMPORT_DEPTH}"
+                    ))
+                })?,
             Some(_) => {
-                return Err(ArtifactsError::invalid_input(
-                    "import depth must be positive",
-                ))
+                return Err(ArtifactsError::invalid_input(format!(
+                    "import depth must be between 1 and {MAX_IMPORT_DEPTH}"
+                )))
             }
             None => 0,
         };
@@ -616,57 +839,33 @@ impl ArtifactsService {
                 "repository {name:?} already exists"
             )));
         }
+        // Bound how many attacker-chosen clones run at once, and refuse to
+        // start when they are all busy long enough that the caller goes away.
+        let _permit = IMPORT_SEMAPHORE
+            .acquire()
+            .await
+            .map_err(|error| ArtifactsError::internal(format!("import limiter: {error}")))?;
         let temp = tempfile::tempdir()
             .map_err(|error| ArtifactsError::internal(format!("temp dir: {error}")))?;
         let bare = temp.path().join("source.git");
         let bare_arg = path_arg(&bare)?;
-        // Git performs its own DNS lookup and follows redirects by default.
-        // Pin libcurl to the addresses the public-only preflight approved,
-        // refuse redirects, and allow only HTTPS for the clone.
-        let mut args: Vec<String> = vec![
-            "-c".into(),
-            "http.followRedirects=false".into(),
-            "-c".into(),
-            "protocol.allow=never".into(),
-            "-c".into(),
-            "protocol.https.allow=always".into(),
-        ];
-        if let Some(addresses) = pinned_addresses.as_deref() {
-            if let Some(pin) = curlopt_resolve(host_for_check, port, addresses) {
-                args.push("-c".into());
-                args.push(format!("http.curloptResolve={pin}"));
-            }
-        }
-        args.push("clone".into());
-        args.push("--bare".into());
-        if let Some(branch) = &branch {
-            args.push("--branch".into());
-            args.push(branch.clone());
-        }
-        if depth > 0 {
-            args.push("--depth".into());
-            args.push(depth.to_string());
-        }
-        args.push("--".into());
-        args.push(url.to_string());
-        args.push(bare_arg.clone());
-        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-        run_git(
-            &arg_refs,
-            &[
-                ("GIT_TERMINAL_PROMPT", "0"),
-                ("GIT_CONFIG_NOSYSTEM", "1"),
-                ("GIT_CONFIG_GLOBAL", "/dev/null"),
-                ("GIT_ALLOW_PROTOCOL", "https"),
-            ],
-            Duration::from_secs(300),
-        )
-        .await
-        .map_err(|error| map_clone_error(&error))?;
+        let args = build_clone_args(
+            &normalized_url,
+            host_for_check,
+            port,
+            pinned_addresses.as_deref(),
+            branch.as_deref(),
+            depth,
+            &bare_arg,
+        );
+        let ceiling = self.git.config.limits.max_repo_bytes;
+        run_clone_capped(&args, temp.path(), ceiling)
+            .await
+            .map_err(|error| map_clone_error(&error, host_for_check))?;
         let default_branch = clone_head_branch(&bare)
             .await
             .unwrap_or_else(|| "main".to_string());
-        let source_label = Some(url.to_string());
+        let source_label = Some(normalized_url);
         self.finish_copied_repo(
             namespace,
             CopiedRepoSpec {
@@ -715,7 +914,7 @@ impl ArtifactsService {
             )));
         }
         let source_bare = self.bare(namespace, source_name).await?;
-        let source_slug = Self::repo_slug(namespace, source_name);
+        let source_slug = Self::wal_slug(namespace, &source_meta.id);
         let source_manifest = self
             .wal()
             .read_manifest(&source_slug)
@@ -826,8 +1025,12 @@ impl ArtifactsService {
             tokens: vec![token_record],
         };
         self.meta.write_new(namespace, &meta).await?;
+        if let Err(error) = self.meta.write_id_pointer(namespace, &name, &meta.id).await {
+            self.cleanup_failed_repo(namespace, &name, &meta.id).await;
+            return Err(error);
+        }
         let _heartbeat = self.start_pending_heartbeat(namespace, &name, &meta.id);
-        let slug = Self::repo_slug(namespace, &name);
+        let slug = Self::wal_slug(namespace, &meta.id);
         let wal = self.wal();
         let has_refs = match bare_has_refs(&bare).await {
             Ok(has_refs) => has_refs,
@@ -902,7 +1105,7 @@ impl ArtifactsService {
             )));
         }
         let offset = decode_refs_cursor(cursor, prefix)?;
-        let slug = Self::repo_slug(namespace, name);
+        let slug = Self::wal_slug(namespace, &meta.id);
         let manifest = self
             .wal()
             .read_manifest(&slug)
@@ -1368,6 +1571,96 @@ impl ArtifactsService {
     }
 }
 
+/// At most this many import clones run at once process-wide. The clone source
+/// is attacker-chosen (a Worker-supplied URL), so an unbounded burst is disk
+/// and egress budget, and a 300 s clone holds a temp dir the whole time.
+static IMPORT_SEMAPHORE: tokio::sync::Semaphore =
+    tokio::sync::Semaphore::const_new(MAX_CONCURRENT_IMPORTS);
+
+/// Cached `git --version`; `http.curloptResolve` is only honored by git >= 2.37.
+static GIT_VERSION: tokio::sync::OnceCell<(u64, u64)> = tokio::sync::OnceCell::const_new();
+
+/// Reject raw import URLs before WHATWG parsing. The `url` crate treats `\`
+/// in a special-scheme authority as a path separator and strips ASCII
+/// tabs/newlines, while curl treats a backslash as a userinfo/host separator
+/// and keeps the whitespace: `https://good.example\@10.0.0.5/…` validates as
+/// public `good.example` here but curl dials `10.0.0.5`. Callers must pass
+/// the returned normalized serialization (the same bytes curl resolves
+/// against) to git, never the raw string.
+fn validate_import_url(url: &str) -> Result<url::Url, ArtifactsError> {
+    if url
+        .bytes()
+        .any(|byte| byte == b'\\' || byte.is_ascii_whitespace() || byte.is_ascii_control())
+    {
+        return Err(ArtifactsError::invalid_input(
+            "import source URL must not contain backslashes, whitespace, or control characters",
+        ));
+    }
+    let parsed = url::Url::parse(url)
+        .map_err(|_| ArtifactsError::invalid_input(format!("invalid import URL {url:?}")))?;
+    if parsed.scheme() != "https" || parsed.host_str().is_none() {
+        return Err(ArtifactsError::invalid_input(
+            "import source must be a public HTTPS Git URL",
+        ));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(ArtifactsError::new(
+            "REMOTE_AUTH_REQUIRED",
+            10106,
+            "import source must not carry credentials",
+        ));
+    }
+    Ok(parsed)
+}
+
+/// Build the `git clone` argv from the normalized URL and the preflight's
+/// DNS answers. The `-c` entries are the only git configuration in effect
+/// (the runner clears the environment and disables system/global config), so
+/// the leading `http.curloptResolve=` reset only guards against a future git
+/// merging another source in; today a pin always wins because the last value
+/// takes precedence for multi-valued keys.
+fn build_clone_args(
+    normalized_url: &str,
+    host: &str,
+    port: u16,
+    addresses: Option<&[std::net::IpAddr]>,
+    branch: Option<&str>,
+    depth: u64,
+    bare: &str,
+) -> Vec<String> {
+    // Git performs its own DNS lookup and follows redirects by default.
+    // Pin libcurl to the addresses the public-only preflight approved,
+    // refuse redirects, and allow only HTTPS for the clone.
+    let mut args: Vec<String> = vec![
+        "-c".into(),
+        "http.followRedirects=false".into(),
+        "-c".into(),
+        "protocol.allow=never".into(),
+        "-c".into(),
+        "protocol.https.allow=always".into(),
+    ];
+    if let Some(pin) = curlopt_resolve(host, port, addresses.unwrap_or(&[])) {
+        args.push("-c".into());
+        args.push("http.curloptResolve=".into());
+        args.push("-c".into());
+        args.push(format!("http.curloptResolve={pin}"));
+    }
+    args.push("clone".into());
+    args.push("--bare".into());
+    if let Some(branch) = branch {
+        args.push("--branch".into());
+        args.push(branch.to_string());
+    }
+    if depth > 0 {
+        args.push("--depth".into());
+        args.push(depth.to_string());
+    }
+    args.push("--".into());
+    args.push(normalized_url.to_string());
+    args.push(bare.to_string());
+    args
+}
+
 fn curlopt_resolve(host: &str, port: u16, addresses: &[std::net::IpAddr]) -> Option<String> {
     if addresses.is_empty() {
         return None;
@@ -1380,38 +1673,230 @@ fn curlopt_resolve(host: &str, port: u16, addresses: &[std::net::IpAddr]) -> Opt
         })
         .collect::<Vec<_>>()
         .join(",");
-    Some(format!("+{}:{port}:{addresses}", host.to_ascii_lowercase()))
+    // No `+` prefix: a `+HOST:PORT:ADDR` entry expires after libcurl's DNS
+    // cache timeout and resolves again through system DNS, which lets a slow
+    // malicious server rebind mid-clone. Without `+` the pin is permanent.
+    Some(format!("{}:{port}:{addresses}", host.to_ascii_lowercase()))
 }
 
-fn map_clone_error(error: &GitError) -> ArtifactsError {
-    let message = error.to_string();
-    let lower = message.to_ascii_lowercase();
-    if lower.contains("remote branch") && lower.contains("not found") {
-        ArtifactsError::branch_not_found(
-            "the requested branch does not exist in the source repository",
+fn parse_git_version(output: &str) -> Option<(u64, u64)> {
+    let version = output
+        .strip_prefix("git version ")?
+        .split_whitespace()
+        .next()?;
+    let mut parts = version.split('.');
+    Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
+}
+
+async fn git_version() -> Result<(u64, u64), ArtifactsError> {
+    GIT_VERSION
+        .get_or_try_init(|| async {
+            let output = tokio::process::Command::new("git")
+                .arg("--version")
+                .output()
+                .await
+                .map_err(|error| {
+                    ArtifactsError::internal(format!("git is not available: {error}"))
+                })?;
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            parse_git_version(stdout.trim()).ok_or_else(|| {
+                ArtifactsError::internal(format!("cannot parse git version {stdout:?}"))
+            })
+        })
+        .await
+        .copied()
+}
+
+/// Refuse imports when git cannot honor the DNS pin: older git silently
+/// ignores the unknown `http.curloptResolve` key and dials system DNS.
+async fn ensure_git_curlopt_resolve() -> Result<(), ArtifactsError> {
+    let (major, minor) = git_version().await?;
+    if (major, minor) < MIN_GIT_VERSION {
+        return Err(ArtifactsError::invalid_url(format!(
+            "import requires git >= {}.{} for DNS pinning (found {major}.{minor})",
+            MIN_GIT_VERSION.0, MIN_GIT_VERSION.1,
+        )));
+    }
+    Ok(())
+}
+
+/// Recursive scratch-dir size on a blocking thread. The temp dir is
+/// process-local clone scratch (written by the git child itself, which
+/// bypasses any injected filesystem), never cello node storage, so the real
+/// filesystem is the correct one here.
+#[allow(clippy::disallowed_methods)]
+fn dir_size_sync(path: &Path) -> u64 {
+    let mut total = 0u64;
+    let mut stack = vec![path.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(_) => continue,
+        };
+        for entry in entries.flatten() {
+            let file_type = match entry.file_type() {
+                Ok(file_type) => file_type,
+                Err(_) => continue,
+            };
+            if file_type.is_dir() {
+                stack.push(entry.path());
+            } else if file_type.is_file() {
+                total = total.saturating_add(entry.metadata().map(|meta| meta.len()).unwrap_or(0));
+            }
+        }
+    }
+    total
+}
+
+/// Run the import `git clone` with the same locked-down process setup as
+/// `run_git` — cleared environment, no system or global config, HTTPS only —
+/// killing the clone when its scratch dir passes `max_bytes` (`0` disables
+/// the ceiling) or the 300 s deadline hits. Stdout is discarded; stderr is
+/// drained (so a chatty clone never blocks on a full pipe) and kept only for
+/// the host-side log, never returned to the Worker.
+async fn run_clone_capped(
+    args: &[String],
+    scratch_dir: &Path,
+    max_bytes: u64,
+) -> Result<(), GitError> {
+    use std::os::unix::process::CommandExt as _;
+    use std::process::Stdio;
+
+    fn kill_group(pid: u32) {
+        unsafe {
+            let _ = libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+        }
+    }
+
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let mut command = tokio::process::Command::new("git");
+    command
+        .args(&arg_refs)
+        .env_clear()
+        .env("PATH", "/usr/local/bin:/usr/bin:/bin")
+        .env("LANG", "C.UTF-8")
+        .env("HOME", "/nonexistent")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_SYSTEM", "/dev/null")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_ALLOW_PROTOCOL", "https")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    command.as_std_mut().process_group(0);
+    let mut child = command.spawn().map_err(GitError::from)?;
+    let pid = child.id();
+    let mut stdout = child.stdout.take();
+    let mut stderr = child.stderr.take();
+    crate::asyncrt::spawn(async move {
+        if let Some(mut out) = stdout.take() {
+            let _ = tokio::io::copy(&mut out, &mut tokio::io::sink()).await;
+        }
+    })
+    .detach();
+    let stderr_task = crate::asyncrt::spawn(async move {
+        use tokio::io::AsyncReadExt as _;
+        let mut tail = Vec::new();
+        if let Some(err) = stderr.take() {
+            let mut limited = err.take(64 * 1024);
+            let _ = limited.read_to_end(&mut tail).await;
+            let mut rest = limited.into_inner();
+            let _ = tokio::io::copy(&mut rest, &mut tokio::io::sink()).await;
+        }
+        tail
+    });
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(300);
+    let status = loop {
+        if let Some(status) = child.try_wait().map_err(GitError::from)? {
+            break status;
+        }
+        let scratch_bytes = {
+            let scratch = scratch_dir.to_path_buf();
+            crate::asyncrt::blocking(move || dir_size_sync(&scratch))
+                .await
+                .unwrap_or(u64::MAX)
+        };
+        if max_bytes > 0 && scratch_bytes > max_bytes {
+            if let Some(pid) = pid {
+                kill_group(pid);
+            }
+            let _ = child.wait().await;
+            let _ = stderr_task.await;
+            return Err(GitError::Other(anyhow::anyhow!(
+                "clone exceeded the {max_bytes}-byte ceiling"
+            )));
+        }
+        if tokio::time::Instant::now() >= deadline {
+            if let Some(pid) = pid {
+                kill_group(pid);
+            }
+            let _ = child.wait().await;
+            let _ = stderr_task.await;
+            return Err(GitError::Timeout(format!("{arg_refs:?}")));
+        }
+        crate::asyncrt::sleep(CLONE_POLL_INTERVAL).await;
+    };
+    let stderr_tail = stderr_task.await.unwrap_or_default();
+    if !status.success() {
+        return Err(GitError::Subprocess {
+            command: format!("{arg_refs:?}"),
+            status: status.to_string(),
+            stderr: String::from_utf8_lossy(&stderr_tail).into_owned(),
+        });
+    }
+    Ok(())
+}
+
+fn map_clone_error(error: &GitError, host: &str) -> ArtifactsError {
+    // Classify without echoing git's stderr: it carries the remote's
+    // banners, URLs, and timing details, which would give the Worker a
+    // port-scan oracle. Only the class and the preflight-approved host reach
+    // the host log, never the URL or its query string.
+    let lower = error.to_string().to_ascii_lowercase();
+    let (kind, classified) = if lower.contains("remote branch") && lower.contains("not found") {
+        (
+            "branch",
+            ArtifactsError::branch_not_found(
+                "the requested branch does not exist in the source repository",
+            ),
         )
     } else if lower.contains("authentication failed")
         || lower.contains("could not read username")
         || lower.contains("terminal prompts disabled")
     {
-        ArtifactsError::new(
-            "REMOTE_AUTH_REQUIRED",
-            10106,
-            "the remote repository requires authentication",
+        (
+            "auth",
+            ArtifactsError::new(
+                "REMOTE_AUTH_REQUIRED",
+                10106,
+                "the remote repository requires authentication",
+            ),
         )
     } else if lower.contains("repository not found") {
-        ArtifactsError::not_found("the remote repository does not exist")
+        (
+            "missing",
+            ArtifactsError::not_found("the remote repository does not exist"),
+        )
     } else if lower.contains("could not resolve host")
         || lower.contains("failed to connect")
         || lower.contains("connection timed out")
         || lower.contains("network is unreachable")
+        || matches!(error, GitError::Timeout(_))
     {
-        ArtifactsError::upstream(format!("the remote repository cannot be reached: {error}"))
+        (
+            "unreachable",
+            ArtifactsError::upstream("the remote repository cannot be reached"),
+        )
     } else {
-        ArtifactsError::invalid_url(format!(
-            "the source does not point to a valid Git repository: {error}"
-        ))
-    }
+        (
+            "invalid",
+            ArtifactsError::invalid_url("the source does not point to a valid Git repository"),
+        )
+    };
+    tracing::warn!(host = %host, kind = kind, "artifacts: import clone failed");
+    classified
 }
 
 fn map_wal(error: WalError) -> ArtifactsError {
@@ -2251,7 +2736,7 @@ mod tests {
             temp.path().join("artifacts"),
             format!("http://{addr}"),
         );
-        let router = axum::Router::new().nest("/git", service.router().clone());
+        let router = axum::Router::new().nest_service("/git", service.router());
         let server = tokio::spawn(async move {
             axum::serve(listener, router)
                 .await
@@ -2685,5 +3170,279 @@ mod tests {
         }
 
         server.abort();
+    }
+
+    #[test]
+    fn import_url_validation_refuses_parser_differentials() {
+        // WHATWG parsing and curl disagree on these; each would pass the
+        // public-host preflight under one parser and dial an internal host
+        // under the other.
+        for raw in [
+            "https://good.example\\@127.0.0.1:9/x",
+            "https://example.com\\@127.0.0.1:9/x",
+            "https://example.com/repo with space.git",
+            "https://example.com/repo\twith-tab.git",
+            "https://example.com/repo\nwith-newline.git",
+            "https://example.com/repo\x7f.git",
+            "https://example.com/\x01.git",
+        ] {
+            assert!(
+                validate_import_url(raw).is_err(),
+                "differential raw URL must be refused: {raw:?}"
+            );
+        }
+        let parsed = validate_import_url("https://github.com/example/repo.git").expect("valid URL");
+        assert_eq!(parsed.as_str(), "https://github.com/example/repo.git");
+        // The normalized serialization (lowercased host, default port and
+        // dot-segments resolved) is what git must dial.
+        let parsed =
+            validate_import_url("HTTPS://GitHub.COM:443/a/../b").expect("normalizable URL");
+        assert_eq!(parsed.as_str(), "https://github.com/b");
+        assert!(validate_import_url("http://github.com/example/repo.git").is_err());
+        assert!(validate_import_url("https://user:secret@github.com/e/r.git").is_err());
+    }
+
+    #[test]
+    fn clone_args_pin_dns_permanently_and_use_normalized_url() {
+        let addresses: Vec<std::net::IpAddr> = vec!["93.184.216.34".parse().expect("test address")];
+        let args = build_clone_args(
+            "https://example.com/a/../b",
+            "Example.COM",
+            443,
+            Some(&addresses),
+            Some("main"),
+            10,
+            "/tmp/x.git",
+        );
+        let pin = args
+            .iter()
+            .find(|arg| arg.starts_with("http.curloptResolve=") && arg.len() > 20)
+            .expect("pin entry");
+        assert_eq!(pin, "http.curloptResolve=example.com:443:93.184.216.34");
+        assert!(
+            !args
+                .iter()
+                .any(|arg| arg.starts_with("http.curloptResolve=+")),
+            "pin must not use the expiring `+` prefix: {args:?}"
+        );
+        assert!(
+            args.iter().any(|arg| arg == "http.curloptResolve="),
+            "inherited resolve entries must be cleared first: {args:?}"
+        );
+        // The argv carries the normalized URL, never a raw differential.
+        assert!(args.iter().any(|arg| arg == "https://example.com/a/../b"));
+        let position = args.iter().position(|arg| arg == "--").expect("separator");
+        assert_eq!(args[position + 1], "https://example.com/a/../b");
+
+        let unpinned = build_clone_args(
+            "https://example.com/b",
+            "example.com",
+            443,
+            None,
+            None,
+            0,
+            "/tmp/x.git",
+        );
+        assert!(
+            !unpinned.join(" ").contains("curloptResolve"),
+            "literal-IP hosts need no pin: {unpinned:?}"
+        );
+    }
+
+    #[test]
+    fn git_version_parses_stock_output() {
+        assert_eq!(parse_git_version("git version 2.56.1"), Some((2, 56)));
+        assert_eq!(parse_git_version("git version 2.37.0\n"), Some((2, 37)));
+        assert_eq!(parse_git_version("git version 1.9"), Some((1, 9)));
+        assert_eq!(parse_git_version("garbage"), None);
+        assert_eq!(parse_git_version("git version x"), None);
+    }
+
+    fn bearer_headers(token: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::AUTHORIZATION,
+            format!("Bearer {token}").parse().expect("bearer"),
+        );
+        headers
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn hook_probes_get_identical_401_for_missing_and_existing_repos() {
+        let _ = crate::asyncrt::shared_test_runtime();
+        let temp = tempfile::tempdir().expect("tempdir");
+        let service = ArtifactsService::new(
+            crate::bucket::Bucket::for_test(),
+            temp.path().join("artifacts"),
+            "http://127.0.0.1".to_string(),
+        );
+        let created = service
+            .call("default", "create", &json!({"name": "demo"}))
+            .await
+            .expect("create");
+        let token = created["token"].as_str().expect("token").to_string();
+
+        // Missing, malformed, not-ready, and unauthenticated probes are
+        // indistinguishable: 401 with the Basic challenge, never 404 or 500.
+        for (repo, headers) in [
+            ("default/no-such-repo".to_string(), HeaderMap::new()),
+            ("noslash".to_string(), HeaderMap::new()),
+            ("default/demo".to_string(), HeaderMap::new()),
+            ("default/demo".to_string(), bearer_headers("art_v2_x_wrong")),
+        ] {
+            let error = service
+                .git
+                .hooks
+                .authorize_request(&repo, Access::View, &headers)
+                .await
+                .expect_err("probe must be refused");
+            assert_eq!(error.status, StatusCode::UNAUTHORIZED, "repo {repo}");
+        }
+        // A valid token on the existing repo still passes.
+        service
+            .git
+            .hooks
+            .authorize_request("default/demo", Access::View, &bearer_headers(&token))
+            .await
+            .expect("valid token");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn delete_then_recreate_gets_a_fresh_wal_prefix() {
+        let _ = crate::asyncrt::shared_test_runtime();
+        let temp = tempfile::tempdir().expect("tempdir");
+        let bucket = crate::bucket::Bucket::for_test();
+        let first = ArtifactsService::new(
+            bucket.clone(),
+            temp.path().join("node-a"),
+            "http://127.0.0.1".to_string(),
+        );
+        let created = first
+            .call("default", "create", &json!({"name": "demo"}))
+            .await
+            .expect("create");
+        let id_a = created["id"].as_str().expect("id").to_string();
+        let token_a = created["token"].as_str().expect("token").to_string();
+        let bare_a = first.bare("default", "demo").await.expect("bare");
+        assert!(bare_a.exists(), "first incarnation mirror exists");
+
+        // The hook authorizes the rewritten id slug while the name slug
+        // passes through and resolves by name.
+        first
+            .git
+            .hooks
+            .authorize_request(
+                &format!("default/{id_a}"),
+                Access::View,
+                &bearer_headers(&token_a),
+            )
+            .await
+            .expect("id slug authorizes");
+        assert_eq!(
+            first
+                .meta
+                .resolve_id("default", &id_a)
+                .await
+                .expect("pointer"),
+            Some("demo".to_string())
+        );
+
+        assert_eq!(
+            first
+                .call("default", "delete", &json!({"name": "demo"}))
+                .await
+                .expect("delete"),
+            true
+        );
+        assert!(
+            first
+                .meta
+                .resolve_id("default", &id_a)
+                .await
+                .expect("pointer read")
+                .is_none(),
+            "delete removes the id pointer"
+        );
+        assert!(
+            first
+                .wal()
+                .read_manifest(&format!("default/{id_a}"))
+                .await
+                .expect("manifest read")
+                .is_none(),
+            "delete purges the old WAL prefix"
+        );
+        // The old id slug no longer authorizes even with the old token.
+        let error = first
+            .git
+            .hooks
+            .authorize_request(
+                &format!("default/{id_a}"),
+                Access::View,
+                &bearer_headers(&token_a),
+            )
+            .await
+            .expect_err("old incarnation must not authorize");
+        assert_eq!(error.status, StatusCode::UNAUTHORIZED);
+
+        // A second node sharing the bucket recreates the name: new id, new
+        // WAL prefix, new mirror path. The old mirror is never consulted.
+        let second = ArtifactsService::new(
+            bucket,
+            temp.path().join("node-b"),
+            "http://127.0.0.1".to_string(),
+        );
+        let recreated = second
+            .call("default", "create", &json!({"name": "demo"}))
+            .await
+            .expect("recreate");
+        let id_b = recreated["id"].as_str().expect("id").to_string();
+        assert_ne!(id_a, id_b, "recreate mints a new incarnation id");
+        let bare_b = second.bare("default", "demo").await.expect("bare");
+        assert_ne!(bare_a, bare_b, "recreate uses a fresh mirror path");
+        assert!(!bare_a.exists(), "old mirror stays purged");
+        // Even the first node now syncs the new incarnation, not its old mirror.
+        let bare_a_now = first.bare("default", "demo").await.expect("bare");
+        assert_ne!(bare_a_now, bare_a);
+        assert!(bare_a_now.to_string_lossy().contains(&id_b));
+        // The old prefix holds no manifest a stale node could serve.
+        assert!(second
+            .wal()
+            .read_manifest(&format!("default/{id_a}"))
+            .await
+            .expect("manifest read")
+            .is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn list_ignores_keys_that_are_not_direct_repo_records() {
+        let _ = crate::asyncrt::shared_test_runtime();
+        let temp = tempfile::tempdir().expect("tempdir");
+        let bucket = crate::bucket::Bucket::for_test();
+        let service = ArtifactsService::new(
+            bucket.clone(),
+            temp.path().join("artifacts"),
+            "http://127.0.0.1".to_string(),
+        );
+        service
+            .call("default", "create", &json!({"name": "demo"}))
+            .await
+            .expect("create");
+        // Stray nested keys under the metadata prefix (or a foreign WAL root
+        // sharing the prefix) must not fail the whole listing.
+        bucket
+            .put(
+                "artifacts/meta/default/repos/nested/deep.json",
+                b"{}".to_vec(),
+            )
+            .await
+            .expect("plant nested key");
+        bucket
+            .put("artifacts/meta/other/repos/demo.json", b"{}".to_vec())
+            .await
+            .expect("plant foreign key");
+        let repos = service.meta.list("default").await.expect("list");
+        assert_eq!(repos.len(), 1);
+        assert_eq!(repos[0].name, "demo");
     }
 }

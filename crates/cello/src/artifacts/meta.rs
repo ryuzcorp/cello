@@ -2,8 +2,9 @@
 
 //! Artifacts metadata, repository records, and repo-scoped access tokens.
 //!
-//! Metadata lives beside the Git WAL in the fleet bucket under
-//! `artifacts/<namespace>/repos/<repo>.json`. The record is written with a
+//! Metadata lives in the fleet bucket under
+//! `artifacts/meta/<namespace>/repos/<repo>.json`, disjoint from the Git WAL
+//! under `artifacts/wal/<namespace>/<repo-id>/`. The record is written with a
 //! conditional PUT, so concurrent token or lifecycle operations on one repo
 //! cannot silently overwrite each other.
 
@@ -15,6 +16,16 @@ use sha2::{Digest, Sha256};
 use crate::bucket::Bucket;
 
 pub const ARTIFACTS_ROOT: &str = "artifacts";
+/// Bucket root for Artifacts repository metadata records. The Git WAL lives
+/// under the disjoint [`WAL_ROOT`], so a namespace named `wal` (or `repos`)
+/// can never collide with object storage, and listing metadata never sees
+/// WAL keys.
+pub const META_ROOT: &str = "artifacts/meta";
+/// Bucket root for the Git WAL (manifests, bundles, logs, checkpoints).
+/// Every repository incarnation gets its own prefix below this root, keyed
+/// by the immutable [`RepoMeta::id`], so a deleted-then-recreated repository
+/// never reuses another incarnation's objects or local mirror.
+pub const WAL_ROOT: &str = "artifacts/wal";
 pub const DEFAULT_TOKEN_TTL: u64 = 86_400;
 pub const MIN_TOKEN_TTL: u64 = 60;
 pub const MAX_TOKEN_TTL: u64 = 31_536_000;
@@ -394,6 +405,15 @@ impl RepoMeta {
     }
 }
 
+/// Pointer from a repository incarnation id to its current name, so the Git
+/// smart-HTTP hooks (which only see the id-based WAL slug) can find the
+/// metadata record. Written once at creation, removed at deletion; a missing
+/// pointer fails closed.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct IdPointer {
+    name: String,
+}
+
 #[derive(Clone)]
 pub struct ArtifactsMeta {
     pub bucket: Bucket,
@@ -404,7 +424,7 @@ impl ArtifactsMeta {
     pub fn new(bucket: Bucket) -> Self {
         Self {
             bucket,
-            root: ARTIFACTS_ROOT.to_string(),
+            root: META_ROOT.to_string(),
         }
     }
 
@@ -414,6 +434,70 @@ impl ArtifactsMeta {
 
     pub fn repo_key(&self, namespace: &str, name: &str) -> String {
         format!("{}{}.json", self.repo_prefix(namespace), name)
+    }
+
+    fn id_index_prefix(&self, namespace: &str) -> String {
+        format!("{}/{}/by-id/", self.root, namespace)
+    }
+
+    fn id_pointer_key(&self, namespace: &str, id: &str) -> String {
+        format!("{}{}.json", self.id_index_prefix(namespace), id)
+    }
+
+    /// Record the id -> name pointer for a newly created repository. The
+    /// metadata record itself is written first (atomically via CAS); a crash
+    /// between the two fails closed until the pointer lands.
+    pub async fn write_id_pointer(
+        &self,
+        namespace: &str,
+        name: &str,
+        id: &str,
+    ) -> Result<(), ArtifactsError> {
+        validate_namespace(namespace)?;
+        validate_repo_name(name)?;
+        let body = serde_json::to_vec(&IdPointer {
+            name: name.to_string(),
+        })
+        .map_err(|error| ArtifactsError::internal(error.to_string()))?;
+        self.bucket
+            .put(&self.id_pointer_key(namespace, id), body)
+            .await
+            .map_err(|error| ArtifactsError::internal(format!("{error:#}")))?;
+        Ok(())
+    }
+
+    /// Best-effort removal of the id pointer after the metadata record is
+    /// gone. A leftover pointer resolves to a missing record, which the
+    /// hooks treat as unauthorized, so staleness here fails closed.
+    pub async fn remove_id_pointer(&self, namespace: &str, id: &str) {
+        let _ = self
+            .bucket
+            .delete(&self.id_pointer_key(namespace, id))
+            .await;
+    }
+
+    /// Resolve an id-based WAL slug segment to its repository name.
+    pub async fn resolve_id(
+        &self,
+        namespace: &str,
+        id: &str,
+    ) -> Result<Option<String>, ArtifactsError> {
+        validate_namespace(namespace)?;
+        let key = self.id_pointer_key(namespace, id);
+        match self
+            .bucket
+            .get(&key)
+            .await
+            .map_err(|error| ArtifactsError::internal(format!("{error:#}")))?
+        {
+            Some((bytes, _)) => {
+                let pointer: IdPointer = serde_json::from_slice(&bytes).map_err(|error| {
+                    ArtifactsError::internal(format!("corrupt repo id pointer: {error}"))
+                })?;
+                Ok(Some(pointer.name))
+            }
+            None => Ok(None),
+        }
     }
 
     pub async fn read(
@@ -634,6 +718,52 @@ impl ArtifactsMeta {
         ))
     }
 
+    /// Refresh a delete claim's liveness while a long purge is running so a
+    /// concurrent delete does not take the claim over and purge the same
+    /// prefix twice. Returns false when the claim is gone or belongs to
+    /// someone else.
+    pub async fn touch_delete_claim(
+        &self,
+        namespace: &str,
+        name: &str,
+        claim: &RepoDeleteClaim,
+    ) -> Result<bool, ArtifactsError> {
+        validate_namespace(namespace)?;
+        validate_repo_name(name)?;
+        let key = self.repo_key(namespace, name);
+        for _ in 0..16 {
+            let Some((bytes, version)) = self
+                .bucket
+                .get(&key)
+                .await
+                .map_err(|error| ArtifactsError::internal(format!("{error:#}")))?
+            else {
+                return Ok(false);
+            };
+            let mut meta: RepoMeta = serde_json::from_slice(&bytes).map_err(|error| {
+                ArtifactsError::internal(format!("corrupt repo record: {error}"))
+            })?;
+            if meta.id != claim.id
+                || !meta.deleting
+                || meta.deleting_token.as_deref() != Some(claim.token.as_str())
+            {
+                return Ok(false);
+            }
+            meta.deleting_at = Some(now_unix());
+            meta.updated_at = now_iso();
+            let body = serde_json::to_vec(&meta)
+                .map_err(|error| ArtifactsError::internal(error.to_string()))?;
+            match self.bucket.put_cas(&key, body, Some(&version)).await {
+                Ok(Some(_)) => return Ok(true),
+                Ok(None) => continue,
+                Err(error) => return Err(ArtifactsError::internal(format!("{error:#}"))),
+            }
+        }
+        Err(ArtifactsError::internal(
+            "repository metadata changed concurrently; retry",
+        ))
+    }
+
     /// Refresh a pending operation's liveness so a public delete does not
     /// reclaim a long import/fork while it is still running.
     pub async fn touch_pending(
@@ -733,6 +863,15 @@ impl ArtifactsMeta {
         for object in objects {
             let key = object.location.as_ref().to_string();
             if !key.ends_with(".json") {
+                continue;
+            }
+            // Only direct repo records belong to this listing. Nested keys
+            // (a foreign prefix sharing ours, or a stray object) are skipped
+            // instead of failing the whole call.
+            let Some(relative) = key.strip_prefix(&prefix) else {
+                continue;
+            };
+            if relative.contains('/') {
                 continue;
             }
             let Some((bytes, _)) = self

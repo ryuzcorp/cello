@@ -79,7 +79,7 @@ pub async fn serve_git(request: hyper::Request<hyper::body::Incoming>) -> Option
     parts.uri = uri;
     let request = Request::from_parts(parts, Body::new(body));
     use tower::ServiceExt as _;
-    match service.router().clone().oneshot(request).await {
+    match service.router().oneshot(request).await {
         Ok(response) => Some(response),
         Err(never) => match never {},
     }

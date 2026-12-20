@@ -78,7 +78,9 @@ so returned `remote` values use the public origin.
   include `status` (`ready`, `importing`, or `forking`).
 - `import({ source, target })` — imports a public HTTPS Git repository
   (`source.url`, optional `source.branch` and `source.depth`).
-- `delete(name)` — deletes a repository and its Git objects.
+- `delete(name)` — deletes a repository and its Git objects. Deleting then
+  recreating a name starts a completely fresh repository: the new incarnation
+  never serves objects, refs, or mirrors left over from the deleted one.
 
 The repository capability implements:
 
@@ -105,6 +107,11 @@ A repository's `remote` is an ordinary Git smart-HTTP endpoint:
 - `write` tokens allow the same plus push.
 - Tokens are repo-scoped and can be revoked; an expired token is refused.
 - A `readOnly` repository refuses pushes even with a write token.
+- Smart-HTTP request bodies are capped at 32 MiB; larger pushes must arrive
+  over several smaller pushes.
+- Missing, unknown, and not-yet-ready repositories answer unauthenticated
+  requests with the same `401` as a wrong token, so repository names cannot
+  be probed.
 
 Use the exact remote returned by `create`, `get`/`info`, `import`, or `fork`:
 
@@ -118,7 +125,7 @@ git -c http.extraHeader="Authorization: Bearer $TOKEN" clone "$REMOTE" repo
 | --- | --- |
 | Remote origin | `remote` uses this node's origin (`CELLO_ARTIFACTS_URL` or the public listener) instead of `artifacts.cloudflare.net`. |
 | Namespaces | Namespaces are created implicitly by the first repository; there is no namespace control plane or jurisdiction setting. |
-| Imports | HTTPS only, public hosts only, and no credentials in the source URL. Shallow clones by `depth` are supported. |
+| Imports | HTTPS only, public hosts only, and no credentials in the source URL. Shallow clones by `depth` are supported (`1`–`100`). The server refuses imports on git older than 2.37 (which cannot pin DNS), kills clones whose scratch space passes 1 GiB, and runs at most 2 imports at once. Import failures return generic error codes without remote details. |
 | Token format | Cello tokens look like `art_v2_x_<secret>?expires=<unix>`; treat them as opaque. |
 | Lifecycle status | `create`, `import`, and `fork` finish before returning. While an operation is in flight, `get` reports `CREATE_IN_PROGRESS`, `IMPORT_IN_PROGRESS`, or `FORK_IN_PROGRESS`, and `list` reports `importing` or `forking`. |
 | Control plane and browser `/content` routes | Not implemented; use the Workers binding and Git smart HTTP. |
