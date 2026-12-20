@@ -1012,12 +1012,42 @@ pub fn encode_entry(entry: &Entry, out: &mut Vec<u8>) {
     out.extend_from_slice(&entry.bytes);
 }
 
+/// Whether `cell` names a real cell the log may carry rows for: a plain
+/// scope, or a facet stream nested under one (`<root>/facets/<hex>` per
+/// level, the 32-hex form [`crate::engine_api::facet_cell`] builds). The
+/// tail reply arrives over an unauthenticated peer response body, so a
+/// name that is not a cell at all is refused before its bytes can land in
+/// `cells/<cell>/` during recovery.
+fn valid_log_cell(cell: &str) -> bool {
+    if cello_logic::cell::valid_cell_scope(cell) {
+        return true;
+    }
+    let mut parts = cell.split("/facets/");
+    let Some(root) = parts.next() else {
+        return false;
+    };
+    if root.is_empty() || !cello_logic::cell::valid_cell_scope(root) {
+        return false;
+    }
+    let mut levels = 0;
+    for part in parts {
+        levels += 1;
+        if part.len() != 32 || !part.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return false;
+        }
+    }
+    levels > 0
+}
+
 fn decode_entry(buf: &mut &[u8]) -> anyhow::Result<Entry> {
     if take(buf, 4, "entry magic")? != ENTRY_MAGIC {
         return Err(anyhow!("log wire: bad entry magic"));
     }
     let seq = take_u64(buf, "entry seq")?;
     let cell = take_string(buf, "entry cell")?;
+    if !valid_log_cell(&cell) {
+        return Err(anyhow!("log wire: invalid cell scope"));
+    }
     let cell_epoch = take_u64(buf, "entry cell_epoch")?;
     let txid = take_u64(buf, "entry txid")?;
     let len = take_u32(buf, "entry len")? as usize;

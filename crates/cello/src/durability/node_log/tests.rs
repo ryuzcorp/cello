@@ -1600,3 +1600,60 @@ mod wal_segment_tests {
         });
     }
 }
+
+#[cfg(test)]
+mod log_wire_cell_tests {
+    use super::*;
+
+    fn decode_cell(cell: &str) -> anyhow::Result<Entry> {
+        let mut out = Vec::new();
+        encode_entry(
+            &Entry {
+                seq: 1,
+                cell: cell.to_string(),
+                cell_epoch: 1,
+                txid: 1,
+                bytes: vec![1],
+            },
+            &mut out,
+        );
+        decode_entry(&mut &out[..])
+    }
+
+    /// The tail reply crosses as an unauthenticated body, so entry cell
+    /// names are fenced at decode: plain scopes and the `/facets/<hex>`
+    /// streams facets build pass, everything else is refused before its
+    /// bytes can land in `cells/<cell>/` during recovery.
+    #[test]
+    fn entry_decode_fences_cell_scopes() {
+        for cell in [
+            "Class:instance",
+            "bare-instance",
+            "Class:instance/facets/0123456789abcdef0123456789abcdef",
+            "Class:instance/facets/0123456789abcdef0123456789abcdef/facets/abcdef0123456789abcdef0123456789",
+        ] {
+            assert!(
+                decode_cell(cell).is_ok(),
+                "{cell:?} is a real cell form and must decode"
+            );
+        }
+        for cell in [
+            "",
+            ".",
+            "..",
+            "../evil",
+            "a/b",
+            "Class:instance/",
+            "/facets/0123456789abcdef0123456789abcdef",
+            "Class:instance/facets/short",
+            "Class:instance/facets/0123456789abcdef0123456789abcdeg",
+            "Class:instance/facets/0123456789abcdef0123456789abcdef/evil",
+            "Class:instance/facets/",
+        ] {
+            assert!(
+                decode_cell(cell).is_err(),
+                "{cell:?} is not a cell and must be refused"
+            );
+        }
+    }
+}
