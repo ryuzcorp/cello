@@ -647,6 +647,45 @@ fn fence_create_body(image: &str, node: &str, rules: &str, apparmor: bool) -> Va
     })
 }
 
+/// The image's exposed TCP ports from a daemon image-inspect body
+/// (`Config.ExposedPorts`, keys such as `"8080/tcp"`). UDP entries are
+/// ignored: the node only ever dials TCP. Unparseable keys are skipped,
+/// never fatal.
+fn exposed_tcp_ports(inspect: &Value) -> Vec<u16> {
+    inspect
+        .get("Config")
+        .and_then(|config| config.get("ExposedPorts"))
+        .and_then(Value::as_object)
+        .map(|ports| {
+            ports
+                .keys()
+                .filter_map(|key| {
+                    key.strip_suffix("/tcp")?
+                        .parse::<u16>()
+                        .ok()
+                        .filter(|port| *port != 0)
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Explicit loopback-only bindings for the exposed TCP ports: an empty
+/// `HostPort` lets the daemon pick the host port, exactly as
+/// `PublishAllPorts` did, while `HostIp` pins the bind to loopback instead
+/// of Docker's `0.0.0.0` default.
+fn loopback_port_bindings(ports: &[u16]) -> serde_json::Map<String, Value> {
+    ports
+        .iter()
+        .map(|port| {
+            (
+                format!("{port}/tcp"),
+                json!([{"HostIp": "127.0.0.1", "HostPort": ""}]),
+            )
+        })
+        .collect()
+}
+
 /// Docker's bridge option that forbids traffic between two containers on
 /// the same bridge. The node still reaches every container, because it
 /// speaks from the host side of the bridge. Docker-only: Podman's compat
@@ -1632,6 +1671,33 @@ impl ContainerEngine {
         Ok(())
     }
 
+    /// The image's exposed TCP ports, from the daemon's image inspect, for
+    /// loopback-only publishing off Linux. Empty (not an error) when the
+    /// inspect fails or the image exposes nothing parseable: the create
+    /// then publishes nothing, exactly what `PublishAllPorts` published
+    /// for such an image, rather than refusing to start the container.
+    async fn image_exposed_ports(&self, image: &str) -> Vec<u16> {
+        let reply = match self
+            .docker
+            .call_control(
+                "GET",
+                &format!("/images/{image}/json"),
+                None,
+                "inspect image for exposed ports",
+            )
+            .await
+        {
+            Ok(reply) if reply.status.is_success() => reply,
+            _ => return Vec::new(),
+        };
+        reply
+            .json()
+            .ok()
+            .as_ref()
+            .map(exposed_tcp_ports)
+            .unwrap_or_default()
+    }
+
     /// The two bridges every container joins: one with egress, one
     /// without. Docker implements an internal network by omitting the
     /// masquerade rule and the default route; the node still reaches the
@@ -2205,9 +2271,20 @@ impl ContainerEngine {
         // daemon's seccomp profile, and a process ceiling. What a class
         // legitimately needs beyond this is a config question for later,
         // not a default. The kernel boundary itself is the runtime's.
+        // Off Linux the node reaches a container only through published
+        // ports. `PublishAllPorts` binds them on every interface (Docker's
+        // `0.0.0.0` default), exposing tenant containers to the LAN without
+        // authentication, so publish the image's exposed TCP ports
+        // explicitly on loopback instead. Linux keeps its bridge address
+        // and publishes nothing.
+        let exposed_ports: Vec<u16> = if cfg!(target_os = "linux") {
+            Vec::new()
+        } else {
+            self.image_exposed_ports(&cell.spec.image).await
+        };
         let mut host_config = json!({
             "NetworkMode": if offline { &internal } else { &open },
-            "PublishAllPorts": !cfg!(target_os = "linux"),
+            "PublishAllPorts": false,
             "CapDrop": ["ALL"],
             "SecurityOpt": ["no-new-privileges"],
             "PidsLimit": PIDS_LIMIT,
@@ -2217,6 +2294,9 @@ impl ContainerEngine {
             // fork bomb left exactly these behind.
             "Init": true,
         });
+        if !cfg!(target_os = "linux") {
+            host_config["PortBindings"] = Value::Object(loopback_port_bindings(&exposed_ports));
+        }
         // On Podman where the fence reported host AppArmor (loaded at fence
         // install), run under the `cello-default` profile instead of the
         // stock `containers-default`, whose stacking breaks the same-profile
@@ -6351,6 +6431,41 @@ mod manifest_conformance {
                 .unwrap()
                 .iter()
                 .any(|entry| request_matches(entry, variant, "test-node", request))
+        }
+
+        #[test]
+        fn published_ports_bind_loopback_explicitly() {
+            // `PublishAllPorts` binds the daemon's 0.0.0.0 default; the
+            // explicit form keeps the auto-picked host port (`HostPort`
+            // empty) but pins every exposed TCP port to loopback.
+            let bindings = loopback_port_bindings(&[3000, 8080]);
+            assert_eq!(
+                Value::Object(bindings),
+                json!({
+                    "3000/tcp": [{"HostIp": "127.0.0.1", "HostPort": ""}],
+                    "8080/tcp": [{"HostIp": "127.0.0.1", "HostPort": ""}],
+                })
+            );
+            assert!(loopback_port_bindings(&[]).is_empty());
+        }
+
+        #[test]
+        fn exposed_ports_parse_tcp_only() {
+            let inspect = json!({
+                "Config": {
+                    "ExposedPorts": {
+                        "3000/tcp": {},
+                        "53/udp": {},
+                        "not-a-port/tcp": {},
+                        "0/tcp": {},
+                    }
+                }
+            });
+            let mut ports = exposed_tcp_ports(&inspect);
+            ports.sort_unstable();
+            assert_eq!(ports, vec![3000]);
+            assert!(exposed_tcp_ports(&json!({})).is_empty());
+            assert!(exposed_tcp_ports(&json!({"Config": {}})).is_empty());
         }
 
         #[test]
