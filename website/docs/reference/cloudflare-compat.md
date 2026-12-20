@@ -32,6 +32,7 @@ use. An unsupported feature that stays silent is a defect.
 | [Workflows](../services/workflows.md) | **Yes** | See the service page |
 | [R2](../services/r2.md) | **Yes** | See the service page |
 | [Artifacts](../services/artifacts.md) | **Partial** | Workers binding and Git smart HTTP; no REST control plane, browser `/content` routes, or namespace control plane |
+| [OIDC credentials](../services/oidc-credentials.md) | **Partial** | Self-hosted issuer and JWKS; OIDC tokens plus AWS, GCP, Anthropic, and OpenAI federated fetch; no AWS `handle()` or WebSockets, Previews, or Version URLs |
 | [Cache](../services/cache.md) | **Yes** | Per-node and in-memory; no `fetch()` integration; purge by URL, not by tag |
 | [Workers AI](../services/workers-ai.md) | **Yes** | Service-backed `ai` binding; calls use the proxy wire `POST /ai/<action>` |
 | Vectorize | **No** | Not implemented |
@@ -269,10 +270,12 @@ Known reflection-only differences:
 
 Only the binding types in the [services table](#services) are available.
 The `ai` binding (`run`, `models`, `toMarkdown`), the `send_email` binding
-with `cloudflare:email`'s `EmailMessage`, the `version_metadata` binding, and
-the `artifacts` binding are configured in Wrangler JSON; see
+with `cloudflare:email`'s `EmailMessage`, the `version_metadata` binding, the
+`artifacts` binding, and the `oidc_tokens` / `federated_credentials` bindings
+are configured in Wrangler JSON; see
 [Workers AI](../services/workers-ai.md), [Email](../services/email.md),
-[Artifacts](../services/artifacts.md), and the
+[Artifacts](../services/artifacts.md),
+[OIDC credentials](../services/oidc-credentials.md), and the
 [configuration section](#wrangler-configuration).
 
 Every binding method converts its options argument the way workerd does: an

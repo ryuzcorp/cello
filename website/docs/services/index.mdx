@@ -31,6 +31,7 @@ Support levels:
 | [Cache API](/services/cache) | **Full** | `caches.default` and named caches (`match`, `put`, `delete`). Scoped per node in memory; no automatic `fetch()` cache integration; purge by URL. |
 | [Workers AI](/services/workers-ai) | **Service-backed** | Workerd-shaped `ai` binding (`run` with JSON/SSE/binary, `models`, `toMarkdown`) and `cloudflare:ai` proxied via `POST /ai/<action>` to a deployed cohosted service. |
 | [Email](/services/email) | **Service-backed** | Outbound `send_email` binding with local allow-list enforcement and `cloudflare:email` `EmailMessage` delivered via `POST https://<service>/send`. No inbound `email` handler. |
+| [OIDC credentials](/services/oidc-credentials) | **Partial** | Self-hosted issuer and JWKS; `oidc_tokens` (`getToken()`) and `federated_credentials` (`fetch()`) for AWS, GCP, Anthropic, and OpenAI. No AWS `handle()`/WebSockets, Previews, or Version URLs. |
 | [Containers](/services/containers) | **Experimental** | OCI containers alongside Durable Objects via Docker/Podman with TCP port publishing and nftables/AppArmor fencing. |
 | Vectorize | **Not supported** | Refused at deploy. |
 | Hyperdrive | **Not supported** | Refused at deploy. |
@@ -121,6 +122,9 @@ See [Cloudflare compatibility](/reference/cloudflare-compat) for the complete AP
   </Card>
   <Card title="Email" icon="mail" href="/services/email">
     Send outbound mail from Workers with `send_email` and `cloudflare:email`.
+  </Card>
+  <Card title="OIDC credentials" icon="key" href="/services/oidc-credentials">
+    Mint OIDC tokens and fetch short-lived provider credentials for AWS, GCP, Anthropic, and OpenAI.
   </Card>
   <Card title="Cloudflare compatibility" icon="check-circle" href="/reference/cloudflare-compat">
     Full API-by-API matrix and `workerd-diff` verification coverage (420/420 tests).

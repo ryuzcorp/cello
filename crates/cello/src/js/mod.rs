@@ -49,11 +49,13 @@ pub use crate::engine_api::request_id_string;
 pub use crate::engine_api::CellOverloaded;
 pub use crate::engine_api::Compat;
 pub use crate::engine_api::FailedInTurn;
+pub use crate::engine_api::FederatedCredentialBinding;
 pub use crate::engine_api::GatedAnswer;
 pub use crate::engine_api::HttpChunkStream;
 pub use crate::engine_api::HttpResponse;
 pub use crate::engine_api::HttpResponseWebSocket;
 pub use crate::engine_api::ModuleSource;
+pub use crate::engine_api::OidcTokenBinding;
 pub use crate::engine_api::QueueBatch;
 pub use crate::engine_api::QueueBinding;
 pub use crate::engine_api::QueueContentType;
@@ -2845,6 +2847,12 @@ pub struct WorkerConfig {
     /// `send_email`: delivery service and local address allow-lists.
     send_email_bindings: Vec<SendEmailBinding>,
     version_metadata: Option<VersionMetadataBinding>,
+    /// `oidc_tokens`: target audience and signing algorithm per binding.
+    oidc_tokens: Vec<OidcTokenBinding>,
+    /// `federated_credentials`: provider configuration per binding.
+    federated_credentials: Vec<FederatedCredentialBinding>,
+    /// Deployment version id stamped into OIDC tokens.
+    version: String,
     vars: Vec<(String, String)>,
     node: String,
     /// The worker's non-main modules, so the main module can import siblings.
@@ -2980,6 +2988,9 @@ impl WorkerConfig {
             ai_binding,
             send_email_bindings,
             version_metadata,
+            oidc_tokens,
+            federated_credentials,
+            version,
             invocation_limits,
             vars,
             node,
@@ -3035,6 +3046,9 @@ impl WorkerConfig {
             ai_binding,
             send_email_bindings,
             version_metadata,
+            oidc_tokens,
+            federated_credentials,
+            version,
             vars,
             node,
             modules,
@@ -8891,6 +8905,8 @@ ops! { OP_NAMES, install_op_functions,
         "__sc_decode" => storage_ops::op_sc_decode,
         "__structured_clone" => storage_ops::op_structured_clone,
         "__op_fetch" => op_fetch,
+        "__oidc_get_token" => oidc::op_oidc_get_token,
+        "__oidc_federated_fetch" => oidc::op_oidc_federated_fetch,
         "__charge_subrequest" => op_charge_subrequest,
         "__r2_head" => r2_ops::op_r2_head,
         "__r2_get" => r2_ops::op_r2_get,
@@ -9944,6 +9960,9 @@ fn op_loader_load(
             ai_binding: None,
             send_email_bindings: Vec::new(),
             version_metadata: None,
+            oidc_tokens: Vec::new(),
+            federated_credentials: Vec::new(),
+            version: String::new(),
             invocation_limits: None,
             vars: Vec::new(),
             node: String::new(),
@@ -14201,6 +14220,8 @@ fn op_heap_over_admission_share(
 mod artifacts_ops;
 #[path = "ops/cache_ops.rs"]
 mod cache_ops;
+#[path = "ops/oidc.rs"]
+mod oidc;
 #[path = "ops/r2_ops.rs"]
 pub(crate) mod r2_ops;
 #[path = "ops/storage_ops.rs"]
@@ -17199,6 +17220,9 @@ mod bundle_tree_tests {
             ai_binding: None,
             send_email_bindings: Vec::new(),
             version_metadata: None,
+            oidc_tokens: Vec::new(),
+            federated_credentials: Vec::new(),
+            version: String::new(),
             invocation_limits: None,
             vars: Vec::new(),
             node: String::new(),
@@ -17509,6 +17533,9 @@ mod code_generation_tests {
             ai_binding: None,
             send_email_bindings: Vec::new(),
             version_metadata: None,
+            oidc_tokens: Vec::new(),
+            federated_credentials: Vec::new(),
+            version: String::new(),
             invocation_limits: None,
             vars: Vec::new(),
             node: String::new(),
@@ -18137,6 +18164,9 @@ export function meta() {
                     ai_binding: None,
                     send_email_bindings: Vec::new(),
                     version_metadata: None,
+                    oidc_tokens: Vec::new(),
+                    federated_credentials: Vec::new(),
+                    version: String::new(),
                     invocation_limits: None,
                     vars: Vec::new(),
                     node: String::new(),
@@ -18181,6 +18211,9 @@ export function meta() {
                 ai_binding: None,
                 send_email_bindings: Vec::new(),
                 version_metadata: None,
+                oidc_tokens: Vec::new(),
+                federated_credentials: Vec::new(),
+                version: String::new(),
                 invocation_limits: None,
                 vars: Vec::new(),
                 node: String::new(),
@@ -18215,6 +18248,9 @@ export function meta() {
                 ai_binding: None,
                 send_email_bindings: Vec::new(),
                 version_metadata: None,
+                oidc_tokens: Vec::new(),
+                federated_credentials: Vec::new(),
+                version: String::new(),
                 invocation_limits: None,
                 vars: Vec::new(),
                 node: String::new(),
@@ -18249,6 +18285,9 @@ export function meta() {
                 ai_binding: None,
                 send_email_bindings: Vec::new(),
                 version_metadata: None,
+                oidc_tokens: Vec::new(),
+                federated_credentials: Vec::new(),
+                version: String::new(),
                 invocation_limits: None,
                 vars: Vec::new(),
                 node: String::new(),

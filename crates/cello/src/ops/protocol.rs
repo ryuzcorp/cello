@@ -127,6 +127,8 @@ pub const SUPPORTED_DEPLOYMENT_FEATURES: &[&str] = &[
     FEATURE_VERSION_METADATA_V1,
     FEATURE_SUBREQUESTS_V1,
     FEATURE_ARTIFACTS_V1,
+    FEATURE_OIDC_TOKENS_V1,
+    FEATURE_FEDERATED_CREDENTIALS_V1,
 ];
 
 pub const FEATURE_ASSETS_V1: &str = "assets-v1";
@@ -195,6 +197,16 @@ pub const FEATURE_SUBREQUESTS_V1: &str = "subrequests-v1";
 /// A manifest that declares an `artifacts` binding needs a node that owns the
 /// service and its `git` Git backend; older nodes must reject it up front.
 pub const FEATURE_ARTIFACTS_V1: &str = "artifacts-v1";
+
+/// A deployment with `oidc_tokens` bindings. Required because an older node
+/// would omit the binding and fail only when the application first calls
+/// `getToken()`.
+pub const FEATURE_OIDC_TOKENS_V1: &str = "oidc-tokens-v1";
+
+/// A deployment with `federated_credentials` bindings. Required because an
+/// older node would omit the binding and fail only when the application first
+/// calls its `fetch()`.
+pub const FEATURE_FEDERATED_CREDENTIALS_V1: &str = "federated-credentials-v1";
 
 pub const QUEUE_CONSUMER_ATTACHMENT_SCHEMA_VERSION: u32 = 1;
 

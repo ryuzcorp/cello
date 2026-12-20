@@ -910,6 +910,48 @@ pub(crate) fn resolve_storage_location(
         .unwrap_or_else(|| "us-east-1".to_string())
 }
 
+/// Print the issuer and subject for Workers that declare OIDC bindings,
+/// mirroring Cloudflare's deploy output. A bucketless dry run has no stable
+/// fleet account id, so it reports nothing rather than inventing one.
+fn report_oidc_identity(built: &deploy::Built, store: Option<&Bucket>) -> anyhow::Result<()> {
+    let uses_oidc = built
+        .manifest
+        .raw_metadata
+        .get("bindings")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|bindings| {
+            bindings.iter().any(|binding| {
+                matches!(
+                    binding.get("type").and_then(serde_json::Value::as_str),
+                    Some("oidc_tokens" | "federated_credentials")
+                )
+            })
+        });
+    if !uses_oidc {
+        return Ok(());
+    }
+    let account_id = match store {
+        Some(store) => crate::oidc::account_id_for_bucket(store)?,
+        None => match crate::oidc::explicit_account_id()? {
+            Some(account_id) => account_id,
+            None => return Ok(()),
+        },
+    };
+    let subject = format!(
+        "worker:{}",
+        crate::oidc::worker_id_for(&account_id, &built.script_name)
+    );
+    note!("OIDC tokens for this Worker:");
+    match crate::oidc::deploy_issuer(&account_id)? {
+        Some(issuer) => note!("  Issuer:  {issuer}"),
+        None => note!(
+            "  Issuer:  (set CELLO_PUBLIC_URL or CELLO_OIDC_ISSUER so nodes publish the issuer URL)"
+        ),
+    }
+    note!("  Subject: {subject}");
+    Ok(())
+}
+
 pub async fn run_deploy(arguments: Vec<String>) -> anyhow::Result<()> {
     let Some(mut options) = deploy::options_from_arguments(arguments)? else {
         deploy::print_help();
@@ -949,6 +991,7 @@ pub async fn run_deploy(arguments: Vec<String>) -> anyhow::Result<()> {
     }
     let built = deploy::build_from_snapshot(&options, &snapshot)?;
     built.report();
+    report_oidc_identity(&built, store.as_ref())?;
     // A local file, before anything reaches the bucket: a bad path fails the
     // deploy without publishing, and dry runs emit the map too.
     deploy::write_sourcemap(&options, &built)?;
@@ -1542,6 +1585,12 @@ async fn load_worker_at_pointer(
             ))
         })
         .collect();
+    let oidc_tokens = bindings(&manifest, "oidc_tokens")
+        .map(crate::oidc::config::parse_oidc_token_metadata)
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    let federated_credentials = bindings(&manifest, "federated_credentials")
+        .map(crate::oidc::config::parse_federated_credential_metadata)
+        .collect::<anyhow::Result<Vec<_>>>()?;
     // The `worker_loaders` key of the deployed config. Every entry becomes a
     // binding of its own, because each loader caches the Workers it loaded.
     let loader_bindings = bindings(&manifest, "worker_loader")
@@ -1613,6 +1662,9 @@ async fn load_worker_at_pointer(
             ai_binding,
             send_email_bindings,
             version_metadata,
+            oidc_tokens,
+            federated_credentials,
+            version: manifest.version.clone(),
             invocation_limits: Some(crate::WorkerInvocationLimits {
                 cpu_ms: Some(cpu_ms),
                 sub_requests: subrequests,

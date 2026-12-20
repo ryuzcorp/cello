@@ -13,6 +13,7 @@ export default defineMeta({
     "kv",
     "r2",
     "artifacts",
+    "oidc-credentials",
     "cache",
     "queues",
     "workflows",

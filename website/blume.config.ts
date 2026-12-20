@@ -187,6 +187,10 @@ export default defineConfig({
             ],
           },
           {
+            label: "Identity",
+            items: ["/services/oidc-credentials"],
+          },
+          {
             label: "State & storage",
             items: [
               "/services/durable-objects",

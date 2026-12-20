@@ -57,6 +57,7 @@ pub mod durability;
 pub mod fleet;
 pub mod http;
 pub mod js;
+pub mod oidc;
 pub mod ops;
 pub mod runtime;
 pub mod store;

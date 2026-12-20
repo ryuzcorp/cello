@@ -137,6 +137,83 @@ mod deploy_tests {
         );
     }
 
+    #[test]
+    fn oidc_bindings_parse_and_gate_deployment_features() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("wrangler.json");
+        std::fs::write(
+            &config,
+            r#"{
+              "name": "oidc-app",
+              "main": "index.js",
+              "no_bundle": true,
+              "compatibility_date": "2026-01-01",
+              "oidc_tokens": [
+                { "binding": "API_TOKEN", "audience": "https://api.example.com" },
+                { "binding": "RSA_TOKEN", "audience": "api://AzureADTokenExchange", "alg": "RS256" }
+              ],
+              "federated_credentials": [
+                {
+                  "binding": "ORDERS_AWS",
+                  "provider": "aws",
+                  "role_arn": "arn:aws:iam::123456789012:role/orders-worker",
+                  "region": "eu-west-1"
+                }
+              ]
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("index.js"),
+            "export default { fetch() { return new Response('ok'); } }",
+        )
+        .unwrap();
+        let project = read_project(&config, dir.path(), &VarOverrides::None, false)
+            .expect("OIDC config parses");
+        assert!(secret_binding(&project, "API_TOKEN", "oidc_tokens").is_some());
+        assert!(secret_binding(&project, "RSA_TOKEN", "oidc_tokens").is_some());
+        assert_eq!(
+            secret_binding(&project, "API_TOKEN", "oidc_tokens")
+                .and_then(|binding| binding.get("alg"))
+                .and_then(Value::as_str),
+            Some("ES256")
+        );
+        assert!(secret_binding(&project, "ORDERS_AWS", "federated_credentials").is_some());
+        let built = build(&plain_deploy_options(&config)).expect("OIDC build");
+        assert!(built
+            .manifest
+            .required_features
+            .iter()
+            .any(|feature| feature == FEATURE_OIDC_TOKENS_V1));
+        assert!(built
+            .manifest
+            .required_features
+            .iter()
+            .any(|feature| feature == FEATURE_FEDERATED_CREDENTIALS_V1));
+
+        std::fs::write(
+            &config,
+            r#"{
+              "name": "oidc-app",
+              "main": "index.js",
+              "no_bundle": true,
+              "compatibility_date": "2026-01-01",
+              "oidc_tokens": [
+                { "binding": "BAD", "audience": "contains whitespace" }
+              ]
+            }"#,
+        )
+        .unwrap();
+        let error = match read_project(&config, dir.path(), &VarOverrides::None, false) {
+            Ok(_) => panic!("invalid OIDC audience is refused"),
+            Err(error) => error,
+        };
+        assert!(
+            format!("{error:#}").contains("printable ASCII"),
+            "{error:#}"
+        );
+    }
+
     fn deploy_secrets_project(dir: &Path, extra_config: &str) -> PathBuf {
         std::fs::write(
             dir.join("wrangler.json"),
