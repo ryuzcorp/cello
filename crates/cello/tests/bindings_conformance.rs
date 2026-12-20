@@ -75,6 +75,17 @@ export default {
       return Response.json({ received: body });
     }
     if (path === "/helper") return Response.json({ ok: true });
+    if (path === "/oidc-token") {
+      return Response.json({ token: await env.API_TOKEN.getToken() });
+    }
+    if (path === "/oidc-deny") {
+      return Response.json(
+        await capture(() => env.CLAUDE.fetch("https://example.com/")),
+      );
+    }
+    if (path === "/app/.well-known/openid-configuration") {
+      return Response.json({ worker: true });
+    }
     if (path === "/artifacts") {
       const created = await env.ARTIFACTS.create("bindings-demo", {
         description: "binding test",
@@ -348,6 +359,17 @@ fn ai_email_metadata_and_subrequest_bindings() {
         "artifacts": [
             { "binding": "ARTIFACTS", "namespace": "default" }
         ],
+        "oidc_tokens": [
+            { "binding": "API_TOKEN", "audience": "https://api.example.com" }
+        ],
+        "federated_credentials": [
+            {
+                "binding": "CLAUDE",
+                "provider": "anthropic",
+                "organization_id": "00000000-0000-0000-0000-000000000000",
+                "federation_rule_id": "fdrl_01example"
+            }
+        ],
         "durable_objects": {
             "bindings": [{ "name": "OBJECT", "class_name": "Counter" }]
         },
@@ -363,6 +385,92 @@ fn ai_email_metadata_and_subrequest_bindings() {
     .expect("write config");
 
     let server = DevServer::start(project.path(), 128);
+
+    let token_response = get_json(&server, "/oidc-token");
+    let token = token_response["token"]
+        .as_str()
+        .expect("OIDC token is a string");
+    let parts: Vec<&str> = token.split('.').collect();
+    assert_eq!(parts.len(), 3, "OIDC token has three JWT segments");
+    let claims: Value = serde_json::from_slice(
+        &base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(parts[1])
+            .expect("OIDC payload is base64url"),
+    )
+    .expect("OIDC payload is JSON");
+    assert_eq!(claims["aud"], "https://api.example.com");
+    assert_eq!(claims["execution"], "deployed");
+    let issuer = claims["iss"].as_str().expect("issuer claim");
+    let issuer_path = issuer
+        .strip_prefix(&format!("http://127.0.0.1:{}", server.port()))
+        .expect("issuer uses the node origin");
+    assert!(issuer_path.starts_with('/'), "issuer path: {issuer_path}");
+    assert_eq!(
+        claims["worker_id"].as_str().map(str::len),
+        Some(32),
+        "worker_id claim is 32 hex characters"
+    );
+
+    let discovery_response = server
+        .request(
+            &format!("{issuer_path}/.well-known/openid-configuration"),
+            b"Connection: close\r\n",
+        )
+        .expect("discovery response");
+    let (discovery_head, discovery_body) = discovery_response
+        .split_once("\r\n\r\n")
+        .expect("discovery has a body");
+    assert!(
+        discovery_head.starts_with("HTTP/1.1 200"),
+        "discovery failed: {discovery_head}"
+    );
+    let discovery: Value = serde_json::from_str(discovery_body).expect("discovery JSON");
+    assert_eq!(discovery["issuer"], issuer);
+    assert_eq!(
+        discovery["jwks_uri"],
+        format!("{issuer}/.well-known/jwks.json")
+    );
+    let jwks_response = server
+        .request(
+            &format!("{issuer_path}/.well-known/jwks.json"),
+            b"Connection: close\r\n",
+        )
+        .expect("jwks response");
+    let (jwks_head, jwks_body) = jwks_response.split_once("\r\n\r\n").expect("jwks body");
+    assert!(
+        jwks_head.starts_with("HTTP/1.1 200"),
+        "jwks failed: {jwks_head}"
+    );
+    let jwks: Value = serde_json::from_str(jwks_body).expect("jwks JSON");
+    assert_eq!(jwks["keys"][0]["kty"], "EC");
+    assert_eq!(jwks["keys"][0]["alg"], "ES256");
+    assert_eq!(jwks["keys"][0]["crv"], "P-256");
+    let federated_response = server
+        .request(
+            &format!("{issuer_path}/federated/.well-known/openid-configuration"),
+            b"Connection: close\r\n",
+        )
+        .expect("federated discovery response");
+    let (federated_head, federated_body) = federated_response
+        .split_once("\r\n\r\n")
+        .expect("federated discovery body");
+    assert!(
+        federated_head.starts_with("HTTP/1.1 200"),
+        "federated discovery failed: {federated_head}"
+    );
+    let federated: Value = serde_json::from_str(federated_body).expect("federated discovery JSON");
+    assert_eq!(federated["issuer"], format!("{issuer}/federated"));
+
+    let denied = get_json(&server, "/oidc-deny");
+    assert_eq!(denied["ok"], false);
+    assert!(
+        denied["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("anthropic_host_not_allowed")),
+        "denied fetch: {denied}"
+    );
+    let worker_well_known = get_json(&server, "/app/.well-known/openid-configuration");
+    assert_eq!(worker_well_known["worker"], true);
 
     let email = get_json(&server, "/email");
     assert_eq!(

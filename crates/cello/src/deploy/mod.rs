@@ -19,10 +19,11 @@ use crate::protocol::{
     asset_blob_key, AssetConfig, AssetEntry, AssetIndex, AssetManifestRef, ComponentRef,
     DeployPointer, Manifest, ModuleKind, ModuleRef, QueueConsumerAttachment, QueueConsumerConfig,
     QueueConsumerDeployment, Rollout, RunWorkerFirst, FEATURE_AI_V1, FEATURE_ARTIFACTS_V1,
-    FEATURE_ASSETS_V1, FEATURE_CONTAINERS_V1, FEATURE_CRON_V1, FEATURE_D1_V1, FEATURE_KV_V1,
-    FEATURE_QUEUES_V1, FEATURE_R2_V1, FEATURE_SECRET_TEXT_V1, FEATURE_SEND_EMAIL_V1,
-    FEATURE_SQLITE_VEC_V1, FEATURE_SUBREQUESTS_V1, FEATURE_VERSION_METADATA_V1, FEATURE_WASM_V1,
-    FEATURE_WORKFLOWS_V1, QUEUE_CONSUMER_ATTACHMENT_SCHEMA_VERSION,
+    FEATURE_ASSETS_V1, FEATURE_CONTAINERS_V1, FEATURE_CRON_V1, FEATURE_D1_V1,
+    FEATURE_FEDERATED_CREDENTIALS_V1, FEATURE_KV_V1, FEATURE_OIDC_TOKENS_V1, FEATURE_QUEUES_V1,
+    FEATURE_R2_V1, FEATURE_SECRET_TEXT_V1, FEATURE_SEND_EMAIL_V1, FEATURE_SQLITE_VEC_V1,
+    FEATURE_SUBREQUESTS_V1, FEATURE_VERSION_METADATA_V1, FEATURE_WASM_V1, FEATURE_WORKFLOWS_V1,
+    QUEUE_CONSUMER_ATTACHMENT_SCHEMA_VERSION,
 };
 use anyhow::{anyhow, bail, Context};
 use flate2::write::GzEncoder;
@@ -62,6 +63,8 @@ const SUPPORTED_KEYS: &[&str] = &[
     "workflows",
     "r2_buckets",
     "artifacts",
+    "federated_credentials",
+    "oidc_tokens",
     "worker_loaders",
     "containers",
     "limits",
@@ -1879,6 +1882,16 @@ impl Built {
                         let namespace = binding.get("namespace").and_then(Value::as_str)?;
                         Some((format!("env.{name} (Artifacts)"), namespace.to_string()))
                     }
+                    Some("oidc_tokens") => {
+                        Some((format!("env.{name} (OIDC Token)"), "OIDC Token".to_string()))
+                    }
+                    Some("federated_credentials") => {
+                        let provider = binding.get("provider").and_then(Value::as_str)?;
+                        Some((
+                            format!("env.{name} (Federated Credential)"),
+                            format!("Federated Credential ({provider})"),
+                        ))
+                    }
                     Some("worker_loader") => Some((
                         format!("env.{name} (Worker Loader)"),
                         "Dynamic Workers".to_string(),
@@ -2163,6 +2176,12 @@ fn build_inner_with_snapshot(
             }
             if has_binding_kind("artifacts") {
                 features.push(FEATURE_ARTIFACTS_V1.to_string());
+            }
+            if has_binding_kind("oidc_tokens") {
+                features.push(FEATURE_OIDC_TOKENS_V1.to_string());
+            }
+            if has_binding_kind("federated_credentials") {
+                features.push(FEATURE_FEDERATED_CREDENTIALS_V1.to_string());
             }
             if project
                 .metadata
@@ -5236,6 +5255,29 @@ fn read_project_source(
             "namespace": namespace,
         }));
     }
+    // Cloudflare's OIDC token and federated credential bindings. The issuer
+    // endpoint and signing key live on the serving node; the deployment only
+    // carries the validated binding metadata.
+    let oidc_tokens_raw = match object.get("oidc_tokens") {
+        None => &[][..],
+        Some(Value::Array(entries)) => entries.as_slice(),
+        Some(_) => bail!("config `oidc_tokens` must be an array"),
+    };
+    let oidc_tokens = crate::oidc::config::parse_oidc_tokens(oidc_tokens_raw)?;
+    for binding in &oidc_tokens {
+        bindings.push(crate::oidc::config::oidc_token_metadata(binding));
+    }
+    let federated_credentials_raw = match object.get("federated_credentials") {
+        None => &[][..],
+        Some(Value::Array(entries)) => entries.as_slice(),
+        Some(_) => bail!("config `federated_credentials` must be an array"),
+    };
+    let federated_credentials =
+        crate::oidc::config::parse_federated_credentials(federated_credentials_raw)?;
+    for binding in &federated_credentials {
+        bindings.push(crate::oidc::config::federated_credential_metadata(binding));
+    }
+    let has_oidc_bindings = !oidc_tokens.is_empty() || !federated_credentials.is_empty();
     // `worker_loaders` is how a Dynamic Workers project asks for a Worker
     // Loader. workerd declares the loaders in a `List(Binding)`, so a config
     // can name more than one, and each one holds its own cache of the Workers
@@ -5422,6 +5464,7 @@ fn read_project_source(
             || has_send_email
             || has_version_metadata
             || !artifacts.is_empty()
+            || has_oidc_bindings
             || !r2_binding_names.is_empty()
             || !worker_loaders.is_empty())
     {

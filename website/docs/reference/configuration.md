@@ -33,6 +33,8 @@ Telemetry variables (`CELLO_OTEL*`, `OTEL_*`) live on the [telemetry](../guides/
 | `CELLO_OPERATOR_TOKEN` | unset | A bearer token the whole fleet shares. When set, every internal-listener route requires `Authorization: Bearer <token>` and answers 401 without it. Set but empty: the node refuses to start. |
 | `CELLO_TRUST_FORWARDED_HEADERS` | `0` | Set to `1` to trust `X-Forwarded-Host` and `X-Forwarded-Proto`. Same as `--trust-forwarded-headers`. |
 | `CELLO_ARTIFACTS_URL` | `http://<public listener>` | The public origin placed in Artifacts repository `remote` URLs. Set it behind a reverse proxy or TLS terminator; `CELLO_PUBLIC_URL` is also accepted. |
+| `CELLO_OIDC_ISSUER` | `<public origin>/_cello/oidc/accounts/<account_id>` | The exact OIDC issuer URL for this fleet account. It must include a reserved path prefix (a bare origin is rejected to avoid shadowing Worker `/.well-known` routes). Set it when a reverse proxy rewrites the discovery/JWKS path; all nodes and `cello deploy` must agree. |
+| `CELLO_OIDC_ACCOUNT_ID` | derived from the fleet bucket identity | Overrides the 32-character OIDC account ID used in the issuer URL and token claims. Must be 1 to 64 ASCII letters, digits, dots, underscores, or hyphens. |
 | `CELLO_NODE` | generated, pinned to `node-id` in the data dir | An explicit node-session ID: 1 to 128 ASCII letters, numbers, dots, dashes, or underscores, but not `.` or `..`. |
 | `CELLO_WATCH` | platform temp dir | The local work directory for SQLite and replication. Set it to a persistent directory to keep the node ID across restarts. |
 | `CELLO_ESBUILD` | `esbuild` on `PATH` | The path of the esbuild executable: the self-contained release binary, since on Linux it runs with reads confined to the project and its read roots. |

@@ -657,6 +657,8 @@ pub struct VersionMetadataBinding {
     pub timestamp: String,
 }
 
+pub use crate::oidc::config::{FederatedCredentialBinding, OidcTokenBinding};
+
 pub struct WorkerConfigOptions {
     pub src: String,
     pub script_name: String,
@@ -675,6 +677,12 @@ pub struct WorkerConfigOptions {
     /// `send_email`: one entry per allowed From address.
     pub send_email_bindings: Vec<SendEmailBinding>,
     pub version_metadata: Option<VersionMetadataBinding>,
+    /// `oidc_tokens`: one entry per target audience.
+    pub oidc_tokens: Vec<OidcTokenBinding>,
+    /// `federated_credentials`: provider-authorized fetch bindings.
+    pub federated_credentials: Vec<FederatedCredentialBinding>,
+    /// The deployment version id stamped into OIDC tokens.
+    pub version: String,
     /// `limits`: `cpu_ms` and `subrequests` from the deployed config.
     pub invocation_limits: Option<crate::WorkerInvocationLimits>,
     pub vars: Vec<(String, String)>,

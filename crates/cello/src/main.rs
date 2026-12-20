@@ -347,6 +347,34 @@ fn asset_response(response: axum::response::Response) -> HttpReply {
     response.map(|body| body.map_err(std::io::Error::other).boxed_unsync())
 }
 
+fn oidc_http_response(reply: cello::oidc::PublicOidcResponse) -> HttpReply {
+    let status = StatusCode::from_u16(reply.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    let body = if reply.head_only {
+        Bytes::new()
+    } else {
+        Bytes::from(reply.body)
+    };
+    let cache_control = if status == StatusCode::OK {
+        "public, max-age=300"
+    } else {
+        "no-store"
+    };
+    let mut builder = Response::builder()
+        .status(status)
+        .header("content-type", reply.content_type)
+        .header("cache-control", cache_control);
+    if status == StatusCode::METHOD_NOT_ALLOWED {
+        builder = builder.header("allow", "GET, HEAD");
+    }
+    builder
+        .body(
+            Full::new(body)
+                .map_err(|never| match never {})
+                .boxed_unsync(),
+        )
+        .expect("static OIDC response")
+}
+
 fn peer_response(mut response: HttpReply) -> HttpReply {
     response.headers_mut().insert(
         hyper::header::HeaderName::from_static(peer_auth::RESPONSE_VERSION_HEADER),
@@ -3736,6 +3764,7 @@ async fn handle_public(
     {
         return Ok(handle_websocket(request, app).await);
     }
+    let method = request.method().as_str().to_string();
     let mut result = match path.as_str() {
         "/.well-known/cello/health"
             if !app.is_draining() && app.fleet_ready() && app.healthy().await =>
@@ -3743,6 +3772,12 @@ async fn handle_public(
             response(StatusCode::OK, "{\"ok\":true}")
         }
         "/.well-known/cello/health" => response(StatusCode::SERVICE_UNAVAILABLE, "{\"ok\":false}"),
+        _ if cello::oidc::is_public_path(&path) => {
+            match cello::oidc::serve_public(&method, &path).await {
+                Some(reply) => oidc_http_response(reply),
+                None => response(StatusCode::NOT_FOUND, "{\"error\":\"not_found\"}"),
+            }
+        }
         _ if path.starts_with("/git/")
             && cello::artifacts::service().is_some()
             && cello::artifacts::is_git_route(&path) =>
@@ -4810,6 +4845,7 @@ async fn async_main(
             // already holds credentials for instead of a second one.
             cello::js::set_r2_store(client.clone());
             install_artifacts(&client, &data_dir, &listen);
+            cello::oidc::install(Some(client.clone()), &listen).await?;
             // Cello treats replication as a node service, not as a property
             // of today's manifest. Start it even for a stateless deployment
             // so a later deployment can introduce cells without changing the
@@ -4987,6 +5023,9 @@ async fn async_main(
                 ai_binding: None,
                 send_email_bindings: Vec::new(),
                 version_metadata: None,
+                oidc_tokens: Vec::new(),
+                federated_credentials: Vec::new(),
+                version: "local".to_string(),
                 invocation_limits: None,
                 vars: Vec::new(),
                 node: node.clone(),
@@ -5005,6 +5044,7 @@ async fn async_main(
                 });
                 cello::js::set_r2_store(client.clone());
                 install_artifacts(&client, &data_dir, &listen);
+                cello::oidc::install(Some(client.clone()), &listen).await?;
                 let bucket_ownership = Arc::new(
                     BucketOwnership::new(
                         client.clone(),
@@ -5023,6 +5063,7 @@ async fn async_main(
                     wake_scan,
                 )
             } else {
+                cello::oidc::install(None, &listen).await?;
                 (None, random_peer_key(), None, None)
             };
             // A local script is a one-script deployment with no pointer behind

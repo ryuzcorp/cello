@@ -47,6 +47,7 @@ Unsupported bindings and flags are refused loudly at deploy time rather than fai
 | **Cache API** | **Full** | `caches.default` and named caches (`match`/`put`/`delete`). Per-node in memory; no automatic `fetch()` cache integration; purge by URL. |
 | **Workers AI** | **Service-backed** | Workerd-shaped `ai` binding (`run` JSON/SSE/binary, `models`, `toMarkdown`) and `cloudflare:ai` proxied via `POST /ai/<action>` to a deployed cohosted service. |
 | **Email** | **Service-backed** | Outbound `send_email` with local allow-list checks and `cloudflare:email` `EmailMessage` via `POST https://<service>/send`. No inbound `email` handler. |
+| **OIDC credentials** | **Partial** | Self-hosted OIDC issuer and JWKS; `oidc_tokens` (`getToken()`) and `federated_credentials` (`fetch()`) for AWS, GCP, Anthropic, and OpenAI. No AWS `handle()`/WebSockets, Previews, or Version URLs. |
 | **Containers** | **Experimental** | OCI containers alongside Durable Objects via Docker/Podman with TCP port publishing and nftables/AppArmor fencing. |
 | **Vectorize, Hyperdrive, Browser Rendering, Python Workers** | **Not supported** | Refused at deploy time. |
 
@@ -137,7 +138,7 @@ Cello is organized as a layered 7-crate Rust workspace:
 - `crates/net` — TLS root trust, header-bytes, egress filtering (`CELLO_EGRESS=public`), WebSocket client
 - `crates/cache` — Per-node / deployment-scoped Workers Cache API store
 - `crates/git` — Vendored WAL Git storage, pack/bundle replication, import, and smart HTTP used by Artifacts
-- `crates/cello` — V8 isolate engine, SQLite cell runtime, Durable Objects / D1 / KV / R2 / Artifacts / Queues / Workflows / AI / Email bindings, fleet RPC, and CLI
+- `crates/cello` — V8 isolate engine, SQLite cell runtime, Durable Objects / D1 / KV / R2 / Artifacts / Queues / Workflows / AI / Email / OIDC bindings, fleet RPC, and CLI
 
 Cello builds on the Apache-2.0 foundation of [celld](https://github.com/denoland/celld) by Deno Land Inc. and adds major performance and memory-density improvements, the Workers Cache API, Cloudflare Artifacts-compatible Git repositories, service-backed Workers AI and outbound Email, deploy-time secrets, fail-closed binding and socket isolation, Landlock-confined deploys, staged activation with `cello invoke`, OTLP telemetry, per-invocation CPU and subrequest limits, S3 request-cost optimizations, and a 420-case `workerd` differential conformance suite. See [Cloudflare compatibility](https://cello.ryuzcorp.com/reference/cloudflare-compat) and the [Changelog](https://cello.ryuzcorp.com/changelog).
 

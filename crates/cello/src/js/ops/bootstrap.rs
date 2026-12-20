@@ -140,6 +140,7 @@ const HARNESS: &str = concat!(
     include_str!("../shims/harness/07_workflows.js"),
     include_str!("../shims/harness/08_globals_events.js"),
     include_str!("../shims/harness/09_artifacts.js"),
+    include_str!("../shims/harness/10_oidc.js"),
     include_str!("../shims/services/kv.js")
 );
 
@@ -942,6 +943,18 @@ pub(super) fn build_env(scope: &mut v8::PinScope, config: &WorkerConfig) -> Resu
             lines.push_str(&format!(
                 "e[{:?}] = __cello.__makeVersionMetadataBinding({});\n",
                 meta.environment, options
+            ));
+        }
+        for binding in &config.oidc_tokens {
+            lines.push_str(&format!(
+                "e[{:?}] = __cello.__makeOidcTokenBinding({:?});\n",
+                binding.environment, binding.environment
+            ));
+        }
+        for binding in &config.federated_credentials {
+            lines.push_str(&format!(
+                "e[{:?}] = __cello.__makeFederatedCredentialBinding({:?});\n",
+                binding.environment, binding.environment
             ));
         }
         for (binding, script, entrypoint) in services {
