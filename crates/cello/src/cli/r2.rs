@@ -229,7 +229,7 @@ pub async fn run(arguments: Vec<String>) -> anyhow::Result<()> {
             } else {
                 Format::Text
             });
-            out.row(&Head(crate::js::r2_ops::object_json(&key, &meta, None)))?;
+            out.row(&Head(crate::data_admin::r2_head_json(&key, &meta)))?;
             out.finish()?;
         }
         Action::Put {
@@ -375,11 +375,7 @@ async fn fetch_text_page(
 /// on stdout, so its caller matches the `error` field instead of
 /// substring-matching the English message on stderr.
 fn not_found_error(bucket: &str, key: &str) -> Value {
-    json!({
-        "error": "not_found",
-        "bucket": bucket,
-        "key": key,
-    })
+    crate::data_admin::r2_not_found(bucket, key)
 }
 
 /// Fail an absent key. `--json` prints the [`not_found_error`] object on
@@ -393,19 +389,10 @@ fn absent_key(bucket: &str, key: &str, json: bool) -> anyhow::Result<()> {
     bail!("no object {key:?} in r2 bucket {bucket:?}")
 }
 
-/// One listed object in the binding's shape: the key, size, etag and
-/// upload time the text listing prints, plus the `httpMetadata` and
-/// `customMetadata` the `include` half of the request fetched with one
-/// head per object.
+/// One listed object in the binding's shape; see
+/// [`crate::data_admin::r2_object_json`].
 fn object_json(object: &Value) -> Value {
-    json!({
-        "key": object.get("key").and_then(Value::as_str).unwrap_or_default(),
-        "size": object.get("size").and_then(Value::as_u64).unwrap_or_default(),
-        "etag": object.get("etag").and_then(Value::as_str),
-        "uploaded": object.get("uploaded").and_then(Value::as_i64).unwrap_or_default(),
-        "httpMetadata": object.get("http").cloned().unwrap_or(json!({})),
-        "customMetadata": object.get("custom").cloned().unwrap_or(json!({})),
-    })
+    crate::data_admin::r2_object_json(object)
 }
 
 /// One listing page in the shape a Worker's `list()` returns, through the

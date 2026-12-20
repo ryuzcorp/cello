@@ -32,6 +32,11 @@ use serde_json::Value;
 use crate::cli_options::FleetFlags;
 use crate::cli_options::FLEET_HELP;
 use crate::cli_output::{align, Format, Output, Record};
+use crate::data_admin::{
+    d1_batch_payload, d1_exec_payload, d1_export_payload, d1_migrate_payload, d1_query_payload,
+    d1_scope_for, d1_size_payload, parse_batch_input, BatchStatement, BATCH_MAX_BYTES,
+    D1_CALL_TIMEOUT, D1_SIZE_TIMEOUT,
+};
 use crate::note;
 use crate::operator_cell::{Reachable, Subject};
 use std::borrow::Cow;
@@ -165,67 +170,18 @@ fn took(milliseconds: f64) -> String {
     }
 }
 
-/// One batch statement: exactly one prepared statement with its binds, as
-/// D1's `batch()` takes them.
-#[derive(Debug)]
-struct BatchStatement {
-    sql: String,
-    params: Vec<Value>,
-}
-
-/// Bytes one batch may carry on stdin. The batch crosses to the owner as
-/// one request, and the request body the route accepts reaches far past
-/// this; the stdin cap exists so a redirected garbage file fails fast
-/// instead of swelling the command.
-const BATCH_STDIN_MAX_BYTES: usize = 32 * 1024 * 1024;
-
 fn read_batch_stdin() -> anyhow::Result<String> {
     use std::io::Read as _;
     let mut input = String::new();
     std::io::stdin()
         .lock()
-        .take((BATCH_STDIN_MAX_BYTES + 1) as u64)
+        .take((BATCH_MAX_BYTES + 1) as u64)
         .read_to_string(&mut input)
         .context("read the batch from stdin")?;
-    if input.len() > BATCH_STDIN_MAX_BYTES {
-        bail!("the batch on stdin exceeds {BATCH_STDIN_MAX_BYTES} bytes");
+    if input.len() > BATCH_MAX_BYTES {
+        bail!("the batch on stdin exceeds {BATCH_MAX_BYTES} bytes");
     }
     Ok(input)
-}
-
-/// The stdin document as statements: a JSON array of `{"sql", "params"}`.
-/// Structural only -- unknown keys are ignored and bind values are the
-/// engine's to validate -- but every refusal names its statement, because
-/// a bare "invalid batch" against fifty statements helps nobody.
-fn parse_batch_input(input: &str) -> anyhow::Result<Vec<BatchStatement>> {
-    let value: Value = serde_json::from_str(input).context("parse the batch on stdin as JSON")?;
-    let items = value.as_array().ok_or_else(|| {
-        anyhow!("the batch on stdin must be a JSON array of {{\"sql\", \"params\"}}")
-    })?;
-    let mut statements = Vec::with_capacity(items.len());
-    for (index, item) in items.iter().enumerate() {
-        let object = item.as_object().ok_or_else(|| {
-            anyhow!(
-                "batch statement {index} must be an object with \"sql\" and optional \"params\""
-            )
-        })?;
-        let sql = object
-            .get("sql")
-            .and_then(Value::as_str)
-            .ok_or_else(|| anyhow!("batch statement {index} needs a \"sql\" string"))?;
-        let params = match object.get("params") {
-            None => Vec::new(),
-            Some(params) => params
-                .as_array()
-                .ok_or_else(|| anyhow!("batch statement {index} needs \"params\" to be an array"))?
-                .to_vec(),
-        };
-        statements.push(BatchStatement {
-            sql: sql.to_string(),
-            params,
-        });
-    }
-    Ok(statements)
 }
 
 /// One result per statement, shaped as the Worker's `batch()` shapes them,
@@ -315,7 +271,7 @@ async fn run_with(
                 }
             )
         })?;
-    let scope = crate::js::d1_cell_scope(&declaration.database_identity);
+    let scope = d1_scope_for(&declaration.database_identity);
     let is_size = matches!(&command.action, Action::Size);
     let subject = Subject {
         noun: "database",
@@ -323,7 +279,11 @@ async fn run_with(
         // A migration on a large table is not a diagnostic ping. A size
         // read may have to restore a cold owner first, so it carries its
         // own end-to-end bound: long enough for recovery, never unbounded.
-        timeout: std::time::Duration::from_secs(if is_size { 60 } else { 120 }),
+        timeout: if is_size {
+            D1_SIZE_TIMEOUT
+        } else {
+            D1_CALL_TIMEOUT
+        },
     };
     // Both paths need the bucket before reaching the fleet. A size read
     // first proves the database was ever materialized: waking a
@@ -591,10 +551,7 @@ struct Migration {
 /// to it must be signed for.
 impl Reachable {
     async fn exec(&self, source: &str) -> anyhow::Result<Value> {
-        // `rows: true` is the CLI's difference from the Worker binding's
-        // exec(): the operator asked to see the result, not only the count.
-        self.call(serde_json::json!({ "exec": { "sql": source, "rows": true } }))
-            .await
+        self.call(d1_exec_payload(source)).await
     }
 
     /// The operator's quota reading. The owner measures from its live
@@ -602,11 +559,7 @@ impl Reachable {
     /// this boundary, so a missing or unrecognized reply is an error rather
     /// than a zero size.
     async fn size(&self) -> anyhow::Result<Value> {
-        let result = self
-            .call(serde_json::json!({
-                "size": { "version": crate::storage::D1_SIZE_VERSION },
-            }))
-            .await?;
+        let result = self.call(d1_size_payload()).await?;
         let version = result.get("version").and_then(Value::as_u64);
         let bytes = result.get("bytes").and_then(Value::as_u64);
         match (version, bytes) {
@@ -630,10 +583,8 @@ impl Reachable {
         no_schema: bool,
         no_data: bool,
     ) -> anyhow::Result<Value> {
-        self.call(serde_json::json!({
-            "export": { "tables": tables, "no_schema": no_schema, "no_data": no_data },
-        }))
-        .await
+        self.call(d1_export_payload(tables, no_schema, no_data))
+            .await
     }
 
     /// One transactional batch: the engine runs every prepared statement
@@ -641,21 +592,12 @@ impl Reachable {
     /// `batch()` does. A consumer issuing many reads pays one round trip
     /// instead of one subprocess per query.
     async fn batch(&self, statements: &[BatchStatement]) -> anyhow::Result<Value> {
-        self.call(serde_json::json!({
-            "batch": {
-                "statements": statements.iter().map(|statement| {
-                    serde_json::json!({ "sql": statement.sql, "params": statement.params })
-                }).collect::<Vec<_>>(),
-            },
-        }))
-        .await
+        self.call(d1_batch_payload(statements)).await
     }
 
     /// Rows for one statement, as `all()` would shape them.
     async fn query(&self, sql: &str) -> anyhow::Result<Vec<Vec<Value>>> {
-        let result = self
-            .call(serde_json::json!({ "statements": [{ "sql": sql, "params": [] }] }))
-            .await?;
+        let result = self.call(d1_query_payload(sql, Vec::new())).await?;
         let rows = result
             .get(0)
             .and_then(|first| first.get("rows"))
@@ -677,13 +619,8 @@ impl Reachable {
     ) -> anyhow::Result<Vec<Migration>> {
         let on_disk = read_migrations(&declaration.migrations_dir)?;
         let table = &declaration.migrations_table;
-        self.exec(&format!(
-            "CREATE TABLE IF NOT EXISTS \"{table}\" (\
-               id INTEGER PRIMARY KEY AUTOINCREMENT, \
-               name TEXT UNIQUE, \
-               applied_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP);"
-        ))
-        .await?;
+        self.call(crate::data_admin::d1_ledger_ensure_payload(table))
+            .await?;
         let applied = self
             .query(&format!("SELECT name FROM \"{table}\""))
             .await?
@@ -703,11 +640,9 @@ impl Reachable {
     /// that ends in a comment or an unterminated statement is refused by the
     /// cell rather than repaired by a guess here.
     async fn apply(&self, migration: &Migration, table: &str) -> anyhow::Result<()> {
-        self.call(serde_json::json!({
-            "migrate": { "name": migration.name, "sql": migration.sql, "table": table },
-        }))
-        .await
-        .with_context(|| format!("apply {}", migration.name))?;
+        self.call(d1_migrate_payload(&migration.name, &migration.sql, table))
+            .await
+            .with_context(|| format!("apply {}", migration.name))?;
         Ok(())
     }
 }
@@ -1746,7 +1681,7 @@ mod d1_batch_cli_tests {
     #[test]
     fn batch_input_refusals_name_the_statement() {
         for (input, fragment) in [
-            ("no json", "parse the batch on stdin as JSON"),
+            ("no json", "parse the batch as JSON"),
             ("{\"sql\": \"SELECT 1\"}", "must be a JSON array"),
             (
                 "[{\"sql\": \"SELECT 1\"}, 7]",

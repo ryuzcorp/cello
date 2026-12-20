@@ -52,6 +52,7 @@ pub mod actor;
 pub mod artifacts;
 pub mod cli;
 pub mod container;
+pub mod data_admin;
 pub mod deploy;
 pub mod durability;
 pub mod fleet;

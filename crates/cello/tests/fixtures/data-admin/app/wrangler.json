@@ -1,0 +1,9 @@
+{
+  "name": "data-admin",
+  "main": "worker.js",
+  "compatibility_date": "2026-02-12",
+  "no_bundle": true,
+  "d1_databases": [{ "binding": "DB", "database_name": "admindb" }],
+  "kv_namespaces": [{ "binding": "KV", "id": "adminkv" }],
+  "r2_buckets": [{ "binding": "R2", "bucket_name": "adminr2" }]
+}

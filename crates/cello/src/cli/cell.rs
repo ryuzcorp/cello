@@ -30,6 +30,7 @@ use crate::cli_output::Page;
 use crate::cli_output::Record;
 use crate::cli_output::Resumable;
 use crate::cli_output::Resume;
+use crate::data_admin::{cell_list_prefix, cell_scopes_from_prefixes};
 use crate::note;
 
 /// One Durable Object instance.
@@ -165,31 +166,6 @@ exactly where the previous answer stopped."#,
     )
 }
 
-/// The cell scopes in one page of children, in the order the store listed
-/// them. `after` is dropped when it repeats: the store resumes from a key,
-/// and every key below `cells/<after>/` sorts after that prefix, so the
-/// resumed page lists the boundary child again.
-pub(crate) fn cell_scopes_from_prefixes<'a>(
-    prefixes: impl IntoIterator<Item = String> + 'a,
-    class: Option<&'a str>,
-    after: Option<&'a str>,
-) -> impl Iterator<Item = String> + 'a {
-    prefixes
-        .into_iter()
-        .filter_map(|prefix| prefix.strip_prefix("cells/").map(str::to_string))
-        // The scope charset is the engine's storage fence. A prefix that
-        // fails it was not written by a Cello node, so listing it would
-        // present foreign bucket content as a Durable Object instance.
-        .filter(|cell| cello_logic::cell::valid_cell_scope(cell))
-        .filter(move |cell| after != Some(cell.as_str()))
-        .filter(move |cell| {
-            class.is_none_or(|class| {
-                cell.split_once(':')
-                    .is_some_and(|(cell_class, _)| cell_class == class)
-            })
-        })
-}
-
 pub async fn run(arguments: Vec<String>) -> anyhow::Result<()> {
     let mut arguments = arguments.into_iter();
     match arguments.next().as_deref() {
@@ -216,9 +192,7 @@ async fn run_list(arguments: Vec<String>) -> anyhow::Result<()> {
     });
     let started = std::time::Instant::now();
     let class = options.class.clone();
-    let prefix = class
-        .as_deref()
-        .map_or_else(|| "cells/".to_string(), |class| format!("cells/{class}:"));
+    let prefix = cell_list_prefix(class.as_deref());
 
     let listed = list(&mut out, &options.bounds, |resume, want| {
         let store = &store;
@@ -404,9 +378,7 @@ async fn run_gc(arguments: Vec<String>) -> anyhow::Result<()> {
     .unwrap_or(u64::MAX);
     let grace_ms = options.grace_secs.saturating_mul(1000);
     let class = options.list.class.clone();
-    let prefix = class
-        .as_deref()
-        .map_or_else(|| "cells/".to_string(), |class| format!("cells/{class}:"));
+    let prefix = cell_list_prefix(class.as_deref());
 
     let skipped = std::sync::atomic::AtomicUsize::new(0);
     let listed = list(&mut out, &options.list.bounds, |resume, want| {

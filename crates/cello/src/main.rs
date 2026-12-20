@@ -3957,6 +3957,15 @@ async fn handle_internal(
             let _ = shutdown.send(mode);
             response(StatusCode::OK, "{\"ok\":true}")
         }
+        // The operator data-plane admin API (`cello d1|kv|r2|cell` over
+        // HTTP): versioned `/_cello/admin/v1/` routes for Noite's data
+        // workbenches, served from the operator-gated internal listener
+        // beside `/reload` rather than from the public one. D1 and KV
+        // dispatch to the owning cell with the operator-ingress marker;
+        // R2 and the cell listing read the fleet store directly.
+        _ if path.starts_with("/_cello/admin/v1/") && app.runtime.is_some() => {
+            admin_data::handle(request, &app).await
+        }
         _ if path.starts_with("/peer/abort/") && app.runtime.is_some() => {
             internal_abort(request, app, path).await
         }
@@ -4401,6 +4410,8 @@ async fn recover_with_follower_listener(
     while connections.next().await.is_some() {}
     result
 }
+#[path = "main/admin_data.rs"]
+mod admin_data;
 #[path = "main/cli.rs"]
 mod cli;
 use cli::{action_from_process, print_help, Action};

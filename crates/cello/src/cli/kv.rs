@@ -104,11 +104,14 @@ impl Record for Totals {
     }
 }
 use std::path::PathBuf;
-use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context};
 use serde_json::{json, Value};
 
+use crate::data_admin::{
+    decode_base64, decode_kv_bytes, encode_base64, kv_delete_payload, kv_get_payload,
+    kv_info_payload, kv_list_limit, kv_list_payload, kv_put_payload, kv_scope_for, KV_CALL_TIMEOUT,
+};
 use crate::operator_cell::{Fleet, Reachable, Subject};
 
 trait NamespaceCall {
@@ -131,11 +134,7 @@ pub async fn run(arguments: Vec<String>) -> anyhow::Result<()> {
     // more than one shard to fan out over. The hash is asked rather than
     // assumed even though `SHARDS` is one today, so raising the count changes
     // a constant and not this call site.
-    let shard = match command.action.key() {
-        Some(key) => cello_logic::kv::shard_of(key, cello_logic::kv::SHARDS),
-        None => 0,
-    };
-    let scope = crate::js::kv_cell_scope(&command.namespace, shard);
+    let scope = kv_scope_for(&command.namespace, command.action.key());
     let storage = command.fleet.clone().resolve("cello kv")?;
     let namespace = Reachable::open(
         Fleet {
@@ -149,7 +148,7 @@ pub async fn run(arguments: Vec<String>) -> anyhow::Result<()> {
             source: "kv",
             // A bulk seed is not a diagnostic ping, and a namespace read is not
             // a migration: between the two.
-            timeout: Duration::from_secs(60),
+            timeout: KV_CALL_TIMEOUT,
         },
         scope,
         None,
@@ -158,11 +157,11 @@ pub async fn run(arguments: Vec<String>) -> anyhow::Result<()> {
 
     match command.action {
         Action::Get { key } => {
-            let result = namespace.call(json!({ "op": "get", "key": key })).await?;
+            let result = namespace.call(kv_get_payload(&key)).await?;
             if result.get("found").and_then(Value::as_bool) != Some(true) {
                 bail!("no key {key:?} in namespace {:?}", command.namespace);
             }
-            let bytes = decode_bytes(&result)?;
+            let bytes = decode_kv_bytes(&result)?;
             // Written to stdout as bytes, not as text. A namespace holds bytes,
             // and a value written from a Worker as an ArrayBuffer has no
             // faithful string form — so `cello kv get` piped to a file gives
@@ -184,36 +183,19 @@ pub async fn run(arguments: Vec<String>) -> anyhow::Result<()> {
                 }
                 _ => unreachable!("parse enforces exactly one"),
             };
-            // The wire uses the existing byte array for an inline value and
-            // base64 above that threshold. This choice controls only the
-            // transport. The cell still checks the key, value, metadata and
-            // deadline, so validation cannot drift between two processes.
-            let large = bytes.len() > cello_logic::kv::MAX_INLINE_VALUE_BYTES;
             namespace
-                .call(json!({
-                    // The operation name makes the new wire form fail closed
-                    // on an older node. That node reports an unknown operation
-                    // instead of interpreting a base64 string as an empty byte
-                    // array and acknowledging corrupt data.
-                    "op": if large { "put-base64" } else { "put" },
-                    "key": key,
-                    "value": if large {
-                        Value::String(encode_base64(&bytes))
-                    } else {
-                        json!(bytes)
-                    },
-                    "tag": "bytes",
-                    "metadata": metadata,
-                    "expiration": expiration,
-                    "expirationTtl": expiration_ttl,
-                }))
+                .call(kv_put_payload(
+                    &key,
+                    &bytes,
+                    metadata.as_deref(),
+                    expiration.map(Value::from),
+                    expiration_ttl.map(Value::from),
+                ))
                 .await?;
             note!("wrote {key:?} ({} bytes)", bytes.len());
         }
         Action::Delete { keys } => {
-            namespace
-                .call(json!({ "op": "delete", "keys": keys }))
-                .await?;
+            namespace.call(kv_delete_payload(&keys)).await?;
             note!("deleted {} key(s)", keys.len());
         }
         Action::List {
@@ -238,12 +220,11 @@ pub async fn run(arguments: Vec<String>) -> anyhow::Result<()> {
                 };
                 async move {
                     let page = namespace
-                        .call(json!({
-                            "op": "list",
-                            "prefix": prefix,
-                            "limit": want.min(cello_logic::kv::list_limit(None)),
-                            "after": after,
-                        }))
+                        .call(kv_list_payload(
+                            &prefix,
+                            want.min(kv_list_limit(None)),
+                            &after,
+                        ))
                         .await?;
                     let keys = page
                         .get("keys")
@@ -303,26 +284,18 @@ pub async fn run(arguments: Vec<String>) -> anyhow::Result<()> {
                 } else {
                     raw.as_bytes().to_vec()
                 };
-                let large = bytes.len() > cello_logic::kv::MAX_INLINE_VALUE_BYTES;
                 namespace
-                    .call(json!({
-                        "op": if large { "put-base64" } else { "put" },
-                        "key": key,
-                        "value": if large {
-                            Value::String(encode_base64(&bytes))
-                        } else {
-                            json!(bytes)
-                        },
-                        "tag": "bytes",
-                        // Stringified once, the way the binding does, because
-                        // the cell stores metadata as text.
-                        "metadata": entry
+                    .call(kv_put_payload(
+                        key,
+                        &bytes,
+                        entry
                             .get("metadata")
                             .filter(|metadata| !metadata.is_null())
-                            .map(ToString::to_string),
-                        "expiration": entry.get("expiration"),
-                        "expirationTtl": entry.get("expiration_ttl"),
-                    }))
+                            .map(|metadata| metadata.to_string())
+                            .as_deref(),
+                        entry.get("expiration").cloned(),
+                        entry.get("expiration_ttl").cloned(),
+                    ))
                     .await
                     .with_context(|| format!("write {key:?}"))?;
                 written += 1;
@@ -336,9 +309,7 @@ pub async fn run(arguments: Vec<String>) -> anyhow::Result<()> {
             let keys: Vec<String> = serde_json::from_str(&source)
                 .with_context(|| format!("parse {} as a key list", file.display()))?;
             for chunk in keys.chunks(cello_logic::kv::MAX_BULK_KEYS) {
-                namespace
-                    .call(json!({ "op": "delete", "keys": chunk }))
-                    .await?;
+                namespace.call(kv_delete_payload(chunk)).await?;
             }
             note!("deleted {} key(s)", keys.len());
         }
@@ -365,7 +336,7 @@ pub async fn run(arguments: Vec<String>) -> anyhow::Result<()> {
             }
         }
         Action::Info => {
-            let result = namespace.call(json!({ "op": "info" })).await?;
+            let result = namespace.call(kv_info_payload()).await?;
             let number = |name: &str| result.get(name).and_then(Value::as_i64).unwrap_or(-1);
             // `stored` above `live` is the population the sweeper still owes.
             // An operator seeing a large gap is looking at reclamation that has
@@ -397,12 +368,7 @@ async fn bulk_export(
     writer.write_all(b"[\n").context("write the export")?;
     loop {
         let page = namespace
-            .call(json!({
-                "op": "list",
-                "prefix": "",
-                "limit": cello_logic::kv::list_limit(None),
-                "after": after,
-            }))
+            .call(kv_list_payload("", kv_list_limit(None), &after))
             .await?;
         let keys = page
             .get("keys")
@@ -417,13 +383,13 @@ async fn bulk_export(
                 .and_then(Value::as_str)
                 .unwrap_or_default();
             after = name.to_string();
-            let found = namespace.call(json!({ "op": "get", "key": name })).await?;
+            let found = namespace.call(kv_get_payload(name)).await?;
             if found.get("found").and_then(Value::as_bool) != Some(true) {
                 // Expired between the listing and the read. Skipping is right:
                 // the export is what a reader would see.
                 continue;
             }
-            let bytes = decode_bytes(&found)?;
+            let bytes = decode_kv_bytes(&found)?;
             let mut row = json!({
                 "key": name,
                 "value": encode_base64(&bytes),
@@ -476,80 +442,6 @@ async fn bulk_export_file(
         .map_err(|error| error.error)
         .with_context(|| format!("install the complete export at {}", path.display()))?;
     Ok(())
-}
-
-const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
-/// Wrangler marks a non-text bulk value with `base64: true`, so an export this
-/// command writes and an export `wrangler kv bulk get` writes are the same
-/// shape. Written out rather than taken as a dependency: the engine has no
-/// base64 crate, and this is the only caller.
-fn encode_base64(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let b = [
-            chunk[0],
-            *chunk.get(1).unwrap_or(&0),
-            *chunk.get(2).unwrap_or(&0),
-        ];
-        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
-        for shift in [18, 12, 6, 0] {
-            out.push(B64[((n >> shift) & 0x3f) as usize] as char);
-        }
-    }
-    // Pad to the original length rather than the padded triple.
-    let pad = (3 - bytes.len() % 3) % 3;
-    out.truncate(out.len() - pad);
-    out.push_str(&"=".repeat(pad));
-    out
-}
-
-fn decode_base64(text: &str) -> Option<Vec<u8>> {
-    let mut bits = 0_u32;
-    let mut have = 0_u32;
-    let mut digits = 0_usize;
-    let mut out = Vec::with_capacity(text.len() / 4 * 3);
-    for byte in text.bytes() {
-        if byte == b'=' || byte == b'\n' || byte == b'\r' {
-            continue;
-        }
-        let value = B64.iter().position(|candidate| *candidate == byte)? as u32;
-        bits = (bits << 6) | value;
-        have += 6;
-        digits += 1;
-        if have >= 8 {
-            have -= 8;
-            out.push((bits >> have) as u8);
-        }
-    }
-    // A single leftover digit carries six bits, which is not a byte and never
-    // a valid encoding. Without this a truncated value decodes to a *shorter*
-    // value instead of failing, so a corrupt export would import quietly and
-    // the loss would surface as a wrong answer much later.
-    if digits % 4 == 1 {
-        return None;
-    }
-    Some(out)
-}
-
-fn decode_bytes(result: &Value) -> anyhow::Result<Vec<u8>> {
-    if result.get("valueEncoding").and_then(Value::as_str) == Some("base64") {
-        return result
-            .get("value")
-            .and_then(Value::as_str)
-            .and_then(decode_base64)
-            .ok_or_else(|| anyhow!("the namespace reply carried invalid base64"));
-    }
-    result
-        .get("value")
-        .and_then(Value::as_array)
-        .map(|bytes| {
-            bytes
-                .iter()
-                .filter_map(|byte| byte.as_u64().map(|byte| byte as u8))
-                .collect()
-        })
-        .ok_or_else(|| anyhow!("the namespace reply carried no value: {result}"))
 }
 
 impl Action {

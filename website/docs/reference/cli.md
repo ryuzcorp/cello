@@ -140,6 +140,18 @@ cello r2 list <bucket-name> [--prefix P] [--delimiter D] [--cursor C] [--page] [
 
 The bucket name is the `bucket_name` from the project's `r2_buckets` entry, not the binding name. `r2` reads the fleet bucket directly and needs no running node. `get` writes the object to stdout as bytes. A `get` or `head` of an absent key fails with `no object ...`; with `--json` it also prints `{"error":"not_found",...}` first. `delete` of an absent key succeeds. With `--page`, `list` prints one binding-shaped page object; continue a truncated listing with `--cursor`.
 
+## Operator HTTP data-plane API
+
+The same D1, KV, R2, and cell operations the CLIs above perform, over HTTP on the node's internal listener: `/_cello/admin/v1/...`. It exists so a runner (Noite's data workbenches) can call the node directly instead of spawning one `cello` subprocess per statement. Every route requires the operator token (`Authorization: Bearer $CELLO_OPERATOR_TOKEN`, the same gate as every other internal route); the public listener does not serve them. D1 and KV calls dispatch to the owning cell with the operator-ingress marker; R2 and the cell listing read the fleet store directly. Cell replies pass through verbatim — a `D1_ERROR` stays a 400, a refused route stays a 503 — so callers map errors exactly once. `size`, R2, and `cells` need a bucket-backed node and answer 503 without one.
+
+D1 takes a `database_id` (the `database_id` from `d1_databases`, or the `database_name` when no id is set): `POST /d1/query {"database_id","sql","params"?}`, `POST /d1/execute {"database_id","sql"}`, `POST /d1/batch {"database_id","statements":[{"sql","params"?}]}` (32 MiB cap on the document, refused past it before a byte is read — the uploading client sees a reset write, not a 413), `GET /d1/schema?database_id=`, `POST /d1/export {"database_id","tables"?,"no_schema"?,"no_data"?}`, `GET /d1/size?database_id=` (`{"version","bytes","materialized"}`; `materialized:false` reads nothing and creates nothing), `POST /d1/migrations/pending {"database_id","names","table"?}`, `POST /d1/migrations/apply {"database_id","migrations":[{"name","sql"}],"table"?}` (sequential, stops at the first failure).
+
+KV takes the `namespace` id verbatim: `POST /kv/get {"namespace","key"}`, `POST /kv/put {"namespace","key","value_base64","metadata"?,"expiration"?,"expirationTtl"?}`, `POST /kv/delete {"namespace","keys"}`, `POST /kv/list {"namespace","prefix"?,"limit"?,"after"?}` (one page, limit clamped), `GET /kv/info?namespace=`, `POST /kv/bulk-put {"namespace","entries"}`, `POST /kv/bulk-delete {"namespace","keys"}`.
+
+R2 takes `bucket` and `key`: `GET /r2/get?bucket=&key=` (streams the bytes; 404 carries `{"error":"not_found",...}`), `GET /r2/head?bucket=&key=`, `PUT /r2/put?bucket=&key=` (streams the body, capped at the node's ingress bound; metadata via `x-cello-r2-http` / `x-cello-r2-custom` JSON headers), `POST /r2/delete {"bucket","keys"}`, `POST /r2/list {"bucket","prefix"?,"delimiter"?,"limit"?,"cursor"?,"start_after"?}` (one Worker-shaped page).
+
+`GET /cells?class=&limit=&after=&page_token=` lists Durable Object scopes from the fleet bucket (1000 per page default); `class` filters to one class.
+
 ## Engine manifest
 
 ```sh
