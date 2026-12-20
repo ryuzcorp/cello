@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
+use bytes::Bytes;
+
 use crate::config::{ObjectFormat, WalConfig};
 use crate::error::GitError;
 
@@ -162,19 +164,20 @@ pub async fn run_git_raw(
     run_git_inner(args, None, env, timeout).await
 }
 
-/// [`run_git`] with stdin bytes.
+/// [`run_git`] with stdin bytes. `Bytes` is passed through without copying so
+/// a request body handed to git is held exactly once.
 pub async fn run_git_stdin(
     args: &[&str],
-    stdin: &[u8],
+    stdin: Bytes,
     env: &[(&str, &str)],
     timeout: Duration,
 ) -> Result<Vec<u8>, GitError> {
-    run_git_inner(args, Some(stdin.to_vec()), env, timeout).await
+    run_git_inner(args, Some(stdin), env, timeout).await
 }
 
 async fn run_git_inner(
     args: &[&str],
-    stdin: Option<Vec<u8>>,
+    stdin: Option<Bytes>,
     env: &[(&str, &str)],
     timeout: Duration,
 ) -> Result<Vec<u8>, GitError> {
@@ -191,10 +194,11 @@ async fn run_git_inner(
 
 /// Spawn git with a piped stdin/stdout for streaming responses. The caller
 /// owns the child and must keep it alive until the stdout stream ends; the
-/// process group is killed when the child is dropped.
+/// process group is killed when the child is dropped. `Bytes` is written
+/// without copying.
 pub async fn spawn_git_stdin(
     args: &[&str],
-    stdin: Vec<u8>,
+    stdin: Bytes,
     env: &[(&str, &str)],
 ) -> Result<(tokio::process::Child, tokio::process::ChildStdout), GitError> {
     use std::os::unix::process::CommandExt;
@@ -241,7 +245,7 @@ pub async fn spawn_git_stdin(
 /// Callers that parse diagnostics (fsck) must not lose stdout on failure.
 pub async fn run_git_output(
     args: &[&str],
-    stdin: Option<Vec<u8>>,
+    stdin: Option<Bytes>,
     env: &[(&str, &str)],
     timeout: Duration,
 ) -> Result<std::process::Output, GitError> {
@@ -549,7 +553,7 @@ pub async fn apply_ref_transaction(bare: &Path, updates: &[RefUpdate]) -> Result
     let git_dir = format!("--git-dir={}", bare.display());
     run_git_stdin(
         &[&git_dir, "update-ref", "--stdin"],
-        body.as_bytes(),
+        Bytes::from(body),
         &[],
         QUICK_TIMEOUT,
     )

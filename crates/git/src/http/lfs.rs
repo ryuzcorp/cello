@@ -12,7 +12,6 @@ use axum::body::Body;
 use axum::extract::{Path as AxumPath, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::Json;
 use futures::StreamExt as _;
 
 use crate::lfs::{BatchRequest, LfsError, LfsStore, Operation, LFS_CONTENT_TYPE};
@@ -78,19 +77,48 @@ fn stream_body(body: ByteStream) -> Body {
 }
 
 /// `POST /{repo}/info/lfs/objects/batch`.
+///
+/// Only the cheap static gate runs before the body is read; the operation
+/// (and therefore the exact access level) is inside the JSON, so the full
+/// gate runs after parsing. The read is tightly bounded either way.
 pub async fn batch<C, H>(
     State(state): State<Arc<GitHttp<C, H>>>,
     AxumPath(params): AxumPath<HashMap<String, String>>,
     headers: HeaderMap,
-    Json(request): Json<BatchRequest>,
+    body: Body,
 ) -> Response
 where
     C: ManifestCodec + 'static,
     H: GitHooks + 'static,
 {
+    // Static gate first: no body byte is read before this passes.
+    if let Err(error) = state.auth.check(&headers, Access::View) {
+        return error.into_response();
+    }
     let slug = match super::repo_from_params(&params) {
         Ok(slug) => slug,
         Err(error) => return error.into_response(),
+    };
+    let body = match super::limits::read_body(
+        &headers,
+        body,
+        state.config.limits.max_lfs_batch_bytes,
+        super::limits::SMALL_BODY_READ_TIMEOUT,
+    )
+    .await
+    {
+        Ok(body) => body,
+        Err(response) => return response,
+    };
+    let request: BatchRequest = match serde_json::from_slice(&body) {
+        Ok(request) => request,
+        Err(_) => {
+            return (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "LFS batch requires a JSON object",
+            )
+                .into_response();
+        }
     };
     let content_type = headers
         .get(header::CONTENT_TYPE)
@@ -131,6 +159,9 @@ where
     C: ManifestCodec + 'static,
     H: GitHooks + 'static,
 {
+    if let Err(error) = state.auth.check(&headers, Access::View) {
+        return error.into_response();
+    }
     let slug = match super::repo_from_params(&params) {
         Ok(slug) => slug,
         Err(error) => return error.into_response(),
@@ -179,6 +210,9 @@ where
     C: ManifestCodec + 'static,
     H: GitHooks + 'static,
 {
+    if let Err(error) = state.auth.check(&headers, Access::Push) {
+        return error.into_response();
+    }
     let slug = match super::repo_from_params(&params) {
         Ok(slug) => slug,
         Err(error) => return error.into_response(),

@@ -175,15 +175,17 @@ impl<C: ManifestCodec> Wal<C> {
                 let Some(bundle) = tmp.to_str() else {
                     return Err(WalError::Corrupt("bundle tmp path is not UTF-8".into()));
                 };
-                // Fetch the bundle's own ref: a `<sha>:<ref>` refspec fails for
-                // annotated tags, whose tip is the tag object.
+                // Bundles are content-addressed by tip sha: several refs may
+                // share one, and the ref it was created from may be gone.
+                // Fetch the recorded tip itself (verified to work for tag
+                // objects too), not the bundle's original refname.
                 git::run_git(
                     &[
                         &git_dir,
                         "fetch",
                         "--no-tags",
                         bundle,
-                        &format!("+{refname}:{refname}"),
+                        &format!("+{sha}:{refname}"),
                     ],
                     &[],
                     git::BUNDLE_TIMEOUT,

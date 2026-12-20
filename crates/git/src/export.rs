@@ -296,6 +296,11 @@ async fn verify_objects<C: ManifestCodec>(
     }
 
     if deep {
+        // Bundles are content-addressed by tip sha, so the bundle backing
+        // `refname` may have been created from a different ref at the same
+        // sha. The invariant is per sha, not per (refname, sha): the bundle
+        // must verify and must contain the tip objects.
+        let mut verified: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
         for (refname, entry) in refs {
             let Some(key) = &entry.bundle else { continue };
             let staged = StagedPath::temp("export-bundle-verify")?;
@@ -304,6 +309,14 @@ async fn verify_objects<C: ManifestCodec>(
                 key: key.clone(),
                 message: "temporary path is not UTF-8".into(),
             })?;
+            if verified.insert(key.clone()) {
+                crate::git::run_git(&["bundle", "verify", file], &[], BUNDLE_TIMEOUT)
+                    .await
+                    .map_err(|error| ExportError::Checksum {
+                        key: key.clone(),
+                        message: error.to_string(),
+                    })?;
+            }
             let heads = crate::git::run_git(&["bundle", "list-heads", file], &[], QUICK_TIMEOUT)
                 .await
                 .map_err(|error| ExportError::Checksum {
@@ -312,9 +325,7 @@ async fn verify_objects<C: ManifestCodec>(
                 })?;
             let present = heads.lines().any(|line| {
                 line.split_once(' ')
-                    .map(|(sha, name)| {
-                        sha.eq_ignore_ascii_case(&entry.sha) && name.trim() == refname
-                    })
+                    .map(|(sha, _)| sha.eq_ignore_ascii_case(&entry.sha))
                     .unwrap_or(false)
             });
             if !present {

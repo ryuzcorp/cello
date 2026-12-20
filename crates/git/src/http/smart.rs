@@ -49,17 +49,19 @@ where
         )
             .into_response();
     };
-    let slug = match super::repo_from_params(&params) {
-        Ok(slug) => slug,
-        Err(error) => return error.into_response(),
-    };
     let need = match service {
         Service::UploadPack => Access::View,
         Service::ReceivePack => Access::Push,
     };
+    // Static gate before the slug is even resolved: no existence signal and
+    // no work for unauthenticated clients.
     if let Err(error) = state.auth.check(&headers, need) {
         return error.into_response();
     }
+    let slug = match super::repo_from_params(&params) {
+        Ok(slug) => slug,
+        Err(error) => return error.into_response(),
+    };
     if let Err(error) = state.hooks.authorize_request(&slug, need, &headers).await {
         return error.into_response();
     }
@@ -115,23 +117,27 @@ where
 }
 
 /// `POST /{repo}/git-upload-pack`.
+///
+/// Authorization runs before the negotiation body is read; negotiation bodies
+/// are kilobytes, so the read is tightly bounded after the gate.
 pub async fn upload_pack<C, H>(
     State(state): State<Arc<GitHttp<C, H>>>,
     AxumPath(params): AxumPath<HashMap<String, String>>,
     headers: HeaderMap,
-    body: Bytes,
+    body: Body,
 ) -> Response
 where
     C: ManifestCodec + 'static,
     H: GitHooks + 'static,
 {
+    // Static gate first: no body byte is read before this passes.
+    if let Err(error) = state.auth.check(&headers, Access::View) {
+        return error.into_response();
+    }
     let slug = match super::repo_from_params(&params) {
         Ok(slug) => slug,
         Err(error) => return error.into_response(),
     };
-    if let Err(error) = state.auth.check(&headers, Access::View) {
-        return error.into_response();
-    }
     if let Err(error) = state
         .hooks
         .authorize_request(&slug, Access::View, &headers)
@@ -139,6 +145,17 @@ where
     {
         return error.into_response();
     }
+    let body = match super::limits::read_body(
+        &headers,
+        body,
+        state.config.limits.max_upload_pack_bytes,
+        super::limits::SMALL_BODY_READ_TIMEOUT,
+    )
+    .await
+    {
+        Ok(body) => body,
+        Err(response) => return response,
+    };
     let wal = state.wal();
     let bare = match wal.ensure_synced(&slug).await {
         Ok(bare) => bare,
@@ -153,16 +170,11 @@ where
             .and_then(|value| value.to_str().ok()),
     );
     let env: Vec<(&str, &str)> = protocol.git_protocol_env().into_iter().collect();
-    let (child, stdout) = match spawn_git_stdin(
-        &["upload-pack", "--stateless-rpc", bare_arg],
-        body.to_vec(),
-        &env,
-    )
-    .await
-    {
-        Ok(pair) => pair,
-        Err(error) => return git_response(error),
-    };
+    let (child, stdout) =
+        match spawn_git_stdin(&["upload-pack", "--stateless-rpc", bare_arg], body, &env).await {
+            Ok(pair) => pair,
+            Err(error) => return git_response(error),
+        };
     // Stream the pack instead of buffering it: a large clone must not allocate
     // its full output, and the client should receive progress as git writes.
     let stream = futures::stream::unfold((stdout, Some(child)), |(mut out, child)| async move {

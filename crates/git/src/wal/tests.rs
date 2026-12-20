@@ -39,9 +39,14 @@ fn test_wal(store: DynStore, config: Arc<WalConfig>) -> TestWal {
 
 async fn commit(bare: &Path, parent: Option<&str>, message: &str) -> String {
     let git_dir = format!("--git-dir={}", bare.display());
-    let tree = git::run_git_stdin(&[&git_dir, "mktree"], b"", &[], git::QUICK_TIMEOUT)
-        .await
-        .unwrap();
+    let tree = git::run_git_stdin(
+        &[&git_dir, "mktree"],
+        Bytes::from_static(b""),
+        &[],
+        git::QUICK_TIMEOUT,
+    )
+    .await
+    .unwrap();
     let tree = String::from_utf8(tree).unwrap().trim().to_string();
     let mut args = vec![
         git_dir.as_str(),
@@ -242,7 +247,7 @@ async fn deletes_remove_refs_and_bundles() {
     )
     .await
     .unwrap();
-    let bundle = keyword(&store, "git/demo/refs/heads/main").await;
+    let bundle = keyword(&store, "git/demo/bundles/").await;
     assert_eq!(bundle.len(), 1);
 
     let outcome = wal
@@ -257,7 +262,7 @@ async fn deletes_remove_refs_and_bundles() {
     assert!(manifest.refs.is_empty());
     // Bundles are retained for readers holding the previous manifest and
     // removed by `gc` after the retention grace.
-    assert!(!keyword(&store, "git/demo/refs/heads/main").await.is_empty());
+    assert!(!keyword(&store, "git/demo/bundles/").await.is_empty());
 }
 
 async fn keyword(store: &DynStore, prefix: &str) -> Vec<String> {
@@ -266,6 +271,49 @@ async fn keyword(store: &DynStore, prefix: &str) -> Vec<String> {
         .into_iter()
         .filter(|key| key.ends_with(".bundle"))
         .collect()
+}
+
+#[tokio::test]
+async fn record_push_requires_a_manifest_and_caps_total_refs() {
+    let store: DynStore = Arc::new(MemoryStore::new());
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = config(dir.path(), StorageMode::Bundle);
+    Arc::get_mut(&mut cfg).unwrap().limits.max_refs = 1;
+    let wal = test_wal(store.clone(), cfg);
+    wal.init_repo("demo").await.unwrap();
+    let bare = wal.mirror_path("demo");
+
+    let one = commit(&bare, None, "one").await;
+    git::set_ref(&bare, "refs/heads/a", Some(&one))
+        .await
+        .unwrap();
+    wal.record_push_locked("demo", &RefSnapshot::default(), None)
+        .await
+        .unwrap();
+
+    // A second ref would exceed max_refs = 1: refused, never persisted.
+    let two = commit(&bare, Some(&one), "two").await;
+    git::set_ref(&bare, "refs/heads/b", Some(&two))
+        .await
+        .unwrap();
+    let mut before = RefSnapshot::default();
+    before.refs.insert("refs/heads/a".to_string(), one.clone());
+    let error = wal
+        .record_push_locked("demo", &before, None)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, WalError::Other(_)), "{error}");
+    let manifest = wal.read_manifest("demo").await.unwrap().unwrap();
+    assert_eq!(manifest.refs.len(), 1);
+
+    // A push racing a delete finds no manifest: refused, never recreated.
+    wal.purge("demo").await.unwrap();
+    let error = wal
+        .record_push_locked("demo", &RefSnapshot::default(), None)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, WalError::NotFound(_)), "{error}");
+    assert!(wal.load_manifest("demo").await.unwrap().is_none());
 }
 
 #[tokio::test]
@@ -374,7 +422,7 @@ async fn unreadable_manifest_leaves_the_mirror_untouched() {
         .await
         .unwrap()
         .is_none());
-    assert!(keyword(&store, "git/demo/refs/heads/main").await.is_empty());
+    assert!(keyword(&store, "git/demo/bundles/").await.is_empty());
 }
 
 #[tokio::test]
@@ -520,12 +568,12 @@ async fn purge_removes_mirror_manifest_and_prefix() {
 }
 
 #[tokio::test]
-async fn record_push_lazily_creates_the_manifest_and_records_deletes() {
+async fn record_push_records_creates_and_deletes() {
     let store: DynStore = Arc::new(MemoryStore::new());
     let dir = tempfile::tempdir().unwrap();
     let wal = test_wal(store.clone(), config(dir.path(), StorageMode::Bundle));
+    wal.init_repo("demo").await.unwrap();
     let bare = wal.ensure_synced("demo").await.unwrap();
-    assert!(wal.read_manifest("demo").await.unwrap().is_none());
     let before = RefSnapshot::default();
     let one = commit(&bare, None, "one").await;
     git::set_ref(&bare, "refs/heads/main", Some(&one))
@@ -552,6 +600,7 @@ async fn record_push_uses_the_supplied_ingested_pack() {
     let store: DynStore = Arc::new(MemoryStore::new());
     let dir = tempfile::tempdir().unwrap();
     let wal = test_wal(store.clone(), config(dir.path(), StorageMode::Pack));
+    wal.init_repo("demo").await.unwrap();
     let bare = wal.ensure_synced("demo").await.unwrap();
     let before = RefSnapshot::default();
     let one = commit(&bare, None, "one").await;

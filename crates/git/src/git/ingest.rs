@@ -271,7 +271,7 @@ async fn count_idx_objects(idx_path: &Path, format: ObjectFormat) -> Result<u64,
     let header = idx_header_count(&bytes)?;
     let listing = run_git_stdin(
         &["show-index", &format!("--object-format={format}")],
-        &bytes,
+        bytes::Bytes::from(bytes),
         &[],
         QUICK_TIMEOUT,
     )
@@ -391,7 +391,13 @@ pub async fn ingest_pack(
     if opts.fsck {
         args.push("--strict");
     }
-    let output = run_git_stdin(&args, pack, &[], PROTOCOL_TIMEOUT).await?;
+    let output = run_git_stdin(
+        &args,
+        bytes::Bytes::copy_from_slice(pack),
+        &[],
+        PROTOCOL_TIMEOUT,
+    )
+    .await?;
     let checksum = parse_index_pack_hash(&output, format)?;
     if !opts.thin && checksum != incoming {
         return Err(GitError::Pack(format!(

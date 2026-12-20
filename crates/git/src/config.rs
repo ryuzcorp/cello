@@ -97,8 +97,12 @@ impl Layout {
         Self {
             prefix: prefix.into(),
             manifest_name: "MANIFEST.json".to_string(),
-            bundle_key: Arc::new(|prefix, slug, refname, sha| {
-                format!("{prefix}/{slug}/{refname}/{sha}.bundle")
+            // Content-addressed: refs pointing at the same commit share one
+            // bundle, so a push creating N refs at one tip uploads ~1x the
+            // history instead of Nx. The refname is deliberately not part of
+            // the key.
+            bundle_key: Arc::new(|prefix, slug, _refname, sha| {
+                format!("{prefix}/{slug}/bundles/{sha}.bundle")
             }),
         }
     }
@@ -184,8 +188,21 @@ impl Layout {
 /// Resource ceilings. `0` means unlimited where noted.
 #[derive(Debug, Clone)]
 pub struct Limits {
-    /// Largest accepted smart-HTTP request body.
+    /// Largest accepted smart-HTTP request body. This is the transport-level
+    /// backstop applied before any handler runs; per-route limits below must
+    /// be at most this large to take effect.
     pub max_body_bytes: u64,
+    /// Largest accepted `git-receive-pack` request body, enforced after
+    /// authorization. Defaults well below `max_body_bytes` so an
+    /// unauthenticated client cannot trade one body for node memory (the body
+    /// is never read before the auth gate).
+    pub max_receive_bytes: u64,
+    /// Largest accepted `git-upload-pack` negotiation body, enforced after
+    /// authorization. Negotiation bodies are kilobytes; this is generous.
+    pub max_upload_pack_bytes: u64,
+    /// Largest accepted LFS batch JSON body, enforced after the static gate.
+    /// The object count is additionally bounded by `LfsLimits`.
+    pub max_lfs_batch_bytes: u64,
     /// Largest accepted push pack.
     pub max_push_bytes: u64,
     /// Largest bundle uploaded in bundle mode.
@@ -204,6 +221,9 @@ impl Default for Limits {
     fn default() -> Self {
         Self {
             max_body_bytes: 512 * 1024 * 1024,
+            max_receive_bytes: 128 * 1024 * 1024,
+            max_upload_pack_bytes: 8 * 1024 * 1024,
+            max_lfs_batch_bytes: 1024 * 1024,
             max_push_bytes: 512 * 1024 * 1024,
             max_bundle_bytes: 1024 * 1024 * 1024,
             max_repo_bytes: 0,
@@ -211,6 +231,26 @@ impl Default for Limits {
             max_push_refs: 10_000,
             max_concurrent_pushes: 2,
         }
+    }
+}
+
+impl Limits {
+    /// Cap the `git-receive-pack` body read (after authorization).
+    pub fn with_max_receive_bytes(mut self, bytes: u64) -> Self {
+        self.max_receive_bytes = bytes;
+        self
+    }
+
+    /// Cap the `git-upload-pack` negotiation body read (after authorization).
+    pub fn with_max_upload_pack_bytes(mut self, bytes: u64) -> Self {
+        self.max_upload_pack_bytes = bytes;
+        self
+    }
+
+    /// Cap the LFS batch JSON body read (after the static gate).
+    pub fn with_max_lfs_batch_bytes(mut self, bytes: u64) -> Self {
+        self.max_lfs_batch_bytes = bytes;
+        self
     }
 }
 
@@ -299,6 +339,11 @@ impl WalConfig {
         self
     }
 
+    pub fn with_limits(mut self, limits: Limits) -> Self {
+        self.limits = limits;
+        self
+    }
+
     pub fn mirror_path(&self, slug: &str) -> PathBuf {
         self.repos_dir.join(format!("{slug}.git"))
     }
@@ -337,6 +382,15 @@ impl WalConfig {
         }
         if self.limits.max_body_bytes == 0 {
             problems.push("limits.max_body_bytes must be at least 1".to_string());
+        }
+        if self.limits.max_receive_bytes == 0 {
+            problems.push("limits.max_receive_bytes must be at least 1".to_string());
+        }
+        if self.limits.max_upload_pack_bytes == 0 {
+            problems.push("limits.max_upload_pack_bytes must be at least 1".to_string());
+        }
+        if self.limits.max_lfs_batch_bytes == 0 {
+            problems.push("limits.max_lfs_batch_bytes must be at least 1".to_string());
         }
         if self.lease_ttl < Duration::from_secs(1) {
             problems.push("lease_ttl must be at least 1s".to_string());
@@ -383,7 +437,12 @@ mod tests {
         assert_eq!(layout.manifest_key("demo"), "git/demo/MANIFEST.json");
         assert_eq!(
             layout.bundle_key("demo", "refs/heads/main", "abc"),
-            "git/demo/refs/heads/main/abc.bundle"
+            "git/demo/bundles/abc.bundle"
+        );
+        // Refs at the same commit share one bundle regardless of refname.
+        assert_eq!(
+            layout.bundle_key("demo", "refs/heads/other", "abc"),
+            "git/demo/bundles/abc.bundle"
         );
         assert_eq!(
             layout.log_key("demo", 7),

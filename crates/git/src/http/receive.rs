@@ -1,21 +1,23 @@
 //! `git-receive-pack`: authorize, evaluate policy, run stock git, persist.
 //!
-//! The receive request head is parsed before authorization so an unreadable
-//! body can never reach git with every check skipped. The slug lock is held
-//! from the post-authorization policy checks through `git receive-pack` and
-//! the manifest flip, so a concurrent push to the same repository cannot
+//! Authorization runs before any body byte is read. The receive request head
+//! is parsed after authorization and before git runs so an unreadable body
+//! never reaches git unchecked. The slug lock is held from the
+//! post-authorization policy checks through `git receive-pack` and the
+//! manifest flip, so a concurrent push to the same repository cannot
 //! interleave. In pack mode the incoming pack is indexed into the mirror before
 //! git runs and handed to the WAL so the manifest can name it.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use axum::body::Bytes;
+use axum::body::Body;
 use axum::extract::{Path as AxumPath, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 
 use crate::config::{ObjectFormat, StorageMode};
+use crate::error::WalError;
 use crate::git::ingest::{ingest_pack, IngestOptions};
 use crate::git::protocol::pkt_line;
 use crate::git::receive::{parse_receive, ReceiveRequest};
@@ -32,37 +34,30 @@ const RECEIVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300)
 const SIDE_BAND_PROGRESS: u8 = 2;
 
 /// `POST /{repo}/git-receive-pack`.
+///
+/// Authorization runs before a single body byte is read: an unauthenticated
+/// client must not make this node buffer a body. The command head is parsed
+/// after authorization and before git runs, while history policy (which needs
+/// accurate fast-forward flags) is evaluated after git has unpacked the
+/// objects, when ancestry answers are correct.
 pub async fn receive_pack<C, H>(
     State(state): State<Arc<GitHttp<C, H>>>,
     AxumPath(params): AxumPath<HashMap<String, String>>,
     headers: HeaderMap,
-    body: Bytes,
+    body: Body,
 ) -> Response
 where
     C: ManifestCodec + 'static,
     H: GitHooks + 'static,
 {
-    // The parsed head IS the policy input: refuse an unreadable body before
-    // authorization, never hand it to git unchecked.
-    let request = match parse_receive(&body) {
-        Ok(request) if !request.commands.is_empty() => request,
-        Ok(_) => return (StatusCode::FORBIDDEN, "refused: empty push").into_response(),
-        Err(error) => {
-            tracing::warn!(%error, "receive-pack: unparseable request head");
-            return (
-                StatusCode::FORBIDDEN,
-                "refused: the push request could not be parsed",
-            )
-                .into_response();
-        }
-    };
+    // Static gate first: not one body byte is read before this passes.
+    if let Err(error) = state.auth.check(&headers, Access::Push) {
+        return error.into_response();
+    }
     let slug = match super::repo_from_params(&params) {
         Ok(slug) => slug,
         Err(error) => return error.into_response(),
     };
-    if let Err(error) = state.auth.check(&headers, Access::Push) {
-        return error.into_response();
-    }
     let grant = match state
         .hooks
         .authorize_request(&slug, Access::Push, &headers)
@@ -78,6 +73,38 @@ where
             role.as_str()
         ));
     }
+    // Pushes never create a repository: only init/import write the first
+    // manifest, so a push racing a delete fails instead of resurrecting it.
+    match state.wal().read_manifest(&slug).await {
+        Ok(None) => return super::wal_response(WalError::NotFound(slug.clone())),
+        Ok(Some(_)) => {}
+        Err(error) => return super::wal_response(error),
+    }
+    let body = match super::limits::read_body(
+        &headers,
+        body,
+        state.config.limits.max_receive_bytes,
+        super::limits::RECEIVE_BODY_READ_TIMEOUT,
+    )
+    .await
+    {
+        Ok(body) => body,
+        Err(response) => return response,
+    };
+    // The parsed head IS the policy input: refuse an unreadable body before
+    // it is handed to git.
+    let request = match parse_receive(&body) {
+        Ok(request) if !request.commands.is_empty() => request,
+        Ok(_) => return (StatusCode::FORBIDDEN, "refused: empty push").into_response(),
+        Err(error) => {
+            tracing::warn!(%error, "receive-pack: unparseable request head");
+            return (
+                StatusCode::FORBIDDEN,
+                "refused: the push request could not be parsed",
+            )
+                .into_response();
+        }
+    };
     if request.commands.len() > state.config.limits.max_push_refs {
         return (
             StatusCode::PAYLOAD_TOO_LARGE,
@@ -136,100 +163,34 @@ where
         Ok(bare) => bare,
         Err(error) => return super::wal_response(error),
     };
-    // Policy needs to know which updates force history. Compute that against
-    // the freshly synced mirror, then evaluate once; the same flags drive the
-    // non-admin fast-forward refusal below.
-    let mut updates = Vec::with_capacity(request.commands.len());
-    for command in &request.commands {
-        let old = if is_zero_oid(&command.old, state.config.object_format) {
-            None
-        } else {
-            Some(command.old.clone())
-        };
-        let new = if is_zero_oid(&command.new, state.config.object_format) {
-            None
-        } else {
-            Some(command.new.clone())
-        };
-        let force = match (&old, &new) {
-            (Some(old), Some(new)) => !is_ancestor(&bare, old, new).await,
-            _ => false,
-        };
-        updates.push(crate::policy::Update::new(
-            command.refname.clone(),
-            old,
-            new,
-            force,
-        ));
-    }
-    let context = crate::policy::PushContext {
-        principal: grant.principal(),
-        tags: &grant.tags,
-        updates: &updates,
-    };
-    let evaluation = policy.evaluate(&context);
-    if let Some(denied) = evaluation.denials.first() {
-        return forbidden(denied.to_string());
-    }
-    for limits in &evaluation.size {
-        if let Some(max) = limits.limits.push_bytes {
-            if body.len() as u64 > max {
-                return forbidden(format!(
-                    "rule size: push of {} bytes exceeds {max} for {}",
-                    body.len(),
-                    limits.refname
-                ));
-            }
-        }
-        if limits.limits.blob_bytes.is_some() {
-            return forbidden(format!(
-                "rule size: blob limits for {} need changed-path inspection and are not enforced by this server",
-                limits.refname
-            ));
-        }
-    }
-    for limits in &evaluation.history {
-        let update = updates
-            .iter()
-            .find(|update| update.refname == limits.refname);
-        let Some(update) = update else { continue };
-        if limits.limits.allow_unrelated == Some(false) && update.force {
-            return forbidden(format!(
-                "rule history: {} must fast-forward",
-                limits.refname
-            ));
-        }
-        if let (Some(max), Some(old), Some(new)) = (
-            limits.limits.allowed_forwards,
-            update.old.as_deref(),
-            update.new.as_deref(),
-        ) {
-            let count = match crate::git::count_commits(&bare, old, new).await {
-                Ok(count) => count,
-                Err(error) => return git_response(error),
-            };
-            if count > max {
-                return forbidden(format!(
-                    "rule history: {} advances {count} commits, limit {max}",
-                    limits.refname
-                ));
-            }
-        }
-    }
-    if role != Role::Admin {
-        for update in &updates {
-            if update.force {
-                return forbidden(format!(
-                    "rule push-policy: 'push' may not force-push {} (admin only)",
-                    update.refname
-                ));
-            }
-        }
-    }
     let before = match snapshot_refs(&bare, &state.config.extra_ref_prefixes).await {
         Ok(snapshot) => snapshot,
         Err(error) => return git_response(error),
     };
+    // Bound the ref count before git does any work: creates grow the set,
+    // deletes shrink it, updates are neutral. The WAL rechecks exactly after
+    // git runs, so a concurrent push cannot slip past this estimate.
+    {
+        let mut target = before.refs.len();
+        for command in &request.commands {
+            let create = is_zero_oid(&command.old, state.config.object_format)
+                && !before.refs.contains_key(&command.refname);
+            let delete = is_zero_oid(&command.new, state.config.object_format)
+                && before.refs.contains_key(&command.refname);
+            target = target.saturating_add(usize::from(create));
+            target = target.saturating_sub(usize::from(delete));
+        }
+        if target > state.config.limits.max_refs {
+            return (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                format!(
+                    "push would leave {target} refs; the limit is {}",
+                    state.config.limits.max_refs
+                ),
+            )
+                .into_response();
+        }
+    }
     let default_ref = format!("refs/heads/{}", state.config.default_branch);
     let first_push = !before.refs.contains_key(&default_ref);
 
@@ -300,13 +261,115 @@ where
     // marker first so a cancellation or failed commit makes the next reader
     // rebuild from the authoritative manifest instead of serving bare refs.
     wal.sync().forget(&slug).await;
-    let mut out = match crate::git::run_git_stdin(&argv, &body, &[], RECEIVE_TIMEOUT).await {
+    let mut out = match crate::git::run_git_stdin(&argv, body.clone(), &[], RECEIVE_TIMEOUT).await {
         Ok(out) => out,
         Err(error) => {
             let _ = wal.rehydrate_locked(&slug).await;
             return git_response(error);
         }
     };
+
+    // History policy needs accurate fast-forward flags, which only exist now
+    // that the pushed objects are unpacked in the mirror. Computing ancestry
+    // before git runs misreads every normal fast-forward as a force push
+    // (the new objects are absent in bundle mode). A denial here restores the
+    // mirror from the manifest, so the refused refs never persist.
+    let mut updates = Vec::with_capacity(request.commands.len());
+    for command in &request.commands {
+        let old = if is_zero_oid(&command.old, state.config.object_format) {
+            None
+        } else {
+            Some(command.old.clone())
+        };
+        let new = if is_zero_oid(&command.new, state.config.object_format) {
+            None
+        } else {
+            Some(command.new.clone())
+        };
+        let force = match (&old, &new) {
+            (Some(old), Some(new)) => !is_ancestor(&bare, old, new).await,
+            _ => false,
+        };
+        updates.push(crate::policy::Update::new(
+            command.refname.clone(),
+            old,
+            new,
+            force,
+        ));
+    }
+    let context = crate::policy::PushContext {
+        principal: grant.principal(),
+        tags: &grant.tags,
+        updates: &updates,
+    };
+    let evaluation = policy.evaluate(&context);
+    if let Some(denied) = evaluation.denials.first() {
+        let _ = wal.rehydrate_locked(&slug).await;
+        return forbidden(denied.to_string());
+    }
+    for limits in &evaluation.size {
+        if let Some(max) = limits.limits.push_bytes {
+            if body.len() as u64 > max {
+                let _ = wal.rehydrate_locked(&slug).await;
+                return forbidden(format!(
+                    "rule size: push of {} bytes exceeds {max} for {}",
+                    body.len(),
+                    limits.refname
+                ));
+            }
+        }
+        if limits.limits.blob_bytes.is_some() {
+            let _ = wal.rehydrate_locked(&slug).await;
+            return forbidden(format!(
+                "rule size: blob limits for {} need changed-path inspection and are not enforced by this server",
+                limits.refname
+            ));
+        }
+    }
+    for limits in &evaluation.history {
+        let update = updates
+            .iter()
+            .find(|update| update.refname == limits.refname);
+        let Some(update) = update else { continue };
+        if limits.limits.allow_unrelated == Some(false) && update.force {
+            let _ = wal.rehydrate_locked(&slug).await;
+            return forbidden(format!(
+                "rule history: {} must fast-forward",
+                limits.refname
+            ));
+        }
+        if let (Some(max), Some(old), Some(new)) = (
+            limits.limits.allowed_forwards,
+            update.old.as_deref(),
+            update.new.as_deref(),
+        ) {
+            let count = match crate::git::count_commits(&bare, old, new).await {
+                Ok(count) => count,
+                Err(error) => {
+                    let _ = wal.rehydrate_locked(&slug).await;
+                    return git_response(error);
+                }
+            };
+            if count > max {
+                let _ = wal.rehydrate_locked(&slug).await;
+                return forbidden(format!(
+                    "rule history: {} advances {count} commits, limit {max}",
+                    limits.refname
+                ));
+            }
+        }
+    }
+    if role != Role::Admin {
+        for update in &updates {
+            if update.force {
+                let _ = wal.rehydrate_locked(&slug).await;
+                return forbidden(format!(
+                    "rule push-policy: 'push' may not force-push {} (admin only)",
+                    update.refname
+                ));
+            }
+        }
+    }
 
     let outcome = match wal.record_push_locked(&slug, &before, ingested).await {
         Ok(outcome) => {

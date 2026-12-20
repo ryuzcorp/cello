@@ -344,6 +344,10 @@ pub(crate) fn wal_status(error: &WalError) -> StatusCode {
         WalError::Store(StoreError::NotFound { .. }) => StatusCode::NOT_FOUND,
         WalError::Store(StoreError::PreconditionFailed { .. }) => StatusCode::CONFLICT,
         WalError::Store(StoreError::Retryable(_)) => StatusCode::SERVICE_UNAVAILABLE,
+        // An invalid slug is a client error, not an internal one: it must not
+        // surface as a 500 that distinguishes malformed names from the uniform
+        // refusal.
+        WalError::Git(crate::error::GitError::InvalidRepoId(_)) => StatusCode::NOT_FOUND,
         _ => StatusCode::INTERNAL_SERVER_ERROR,
     }
 }
@@ -405,6 +409,16 @@ mod tests {
     impl GitHooks for Deny {
         async fn authorize(&self, _repo: &str, _need: Access) -> Result<Grant, AuthError> {
             Err(AuthError::unauthorized())
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    struct PushOnly;
+
+    #[async_trait]
+    impl GitHooks for PushOnly {
+        async fn authorize(&self, _repo: &str, _need: Access) -> Result<Grant, AuthError> {
+            Ok(Grant::push())
         }
     }
 
@@ -575,8 +589,26 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unparseable_push_head_is_refused_before_auth() {
+    async fn authorization_runs_before_the_body_is_read() {
+        // Even an unreadable body is not parsed before the auth gate.
         let (state, _dir) = state(Deny);
+        let response = router(state)
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/demo/git-receive-pack")
+                    .body(Body::from("not a pkt line"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn unparseable_push_head_is_refused_after_auth() {
+        let (state, _dir) = state(AllowAll);
+        state.wal().init_repo("demo").await.unwrap();
         let response = router(state)
             .oneshot(
                 Request::builder()
@@ -608,9 +640,215 @@ mod tests {
         assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
     }
 
+    /// A request body that fails the test if it is ever polled: handlers must
+    /// answer unauthenticated requests without reading a byte.
+    fn unread_body() -> Body {
+        Body::from_stream(futures::stream::poll_fn(
+            |_cx| -> std::task::Poll<Option<Result<Bytes, std::io::Error>>> {
+                panic!("request body was polled before authorization")
+            },
+        ))
+    }
+
+    fn token_state<H: GitHooks>(
+        base: &Arc<GitHttp<RefsCodec, H>>,
+        hooks: H,
+        token: &str,
+    ) -> Arc<GitHttp<RefsCodec, H>> {
+        let mut http = GitHttp::new(
+            base.store.clone(),
+            base.config.clone(),
+            base.codec.clone(),
+            hooks,
+        );
+        http.auth = AuthConfig::with_token(token);
+        Arc::new(http)
+    }
+
+    async fn post_unread(state: Arc<GitHttp<RefsCodec, Deny>>, uri: &str) -> StatusCode {
+        router(state)
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(uri)
+                    .header(header::CONTENT_TYPE, crate::lfs::LFS_CONTENT_TYPE)
+                    .body(unread_body())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+            .status()
+    }
+
+    #[tokio::test]
+    async fn static_gate_answers_before_any_body_byte() {
+        // With a token configured and none presented, every body-carrying
+        // route answers 401 without polling the body stream.
+        let (base, _dir) = state(AllowAll);
+        let gated = token_state(&base, AllowAll, "t0ken");
+        for uri in [
+            "/demo/git-receive-pack",
+            "/demo/git-upload-pack",
+            "/demo/info/lfs/objects/batch",
+        ] {
+            let status = router(gated.clone())
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(uri)
+                        .header(header::CONTENT_TYPE, crate::lfs::LFS_CONTENT_TYPE)
+                        .body(unread_body())
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+                .status();
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{uri}");
+        }
+    }
+
+    #[tokio::test]
+    async fn hook_refusal_precedes_the_body_for_smart_routes() {
+        // Without a static token the hooks still run before the body is read.
+        // (LFS batch cannot: the operation-to-scope mapping is inside the
+        // JSON, so it reads at most max_lfs_batch_bytes after the gate.)
+        let (state, _dir) = state(Deny);
+        for uri in ["/demo/git-receive-pack", "/demo/git-upload-pack"] {
+            assert_eq!(
+                post_unread(state.clone(), uri).await,
+                StatusCode::UNAUTHORIZED,
+                "{uri}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn static_token_gate_runs_before_slug_resolution() {
+        let (base, _dir) = state(Deny);
+        let gated = token_state(&base, Deny, "t0ken");
+        // `.hidden` is not a valid slug, but without credentials the gate
+        // fires first: no existence signal leaks.
+        let denied = router(gated.clone())
+            .oneshot(
+                Request::builder()
+                    .uri("/.hidden/info/refs?service=git-upload-pack")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+        // With a valid token the invalid slug resolves to not-found.
+        let missing = router(gated)
+            .oneshot(
+                Request::builder()
+                    .uri("/.hidden/info/refs?service=git-upload-pack")
+                    .header(header::AUTHORIZATION, "Bearer t0ken")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn oversized_negotiation_body_is_refused_after_auth() {
+        let (state, _dir) = state_with(AllowAll, |config| {
+            config.limits.max_upload_pack_bytes = 16;
+        });
+        let response = router(state)
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/demo/git-upload-pack")
+                    .body(Body::from(vec![0u8; 1024]))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    fn two_command_body() -> Bytes {
+        let mut body = pkt(format!(
+            "{} {} refs/heads/a\0report-status\n",
+            "0".repeat(40),
+            "a".repeat(40)
+        )
+        .as_bytes());
+        body.extend_from_slice(&pkt(format!(
+            "{} {} refs/heads/b\n",
+            "0".repeat(40),
+            "b".repeat(40)
+        )
+        .as_bytes()));
+        body.extend_from_slice(b"0000");
+        Bytes::from(body)
+    }
+
+    #[tokio::test]
+    async fn per_push_ref_cap_is_refused_before_git() {
+        let (state, _dir) = state_with(AllowAll, |config| {
+            config.limits.max_push_refs = 1;
+        });
+        state.wal().init_repo("demo").await.unwrap();
+        let response = router(state)
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/demo/git-receive-pack")
+                    .body(Body::from(two_command_body()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert!(body_text(response).await.contains("limit is 1"));
+    }
+
+    #[tokio::test]
+    async fn total_ref_cap_is_refused_before_git() {
+        let (state, _dir) = state_with(AllowAll, |config| {
+            config.limits.max_refs = 1;
+        });
+        state.wal().init_repo("demo").await.unwrap();
+        let response = router(state)
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/demo/git-receive-pack")
+                    .body(Body::from(two_command_body()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert!(body_text(response).await.contains("limit is 1"));
+    }
+
+    #[tokio::test]
+    async fn push_into_a_deleted_repo_is_not_found() {
+        let (state, _dir) = state(AllowAll);
+        state.wal().init_repo("demo").await.unwrap();
+        state.wal().purge("demo").await.unwrap();
+        let response = router(state)
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/demo/git-receive-pack")
+                    .body(Body::from(receive_body()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
     #[tokio::test]
     async fn policy_denial_is_403() {
         let (base, _dir) = state(AllowAll);
+        base.wal().init_repo("demo").await.unwrap();
         let mut http = GitHttp::new(
             base.store.clone(),
             base.config.clone(),
@@ -685,11 +923,130 @@ mod tests {
         git(&["rev-parse", "HEAD"], Some(&source)).await
     }
 
+    /// A non-admin fast-forward must succeed; a non-admin force push or
+    /// delete must be refused and leave the remote tip untouched.
+    #[tokio::test]
+    async fn non_admin_fast_forward_succeeds_but_force_push_is_refused() {
+        let (state, dir) = state(PushOnly);
+        state.wal().init_repo("demo").await.unwrap();
+        let (addr, server) = server(state).await;
+        let url = format!("http://{addr}/demo");
+        let source = dir.path().join("source");
+        let first = commit_one(dir.path()).await;
+        git(
+            &["push", &url, "refs/heads/main:refs/heads/main"],
+            Some(&source),
+        )
+        .await;
+
+        // A normal advance is a fast-forward: allowed for `push`.
+        tokio::fs::write(source.join("README.md"), "# app\nmore\n")
+            .await
+            .unwrap();
+        git(&["add", "-A"], Some(&source)).await;
+        git(&["commit", "-m", "two"], Some(&source)).await;
+        let second = git(&["rev-parse", "HEAD"], Some(&source)).await;
+        git(
+            &["push", &url, "refs/heads/main:refs/heads/main"],
+            Some(&source),
+        )
+        .await;
+
+        // A divergent rewrite is not a fast-forward: refused.
+        git(&["reset", "--hard", &first], Some(&source)).await;
+        tokio::fs::write(source.join("README.md"), "# app\ndiverged\n")
+            .await
+            .unwrap();
+        git(&["add", "-A"], Some(&source)).await;
+        git(&["commit", "-m", "diverged"], Some(&source)).await;
+        let forced = git_command()
+            .args(["push", "--force", &url, "refs/heads/main:refs/heads/main"])
+            .current_dir(&source)
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            !forced.status.success(),
+            "force push by non-admin must fail: {}",
+            String::from_utf8_lossy(&forced.stderr)
+        );
+
+        // So is a delete.
+        let deleted = git_command()
+            .args(["push", &url, ":refs/heads/main"])
+            .current_dir(&source)
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            !deleted.status.success(),
+            "delete by non-admin must fail: {}",
+            String::from_utf8_lossy(&deleted.stderr)
+        );
+
+        // The remote tip is untouched by both refusals.
+        let advertised = git(&["ls-remote", &url, "refs/heads/main"], None).await;
+        assert!(advertised.starts_with(&second), "{advertised}");
+        server.abort();
+    }
+
+    /// Refs pointing at the same commit share one bundle: a push creating N
+    /// refs at one tip uploads ~1x the history, not Nx.
+    #[tokio::test]
+    async fn refs_at_the_same_commit_share_one_bundle() {
+        let (state, dir) = state(AllowAll);
+        state.wal().init_repo("demo").await.unwrap();
+        let store = state.store.clone();
+        let config = state.config.clone();
+        let (addr, server) = server(state).await;
+        let sha = commit_one(dir.path()).await;
+        let source = dir.path().join("source");
+        git(
+            &[
+                "push",
+                &format!("http://{addr}/demo"),
+                "refs/heads/main:refs/heads/a",
+                "refs/heads/main:refs/heads/b",
+            ],
+            Some(&source),
+        )
+        .await;
+
+        let (_, bytes) = store
+            .get_bytes(&config.layout.manifest_key("demo"))
+            .await
+            .unwrap()
+            .expect("manifest after push");
+        let manifest: RefsManifest = RefsCodec.decode(&bytes).unwrap();
+        assert_eq!(manifest.refs["refs/heads/a"].sha, sha);
+        assert_eq!(
+            manifest.refs["refs/heads/a"].bundle, manifest.refs["refs/heads/b"].bundle,
+            "refs at one commit must share a bundle"
+        );
+        let bundle = manifest.refs["refs/heads/a"]
+            .bundle
+            .clone()
+            .expect("bundle key");
+        assert!(
+            store.head(&bundle).await.unwrap().is_some(),
+            "bundle {bundle} missing"
+        );
+        use futures::StreamExt as _;
+        let mut stream = store.list("git/demo/bundles/", None);
+        let mut bundles = Vec::new();
+        while let Some(item) = stream.next().await {
+            bundles.push(item.unwrap().key);
+        }
+        assert_eq!(bundles, vec![bundle], "{bundles:?}");
+        server.abort();
+    }
+
     /// End-to-end: real `git push` then `git clone` through the router,
     /// persisted as bundles plus one manifest flip in the store.
     #[tokio::test]
     async fn real_git_push_and_clone_roundtrip() {
         let (state, dir) = state(AllowAll);
+        state.wal().init_repo("demo").await.unwrap();
         let store = state.store.clone();
         let config = state.config.clone();
         let (addr, server) = server(state).await;
@@ -745,6 +1102,7 @@ mod tests {
         let (state, dir) = state_with(AllowAll, |config| {
             config.storage = StorageMode::Pack;
         });
+        state.wal().init_repo("demo").await.unwrap();
         let store = state.store.clone();
         let config = state.config.clone();
         let (addr, server) = server(state).await;

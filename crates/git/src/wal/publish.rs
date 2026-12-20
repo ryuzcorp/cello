@@ -445,6 +445,12 @@ impl<C: ManifestCodec> Wal<C> {
         pack: Option<IngestedPack>,
     ) -> Result<RecordOutcome, WalError> {
         git::validate_slug(slug)?;
+        // The manifest is the repository's existence. Only init/import write
+        // the first one, so a push that finds none (for example one in flight
+        // while the repo is deleted) fails instead of resurrecting it.
+        if self.load_manifest(slug).await?.is_none() {
+            return Err(WalError::NotFound(slug.to_string()));
+        }
         let bare = self.mirror_path(slug);
         if !bare.join("HEAD").exists() {
             return Err(WalError::Corrupt(format!(
@@ -454,7 +460,6 @@ impl<C: ManifestCodec> Wal<C> {
         let accepted = self.snapshot(&bare).await?;
         let before_refs = self.config.filter_refs(before.refs.clone());
         let txns = log::classify_txns(&before_refs, &accepted.refs);
-        self.ensure_repo_locked(slug).await?;
         if txns.is_empty() && pack.is_none() {
             let seq = self
                 .read_manifest(slug)
@@ -495,6 +500,19 @@ impl<C: ManifestCodec> Wal<C> {
                         target.remove(&txn.refname);
                     }
                 }
+            }
+            // Total ref cap on the push path: one push cannot grow the repo
+            // past max_refs however many refs one command batch carries
+            // (bundle storage is per ref tip). The HTTP handler estimates
+            // this before git runs; this exact recheck under the slug lock
+            // covers concurrent pushes and direct WAL callers.
+            if target.len() > self.config.limits.max_refs {
+                let _ = self.rehydrate_locked(slug).await;
+                return Err(WalError::Other(anyhow::anyhow!(
+                    "push would leave {} refs; the limit is {}",
+                    target.len(),
+                    self.config.limits.max_refs
+                )));
             }
             let current = self.snapshot(&bare).await?;
             if current.refs != target {

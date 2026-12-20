@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use axum::body::{Body, Bytes};
 use axum::extract::{Request, State};
 use axum::http::{header::HeaderName, HeaderValue, StatusCode};
 use axum::middleware::Next;
@@ -36,6 +37,55 @@ pub const DEFAULT_MAX_CONCURRENT_REQUESTS: usize = 256;
 /// Default deadline for one HTTP exchange, including the git subprocess.
 /// `PROTOCOL_TIMEOUT` is 300s, so the transport allows a little slack.
 pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(330);
+
+/// Longest a handler waits while streaming one small request body (upload-pack
+/// negotiation, LFS batch). Well under [`DEFAULT_REQUEST_TIMEOUT`] so a
+/// slow-dripping client cannot hold a concurrency slot for the full window.
+pub const SMALL_BODY_READ_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Longest a handler waits while streaming a `receive-pack` body. Pushes can
+/// legitimately be large, so this matches the git subprocess budget but stays
+/// under [`DEFAULT_REQUEST_TIMEOUT`].
+pub const RECEIVE_BODY_READ_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Read a whole request body after authorization, bounded by `limit` bytes
+/// and `timeout`. A `Content-Length` larger than the limit is refused without
+/// reading a byte; anything larger or slower than the budget is refused with
+/// 413/408 instead of buffering unbounded memory.
+pub(crate) async fn read_body(
+    headers: &axum::http::HeaderMap,
+    body: Body,
+    limit: u64,
+    timeout: Duration,
+) -> Result<Bytes, Response> {
+    if let Some(length) = headers
+        .get(axum::http::header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok())
+    {
+        if length > limit {
+            return Err((
+                StatusCode::PAYLOAD_TOO_LARGE,
+                format!("request body is {length} bytes; the limit is {limit}"),
+            )
+                .into_response());
+        }
+    }
+    let limit = usize::try_from(limit).unwrap_or(usize::MAX).max(1);
+    match tokio::time::timeout(timeout, axum::body::to_bytes(body, limit)).await {
+        Err(_) => Err((
+            StatusCode::REQUEST_TIMEOUT,
+            "timed out reading the request body",
+        )
+            .into_response()),
+        Ok(Ok(bytes)) => Ok(bytes),
+        Ok(Err(_)) => Err((
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!("request body exceeds {limit} bytes"),
+        )
+            .into_response()),
+    }
+}
 
 /// The correlation id attached to the request and response.
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -424,7 +424,13 @@ pub async fn compact_at<C: ManifestCodec>(
 
 async fn count_indexed_objects(idx_path: &Path) -> Result<u64, WalError> {
     let index = tokio::fs::read(idx_path).await?;
-    let listing = run_git_stdin(&["show-index"], &index, &[], QUICK_TIMEOUT).await?;
+    let listing = run_git_stdin(
+        &["show-index"],
+        bytes::Bytes::from(index),
+        &[],
+        QUICK_TIMEOUT,
+    )
+    .await?;
     Ok(String::from_utf8_lossy(&listing)
         .lines()
         .filter(|line| !line.trim().is_empty())
