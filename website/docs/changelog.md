@@ -3,6 +3,16 @@ title: Changelog
 description: What shipped in each Cello release, from v0.6.3-ryuzcorp.4 to v0.6.0.
 ---
 
+## v0.6.1
+
+0.6.1 closes the cheap workerd gaps found by a five-slice review: a Fetch API body-ownership match, the empty-statement SQL error message, a disconnect-transcript re-probe on the current pinned workerd, and a batch of new gate pins (420 to 432 cases, 0 skipped). No configuration keys, stored formats, or wire changes; the engine manifest is re-stamped to `cello_version: "0.6.1"` with no content moves.
+
+### Behavior changes
+
+- **`new Request(prior)` with a buffered body now steals it.** Copy-constructing a request from one with a buffered body marks the original used and moves the bytes, matching workerd; `clone()` still copies. Code that read both the copy and the original will now see the second read throw.
+- **Empty-statement SQL errors match workerd's message.** `sql.exec("")` and whitespace-only inputs now produce workerd's exact error text instead of Cello's `SQL error:`-prefixed form.
+- **Pre-abort `signal.reason` confirmed `undefined`.** Probing showed workerd also reports `undefined` before abort (the AbortError default applies to `abort()` with no argument); the gate now pins the agreement on both runtimes. No behavior change.
+
 ## v0.6.0
 
 0.6.0 adds two new Workers bindings — Artifacts (Git-backed storage with smart-HTTP push/pull) and OIDC/federated credentials (fleet-issued JWTs plus host-side cloud exchanges) — and hardens the Git, Workers Sites, and runtime surfaces found by a full-codebase security review. No configuration key, stored manifest field (other than the version re-stamp), storage format, or wire protocol changes; the engine manifest is re-stamped to `cello_version: "0.6.0"` with no content moves.
