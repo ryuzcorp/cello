@@ -3,9 +3,9 @@ title: Changelog
 description: What shipped in each Cello release, from v0.6.3-ryuzcorp.4 to v0.6.0.
 ---
 
-## v0.7.0
+## v0.6.1
 
-0.7.0 closes the cheap workerd gaps found by a five-slice review: a Fetch API body-ownership match, the empty-statement SQL error message, a disconnect-transcript re-probe on the current pinned workerd, and a batch of new gate pins (420 to 432 cases, 0 skipped). No configuration keys, stored formats, or wire changes; the engine manifest is re-stamped to `cello_version: "0.6.1"` with no content moves. (Numbered 0.7.0 because `v0.6.1` already exists as a discontinued-upstream tag and can never be released.)
+0.6.1 closes the cheap workerd gaps found by a five-slice review: a Fetch API body-ownership match, the empty-statement SQL error message, a disconnect-transcript re-probe on the current pinned workerd, and a batch of new gate pins (420 to 432 cases, 0 skipped). No configuration keys, stored formats, or wire changes; the engine manifest is re-stamped to `cello_version: "0.6.1"` with no content moves.
 
 ### Behavior changes
 
