@@ -2896,6 +2896,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn pending_repository_refuses_reads_delete_and_create_until_ready() {
+        let _ = crate::asyncrt::shared_test_runtime();
         let temp = tempfile::tempdir().expect("tempdir");
         let service = ArtifactsService::new(
             crate::bucket::Bucket::for_test(),
