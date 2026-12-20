@@ -185,6 +185,14 @@ async fn stream_upload_to_file(
             serde_json::json!({"error":{"code":"BODY_TOO_LARGE","message":"bundle exceeds the upload cap"}}),
         )
     };
+    // A broken frame is a truncated upload, not an oversized one: the
+    // client must repair and resend, not split the push.
+    let truncated = || {
+        (
+            StatusCode::BAD_REQUEST,
+            serde_json::json!({"error":{"code":"INVALID_INPUT","message":"upload body truncated"}}),
+        )
+    };
     if body.size_hint().lower() > MAX_BUNDLE_UPLOAD_BYTES {
         return Err(too_large());
     }
@@ -197,7 +205,7 @@ async fn stream_upload_to_file(
     let mut pinned = Box::pin(body);
     let mut written: u64 = 0;
     while let Some(frame) = pinned.frame().await {
-        let frame = frame.map_err(|_| too_large())?;
+        let frame = frame.map_err(|_| truncated())?;
         if let Some(chunk) = frame.data_ref() {
             written += chunk.len() as u64;
             if written > MAX_BUNDLE_UPLOAD_BYTES {
@@ -680,6 +688,18 @@ impl WebhookConfig {
     }
 }
 
+/// Build the webhook HTTP client. Redirects are disabled: a 307 to another
+/// URL must never carry the signed batch (whose HMAC would still verify
+/// there) — the endpoint answers 2xx at the configured URL or the batch
+/// stays queued.
+fn webhook_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .timeout(git::webhook::DEFAULT_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap_or_else(|error| panic!("webhook client: {error}"))
+}
+
 /// Lifecycle of a repository incarnation, for best-effort events.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RepoEventKind {
@@ -698,7 +718,7 @@ impl RepoEventKind {
 
 /// One ref change, addressed the way a host thinks: namespace plus repo
 /// name, with the incarnation id alongside for correlation.
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 struct RefHookEvent {
     event: &'static str,
     namespace: String,
@@ -802,10 +822,7 @@ impl WebhookPump {
             panic!("{error:#}");
         });
         let config = config?;
-        let client = reqwest::Client::builder()
-            .timeout(git::webhook::DEFAULT_TIMEOUT)
-            .build()
-            .unwrap_or_else(|error| panic!("webhook client: {error}"));
+        let client = webhook_client();
         let pump = Arc::new(Self {
             meta,
             wal,
@@ -944,56 +961,56 @@ impl WebhookPump {
                 .read_log(slug, cursor, Some(to))
                 .await
                 .map_err(|error| format!("read log: {error}"))?;
-            // Entries arrive in sequence order; post them in chunks so one
-            // POST stays small while the cursor still advances per chunk.
-            // A crash between a post and its advance replays the chunk and
-            // the receiver dedupes on `dedupKey`.
+            // Entries arrive in sequence order; post their events in
+            // EVENTS_PER_POST-sized batches so no POST exceeds 64 events,
+            // while the cursor still advances per batch. A crash between a
+            // post and its advance replays the batch and the receiver
+            // dedupes on `dedupKey`.
+            let events: Vec<RefHookEvent> = entries
+                .iter()
+                .flat_map(|entry| derive_events(slug, entry))
+                .map(|event| RefHookEvent {
+                    event: match event.action {
+                        git::events::RefAction::Create => EVENT_REF_CREATED,
+                        git::events::RefAction::Update => EVENT_REF_UPDATED,
+                        git::events::RefAction::Delete => EVENT_REF_DELETED,
+                    },
+                    namespace: namespace.to_string(),
+                    repo: name.clone(),
+                    repo_id: id.to_string(),
+                    ref_name: event.ref_name.clone(),
+                    ref_type: event.ref_type.as_str(),
+                    action: event.action.as_str(),
+                    old_sha: event.old.clone(),
+                    new_sha: event.new.clone(),
+                    seq: event.seq,
+                    dedup_key: dedup_key(slug, event.seq, &event.ref_name),
+                    pusher: event.pusher.clone(),
+                    correlation_id: event.correlation_id.clone(),
+                })
+                .collect();
             let mut last = cursor;
-            for chunk in entries.chunks(EVENTS_PER_POST * 4) {
-                last = chunk.last().map(|entry| entry.seq).unwrap_or(last);
-                let events: Vec<RefHookEvent> = chunk
-                    .iter()
-                    .flat_map(|entry| derive_events(slug, entry))
-                    .map(|event| RefHookEvent {
-                        event: match event.action {
-                            git::events::RefAction::Create => EVENT_REF_CREATED,
-                            git::events::RefAction::Update => EVENT_REF_UPDATED,
-                            git::events::RefAction::Delete => EVENT_REF_DELETED,
-                        },
-                        namespace: namespace.to_string(),
-                        repo: name.clone(),
-                        repo_id: id.to_string(),
-                        ref_name: event.ref_name.clone(),
-                        ref_type: event.ref_type.as_str(),
-                        action: event.action.as_str(),
-                        old_sha: event.old.clone(),
-                        new_sha: event.new.clone(),
-                        seq: event.seq,
-                        dedup_key: dedup_key(slug, event.seq, &event.ref_name),
-                        pusher: event.pusher.clone(),
-                        correlation_id: event.correlation_id.clone(),
-                    })
-                    .collect();
-                if !events.is_empty() {
-                    let batch = RefHookBatch {
-                        delivery: String::new(),
-                        from_seq: cursor,
-                        cursor: last,
-                        events,
-                    };
-                    let mut body = serde_json::to_vec(&batch)
+            for batch_events in events.chunks(EVENTS_PER_POST) {
+                let batch_last = batch_events.last().map(|event| event.seq).unwrap_or(last);
+                let batch = RefHookBatch {
+                    delivery: String::new(),
+                    from_seq: last,
+                    cursor: batch_last,
+                    events: batch_events.to_vec(),
+                };
+                let mut body =
+                    serde_json::to_vec(&batch).map_err(|error| format!("encode batch: {error}"))?;
+                // The delivery id covers the exact posted bytes: stamp
+                // it after serialization, inside the same bytes.
+                let delivery = git::webhook::delivery_id(&body);
+                if let Ok(mut parsed) = serde_json::from_slice::<serde_json::Value>(&body) {
+                    parsed["delivery"] = serde_json::Value::String(delivery);
+                    body = serde_json::to_vec(&parsed)
                         .map_err(|error| format!("encode batch: {error}"))?;
-                    // The delivery id covers the exact posted bytes: stamp
-                    // it after serialization, inside the same bytes.
-                    let delivery = git::webhook::delivery_id(&body);
-                    if let Ok(mut parsed) = serde_json::from_slice::<serde_json::Value>(&body) {
-                        parsed["delivery"] = serde_json::Value::String(delivery);
-                        body = serde_json::to_vec(&parsed)
-                            .map_err(|error| format!("encode batch: {error}"))?;
-                    }
-                    post_batch(&self.client, &self.url, &self.secret, &body).await?;
                 }
-                self.advance_to(slug, last).await?;
+                post_batch(&self.client, &self.url, &self.secret, &body).await?;
+                self.advance_to(slug, batch_last).await?;
+                last = batch_last;
             }
             // `(last, to]` held no entries: burned seqs. Step over them like
             // the bridge does, or the pump would reread the hole forever.
@@ -1158,6 +1175,8 @@ async fn run_worker(pump: Arc<WebhookPump>) {
 
 #[cfg(test)]
 mod tests {
+    // Tests drive real sockets and timers on the ambient executor.
+    #![allow(clippy::disallowed_methods)]
     use super::super::service::parse_max_push_bytes;
     use super::*;
 
@@ -1221,6 +1240,78 @@ mod tests {
         assert!(signature.starts_with("sha256="));
         assert_eq!(signature, git::webhook::sign(b"s3cret", body));
         assert_ne!(signature, git::webhook::sign(b"other", body));
+    }
+
+    /// A 307 to another URL must never carry the batch: the signature is
+    /// over the body alone and would still verify at the target, so the
+    /// client follows nothing and the delivery fails instead.
+    #[tokio::test]
+    async fn webhook_client_does_not_follow_redirects() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        async fn read_body(stream: &mut tokio::net::TcpStream) -> Vec<u8> {
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") {
+                if stream.read_exact(&mut byte).await.is_err() || head.len() > 8192 {
+                    break;
+                }
+                head.push(byte[0]);
+            }
+            let length = String::from_utf8_lossy(&head)
+                .split("\r\n")
+                .find_map(|line| {
+                    line.split_once(':').and_then(|(name, value)| {
+                        name.trim()
+                            .eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse::<usize>().unwrap_or(0))
+                    })
+                })
+                .unwrap_or(0);
+            let mut body = vec![0u8; length.min(1024 * 1024)];
+            let mut read = 0;
+            while read < body.len() {
+                match stream.read(&mut body[read..]).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => read += n,
+                }
+            }
+            body.truncate(read);
+            body
+        }
+
+        // The redirect target: must never see a connection.
+        let target = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind target");
+        let target_url = format!("http://{}/hook", target.local_addr().expect("target addr"));
+        // The configured endpoint: answers 307 to the target.
+        let redirector = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind redirector");
+        let redirector_url = format!(
+            "http://{}/hook",
+            redirector.local_addr().expect("redirector addr")
+        );
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = redirector.accept().await.expect("accept");
+            let _ = read_body(&mut stream).await;
+            let response = format!(
+                "HTTP/1.1 307 Temporary Redirect\r\nlocation: {target_url}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+            );
+            let _ = stream.write_all(response.as_bytes()).await;
+        });
+        let body = br#"{"events":[]}"#;
+        let result = post_batch(&webhook_client(), &redirector_url, b"s3cret", body).await;
+        assert!(result.is_err(), "a 307 is not a delivery");
+        server.await.expect("redirector serves");
+        // The target must have received nothing: no connection arrives.
+        let arrived =
+            tokio::time::timeout(std::time::Duration::from_millis(500), target.accept()).await;
+        assert!(
+            arrived.is_err(),
+            "the batch must not reach the redirect target"
+        );
     }
 
     #[test]

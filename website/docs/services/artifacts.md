@@ -129,7 +129,9 @@ listener** — never on the public one — at
 listener. Responses reuse the binding's camelCase JSON shapes and its
 `{code, message, numericCode}` error codes; statuses are `201` for creates,
 `409` for an existing name or a bundle aimed at a non-empty repository,
-`404` for an unknown repository, and `400` for bad input.
+`404` for an unknown repository, `400` for bad input, and `503`
+(`UNAVAILABLE`) when the node has no Artifacts service (for example a
+bucketless `cello dev`).
 
 - `POST /_cello/artifacts/v1/namespaces/{ns}/repos`
   `{name, description?, readOnly?, defaultBranch?}` — create (`201`).

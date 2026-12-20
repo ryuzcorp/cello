@@ -897,7 +897,7 @@ impl ArtifactsService {
                 },
             )
             .await
-            .map_err(|error| ArtifactsError::internal(format!("bundle import failed: {error}")))?;
+            .map_err(map_bundle_import_error)?;
             return self
                 .repo_info(namespace, name)
                 .await
@@ -2241,6 +2241,24 @@ fn map_git(error: GitError) -> ArtifactsError {
             ArtifactsError::not_found(format!("missing object {oid}"))
         }
         other => ArtifactsError::internal(other.to_string()),
+    }
+}
+
+/// Map a bundle-upload import failure to the host-facing error. An empty
+/// bundle is a bad request; a ref that moved or would not fast-forward
+/// under a concurrent push is the same conflict as pushing into a
+/// non-empty repository (the pre-check already 409s that case, this covers
+/// the race).
+fn map_bundle_import_error(error: git::import::ImportError) -> ArtifactsError {
+    use git::import::ImportError::*;
+    match error {
+        EmptySource => ArtifactsError::invalid_input("bundle has no refs to import"),
+        NotFastForward { refname, .. } | TargetMoved { refname, .. } => {
+            ArtifactsError::already_exists(format!(
+                "repository already has commits at {refname:?}; import-bundle only fills a new or empty repository"
+            ))
+        }
+        other => ArtifactsError::internal(format!("bundle import failed: {other}")),
     }
 }
 
@@ -3901,5 +3919,31 @@ mod tests {
         let repos = service.meta.list("default").await.expect("list");
         assert_eq!(repos.len(), 1);
         assert_eq!(repos[0].name, "demo");
+    }
+
+    #[test]
+    fn bundle_import_errors_map_to_host_statuses() {
+        use git::import::ImportError;
+        let empty = map_bundle_import_error(ImportError::EmptySource);
+        assert_eq!(empty.code, "INVALID_INPUT");
+        for error in [
+            ImportError::NotFastForward {
+                refname: "refs/heads/main".to_string(),
+                old: "a".to_string(),
+                new: "b".to_string(),
+            },
+            ImportError::TargetMoved {
+                refname: "refs/heads/main".to_string(),
+                expected: "a".to_string(),
+                actual: "b".to_string(),
+            },
+        ] {
+            let mapped = map_bundle_import_error(error);
+            assert_eq!(mapped.code, "ALREADY_EXISTS");
+            assert_eq!(
+                super::super::host::error_status(&mapped),
+                axum::http::StatusCode::CONFLICT
+            );
+        }
     }
 }
