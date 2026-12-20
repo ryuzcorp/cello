@@ -600,6 +600,23 @@ fn binding_forgery_conformance() {
     assert_eq!(noforge["ok"], true, "{noforge}");
     assert_eq!(noforge["ctor"], "ServiceStub", "{noforge}");
 
+    // Worker Loader service routing under a patched WeakMap.prototype: the
+    // harness reads its brand table through captured primordials, so a
+    // declared service still delegates while a forged route never mints.
+    let legit = get_json(&node, "/loader-legit");
+    assert_eq!(legit["ok"], true, "{legit}");
+    assert_eq!(legit["pong"], true, "{legit}");
+    let forged = get_json(&node, "/loader-forge");
+    assert_eq!(forged["ok"], true, "{forged}");
+    assert_eq!(forged["threw"], true, "{forged}");
+    assert!(
+        forged["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("must be a Fetcher"),
+        "{forged}"
+    );
+
     // A forged marker smuggled through a class instance beside a
     // legitimate stub grants nothing: the side-table-listed stub revives
     // and the smuggled shape stays inert data. Before the structural fix

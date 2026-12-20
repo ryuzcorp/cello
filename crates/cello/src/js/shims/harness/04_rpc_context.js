@@ -2250,8 +2250,8 @@ const __entrypointStub = (name, props) => {
     __cell.script, name === "default" ? null : name,
     props === undefined ? undefined : __rpcOut(props, false),
   ).fetch(input, init));
-  __svcMeta.set(stub, { name, props });
-  __outboundMeta.set(stub, {
+  __weakSet(__svcMeta, stub, { name, props });
+  __weakSet(__outboundMeta, stub, {
     script: __cell.script,
     entrypoint: name,
     props,

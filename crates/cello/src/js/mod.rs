@@ -9139,6 +9139,9 @@ fn op_svc_rpc(
         return loader_throw(scope, &error);
     }
     let script = args.get(0).to_rust_string_lossy(scope);
+    if let Err(error) = binding_policy::check_service_target(scope, &script) {
+        return loader_throw(scope, &error);
+    }
     let entrypoint = args.get(1).to_rust_string_lossy(scope);
     let path = match serde_json::from_str(&args.get(2).to_rust_string_lossy(scope)) {
         Ok(path) => path,
@@ -9218,6 +9221,9 @@ fn op_svc_call_impl(
         return loader_throw(scope, &error);
     }
     let script = args.get(0).to_rust_string_lossy(scope);
+    if let Err(error) = binding_policy::check_service_target(scope, &script) {
+        return loader_throw(scope, &error);
+    }
     let url = args.get(1).to_rust_string_lossy(scope);
     let method = args.get(2).to_rust_string_lossy(scope);
     let stream_arg = args.get(5);
@@ -9851,9 +9857,17 @@ fn op_loader_load(
             let Some(props) = view_bytes(props_value) else {
                 return loader_throw(scope, "worker loader: env capability props are not bytes");
             };
+            // The route's script crosses from tenant JS (through a
+            // patchable WeakMap brand table); only a service the loading
+            // Worker declared — or its own script — may be delegated to
+            // the loaded child.
+            let route_script = script_value.to_rust_string_lossy(scope);
+            if let Err(error) = binding_policy::check_service_target(scope, &route_script) {
+                return loader_throw(scope, &error);
+            }
             total_size = total_size.saturating_add(props.len());
             routes.push(LoaderEnvRoute {
-                script: script_value.to_rust_string_lossy(scope),
+                script: route_script,
                 entrypoint,
                 props,
             });
@@ -9893,6 +9907,11 @@ fn op_loader_load(
                 )
             }
         };
+        // Same forgery as the env routes: the outbound JSON names a script,
+        // so it must be one the loading Worker declared (or its own).
+        if let Err(error) = binding_policy::check_service_target(scope, &route.script) {
+            return loader_throw(scope, &error);
+        }
         let props = match view_bytes(outbound_props) {
             Some(props) => props,
             None => {

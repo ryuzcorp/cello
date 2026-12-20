@@ -1713,7 +1713,7 @@ __cello.__makeLoader = () => {
           (typeof v !== "object" && typeof v !== "function")) return v;
       const cached = seen.get(v);
       if (cached !== undefined) return cached;
-      const route = __outboundMeta.get(v);
+      const route = __weakGet(__outboundMeta, v);
       if (route !== undefined) {
         const marker = { [__loaderServiceMarker]: envRoutes.length };
         seen.set(v, marker);
@@ -1819,7 +1819,7 @@ __cello.__makeLoader = () => {
       } else if (c.globalOutbound === null) {
         outbound = null;
       } else {
-        const meta = __outboundMeta.get(c.globalOutbound);
+        const meta = __weakGet(__outboundMeta, c.globalOutbound);
         if (meta === undefined)
           throw new TypeError("globalOutbound must be a Fetcher or null.");
         // JSON carries only the host-minted route. Props use V8 structured
@@ -1840,7 +1840,7 @@ __cello.__makeLoader = () => {
       if (!Array.isArray(c.tails))
         throw new TypeError("tails must be an array of Fetchers.");
       tails = c.tails.map((tail) => {
-        if (!__outboundMeta.has(tail))
+        if (!__weakHas(__outboundMeta, tail))
           throw new TypeError("tails must be an array of Fetchers.");
         return tail;
       });
@@ -2140,7 +2140,7 @@ const __makeServiceBinding = __cello.__makeServiceBinding =
       return (name) => __makeNode(session, [String(name)], null);
     return __makeNode(session, [prop], null);
   }});
-  __outboundMeta.set(binding, { script, entrypoint, propsSc });
+  __weakSet(__outboundMeta, binding, { script, entrypoint, propsSc });
   // The interface's own `fetch` reads this, so a Worker that reaches the
   // member through `ServiceStub.prototype` gets the same request as through
   // the binding itself (#259).

@@ -1174,6 +1174,76 @@ export default {
           const proto = Object.getPrototypeOf(env.SB);
           return { ctor: proto.constructor.name };
         }
+        case 'loader-legit': {
+          // A declared service delegated through a Worker Loader, while
+          // WeakMap.prototype is patched: the harness reads its brand
+          // table through captured primordials, so the patched prototype
+          // changes nothing and the delegation works.
+          const realGet = WeakMap.prototype.get;
+          WeakMap.prototype.get = function (k) {
+            return realGet.call(this, k);
+          };
+          try {
+            const child = env.LDR.load({
+              compatibilityDate: '2026-02-12',
+              mainModule: 'm.js',
+              modules: {
+                'm.js': `export default {
+                  async fetch() {
+                    const r = await fetch('https://victim/ping');
+                    return Response.json(await r.json());
+                  }
+                };`,
+              },
+              globalOutbound: env.SB,
+            });
+            const r = await (await child.getEntrypoint().fetch('https://child/')).json();
+            return r;
+          } finally {
+            WeakMap.prototype.get = realGet;
+          }
+        }
+        case 'loader-forge': {
+          // The service-routing forgery: patch WeakMap.prototype.get so a
+          // plain object reads back an attacker-chosen route, then load a
+          // child with that object as globalOutbound. The harness consults
+          // only captured primordials, so the patch never mints a route:
+          // the load rejects with "must be a Fetcher" and no host-side
+          // route to an undeclared script is ever created.
+          const realGet = WeakMap.prototype.get;
+          const fake = {};
+          WeakMap.prototype.get = function (k) {
+            if (k === fake) {
+              return {
+                script: 'bf-no-such-script',
+                entrypoint: 'Admin',
+                propsSc: new Uint8Array(),
+              };
+            }
+            return realGet.call(this, k);
+          };
+          try {
+            const child = env.LDR.load({
+              compatibilityDate: '2026-02-12',
+              mainModule: 'm.js',
+              modules: {
+                'm.js': `export default {
+                  async fetch() { return Response.json({ ok: true }); }
+                };`,
+              },
+              globalOutbound: fake,
+            });
+            const r = await child.getEntrypoint().fetch('https://child/');
+            return { threw: false, status: r.status };
+          } catch (error) {
+            return {
+              threw: true,
+              error: String((error && error.message) || error),
+            };
+          } finally {
+            WeakMap.prototype.get = realGet;
+          }
+        }
         case 'smuggle-store-instance': {
           const idHex = await doIdHex(
             scriptKey(VICTIM_SCRIPT, 'VictimDO'), 'seeded-name',

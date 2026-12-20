@@ -331,6 +331,62 @@ pub(super) fn check_lift(
     check_cell_call(scope, cell, name)
 }
 
+/// Whether `script` is a service this Worker may call: one of its declared
+/// `[[services]]` targets (including the empty-binding internal backends the
+/// runtime co-hosts for `ai`/`send_email`), its own script (the `ctx.exports`
+/// loopback the harness routes without leaving the isolate), or a route a
+/// Worker Loader legitimately minted into this worker's `loader_env`.
+/// The harness brand table (`__outboundMeta`) is tenant-patchable, so this
+/// host-side check is what keeps a forged route from reaching another
+/// script or entrypoint with attacker-chosen props.
+/// The pure allow-list behind [`check_service_target`]: the own script, a
+/// declared `[[services]]` target, or a Loader-minted route.
+fn service_target_allowed(config: &WorkerConfig, script: &str) -> bool {
+    if script == config.script_name {
+        return true;
+    }
+    if config
+        .services
+        .iter()
+        .any(|(_, target, _)| target == script)
+    {
+        return true;
+    }
+    config
+        .loader_env
+        .as_ref()
+        .is_some_and(|env| env.routes.iter().any(|route| route.script == script))
+}
+
+pub(super) fn check_service_target(scope: &mut v8::PinScope, script: &str) -> Result<(), String> {
+    let Some(config) = caller_config(scope) else {
+        return Err("this Worker has no declared bindings".to_string());
+    };
+    if service_target_allowed(&config, script) {
+        return Ok(());
+    }
+    Err(format!("service {script:?} is not bound in this Worker"))
+}
+
+/// Whether `bucket` is an R2 bucket this Worker declared: the binding name
+/// is the harness's, but the bucket identity it resolves to is host config,
+/// so a forged bucket name is refused here rather than at the store.
+/// The pure allow-list behind [`check_r2_bucket`]: a declared `r2_buckets`
+/// identity.
+fn r2_bucket_allowed(config: &WorkerConfig, bucket: &str) -> bool {
+    config.r2_bindings.iter().any(|(_, bound)| bound == bucket)
+}
+
+pub(super) fn check_r2_bucket(scope: &mut v8::PinScope, bucket: &str) -> Result<(), String> {
+    let Some(config) = caller_config(scope) else {
+        return Err("this Worker has no declared bindings".to_string());
+    };
+    if r2_bucket_allowed(&config, bucket) {
+        return Ok(());
+    }
+    Err(format!("R2 bucket {bucket:?} is not bound in this Worker"))
+}
+
 /// Whether `cell` is in this isolate's received-stub grant set: a pinned
 /// deployment edge or a scope with at least one live revived stub.
 fn granted_cell_scope(scope: &mut v8::PinScope, cell: &str) -> bool {
@@ -477,6 +533,71 @@ pub(super) fn require_executing_cell(scope: &mut v8::PinScope, cell: &str) -> Re
 #[cfg(test)]
 mod tests {
     use super::parse_script_namespace_key;
+    use super::{r2_bucket_allowed, service_target_allowed, WorkerConfig};
+    use crate::js::WorkerConfigOptions;
+
+    fn target_test_config() -> WorkerConfig {
+        WorkerConfig::new(WorkerConfigOptions {
+            src: String::new(),
+            script_name: "caller".to_string(),
+            do_classes: Vec::new(),
+            bindings: Vec::new(),
+            r2_bindings: vec![("OWN_R2".to_string(), "caller-r2".to_string())],
+            d1_bindings: Vec::new(),
+            kv_bindings: Vec::new(),
+            artifacts_bindings: Vec::new(),
+            queue_bindings: Vec::new(),
+            queue_consumers: Vec::new(),
+            workflow_bindings: Vec::new(),
+            ai_binding: None,
+            send_email_bindings: Vec::new(),
+            version_metadata: None,
+            oidc_tokens: Vec::new(),
+            federated_credentials: Vec::new(),
+            version: String::new(),
+            invocation_limits: None,
+            vars: Vec::new(),
+            node: String::new(),
+            modules: Vec::new(),
+            compat: Default::default(),
+        })
+        .with_services(vec![
+            ("SB".to_string(), "victim".to_string(), None),
+            ("".to_string(), "ai-backend".to_string(), None),
+        ])
+    }
+
+    #[test]
+    fn service_target_allows_declared_own_and_loader_routes() {
+        let config = target_test_config();
+        assert!(service_target_allowed(&config, "caller"));
+        assert!(service_target_allowed(&config, "victim"));
+        assert!(service_target_allowed(&config, "ai-backend"));
+        assert!(!service_target_allowed(&config, "bf-no-such-script"));
+        assert!(!service_target_allowed(&config, ""));
+        assert!(!service_target_allowed(&config, "CALLER"));
+        // A route the loader legitimately minted into this worker delegates
+        // like a declared service; anything else stays refused.
+        let loaded = target_test_config().with_loader_env(Some(crate::js::LoaderEnv {
+            bytes: Vec::new(),
+            routes: vec![crate::js::LoaderEnvRoute {
+                script: "delegated".to_string(),
+                entrypoint: None,
+                props: Vec::new(),
+            }],
+        }));
+        assert!(service_target_allowed(&loaded, "delegated"));
+        assert!(!service_target_allowed(&loaded, "bf-no-such-script"));
+    }
+
+    #[test]
+    fn r2_bucket_allows_only_declared_identities() {
+        let config = target_test_config();
+        assert!(r2_bucket_allowed(&config, "caller-r2"));
+        assert!(!r2_bucket_allowed(&config, "victim-r2"));
+        assert!(!r2_bucket_allowed(&config, "OWN_R2"));
+        assert!(!r2_bucket_allowed(&config, ""));
+    }
 
     #[test]
     fn script_namespace_key_round_trip() {
