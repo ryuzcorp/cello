@@ -41,6 +41,7 @@ pub(crate) struct Deployed {
     location: String,
     dry_run: bool,
     staged: bool,
+    oidc: Option<OidcIdentity>,
 }
 
 impl Record for Deployed {
@@ -51,6 +52,11 @@ impl Record for Deployed {
             "location": self.location,
             "dry_run": self.dry_run,
             "staged": self.staged,
+            "oidc": self
+                .oidc
+                .as_ref()
+                .map(OidcIdentity::json)
+                .unwrap_or(serde_json::Value::Null),
         })
     }
 
@@ -910,10 +916,35 @@ pub(crate) fn resolve_storage_location(
         .unwrap_or_else(|| "us-east-1".to_string())
 }
 
-/// Print the issuer and subject for Workers that declare OIDC bindings,
-/// mirroring Cloudflare's deploy output. A bucketless dry run has no stable
-/// fleet account id, so it reports nothing rather than inventing one.
-fn report_oidc_identity(built: &deploy::Built, store: Option<&Bucket>) -> anyhow::Result<()> {
+/// The OIDC workload identity of one deployed Worker: the issuer URL a host
+/// platform records for trust policies, and the `sub` claim the fleet's
+/// tokens carry. `issuer` is set when the deployment declares
+/// `oidc_tokens`, `federated_issuer` when it declares
+/// `federated_credentials`; each is null when its binding is absent or the
+/// deploy environment names no public origin. `None` means the deployment
+/// declares no OIDC binding, or a bucketless dry run with no explicit
+/// account id — there is nothing stable to report, so nothing is invented.
+#[derive(Clone)]
+pub(crate) struct OidcIdentity {
+    issuer: Option<String>,
+    federated_issuer: Option<String>,
+    subject: String,
+}
+
+impl OidcIdentity {
+    fn json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "issuer": self.issuer,
+            "federated_issuer": self.federated_issuer,
+            "subject": self.subject,
+        })
+    }
+}
+
+fn oidc_identity(
+    built: &deploy::Built,
+    store: Option<&Bucket>,
+) -> anyhow::Result<Option<OidcIdentity>> {
     let mut uses_oidc_tokens = false;
     let mut uses_federated = false;
     if let Some(bindings) = built
@@ -931,35 +962,51 @@ fn report_oidc_identity(built: &deploy::Built, store: Option<&Bucket>) -> anyhow
         }
     }
     if !uses_oidc_tokens && !uses_federated {
-        return Ok(());
+        return Ok(None);
     }
     let account_id = match store {
         Some(store) => crate::oidc::account_id_for_bucket(store)?,
         None => match crate::oidc::explicit_account_id()? {
             Some(account_id) => account_id,
-            None => return Ok(()),
+            None => return Ok(None),
         },
     };
     let subject = format!(
         "worker:{}",
         crate::oidc::worker_id_for(&account_id, &built.script_name)
     );
+    let issuer = crate::oidc::deploy_issuer(&account_id)?;
+    Ok(Some(OidcIdentity {
+        issuer: uses_oidc_tokens.then(|| issuer.clone()).flatten(),
+        federated_issuer: uses_federated
+            .then(|| issuer.map(|issuer| format!("{issuer}/federated")))
+            .flatten(),
+        subject,
+    }))
+}
+
+/// Print the issuer and subject for Workers that declare OIDC bindings,
+/// mirroring Cloudflare's deploy output.
+fn report_oidc_identity(identity: Option<&OidcIdentity>) {
+    let Some(identity) = identity else {
+        return;
+    };
     note!("OIDC identity for this Worker:");
-    match crate::oidc::deploy_issuer(&account_id)? {
-        Some(issuer) => {
-            if uses_oidc_tokens {
-                note!("  Issuer (oidc_tokens):            {issuer}");
-            }
-            if uses_federated {
-                note!("  Issuer (federated_credentials):  {issuer}/federated");
-            }
-        }
-        None => note!(
+    match (&identity.issuer, &identity.federated_issuer) {
+        (None, None) => note!(
             "  Issuer:  (set CELLO_PUBLIC_URL or CELLO_OIDC_ISSUER so nodes publish the issuer URL)"
         ),
+        _ => {
+            if let Some(issuer) = &identity.issuer {
+                note!("  Issuer (oidc_tokens):            {issuer}");
+            }
+            if let Some(federated) = &identity.federated_issuer {
+                note!("  Issuer (federated_credentials):  {federated}");
+            }
+        }
     }
+    let subject = &identity.subject;
     note!("  Subject: {subject}");
-    Ok(())
 }
 
 pub async fn run_deploy(arguments: Vec<String>) -> anyhow::Result<()> {
@@ -1001,7 +1048,8 @@ pub async fn run_deploy(arguments: Vec<String>) -> anyhow::Result<()> {
     }
     let built = deploy::build_from_snapshot(&options, &snapshot)?;
     built.report();
-    report_oidc_identity(&built, store.as_ref())?;
+    let oidc = oidc_identity(&built, store.as_ref())?;
+    report_oidc_identity(oidc.as_ref());
     // A local file, before anything reaches the bucket: a bad path fails the
     // deploy without publishing, and dry runs emit the map too.
     deploy::write_sourcemap(&options, &built)?;
@@ -1017,6 +1065,7 @@ pub async fn run_deploy(arguments: Vec<String>) -> anyhow::Result<()> {
             location: String::new(),
             dry_run: true,
             staged: false,
+            oidc: oidc.clone(),
         })?;
         return out.finish();
     }
@@ -1051,6 +1100,7 @@ pub async fn run_deploy(arguments: Vec<String>) -> anyhow::Result<()> {
         location,
         dry_run: false,
         staged: options.no_activate,
+        oidc: oidc.clone(),
     })?;
     if options.no_activate {
         note!(

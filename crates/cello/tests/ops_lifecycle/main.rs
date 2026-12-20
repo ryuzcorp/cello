@@ -5,6 +5,7 @@
 mod common;
 
 mod compat_flags_boot_conformance;
+mod deploy_oidc_json;
 mod deploy_secrets_conformance;
 mod disk_full_conformance;
 mod drain_outcome_conformance;

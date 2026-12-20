@@ -36,9 +36,11 @@ Workers binding. No Worker-observable changes (no engine-manifest gate).
   the internal host API, Artifacts smart-HTTP, and OIDC without a Worker
   deployment: it joins the bucket and serves instead of idling on the
   deployment pointer. For dedicated storage nodes driven by a host.
+
 ### Operator HTTP data-plane API
 
 - **New `/_cello/admin/v1` operator surface.** The internal listener (same operator-token gate as every other internal route; not served publicly) now exposes what `cello d1|kv|r2|cell` do: D1 `query`/`execute`/`batch`/`schema`/`export`/`size`/`migrations pending+apply`, KV `get`/`put`/`delete`/`list`/`info`/`bulk-put`/`bulk-delete`, R2 `get` (streamed)/`head`/`put` (streamed, ingress-capped)/`delete`/`list`, and a `cells` listing. D1/KV dispatch to the owning cell with the operator-ingress marker; R2 and cells read the fleet store. Cell replies pass through verbatim. The CLIs were refactored onto the same payload builders, so the two callers cannot disagree about the protocol. No stored formats, engine manifest, or wire protocols change.
+- **`cello deploy --json` reports the OIDC workload identity.** The deployment row carries an `oidc` object (`issuer`, `federated_issuer`, `subject`) when the deployment declares `oidc_tokens` or `federated_credentials` — `null` otherwise — computed from the same values the deploy report prints, so a host platform can record the identity without re-deriving it.
 
 ## v0.7.0
 
