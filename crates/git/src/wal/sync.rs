@@ -11,22 +11,28 @@ use crate::wal::{get_to_file, tmp_for};
 use super::Wal;
 
 impl<C: ManifestCodec> Wal<C> {
+    /// Whether the mirror holds any refs. A manifest-less mirror with
+    /// refs is a deleted incarnation (refuse and purge); a manifest-less
+    /// mirror with none is fresh (advertise empty, allow the creating
+    /// push). HEAD alone proves nothing: advertisement and init create it.
+    async fn mirror_is_populated(&self, bare: &Path) -> Result<bool, WalError> {
+        if !bare.join("HEAD").exists() {
+            return Ok(false);
+        }
+        let refs = git::snapshot_refs(bare, &self.config.extra_ref_prefixes).await?;
+        Ok(!refs.refs.is_empty())
+    }
+
     /// The mirror, rebuilt from the manifest when missing or stale.
     pub async fn ensure_synced(&self, slug: &str) -> Result<PathBuf, WalError> {
         git::validate_slug(slug)?;
         let bare = self.mirror_path(slug);
-        if self.load_manifest(slug).await?.is_none() {
-            // No manifest and a mirror with content means the incarnation
-            // was deleted: purge the orphan and refuse, so a stale mirror
-            // is never served. No mirror (or an empty one) falls through
-            // to the empty advertisement below.
-            if bare.join("HEAD").exists() {
-                let _guard = self.lock(slug).await;
-                if self.load_manifest(slug).await?.is_none() && bare.join("HEAD").exists() {
-                    let _ = std::fs::remove_dir_all(&bare);
-                    self.sync.forget(slug).await;
-                    return Err(WalError::NotFound(format!("repository {slug:?} not found")));
-                }
+        if self.load_manifest(slug).await?.is_none() && self.mirror_is_populated(&bare).await? {
+            let _guard = self.lock(slug).await;
+            if self.load_manifest(slug).await?.is_none() && self.mirror_is_populated(&bare).await? {
+                let _ = std::fs::remove_dir_all(&bare);
+                self.sync.forget(slug).await;
+                return Err(WalError::NotFound(format!("repository {slug:?} not found")));
             }
         }
         if !bare.join("HEAD").exists() {
@@ -43,7 +49,7 @@ impl<C: ManifestCodec> Wal<C> {
     pub async fn ensure_synced_locked(&self, slug: &str) -> Result<PathBuf, WalError> {
         git::validate_slug(slug)?;
         let bare = self.mirror_path(slug);
-        if self.load_manifest(slug).await?.is_none() && bare.join("HEAD").exists() {
+        if self.load_manifest(slug).await?.is_none() && self.mirror_is_populated(&bare).await? {
             let _ = std::fs::remove_dir_all(&bare);
             self.sync.forget(slug).await;
             return Err(WalError::NotFound(format!("repository {slug:?} not found")));
@@ -79,12 +85,14 @@ impl<C: ManifestCodec> Wal<C> {
         // advertise it empty as before.
         let (seq, state) = match &manifest {
             Some(manifest) => (self.codec.seq(manifest), self.codec.state(manifest)),
-            None if bare.join("HEAD").exists() => {
-                let _ = std::fs::remove_dir_all(&bare);
-                self.sync.forget(slug).await;
-                return Err(WalError::NotFound(format!("repository {slug:?} not found")));
+            None => {
+                if self.mirror_is_populated(&bare).await? {
+                    let _ = std::fs::remove_dir_all(&bare);
+                    self.sync.forget(slug).await;
+                    return Err(WalError::NotFound(format!("repository {slug:?} not found")));
+                }
+                (0, crate::manifest::ManifestState::default())
             }
-            None => (0, crate::manifest::ManifestState::default()),
         };
         let expected: BTreeMap<String, String> = state
             .refs

@@ -306,14 +306,25 @@ async fn record_push_requires_a_manifest_and_caps_total_refs() {
     let manifest = wal.read_manifest("demo").await.unwrap().unwrap();
     assert_eq!(manifest.refs.len(), 1);
 
-    // A push racing a delete finds no manifest: refused, never recreated.
-    wal.purge("demo").await.unwrap();
+    // A push whose pre-state already held refs but whose record is gone
+    // races a delete: refused, never resurrected.
+    store.delete(&wal.manifest_key("demo"), None).await.unwrap();
     let error = wal
-        .record_push_locked("demo", &RefSnapshot::default(), None)
+        .record_push_locked("demo", &before, None)
         .await
         .unwrap_err();
     assert!(matches!(error, WalError::NotFound(_)), "{error}");
     assert!(wal.load_manifest("demo").await.unwrap().is_none());
+
+    // A fully purged repo with an empty pre-state is a fresh push: it
+    // recreates the record (the Cello hooks and handler refuse deleted
+    // names before this layer is reached).
+    wal.purge("demo").await.unwrap();
+    wal.ensure_synced_locked("demo").await.unwrap();
+    wal.record_push_locked("demo", &RefSnapshot::default(), None)
+        .await
+        .unwrap();
+    assert!(wal.load_manifest("demo").await.unwrap().is_some());
 }
 
 #[tokio::test]

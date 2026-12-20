@@ -828,10 +828,45 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn push_into_a_deleted_repo_is_not_found() {
+    async fn push_into_a_manifestless_mirror_with_refs_is_not_found() {
+        // The record is gone but its refs remain (a delete that reached the
+        // manifest first, or a lost manifest): the push fails instead of
+        // resurrecting the incarnation. A manifest-less mirror with no refs
+        // is a fresh push, which the endpoint creates (see http_namespaced).
         let (state, _dir) = state(AllowAll);
         state.wal().init_repo("demo").await.unwrap();
-        state.wal().purge("demo").await.unwrap();
+        let bare = state.wal().mirror_path("demo");
+        let git_dir = format!("--git-dir={}", bare.display());
+        let tree_out = crate::git::run_git_stdin(
+            &[&git_dir, "mktree"],
+            bytes::Bytes::from_static(b""),
+            &[],
+            crate::git::QUICK_TIMEOUT,
+        )
+        .await
+        .unwrap();
+        let tree = String::from_utf8(tree_out).unwrap();
+        let out = crate::git::run_git(
+            &[&git_dir, "commit-tree", tree.trim(), "-m", "seed"],
+            &[
+                ("GIT_AUTHOR_NAME", "t"),
+                ("GIT_AUTHOR_EMAIL", "t@t"),
+                ("GIT_COMMITTER_NAME", "t"),
+                ("GIT_COMMITTER_EMAIL", "t@t"),
+            ],
+            crate::git::QUICK_TIMEOUT,
+        )
+        .await
+        .unwrap();
+        let sha = out;
+        crate::git::set_ref(&bare, "refs/heads/main", Some(sha.trim()))
+            .await
+            .unwrap();
+        state
+            .store
+            .delete(&state.wal().manifest_key("demo"), None)
+            .await
+            .unwrap();
         let response = router(state)
             .oneshot(
                 Request::builder()

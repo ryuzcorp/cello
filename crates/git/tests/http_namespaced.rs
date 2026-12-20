@@ -114,10 +114,13 @@ async fn namespaced_repository_pushes_and_clones() {
         "# namespaced\n"
     );
 
-    // A flat slug remains a distinct repository.
+    // A fresh instance (empty store, untouched disk) still answers.
+    // Note this uses a separate directory: a populated mirror with no
+    // record is a deleted incarnation and is refused, not served.
+    let fresh = tempfile::tempdir().unwrap();
     let response = router(Arc::new(GitHttp::new(
         Arc::new(MemoryStore::new()),
-        config(dir.path()),
+        config(fresh.path()),
         Arc::new(RefsCodec),
         AllowAll,
     )))

@@ -17,7 +17,6 @@ use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 
 use crate::config::{ObjectFormat, StorageMode};
-use crate::error::WalError;
 use crate::git::ingest::{ingest_pack, IngestOptions};
 use crate::git::protocol::pkt_line;
 use crate::git::receive::{parse_receive, ReceiveRequest};
@@ -73,13 +72,10 @@ where
             role.as_str()
         ));
     }
-    // Pushes never create a repository: only init/import write the first
-    // manifest, so a push racing a delete fails instead of resurrecting it.
-    match state.wal().read_manifest(&slug).await {
-        Ok(None) => return super::wal_response(WalError::NotFound(slug.clone())),
-        Ok(Some(_)) => {}
-        Err(error) => return super::wal_response(error),
-    }
+    // A push to a deleted incarnation fails in `ensure_synced_locked`
+    // below (a manifest-less mirror that already holds refs is purged and
+    // refused); a manifest-less push to an empty mirror is a fresh push,
+    // which the WAL commit creates.
     let body = match super::limits::read_body(
         &headers,
         body,

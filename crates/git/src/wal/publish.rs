@@ -445,13 +445,17 @@ impl<C: ManifestCodec> Wal<C> {
         pack: Option<IngestedPack>,
     ) -> Result<RecordOutcome, WalError> {
         git::validate_slug(slug)?;
-        // The manifest is the repository's existence. Only init/import write
-        // the first one, so a push that finds none (for example one in flight
-        // while the repo is deleted) fails instead of resurrecting it.
-        if self.load_manifest(slug).await?.is_none() {
+        let bare = self.mirror_path(slug);
+        // The manifest is the repository's existence record. `before` is
+        // the pre-push snapshot, so a push that finds no record but a
+        // non-empty `before` is racing a delete (or lost its record under
+        // a populated mirror): refuse instead of resurrecting the
+        // incarnation. An empty `before` is a fresh push, which ensures
+        // the empty manifest below.
+        let before_refs = self.config.filter_refs(before.refs.clone());
+        if self.load_manifest(slug).await?.is_none() && !before_refs.is_empty() {
             return Err(WalError::NotFound(slug.to_string()));
         }
-        let bare = self.mirror_path(slug);
         if !bare.join("HEAD").exists() {
             return Err(WalError::Corrupt(format!(
                 "receive-pack ran without a synced mirror for {slug}"
@@ -460,6 +464,7 @@ impl<C: ManifestCodec> Wal<C> {
         let accepted = self.snapshot(&bare).await?;
         let before_refs = self.config.filter_refs(before.refs.clone());
         let txns = log::classify_txns(&before_refs, &accepted.refs);
+        self.ensure_repo_locked(slug).await?;
         if txns.is_empty() && pack.is_none() {
             let seq = self
                 .read_manifest(slug)
