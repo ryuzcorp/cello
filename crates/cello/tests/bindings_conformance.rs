@@ -442,6 +442,15 @@ fn ai_email_metadata_and_subrequest_bindings() {
         "jwks failed: {jwks_head}"
     );
     let jwks: Value = serde_json::from_str(jwks_body).expect("jwks JSON");
+    let keys = jwks["keys"].as_array().expect("JWKS keys array");
+    assert!(
+        keys.iter().any(|key| key["alg"] == "ES256"),
+        "JWKS should publish ES256 at startup"
+    );
+    assert!(
+        keys.iter().any(|key| key["alg"] == "RS256"),
+        "JWKS should publish RS256 before any RS256 token is issued"
+    );
     assert_eq!(jwks["keys"][0]["kty"], "EC");
     assert_eq!(jwks["keys"][0]["alg"], "ES256");
     assert_eq!(jwks["keys"][0]["crv"], "P-256");

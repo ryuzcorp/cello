@@ -11,6 +11,16 @@
 
 use super::*;
 
+/// Clear any cancellation marks published for this direct op on every exit,
+/// including early errors and cancellation during credential preparation.
+struct RequestCancellationCleanup(RequestId);
+
+impl Drop for RequestCancellationCleanup {
+    fn drop(&mut self) {
+        super::clear_request_cancellation(self.0);
+    }
+}
+
 /// An opaque error reference for failures whose details stay host-side (such
 /// as provider credentials or signing key material). One random 8-byte token
 /// lets an operator join the guest-visible error to the host log.
@@ -154,7 +164,7 @@ pub(super) fn op_oidc_federated_fetch(
     let gate = egress_gate_request(&context, cello_logic::Channel::Fetch);
     // Shares the cancel registry, id encoding and `__do_call_cancel` op with
     // ordinary fetches, so background expiry and shutdown stop this call too.
-    let (request_id, cancel, cancel_guard) = {
+    let (request_id, mut cancel, cancel_guard) = {
         let request_id = next_do_request_id();
         let (cancel_sender, cancel_receiver) = tokio::sync::oneshot::channel();
         do_call_cancels()
@@ -170,10 +180,13 @@ pub(super) fn op_oidc_federated_fetch(
         )
     };
     let stream_service = http_stream_service();
+    let cancellation_cleanup = RequestCancellationCleanup(request_id);
     let id = asyncrt::enqueue(async move {
         // Held, not disarmed: every early return below removes the registry
-        // entry as the guard drops.
+        // entry as the guard drops. The cancellation cleanup is captured by
+        // the future so even an unpolled drop clears its marks.
         let _cancel_guard = cancel_guard;
+        let _cancellation_cleanup = cancellation_cleanup;
         await_egress_gate(gate).await?;
         // Judge the destination before anything leaves the process.
         if let Err(refusal) = crate::egress::check_fetch_url(&egress_policy, &url).await {
@@ -203,9 +216,21 @@ pub(super) fn op_oidc_federated_fetch(
             headers: &headers,
             has_body,
         };
-        let prepared = service
-            .authorize_federated(&client, &binding, &identity, &request)
-            .await?;
+        let (prepared, torn_down) = crate::asyncrt::select_biased! {
+            "a cancel that is ready wins a tie during credential preparation, \
+             so an aborted request stops further provider exchanges";
+            _ = &mut cancel => (None, !take_explicit_abort(request_id)),
+            result = service.authorize_federated(&client, &binding, &identity, &request) => {
+                (Some(result), false)
+            }
+        };
+        if torn_down {
+            return Ok(asyncrt::OpOut::Dropped);
+        }
+        let Some(prepared) = prepared else {
+            return Err("fetch: the request was aborted".to_string());
+        };
+        let prepared = prepared?;
         let crate::oidc::PreparedFederated {
             url: signed_url,
             headers: signed_headers,
@@ -272,7 +297,7 @@ pub(super) fn op_oidc_federated_fetch(
              hands back a response and never leaves a body stream nobody reads";
             // Consume the explicit mark here, not just peek it: a direct
             // call has no callee entry to take it.
-            _ = cancel => (None, !take_explicit_abort(request_id)),
+            _ = &mut cancel => (None, !take_explicit_abort(request_id)),
             result = send => (Some(result), false),
         };
         // Swallow a teardown published for this call so it cannot leak.
