@@ -257,6 +257,13 @@ impl AssetResolver {
                 continue;
             };
             let destination = substitute(&rule.destination, &captures);
+            // A captured tab/CR/LF (or any smuggled `//`) would turn a
+            // same-origin redirect rule into an off-site one once the
+            // browser strips those bytes: skip the rule instead of
+            // emitting the `Location`.
+            if is_open_redirect_destination(&destination) {
+                continue;
+            }
             if rule.status == 200 {
                 let boundary = destination.find(['?', '#']).unwrap_or(destination.len());
                 let destination_path = &destination[..boundary];
@@ -1437,12 +1444,32 @@ fn validate_index(index: &AssetIndex, reference: &AssetManifestRef) -> anyhow::R
     Ok(())
 }
 
+/// A redirect destination that escapes the origin: browsers delete ASCII
+/// tab, CR and LF anywhere in a URL before parsing it, so a destination
+/// that starts with `//` (or `/\`, which browsers also read as `//`) once
+/// those bytes are removed is a protocol-relative open redirect off-site.
+fn is_open_redirect_destination(destination: &str) -> bool {
+    let stripped: String = destination
+        .chars()
+        .filter(|c| !matches!(c, '\t' | '\r' | '\n'))
+        .collect();
+    stripped.starts_with("//") || stripped.starts_with("/\\")
+}
+
 fn decode_path(path: &str) -> Option<String> {
     if !path.starts_with('/') || path.contains('\\') || path.contains('\0') {
         return None;
     }
     let decoded = percent_decode_str(path).decode_utf8().ok()?.into_owned();
     if decoded.contains('\\') || decoded.contains('\0') {
+        return None;
+    }
+    // Control bytes never name an asset: a percent-encoded tab in a splat
+    // rule's capture would otherwise paste a raw tab into the `Location`
+    // header, and browsers delete tabs before parsing the URL, turning
+    // `/:splat` destinations such as `/en/* -> /:splat` into `//evil.com`
+    // open redirects.
+    if decoded.chars().any(|c| c.is_ascii_control()) {
         return None;
     }
     // A single trailing slash is the canonical directory form -- it is what
@@ -1527,5 +1554,35 @@ mod route_tests {
         assert_eq!(decode_path("/sub//"), None);
         assert_eq!(decode_path("//"), None);
         assert_eq!(decode_path("/sub/../index.html"), None);
+    }
+
+    /// A percent-encoded tab (or any other C0 byte) in the path never
+    /// decodes: a splat capture of `/en/%09/evil.com` would otherwise
+    /// paste a raw tab into a `/:splat` redirect's `Location`, and
+    /// browsers delete tabs before parsing, landing the client on
+    /// `//evil.com`.
+    #[test]
+    fn decode_path_rejects_ascii_control_characters() {
+        assert_eq!(decode_path("/en/%09/evil.com"), None);
+        assert_eq!(decode_path("/en/%0d%0a/evil.com"), None);
+        assert_eq!(decode_path("/en/%7F/evil.com"), None);
+        assert_eq!(decode_path("/en/hello"), Some("/en/hello".to_string()));
+    }
+
+    /// Even with a decoded control byte somehow in a capture, the
+    /// substituted destination must not parse as protocol-relative once
+    /// the browser strips tab/CR/LF.
+    #[test]
+    fn redirect_destinations_cannot_smuggle_protocol_relative_urls() {
+        assert!(is_open_redirect_destination("/\t/evil.com"));
+        assert!(is_open_redirect_destination(
+            "/%09/evil.com".replace("%09", "\t").as_str()
+        ));
+        assert!(is_open_redirect_destination("//evil.com"));
+        assert!(is_open_redirect_destination("/\u{0d}\u{0a}/evil.com"));
+        assert!(is_open_redirect_destination("/\\/evil.com"));
+        assert!(!is_open_redirect_destination("/:splat"));
+        assert!(!is_open_redirect_destination("/en/foo"));
+        assert!(!is_open_redirect_destination("/single\t-tab"));
     }
 }
