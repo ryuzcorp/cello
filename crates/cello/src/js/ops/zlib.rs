@@ -17,14 +17,99 @@
 //! process.
 use super::*;
 
+/// Largest output one decompression call may produce: 32 MiB.
+///
+/// A deflate bomb turns kilobytes of input into gigabytes of output, and
+/// that output is native memory V8 neither sees nor bounds until the
+/// backing-store budget charges it on return. 32 MiB is the decompression
+/// output the isolate's external budget already reserves room for alongside
+/// a copy (`array_buffer_budget.rs`); a bomb past it is refused with a
+/// `RangeError` instead of growing the process. A caller-supplied
+/// `maxOutputLength` (node:zlib) can only lower this ceiling, never raise
+/// it. Encoders need no cap: their output is bounded by their input, which
+/// already arrived through the budget.
+pub(super) const MAX_DECOMPRESSED_BYTES: usize = 32 * 1024 * 1024;
+
+/// One decompression call refused for exceeding its output ceiling.
+#[derive(Debug)]
+struct OutputLimitExceeded {
+    limit: usize,
+}
+
+impl std::fmt::Display for OutputLimitExceeded {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "decompression output exceeded the limit of {} bytes \
+             (see the maxOutputLength option)",
+            self.limit
+        )
+    }
+}
+
+impl std::error::Error for OutputLimitExceeded {}
+
+/// The ceiling for one decompression call: the host cap, the isolate's
+/// remaining external budget, or a caller-supplied `maxOutputLength`,
+/// whichever is smallest. The budget half matters because the output is
+/// native memory until the return path charges it: an isolate already
+/// holding most of its budget decodes less, and what it cannot pay for at
+/// return it is refused up front rather than after allocating.
+fn decode_limit(scope: &mut v8::PinScope, requested: Option<usize>) -> usize {
+    let remaining = super::backing_store_budget(scope)
+        .map(|budget| budget.cap().saturating_sub(budget.used()))
+        .unwrap_or(MAX_DECOMPRESSED_BYTES);
+    requested
+        .map_or(remaining, |max| max.min(remaining))
+        .min(MAX_DECOMPRESSED_BYTES)
+}
+
+/// Reads at most `limit + 1` bytes out of a one-shot decoder: a bomb past
+/// the limit stops after one byte over instead of filling memory, and the
+/// caller turns the overshoot into [`OutputLimitExceeded`].
+fn read_capped<R: std::io::Read>(decoder: R, limit: usize) -> Result<Vec<u8>> {
+    use std::io::Read as _;
+    let mut out = Vec::new();
+    decoder.take(limit as u64 + 1).read_to_end(&mut out)?;
+    if out.len() > limit {
+        return Err(OutputLimitExceeded { limit }.into());
+    }
+    Ok(out)
+}
+
 pub(super) fn op_zlib(
     scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
-    rv: v8::ReturnValue<v8::Value>,
+    mut rv: v8::ReturnValue<v8::Value>,
 ) {
-    use std::io::{Read, Write};
+    use std::io::Write;
     let mode = args.get(0).to_rust_string_lossy(scope);
     let bytes = view_bytes(args.get(1)).unwrap_or_default();
+    // node:zlib's `maxOutputLength`, threaded through by the sync shims.
+    // Absent (or null) means the host ceiling; a non-negative integer
+    // lowers it. Anything else is a caller bug, refused the way Node
+    // refuses a bad option rather than silently ignored.
+    let requested = {
+        let option = args.get(2);
+        if option.is_undefined() || option.is_null() {
+            None
+        } else if let Some(n) = option.number_value(scope) {
+            if !n.is_finite() || n < 0.0 || n.fract() != 0.0 {
+                let message =
+                    v8::String::new(scope, "maxOutputLength must be a non-negative integer")
+                        .unwrap();
+                scope.throw_exception(v8::Exception::range_error(scope, message));
+                return;
+            }
+            Some(n as usize)
+        } else {
+            let message =
+                v8::String::new(scope, "maxOutputLength must be a non-negative integer").unwrap();
+            scope.throw_exception(v8::Exception::type_error(scope, message));
+            return;
+        }
+    };
+    let limit = decode_limit(scope, requested);
     let result = (|| -> Result<Vec<u8>> {
         match mode.as_str() {
             "gzip" => {
@@ -35,10 +120,8 @@ pub(super) fn op_zlib(
                 Ok(encoder.finish()?)
             }
             "gunzip" => {
-                let mut decoder = flate2::read::GzDecoder::new(bytes.as_slice());
-                let mut out = Vec::new();
-                decoder.read_to_end(&mut out)?;
-                Ok(out)
+                let decoder = flate2::read::GzDecoder::new(bytes.as_slice());
+                read_capped(decoder, limit)
             }
             "deflate" => {
                 let mut encoder = ZlibFramed::new(ZlibStream::LEVEL);
@@ -46,10 +129,8 @@ pub(super) fn op_zlib(
                 Ok(encoder.finish()?)
             }
             "inflate" => {
-                let mut decoder = flate2::read::ZlibDecoder::new(bytes.as_slice());
-                let mut out = Vec::new();
-                decoder.read_to_end(&mut out)?;
-                Ok(out)
+                let decoder = flate2::read::ZlibDecoder::new(bytes.as_slice());
+                read_capped(decoder, limit)
             }
             "deflateRaw" => {
                 let mut encoder =
@@ -58,20 +139,29 @@ pub(super) fn op_zlib(
                 Ok(encoder.finish()?)
             }
             "inflateRaw" => {
-                let mut decoder = flate2::read::DeflateDecoder::new(bytes.as_slice());
-                let mut out = Vec::new();
-                decoder.read_to_end(&mut out)?;
-                Ok(out)
+                let decoder = flate2::read::DeflateDecoder::new(bytes.as_slice());
+                read_capped(decoder, limit)
             }
             _ => Err(anyhow!("unsupported zlib operation")),
         }
     })();
     match result {
-        Ok(bytes) => webcrypto_return_bytes(scope, rv, &bytes),
+        // The move hands the already-decoded buffer to V8 with no second
+        // copy; `webcrypto_return_bytes` would duplicate it first.
+        Ok(bytes) => {
+            if let Some(value) = super::bytes_value_or_throw(scope, bytes) {
+                rv.set(value);
+            }
+        }
         Err(error) => {
-            let message = v8::String::new(scope, &format!("zlib: {error}")).unwrap();
-            let exception = v8::Exception::error(scope, message);
-            scope.throw_exception(exception);
+            if let Some(exceeded) = error.downcast_ref::<OutputLimitExceeded>() {
+                let message = v8::String::new(scope, &exceeded.to_string()).unwrap();
+                scope.throw_exception(v8::Exception::range_error(scope, message));
+            } else {
+                let message = v8::String::new(scope, &format!("zlib: {error}")).unwrap();
+                let exception = v8::Exception::error(scope, message);
+                scope.throw_exception(exception);
+            }
         }
     }
 }
@@ -280,8 +370,10 @@ impl GzipDecode {
     }
 
     /// One push: advances the frame and inflates the body bytes the frame
-    /// leaves, returning whatever output it produced.
-    fn push(&mut self, mut input: &[u8]) -> Result<Vec<u8>> {
+    /// leaves, returning whatever output it produced. `limit` is the
+    /// call's output ceiling ([`MAX_DECOMPRESSED_BYTES`]): a bomb past it
+    /// errors instead of buffering unbounded native memory.
+    fn push(&mut self, mut input: &[u8], limit: usize) -> Result<Vec<u8>> {
         let mut out = Vec::new();
         loop {
             // Taken by value so an arm can set `self.phase` without
@@ -384,6 +476,9 @@ impl GzipDecode {
                         let used = (self.inflate.total_in() - before) as usize;
                         input = &input[used..];
                         self.crc.update(&out[produced..]);
+                        if out.len() > limit {
+                            return Err(OutputLimitExceeded { limit }.into());
+                        }
                         // Neither buffer moved: the next push or close
                         // supplies the rest of the member.
                         if status != flate2::Status::StreamEnd && used == 0 && out.len() == produced
@@ -391,6 +486,9 @@ impl GzipDecode {
                             self.phase = GzipPhase::Body;
                             return Ok(out);
                         }
+                    }
+                    if out.len() > limit {
+                        return Err(OutputLimitExceeded { limit }.into());
                     }
                     self.phase = GzipPhase::TrailerCrc {
                         buf: [0; 4],
@@ -545,21 +643,43 @@ impl ZlibStream {
     /// compressed stream, so leftover bytes are trailing garbage --
     /// Workerd's strict_compression_checks. Gzip frames and validates its
     /// own bytes (see [`GzipDecode`]).
-    fn push(&mut self, mut input: &[u8]) -> Result<Vec<u8>> {
+    fn push(&mut self, mut input: &[u8], limit: usize) -> Result<Vec<u8>> {
         use std::io::Write;
         if let Self::GzipDecode(decoder) = self {
-            return decoder.push(input);
+            return decoder.push(input, limit);
         }
         let failure = self.failure();
         // A decoder that stops consuming has reached the end of its stream,
         // so the rest of the push is trailing garbage; workerd names that
-        // case separately from a corrupt stream (#245).
+        // case separately from a corrupt stream (see #245).
         let stop = if self.decompress() { TRAILING } else { failure };
+        let decompress = self.decompress();
         zlib_each!(self, w => {
-            while !input.is_empty() {
-                let n = w.write(input).map_err(|_| anyhow!(failure))?;
-                if n == 0 { return Err(anyhow!(stop)); }
-                input = &input[n..];
+            if decompress {
+                // A flate2 write-decoder expands whatever it is handed in
+                // one call, so feed it slices and check the ceiling between
+                // them: the sink never holds more than the limit plus one
+                // slice's expansion instead of the whole bomb.
+                while !input.is_empty() {
+                    let step = input.len().min(16 * 1024);
+                    let (head, tail) = input.split_at(step);
+                    let mut consumed = 0;
+                    while consumed < head.len() {
+                        let n = w.write(&head[consumed..]).map_err(|_| anyhow!(failure))?;
+                        if n == 0 { return Err(anyhow!(stop)); }
+                        consumed += n;
+                    }
+                    input = tail;
+                    if w.get_mut().len() > limit {
+                        return Err(OutputLimitExceeded { limit }.into());
+                    }
+                }
+            } else {
+                while !input.is_empty() {
+                    let n = w.write(input).map_err(|_| anyhow!(failure))?;
+                    if n == 0 { return Err(anyhow!(stop)); }
+                    input = &input[n..];
+                }
             }
             Ok(std::mem::take(w.get_mut()))
         })
@@ -634,11 +754,18 @@ fn zlib_streams<'a>(scope: &'a mut v8::PinScope) -> &'a mut ZlibStreams {
 
 fn zlib_stream_return(
     scope: &mut v8::PinScope,
-    rv: v8::ReturnValue<v8::Value>,
+    mut rv: v8::ReturnValue<v8::Value>,
     result: Result<Vec<u8>>,
 ) {
     match result {
-        Ok(bytes) => webcrypto_return_bytes(scope, rv, &bytes),
+        // The move hands the chunk to V8 with no second copy; the limit
+        // refusal and every other stream error surface as the `TypeError`
+        // the transform's contract promises, erroring both sides.
+        Ok(bytes) => {
+            if let Some(value) = super::bytes_value_or_throw(scope, bytes) {
+                rv.set(value);
+            }
+        }
         Err(error) => {
             let message = v8::String::new(scope, &error.to_string()).unwrap();
             let exception = v8::Exception::type_error(scope, message);
@@ -690,10 +817,13 @@ pub(super) fn op_zlib_stream_push(
 ) {
     let id = args.get(0).integer_value(scope).unwrap_or(0) as u64;
     let bytes = view_bytes(args.get(1)).unwrap_or_default();
+    // WHATWG streams have no `maxOutputLength`; every push is bounded by
+    // the host ceiling and the isolate's remaining budget instead.
+    let limit = decode_limit(scope, None);
     let streams = &mut zlib_streams(scope).live;
     let result = match streams.get_mut(&id) {
         Some(stream) => {
-            let out = stream.push(&bytes);
+            let out = stream.push(&bytes, limit);
             if out.is_err() {
                 streams.remove(&id);
             }
@@ -743,6 +873,7 @@ mod tests {
     use std::time::Instant;
 
     const SCRIPT: &str = r#"
+import { deflateRawSync, gunzipSync, gzipSync, inflateRawSync } from "node:zlib";
 const held = [];
 async function drain(readable) {
   const reader = readable.getReader();
@@ -983,6 +1114,50 @@ export default {
       case "/abandon":
         for (let i = 0; i < n; i++) new DecompressionStream("deflate-raw");
         return Response.json({ ok: true });
+      case "/bomb-oneshot": {
+        // 32 MiB plus one chunk of zeros: its expansion overshoots the
+        // host ceiling by one chunk, so every call below must fail instead
+        // of allocating 32 MiB of native memory.
+        const zeros = new Uint8Array(32 * 1024 * 1024 + 65536);
+        const rawBomb = deflateRawSync(zeros);
+        const gzipBomb = gzipSync(zeros);
+        const attempt = (fn) => {
+          try { fn(); return "resolved"; }
+          catch (e) { return `${e.name}: ${e.message}`; }
+        };
+        return Response.json({
+          small: attempt(() => inflateRawSync(deflateRawSync(new Uint8Array(1024)))),
+          bomb: attempt(() => inflateRawSync(rawBomb)),
+          gzipBomb: attempt(() => gunzipSync(gzipBomb)),
+          capped: attempt(() => inflateRawSync(
+            deflateRawSync(new Uint8Array(2048)), { maxOutputLength: 16 })),
+          hugeOpt: attempt(() => inflateRawSync(
+            rawBomb, { maxOutputLength: Number.MAX_SAFE_INTEGER })),
+        });
+      }
+      case "/bomb-stream": {
+        // The same overshoot split across the two framed decoders: one
+        // push carries the whole bomb, and the push must error instead of
+        // buffering its expansion.
+        const zeros = new Uint8Array(32 * 1024 * 1024 + 65536);
+        const rawBomb = deflateRawSync(zeros);
+        const gzipBomb = await through(new CompressionStream("gzip"), zeros);
+        const attempt = async (format, bomb) => {
+          const stream = new DecompressionStream(format);
+          const writer = stream.writable.getWriter();
+          const read = drain(stream.readable)
+            .then(() => "resolved", (e) => `${e.name}: ${e.message}`);
+          const write = await writer.write(bomb)
+            .then(() => "resolved", (e) => `${e.name}: ${e.message}`);
+          const close = await writer.close()
+            .then(() => "resolved", (e) => `${e.name}: ${e.message}`);
+          return { write, close, read: await read };
+        };
+        return Response.json({
+          raw: await attempt("deflate-raw", rawBomb),
+          gzip: await attempt("gzip", gzipBomb),
+        });
+      }
     }
     return new Response("not found", { status: 404 });
   },
@@ -1249,6 +1424,57 @@ export default {
             collect(&mut worker);
             assert_eq!(live(&worker), 0);
             assert_eq!(fetch(&mut worker, "/one")["ok"], true);
+        });
+    }
+
+    /// A deflate bomb past the 32 MiB host ceiling fails instead of
+    /// allocating: one-shot sync inflate throws a `RangeError`, a smaller
+    /// `maxOutputLength` is honoured, and a larger one cannot lift the
+    /// host cap. Small payloads still resolve.
+    #[test]
+    fn bomb_fails_one_shot_instead_of_allocating() {
+        on_engine_thread(|| {
+            let mut worker = load();
+            let report = fetch(&mut worker, "/bomb-oneshot");
+            assert_eq!(report["small"], "resolved", "{report}");
+            for key in ["bomb", "gzipBomb", "capped", "hugeOpt"] {
+                let outcome = report[key].as_str().expect("an error string");
+                assert!(
+                    outcome.starts_with("RangeError"),
+                    "{key} escaped the ceiling: {report}"
+                );
+                assert!(
+                    outcome.contains("maxOutputLength"),
+                    "{key} names the option: {report}"
+                );
+            }
+            assert_eq!(live(&worker), 0);
+        });
+    }
+
+    /// The same overshoot through a `DecompressionStream` errors the push
+    /// instead of buffering the expansion: the write and the read both
+    /// reject with a `TypeError` naming the limit, for raw and gzip
+    /// framings alike.
+    #[test]
+    fn bomb_fails_stream_push_instead_of_buffering() {
+        on_engine_thread(|| {
+            let mut worker = load();
+            let report = fetch(&mut worker, "/bomb-stream");
+            for key in ["raw", "gzip"] {
+                for side in ["write", "read"] {
+                    let outcome = report[key][side].as_str().expect("an error string");
+                    assert!(
+                        outcome.starts_with("TypeError"),
+                        "{key}/{side} escaped the ceiling: {report}"
+                    );
+                    assert!(
+                        outcome.contains("limit"),
+                        "{key}/{side} names the limit: {report}"
+                    );
+                }
+            }
+            assert_eq!(live(&worker), 0);
         });
     }
 

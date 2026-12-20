@@ -774,8 +774,12 @@ const __internalStructuredClone = globalThis.structuredClone;
 // through __ensure_buffer even when nodejs_compat_v2 hides the global.
 const __internalBuffer = () =>
   __cello.__buffer?.Buffer ?? __ensure_buffer();
-const __zlibSync = (mode, data) =>
-  __internalBuffer().from(__zlib(mode, __internalBuffer().from(data)));
+// `maxOutputLength` bounds one decompression call the way Node's does; the
+// host caps it further (see MAX_DECOMPRESSED_BYTES), so a larger value, or
+// none at all, still refuses a bomb instead of growing the process.
+const __zlibSync = (mode, data, options) =>
+  __internalBuffer().from(
+    __zlib(mode, __internalBuffer().from(data), options?.maxOutputLength));
 __cello.__zlibModule = {
   constants: {
     Z_NO_FLUSH: 0,
@@ -785,12 +789,12 @@ __cello.__zlibModule = {
     Z_FINISH: 4,
     Z_BLOCK: 5,
   },
-  gzipSync: (data, _options) => __zlibSync("gzip", data),
-  gunzipSync: (data, _options) => __zlibSync("gunzip", data),
-  deflateSync: (data, _options) => __zlibSync("deflate", data),
-  inflateSync: (data, _options) => __zlibSync("inflate", data),
-  deflateRawSync: (data, _options) => __zlibSync("deflateRaw", data),
-  inflateRawSync: (data, _options) => __zlibSync("inflateRaw", data),
+  gzipSync: (data, options) => __zlibSync("gzip", data, options),
+  gunzipSync: (data, options) => __zlibSync("gunzip", data, options),
+  deflateSync: (data, options) => __zlibSync("deflate", data, options),
+  inflateSync: (data, options) => __zlibSync("inflate", data, options),
+  deflateRawSync: (data, options) => __zlibSync("deflateRaw", data, options),
+  inflateRawSync: (data, options) => __zlibSync("inflateRaw", data, options),
 };
 // A Node dependency reads a `process` field at module scope and passes it
 // straight to something that rejects `undefined` -- `dirname(process.execPath)`

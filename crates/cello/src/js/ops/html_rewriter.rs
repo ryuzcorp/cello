@@ -24,6 +24,7 @@ use lol_html::Settings;
 use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::sync::atomic::AtomicU64;
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use std::sync::Arc;
@@ -118,6 +119,33 @@ fn owned(id: u64, scope: &mut v8::PinScope) -> bool {
             .upgrade()
             .is_some_and(|owner| Arc::ptr_eq(&owner, &current))
     })
+}
+
+/// Most live rewriter threads one isolate may hold at once, and most the
+/// process may hold across isolates.
+///
+/// One `transform()` parks one OS thread on a synchronous channel until
+/// the stream ends or the request retires, and creating a thread past the
+/// OS limit panics — with `panic = "abort"`, one tenant's loop would take
+/// the node. The per-isolate stream-table pattern (`MAX_LIVE_ZLIB_STREAMS`)
+/// does not fit: the registry is process-global, so each isolate counts
+/// its own live threads in a slot and the process counts all of them in
+/// an atomic, released by the parser threads themselves on exit. 32 per
+/// isolate is generous (a page rarely rewrites more than a handful of
+/// responses at once); 512 process-wide keeps a thread-per-holder fleet
+/// inside default `threads-max`/`ulimit -u` headroom with room left for
+/// the runtime's own threads.
+const MAX_LIVE_REWRITERS_PER_ISOLATE: usize = 32;
+const MAX_LIVE_REWRITERS_PROCESS: usize = 512;
+
+/// Live rewriter threads process-wide; see
+/// [`MAX_LIVE_REWRITERS_PROCESS`].
+static LIVE_REWRITERS: AtomicUsize = AtomicUsize::new(0);
+
+/// This isolate's live rewriter threads, released by the parser threads
+/// themselves when they exit.
+struct RewriterQuota {
+    live: Arc<AtomicUsize>,
 }
 
 /// The channel ends every handler closure shares. Events go out, and
@@ -569,6 +597,41 @@ pub(super) fn op_hr_create(
         return retired_event_throw(scope);
     };
 
+    // Bound live parser threads per isolate and process-wide: each
+    // rewriter parks one OS thread, and `spawn` panics past the OS thread
+    // limit — with `panic = "abort"`, an unbounded `transform()` loop
+    // would take the node. Increment-then-check, so two concurrent creates
+    // cannot both slip past; the parser thread releases both counts on
+    // exit, and a failed spawn releases them here.
+    if scope.get_slot::<RewriterQuota>().is_none() {
+        scope.set_slot(RewriterQuota {
+            live: Arc::new(AtomicUsize::new(0)),
+        });
+    }
+    let quota = scope
+        .get_slot::<RewriterQuota>()
+        .expect("isolate quota just set");
+    let isolate_live = Arc::clone(&quota.live);
+    let isolate_count = isolate_live.fetch_add(1, Ordering::Relaxed) + 1;
+    let process_count = LIVE_REWRITERS.fetch_add(1, Ordering::Relaxed) + 1;
+    if isolate_count > MAX_LIVE_REWRITERS_PER_ISOLATE || process_count > MAX_LIVE_REWRITERS_PROCESS
+    {
+        isolate_live.fetch_sub(1, Ordering::Relaxed);
+        LIVE_REWRITERS.fetch_sub(1, Ordering::Relaxed);
+        let message = v8::String::new(
+            scope,
+            &format!(
+                "Too many live HTML rewriters (this isolate holds {isolate_count} \
+                 of at most {MAX_LIVE_REWRITERS_PER_ISOLATE}, the process holds \
+                 {process_count} of at most {MAX_LIVE_REWRITERS_PROCESS}); end \
+                 the responses being rewritten before transforming more."
+            ),
+        )
+        .unwrap();
+        scope.throw_exception(v8::Exception::range_error(scope, message));
+        return;
+    }
+
     let (input_tx, input_rx) = mpsc::channel();
     let (cmd_tx, cmd_rx) = mpsc::channel();
     let (cmd_resp_tx, cmd_resp_rx) = mpsc::channel();
@@ -582,10 +645,25 @@ pub(super) fn op_hr_create(
     let output_ = output.clone();
     // A dedicated OS thread, not a task: the closure parks on a
     // synchronous channel while JS services a handler, which would
-    // wedge an async worker.
-    std::thread::spawn(move || {
-        run_rewriter(config, encoding, input_rx, dialogue, event_tx, output_)
-    });
+    // wedge an async worker. `Builder` turns a refused spawn into a
+    // thrown error; `std::thread::spawn` would panic and abort the node.
+    let release = Arc::clone(&isolate_live);
+    if std::thread::Builder::new()
+        .name("cello-html-rewriter".to_string())
+        .spawn(move || {
+            run_rewriter(config, encoding, input_rx, dialogue, event_tx, output_);
+            release.fetch_sub(1, Ordering::Relaxed);
+            LIVE_REWRITERS.fetch_sub(1, Ordering::Relaxed);
+        })
+        .is_err()
+    {
+        isolate_live.fetch_sub(1, Ordering::Relaxed);
+        LIVE_REWRITERS.fetch_sub(1, Ordering::Relaxed);
+        return loader_throw(
+            scope,
+            "HTMLRewriter failed to start its parser thread: the host refused a new thread",
+        );
+    }
 
     let id = next_id();
     // Account the rewriter to the request, the way a Worker socket is:
@@ -777,5 +855,117 @@ mod rewriter_id_tests {
                 .all(|pair| pair[1] != pair[0].wrapping_add(1)),
             "rewriter ids are sequential and guessable"
         );
+    }
+}
+
+/// `transform()` past the per-isolate live-thread cap throws instead of
+/// spawning: one request's loop cannot park a thread per iteration until
+/// the OS refuses and the node aborts.
+#[cfg(test)]
+mod tests {
+    use super::MAX_LIVE_REWRITERS_PER_ISOLATE;
+    use crate::js::{Compat, RequestBody, Worker, WorkerConfig, WorkerConfigOptions};
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    const SCRIPT: &str = r#"
+export default {
+  async fetch(request) {
+    const url = new URL(request.url);
+    if (url.pathname === "/cap") {
+      // Each transform parks one parser thread; none is consumed here,
+      // so every one stays live until the request retires.
+      const kept = [];
+      let ok = 0;
+      let refusal = null;
+      for (let i = 0; i < MAX + 8; i++) {
+        try {
+          kept.push(
+            new HTMLRewriter().on("a", { element() {} }).transform(new Response("<a>")),
+          );
+          ok++;
+        } catch (e) {
+          refusal = { name: e.name, message: e.message };
+          break;
+        }
+      }
+      return Response.json({ ok, refusal, max: MAX });
+    }
+    return new Response("not found", { status: 404 });
+  },
+};
+"#;
+
+    fn on_engine_thread(test: impl FnOnce() + Send + 'static) {
+        crate::runtime::init_v8();
+        crate::asyncrt::shared_test_runtime();
+        std::thread::spawn(test).join().expect("engine thread");
+    }
+
+    #[test]
+    fn cap_refuses_the_rewriter_past_it() {
+        on_engine_thread(|| {
+            let script = SCRIPT.replace("MAX", &MAX_LIVE_REWRITERS_PER_ISOLATE.to_string());
+            let config = WorkerConfig::new(WorkerConfigOptions {
+                src: script,
+                script_name: "rewriter-cap".to_string(),
+                do_classes: Vec::new(),
+                bindings: Vec::new(),
+                r2_bindings: Vec::new(),
+                d1_bindings: Vec::new(),
+                kv_bindings: Vec::new(),
+                artifacts_bindings: Vec::new(),
+                queue_bindings: Vec::new(),
+                queue_consumers: Vec::new(),
+                workflow_bindings: Vec::new(),
+                ai_binding: None,
+                send_email_bindings: Vec::new(),
+                version_metadata: None,
+                oidc_tokens: Vec::new(),
+                federated_credentials: Vec::new(),
+                version: String::new(),
+                invocation_limits: None,
+                vars: Vec::new(),
+                node: String::new(),
+                modules: Vec::new(),
+                compat: Compat::default(),
+            });
+            let mut worker = Worker::load_config(Arc::new(config)).expect("load worker");
+            let (reply, mut receive) = tokio::sync::oneshot::channel();
+            let job = crate::WorkerJob::Fetch {
+                queued_at: Instant::now(),
+                entrypoint: None,
+                invocation_limits: None,
+                url: "http://test/cap".to_string(),
+                method: "GET".to_string(),
+                body: RequestBody::Bytes(bytes::Bytes::new()),
+                headers: Vec::new(),
+                request_id: None,
+                tail_report: None,
+                reply,
+            };
+            let (entry, started) = worker.turn_begin(job, None);
+            drop(started);
+            let mut entry = entry.expect("request starts");
+            entry.abandon();
+            drop(entry);
+            let response = receive
+                .try_recv()
+                .expect("answered in one turn")
+                .expect("ok answer");
+            assert_eq!(response.status, 200, "answered {}", response.status);
+            let report: serde_json::Value = serde_json::from_slice(&response.body).expect("json");
+            assert_eq!(
+                report["ok"].as_u64(),
+                Some(MAX_LIVE_REWRITERS_PER_ISOLATE as u64),
+                "{report}"
+            );
+            assert_eq!(report["refusal"]["name"], "RangeError", "{report}");
+            // No host-side live count is asserted here: answering the
+            // request retires it, which frees every rewriter and lets the
+            // parked parser threads exit asynchronously — any count taken
+            // now races that teardown. The deterministic proof is above:
+            // exactly the cap was admitted, and the next one threw.
+        });
     }
 }

@@ -2017,7 +2017,31 @@ pub(super) fn op_webcrypto_hmac_sign(
 /// bound at the `pbkdf2_hmac` and `Hkdf` call sites. Carrying the two KDF
 /// entry points as trait methods discharges it inside the impl instead, which
 /// is the only reason this is a trait with methods rather than an alias.
+/// Host-side ceiling for scrypt's `128·N·r·p` working memory: 256 MiB.
+///
+/// The JS layer only checks `128·N·r` against a caller-supplied `maxmem`
+/// (which reaches `Number.MAX_SAFE_INTEGER`), so `scryptSync` with a huge
+/// `N` and a huge `maxmem` made the crate `alloc_zeroed` gigabytes outside
+/// the V8 heap and the backing-store budget. 256 MiB is eight times Node's
+/// 32 MiB default `maxmem` — room for interactive-login strengths
+/// (N=2^20, r=8, p=1 needs 128 MiB) — while keeping one op well under the
+/// isolate's external budget. scrypt's work scales with its memory, so the
+/// ceiling bounds CPU alongside allocation, whatever `maxmem` says.
+const SCRYPT_MAX_MEMORY: u64 = 256 * 1024 * 1024;
+
+/// Longest derived key the host KDFs will materialize: 1 MiB.
+///
+/// HKDF can never need more (RFC 5869 caps output at 255×hashLen, ~16 KiB
+/// for SHA-512); scrypt and PBKDF2 have no structural ceiling and the JS
+/// `keylen` validation admits up to 2^31-1, so a direct `$$` call would
+/// `vec!` gigabytes before the budget sees the allocation. 1 MiB is
+/// sixty-four times the largest HKDF output.
+const MAX_KDF_KEYLEN: usize = 1024 * 1024;
+
 trait EagerDigest {
+    /// RFC 5869's expansion ceiling for this digest: 255×hashLen.
+    fn hkdf_max() -> usize;
+
     fn pbkdf2_into(password: &[u8], salt: &[u8], iterations: u32, out: &mut [u8]);
 
     /// `None` only when `out` is longer than the 255×hashLen of RFC 5869.
@@ -2025,6 +2049,10 @@ trait EagerDigest {
 }
 
 impl<D: hmac::EagerHash> EagerDigest for D {
+    fn hkdf_max() -> usize {
+        255 * <D as hmac::digest::OutputSizeUser>::output_size()
+    }
+
     fn pbkdf2_into(password: &[u8], salt: &[u8], iterations: u32, out: &mut [u8]) {
         pbkdf2::pbkdf2_hmac::<D>(password, salt, iterations, out);
     }
@@ -2049,10 +2077,15 @@ fn pbkdf2_kdf<D: EagerDigest>(
     salt: &[u8],
     iterations: u32,
     keylen: usize,
-) -> Vec<u8> {
+) -> Option<Vec<u8>> {
+    // The JS layer caps `keylen` at 2^31-1, and the op is also reachable
+    // directly: allocate at most the host ceiling before touching memory.
+    if keylen > MAX_KDF_KEYLEN {
+        return None;
+    }
     let mut out = vec![0u8; keylen];
     D::pbkdf2_into(password, salt, iterations, &mut out);
-    out
+    Some(out)
 }
 
 /// HKDF (RFC 5869) for node:crypto, over the `hkdf` crate, which reaches this
@@ -2075,6 +2108,12 @@ fn hkdf_kdf<D: EagerDigest>(
     info: &[u8],
     length: usize,
 ) -> Option<Vec<u8>> {
+    // `expand` refuses a length above 255×hashLen, but only after the
+    // caller below allocated it: check first, so a direct `$$` call with
+    // a gigabyte length is refused before touching memory.
+    if length > D::hkdf_max() {
+        return None;
+    }
     let mut out = vec![0u8; length];
     D::hkdf_into(ikm, salt, info, &mut out)?;
     Some(out)
@@ -2119,7 +2158,10 @@ pub(super) fn op_node_pbkdf2(
         pbkdf2_kdf,
         (&password, &salt, iterations, keylen)
     );
-    if let Some(out) = out {
+    // The outer `Option` is an unknown digest, the inner one a key length
+    // past the host ceiling. Both leave the return value unset, which is
+    // what every other reject in these ops does.
+    if let Some(Some(out)) = out {
         webcrypto_return_bytes(scope, rv, &out);
     }
 }
@@ -2169,6 +2211,20 @@ fn scrypt_kdf(
     keylen: usize,
 ) -> Option<Vec<u8>> {
     if n <= 1 || !n.is_power_of_two() || r == 0 || p == 0 {
+        return None;
+    }
+    // The host ceiling, whatever `maxmem` the caller passed: 128·N·r·p
+    // bytes with checked arithmetic, so an overflowing shape is refused
+    // rather than wrapping past the check. Guard before the empty-key
+    // shortcut below — the crate still runs the full ROMix for it.
+    let memory = (n as u64)
+        .checked_mul(r as u64)
+        .and_then(|memory| memory.checked_mul(p as u64))
+        .and_then(|memory| memory.checked_mul(128));
+    if memory.is_none_or(|memory| memory > SCRYPT_MAX_MEMORY) {
+        return None;
+    }
+    if keylen > MAX_KDF_KEYLEN {
         return None;
     }
     if keylen == 0 {
@@ -2270,6 +2326,59 @@ mod scrypt_tests {
                 "n={n} r={r} p={p} derived a key"
             );
         }
+    }
+
+    /// The finding's attack: a huge `N` with a huge `maxmem` passes the JS
+    /// check (`128*N*r <= maxmem`) and used to `alloc_zeroed` gigabytes.
+    /// 2^24 with r=8 needs 16 GiB; the host refuses past 256 MiB.
+    #[test]
+    fn host_ceiling_refuses_huge_memory() {
+        assert!(scrypt_kdf(b"password", b"salt", 1 << 24, 8, 1, 32).is_none());
+        // 128 * 2^18 * 8 = 256 MiB exactly: admitted (and runs).
+        assert!(scrypt_kdf(b"password", b"salt", 1 << 18, 8, 1, 32).is_some());
+        // One more doubling: 512 MiB, refused without allocating.
+        assert!(scrypt_kdf(b"password", b"salt", 1 << 19, 8, 1, 32).is_none());
+        // Parallelization multiplies memory too: 2^18 with p=8 is 2 GiB.
+        assert!(scrypt_kdf(b"password", b"salt", 1 << 18, 8, 8, 32).is_none());
+        // An overflowing shape wraps nothing: refused, not admitted.
+        assert!(scrypt_kdf(b"password", b"salt", u32::MAX, u32::MAX, u32::MAX, 32).is_none());
+    }
+
+    /// A gigabyte `keylen` allocates nothing: refused before the `vec!`.
+    #[test]
+    fn host_ceiling_refuses_huge_keylen() {
+        assert!(scrypt_kdf(b"password", b"salt", 16, 1, 1, 1 << 30).is_none());
+        assert!(scrypt_kdf(b"password", b"salt", 16, 1, 1, MAX_KDF_KEYLEN).is_some());
+    }
+}
+
+#[cfg(test)]
+mod kdf_ceiling_tests {
+    use super::*;
+
+    /// `keylen` past the host ceiling allocates nothing, however the op is
+    /// reached: the JS layer admits up to 2^31-1 and the ops are reachable
+    /// directly from `globalThis`.
+    #[test]
+    fn pbkdf2_refuses_huge_keylen() {
+        assert!(pbkdf2_kdf::<sha2::Sha256>(b"password", b"salt", 1, 1 << 30).is_none());
+        assert!(pbkdf2_kdf::<sha2::Sha256>(b"password", b"salt", 1, MAX_KDF_KEYLEN).is_some());
+    }
+
+    /// HKDF output is structurally capped at 255xhashLen; a direct `$$`
+    /// call with a gigabyte length used to allocate before `expand` said
+    /// no. Now the length is checked first.
+    #[test]
+    fn hkdf_refuses_huge_length_before_allocating() {
+        assert!(hkdf_kdf::<sha2::Sha256>(b"ikm", b"salt", b"info", 1 << 30).is_none());
+        assert!(
+            hkdf_kdf::<sha2::Sha256>(b"ikm", b"salt", b"info", 8160).is_some(),
+            "255x32 must still derive"
+        );
+        assert!(
+            hkdf_kdf::<sha2::Sha256>(b"ikm", b"salt", b"info", 8161).is_none(),
+            "255x32 + 1 must not"
+        );
     }
 }
 
