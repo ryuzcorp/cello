@@ -3,6 +3,31 @@ title: Changelog
 description: What shipped in each Cello release, from v0.6.3-ryuzcorp.4 to v0.6.0.
 ---
 
+## Unreleased
+
+Operator host control API and push webhooks for Artifacts: a host platform
+(such as a runner on another machine) can drive source storage without a
+Workers binding. No Worker-observable changes (no engine-manifest gate).
+
+### New behavior
+
+- **Artifacts host control API** (`/_cello/artifacts/v1/...` on the internal
+  listener, behind the operator token). Create/info/list/delete/fork,
+  bundle upload (`import-bundle`: streamed to disk, 1 GiB cap, creates or
+  fills an empty repository), token mint/list/revoke, and the content reads
+  (`refs`, `log`, `commits`, `tree`, `blobs`, `file`) with the binding's
+  camelCase shapes and `{code, message, numericCode}` errors.
+- **Operator smart-HTTP access.** The operator token (Bearer or Basic
+  password) fetches and pushes any ready repository on `/git/`, including
+  read-only ones; unknown repositories still answer `401`.
+- **Push webhooks.** With `CELLO_ARTIFACTS_WEBHOOK_URL` (+
+  `CELLO_ARTIFACTS_WEBHOOK_SECRET`) set, the node POSTs signed,
+  cursor-durable ref batches (`X-Artifacts-Signature`,
+  `X-Artifacts-Delivery`, per-event `dedupKey`) with retry and a periodic
+  sweep; creates/deletes announce best-effort.
+- **Configurable push cap.** `CELLO_ARTIFACTS_MAX_PUSH_BYTES` (default
+  32 MiB, valid `1 MiB`–`1 GiB`); a bad value refuses the boot.
+
 ## v0.7.0
 
 0.7.0 closes the cheap workerd gaps found by a five-slice review: a Fetch API body-ownership match, the empty-statement SQL error message, a disconnect-transcript re-probe on the current pinned workerd, and a batch of new gate pins (420 to 432 cases, 0 skipped). No configuration keys, stored formats, or wire changes; the engine manifest is re-stamped to `cello_version: "0.6.1"` with no content moves. (Numbered 0.7.0 because `v0.6.1` already exists as a discontinued-upstream tag and can never be released.)

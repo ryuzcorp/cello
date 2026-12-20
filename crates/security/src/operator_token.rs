@@ -54,6 +54,18 @@ impl OperatorToken {
         bool::from(presented.as_bytes().ct_eq(self.bearer.as_bytes()))
     }
 
+    /// Whether `password` (for example the password of an HTTP Basic
+    /// credential) equals this token, compared in constant time. Lets hosts
+    /// that can only send `user:password` pairs (stock git credential
+    /// handling) authenticate with the operator token as the password,
+    /// without weakening the bearer check above.
+    pub fn verify_password(&self, password: &str) -> bool {
+        let Some(raw) = self.bearer.as_bytes().strip_prefix(b"Bearer ") else {
+            return false;
+        };
+        bool::from(password.as_bytes().ct_eq(raw))
+    }
+
     fn header_value(&self) -> reqwest::header::HeaderValue {
         self.bearer.clone()
     }
@@ -222,6 +234,21 @@ mod tests {
                 !token.verify(&headers(presented)),
                 "must reject {presented:?}"
             );
+        }
+    }
+
+    #[test]
+    fn password_verifies_exact_token_only() {
+        let token = parse(Some("fleet-secret")).expect("parse").expect("token");
+        assert!(token.verify_password("fleet-secret"));
+        for wrong in [
+            "",
+            "fleet-secre",
+            "fleet-secretx",
+            "Fleet-Secret",
+            "Bearer fleet-secret",
+        ] {
+            assert!(!token.verify_password(wrong), "must reject {wrong:?}");
         }
     }
 

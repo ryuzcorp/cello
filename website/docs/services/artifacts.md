@@ -119,6 +119,92 @@ Use the exact remote returned by `create`, `get`/`info`, `import`, or `fork`:
 git -c http.extraHeader="Authorization: Bearer $TOKEN" clone "$REMOTE" repo
 ```
 
+## Host control API
+
+A host platform (a runner on another machine) cannot hold a Workers binding,
+so the node exposes the same operations over HTTP on its **internal
+listener** — never on the public one — at
+`/_cello/artifacts/v1/...`. Every route requires the operator token
+(`CELLO_OPERATOR_TOKEN`, Bearer), exactly like the rest of the internal
+listener. Responses reuse the binding's camelCase JSON shapes and its
+`{code, message, numericCode}` error codes; statuses are `201` for creates,
+`409` for an existing name or a bundle aimed at a non-empty repository,
+`404` for an unknown repository, and `400` for bad input.
+
+- `POST /_cello/artifacts/v1/namespaces/{ns}/repos`
+  `{name, description?, readOnly?, defaultBranch?}` — create (`201`).
+- `GET .../repos?limit&cursor` — list. `GET .../repos/{name}` — info.
+  `DELETE .../repos/{name}` — delete (returns `true`/`false`).
+- `POST .../repos/{name}/fork` `{target, description?, readOnly?,
+  defaultBranchOnly?}` — fork (`201`).
+- `POST .../repos/{name}/import-bundle` — raw git bundle bytes
+  (`Content-Type: application/octet-stream`, streamed to disk, capped at
+  1 GiB). Creates the repository, or fills one that exists but has no refs
+  yet (`201` created, `200` filled, `409` when it already has commits).
+- `POST .../repos/{name}/tokens` `{scope?, ttl?}` — mint (`201`).
+  `GET .../repos/{name}/tokens` — list. `DELETE
+  .../repos/{name}/tokens/{id}` — revoke (the token or its id,
+  percent-encoded).
+- `GET .../repos/{name}/refs?prefix&limit&cursor`,
+  `GET .../repos/{name}/log?ref&limit&offset`,
+  `GET .../repos/{name}/commits/{sha}`,
+  `GET .../repos/{name}/tree?ref&path&recursive&limit&maxDepth&cursor`
+  (or `?hash=` for one object),
+  `GET .../repos/{name}/blobs/{sha}`,
+  `GET .../repos/{name}/file?ref&path` — content reads with the binding's
+  caps and shapes.
+
+The operator token also unlocks smart-HTTP directly: on `/git/...` it is
+accepted as `Bearer <token>` or as an HTTP Basic password (any username),
+granting fetch and push on any ready repository, including read-only ones.
+Unknown repositories still answer `401`, so the operator spelling leaks
+nothing. Push bodies are capped at 32 MiB by default and configurable with
+`CELLO_ARTIFACTS_MAX_PUSH_BYTES` (bytes, `1 MiB`–`1 GiB`; a bad value
+refuses the boot).
+
+## Push webhooks
+
+Set `CELLO_ARTIFACTS_WEBHOOK_URL` (and `CELLO_ARTIFACTS_WEBHOOK_SECRET`;
+one without the other refuses the boot) and the node POSTs every ref
+change, per repository incarnation, to that URL. Delivery is at-least-once:
+a durable cursor in the bucket advances only on a `2xx`, so a crash replays
+from the cursor and receivers dedupe on `dedupKey`. Each POST carries one
+batch:
+
+```jsonc
+{
+  "events": [
+    {
+      "event": "ref.updated", // or "ref.created" | "ref.deleted"
+      "namespace": "default",
+      "repo": "my-repo",
+      "repoId": "repo_<24 hex>",
+      "ref": "refs/heads/main",
+      "refType": "branch", // or "tag" | "other"
+      "action": "update", // or "create" | "delete"
+      "oldSha": "abc…", // null for creates
+      "newSha": "def…", // null for deletes
+      "seq": 12,
+      "dedupKey": "<hex sha256>",
+      "pusher": "operator",
+      "correlationId": "…",
+    },
+  ],
+  "delivery": "<hex sha256 of the exact body>",
+  "fromSeq": 11,
+  "cursor": 12,
+}
+```
+
+Headers on every delivery: `X-Artifacts-Signature:
+sha256=<hex HMAC-SHA256 of the exact body, keyed with the secret>`,
+`X-Artifacts-Delivery: <hex SHA-256 of the body>` (stable across retries),
+`Content-Type: application/json`. Repository creates and deletes announce
+themselves best-effort (no cursor) as `{"event":
+"repository.created"|"repository.deleted", "namespace", "repo", "repoId"}`.
+One node normally runs the pump; with several nodes sharing the bucket each
+delivers, so receivers must dedupe regardless.
+
 ## Differences from Cloudflare
 
 | Area | Cello behavior |
@@ -128,5 +214,5 @@ git -c http.extraHeader="Authorization: Bearer $TOKEN" clone "$REMOTE" repo
 | Imports | HTTPS only, public hosts only, and no credentials in the source URL. Shallow clones by `depth` are supported (`1`–`100`). The server refuses imports on git older than 2.37 (which cannot pin DNS), kills clones whose scratch space passes 1 GiB, and runs at most 2 imports at once. Import failures return generic error codes without remote details. |
 | Token format | Cello tokens look like `art_v2_x_<secret>?expires=<unix>`; treat them as opaque. |
 | Lifecycle status | `create`, `import`, and `fork` finish before returning. While an operation is in flight, `get` reports `CREATE_IN_PROGRESS`, `IMPORT_IN_PROGRESS`, or `FORK_IN_PROGRESS`, and `list` reports `importing` or `forking`. |
-| Control plane and browser `/content` routes | Not implemented; use the Workers binding and Git smart HTTP. |
+| Control plane and browser `/content` routes | Operator host control API on the internal listener (see above); no browser `/content` routes. |
 | Repository size | Content reads load the selected object into the request; list or read large files through Git instead. |

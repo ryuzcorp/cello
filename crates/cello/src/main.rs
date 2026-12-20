@@ -3918,6 +3918,15 @@ async fn handle_internal(
     let cell_scope = path.strip_prefix("/cell/");
     let evict_scope = path.strip_prefix("/evict/");
     let result = match path.as_str() {
+        // The host platform's control surface for Artifacts (create/import/
+        // mint/read on every namespace, plus bundle upload). The operator
+        // gate above already ran: like every other internal route, this one
+        // is unreachable without the token when one is configured, and the
+        // public listener has no such route at all.
+        _ if path.starts_with(cello::artifacts::host::HOST_PREFIX) => {
+            let (status, body) = cello::artifacts::host::handle_host(request).await;
+            response(status, body.to_string())
+        }
         "/peer/probe" => internal_probe(request, app).await,
         "/peer/handoff" => internal_handoff(request, app).await,
         _ if path.starts_with("/peer/log/") => internal_log(request, app, path.clone()).await,

@@ -8,6 +8,7 @@
 //! model on top: namespace/repository metadata, repo-scoped tokens, content
 //! reads, imports and forks, plus the Workers binding bridge.
 
+pub mod host;
 pub mod meta;
 pub mod service;
 pub mod store;

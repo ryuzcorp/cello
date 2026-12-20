@@ -44,8 +44,52 @@ const DELETE_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(20);
 const COMMIT_METADATA_CONCURRENCY: usize = 8;
 /// Smart-HTTP request bodies (negotiation frames and pushed packs) larger
 /// than this are refused before they are buffered. Pushes carrying more pack
-/// data than this must arrive over several smaller pushes.
+/// data than this must arrive over several smaller pushes. This is the
+/// default; `CELLO_ARTIFACTS_MAX_PUSH_BYTES` raises or lowers it.
 const MAX_GIT_BODY_BYTES: u64 = 32 * 1024 * 1024;
+/// Smallest accepted `CELLO_ARTIFACTS_MAX_PUSH_BYTES`: below this even a
+/// negotiation frame plus a small pack would not fit, so the value is a
+/// misconfiguration rather than a policy.
+const MIN_MAX_PUSH_BYTES: u64 = 1024 * 1024;
+/// Largest accepted `CELLO_ARTIFACTS_MAX_PUSH_BYTES`: one push must never
+/// exceed one repository's whole durable-object ceiling.
+const MAX_MAX_PUSH_BYTES: u64 = MAX_REPO_BYTES;
+/// Uploaded bundle bodies (`import-bundle`) are streamed to disk and capped
+/// here. Bundles carry full histories, so the cap is the repository ceiling,
+/// not the push cap.
+pub const MAX_BUNDLE_UPLOAD_BYTES: u64 = MAX_REPO_BYTES;
+
+/// Parse `CELLO_ARTIFACTS_MAX_PUSH_BYTES`. `None` (unset or blank) selects
+/// the default; anything else must be a byte count in
+/// `MIN_MAX_PUSH_BYTES..=MAX_MAX_PUSH_BYTES`.
+pub fn parse_max_push_bytes(raw: Option<&str>) -> Result<u64, String> {
+    let Some(raw) = raw.map(str::trim).filter(|raw| !raw.is_empty()) else {
+        return Ok(MAX_GIT_BODY_BYTES);
+    };
+    let parsed: u64 = raw
+        .parse()
+        .map_err(|_| format!("CELLO_ARTIFACTS_MAX_PUSH_BYTES={raw:?} is not a byte count"))?;
+    if !(MIN_MAX_PUSH_BYTES..=MAX_MAX_PUSH_BYTES).contains(&parsed) {
+        return Err(format!(
+            "CELLO_ARTIFACTS_MAX_PUSH_BYTES={parsed} is outside {MIN_MAX_PUSH_BYTES}..={MAX_MAX_PUSH_BYTES}"
+        ));
+    }
+    Ok(parsed)
+}
+
+/// Read the push cap from the environment, refusing the boot on a bad value.
+/// A silent fallback would cap pushes at a limit nobody configured; a loud
+/// boot failure names the variable instead.
+fn max_push_bytes_from_env() -> u64 {
+    match parse_max_push_bytes(
+        std::env::var("CELLO_ARTIFACTS_MAX_PUSH_BYTES")
+            .ok()
+            .as_deref(),
+    ) {
+        Ok(limit) => limit,
+        Err(reason) => panic!("{reason}"),
+    }
+}
 /// Ceiling for one repository's durable objects plus a single import clone's
 /// scratch space. The import clone is killed when its temp dir passes this.
 const MAX_REPO_BYTES: u64 = 1024 * 1024 * 1024;
@@ -74,6 +118,30 @@ impl Drop for PendingHeartbeat {
 #[derive(Clone)]
 pub struct ArtifactsHooks {
     meta: ArtifactsMeta,
+    operator: Option<crate::operator_token::OperatorToken>,
+    webhook: Option<std::sync::Arc<super::host::WebhookPump>>,
+}
+
+/// Whether the presented `Authorization` header carries the operator token,
+/// either as `Bearer <token>` or as an HTTP Basic password (any username).
+/// Both spellings grant the same host access; anything else falls through
+/// to the per-repo token check below and its uniform 401.
+fn operator_presented(
+    operator: &Option<crate::operator_token::OperatorToken>,
+    headers: &HeaderMap,
+) -> bool {
+    let Some(token) = operator else {
+        return false;
+    };
+    if token.verify(headers) {
+        return true;
+    }
+    match git::http::auth::credentials(headers) {
+        Some(git::http::auth::Credentials::Basic { password, .. }) => {
+            token.verify_password(&password)
+        }
+        _ => false,
+    }
 }
 
 /// Whether a smart-HTTP slug segment is an incarnation id (`repo_<24 hex>`)
@@ -156,6 +224,16 @@ impl GitHooks for ArtifactsHooks {
         if !meta.is_ready() {
             return Err(AuthError::unauthorized());
         }
+        // The host platform (Noite runner) holds the operator token, not a
+        // per-repo token, and drives every repository through stock git over
+        // smart-HTTP. It authenticates after the metadata lookup on purpose:
+        // an unknown, unready, or malformed slug still answers the same 401
+        // as a wrong token, so the operator spelling leaks nothing. A
+        // presented operator token grants push on any ready repo, including
+        // read-only ones: the operator owns the node, not one repository.
+        if operator_presented(&self.operator, headers) {
+            return Ok(Grant::push().with_principal("operator".to_string()));
+        }
         authorize_meta(&meta, need, headers)
     }
 
@@ -182,6 +260,16 @@ impl GitHooks for ArtifactsHooks {
             .await
         {
             tracing::warn!(repo = %repo, %error, "artifacts: update last_push_at failed");
+        }
+        // Wake the webhook pump for this incarnation slug (`namespace/id` is
+        // exactly the WAL slug the pump delivers from). The durable cursor
+        // only advances on a 2xx, so a missed kick is repaired by the next
+        // push or the periodic sweep, never by retrying here.
+        if let Some(pump) = self.webhook.as_ref() {
+            // A boot without a runtime queued the pump unstarted; a kick
+            // always has one, so start it here if the constructor could not.
+            pump.ensure_worker();
+            pump.kick(repo.to_string());
         }
     }
 }
@@ -258,6 +346,7 @@ pub struct ArtifactsService {
     public_url: String,
     git: Arc<GitHttp<RefsCodec, ArtifactsHooks>>,
     router: RewriteRouter,
+    webhook: Option<std::sync::Arc<super::host::WebhookPump>>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -268,6 +357,21 @@ pub struct RepoOptions {
     read_only: bool,
     #[serde(default)]
     set_default_branch: Option<String>,
+}
+
+impl RepoOptions {
+    /// Build options from the host control API's `defaultBranch` spelling.
+    pub fn from_host(
+        description: Option<&str>,
+        read_only: Option<bool>,
+        default_branch: Option<&str>,
+    ) -> Self {
+        Self {
+            description: description.map(str::to_string),
+            read_only: read_only.unwrap_or(false),
+            set_default_branch: default_branch.map(str::to_string),
+        }
+    }
 }
 
 struct CopiedRepoSpec {
@@ -383,11 +487,36 @@ impl ArtifactsService {
         // The generic 512 MiB default lets one unauthenticated request hold
         // half a gigabyte before auth runs; negotiation frames are KiB-scale
         // and pushes carry bounded packs (see MAX_GIT_BODY_BYTES).
-        config.limits.max_body_bytes = MAX_GIT_BODY_BYTES;
+        config.limits.max_body_bytes = max_push_bytes_from_env();
         config.limits.max_repo_bytes = MAX_REPO_BYTES;
         let config = Arc::new(config);
-        let hooks = ArtifactsHooks { meta: meta.clone() };
-        let git = Arc::new(GitHttp::new(store, config, Arc::new(RefsCodec), hooks));
+        // The operator token is environment configuration, like the push cap
+        // above: the host platform authenticates smart-HTTP with it, so the
+        // hooks read it here instead of threading it through every caller.
+        // A malformed value refuses the boot rather than serving a node the
+        // operator believes is guarded.
+        let operator = crate::operator_token::from_env().unwrap_or_else(|error| {
+            panic!("{error:#}");
+        });
+        // The webhook pump delivers from the WAL directly, so build one WAL
+        // handle for it up front. The pump only reads the immutable log and
+        // CAS-advances its own cursor object, so it needs no slug locks and
+        // a second handle is safe.
+        let codec = Arc::new(RefsCodec);
+        let webhook = super::host::WebhookPump::spawn_from_env(
+            meta.clone(),
+            Wal::new(store.clone(), config.clone(), codec.clone()),
+        );
+        let git = Arc::new(GitHttp::new(
+            store,
+            config,
+            codec,
+            ArtifactsHooks {
+                meta: meta.clone(),
+                operator,
+                webhook: webhook.clone(),
+            },
+        ));
         // Rewrite `/<namespace>/<name>.git/...` to the incarnation's id-based
         // WAL slug before the Git router matches the path, so every node
         // serves, mirrors, and stores exactly one incarnation per slug. An
@@ -405,6 +534,7 @@ impl ArtifactsService {
             public_url,
             git,
             router,
+            webhook,
         }
     }
 
@@ -639,6 +769,12 @@ impl ArtifactsService {
             return Err(error);
         }
         let remote = self.remote(namespace, &meta);
+        self.emit_repo_event(
+            namespace,
+            &meta.name,
+            &meta.id,
+            super::host::RepoEventKind::Created,
+        );
         Ok(CreateRepoResult {
             id: meta.id,
             name: meta.name,
@@ -647,6 +783,116 @@ impl ArtifactsService {
             remote,
             token: token_result.plaintext,
         })
+    }
+
+    /// Best-effort repository lifecycle event for the webhook pump. Ref
+    /// events are durable (the cursor only advances on a 2xx); created and
+    /// deleted are not, so they send once with a short retry and drop on
+    /// failure. Never fails the lifecycle operation itself.
+    fn emit_repo_event(
+        &self,
+        namespace: &str,
+        name: &str,
+        id: &str,
+        kind: super::host::RepoEventKind,
+    ) {
+        if let Some(pump) = self.webhook.as_ref() {
+            pump.emit_repo(
+                namespace.to_string(),
+                name.to_string(),
+                id.to_string(),
+                kind,
+            );
+        }
+    }
+
+    /// Import an uploaded git bundle file into a repository. A missing
+    /// repository is created (the bundle may hold full history or be empty,
+    /// in which case an empty repository is created); an existing repository
+    /// is filled only when it has no refs yet, so an import can seed initial
+    /// content without ever overwriting history. Anything else is a 409.
+    /// The bundle file stays on disk: bodies are streamed to it by the
+    /// caller, and every step below shells out to git against paths.
+    pub async fn import_bundle_upload(
+        &self,
+        namespace: &str,
+        name: &str,
+        bundle_file: &std::path::Path,
+    ) -> Result<(bool, Value), ArtifactsError> {
+        validate_repo_slug(namespace, name)?;
+        let staged = tempfile::tempdir()
+            .map_err(|error| ArtifactsError::internal(format!("temp dir: {error}")))?;
+        let bare = staged.path().join("source.git");
+        let bare_arg = path_arg(&bare)?;
+        run_git(&["init", "--bare", &bare_arg], &[], QUICK_TIMEOUT)
+            .await
+            .map_err(map_git)?;
+        let git_dir = format!("--git-dir={}", bare.display());
+        let bundle_arg = path_arg(bundle_file)?;
+        run_git(
+            &[
+                git_dir.as_str(),
+                "fetch",
+                "--force",
+                bundle_arg.as_str(),
+                "+refs/heads/*:refs/heads/*",
+                "+refs/tags/*:refs/tags/*",
+            ],
+            &[],
+            git::git::BUNDLE_TIMEOUT,
+        )
+        .await
+        .map_err(|error| ArtifactsError::invalid_input(format!("bundle fetch failed: {error}")))?;
+        // A bundle may record HEAD; otherwise point it at the first branch
+        // so the imported incarnation has a usable default.
+        if clone_head_branch(&bare).await.is_none() {
+            if let Some(branch) = first_bare_branch(&bare).await {
+                set_symbolic_head(&bare, &branch).await.map_err(map_git)?;
+            }
+        }
+        if self.meta.read(namespace, name).await?.is_some() {
+            let slug = self.resolve_wal_slug(namespace, name).await?;
+            let existing = self.bare(namespace, name).await?;
+            if bare_has_refs(&existing).await? {
+                return Err(ArtifactsError::already_exists(format!(
+                    "repository {name:?} already has commits; import-bundle only fills a new or empty repository"
+                )));
+            }
+            let wal = self.wal();
+            git::import::import_repo(
+                &wal,
+                &slug,
+                &bare,
+                &git::import::ImportOptions {
+                    verify: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .map_err(|error| ArtifactsError::internal(format!("bundle import failed: {error}")))?;
+            return self
+                .repo_info(namespace, name)
+                .await
+                .map(|info| (false, info));
+        }
+        let default_branch = clone_head_branch(&bare)
+            .await
+            .unwrap_or_else(|| "main".to_string());
+        self.finish_copied_repo(
+            namespace,
+            CopiedRepoSpec {
+                name: name.to_string(),
+                description: None,
+                read_only: false,
+                default_branch,
+                source: Some("bundle:upload".to_string()),
+                bare,
+                pending_status: REPO_STATUS_IMPORTING,
+                failure: ("IMPORT_FAILED", 10301),
+            },
+        )
+        .await
+        .map(|created| (true, created))
     }
 
     pub async fn repo_info(&self, namespace: &str, name: &str) -> Result<Value, ArtifactsError> {
@@ -718,6 +964,12 @@ impl ArtifactsService {
             // The pointer is keyed by this incarnation's id, so removing it
             // can never strand a recreated repository's pointer.
             self.meta.remove_id_pointer(namespace, &claim.id).await;
+            self.emit_repo_event(
+                namespace,
+                name,
+                &claim.id,
+                super::host::RepoEventKind::Deleted,
+            );
         }
         Ok(json!(removed))
     }
@@ -1103,6 +1355,12 @@ impl ArtifactsService {
             return Err(error);
         }
         let remote = self.remote(namespace, &meta);
+        self.emit_repo_event(
+            namespace,
+            &meta.name,
+            &meta.id,
+            super::host::RepoEventKind::Created,
+        );
         serde_json::to_value(CreateRepoResult {
             id: meta.id,
             name: meta.name,
@@ -2045,6 +2303,25 @@ async fn bare_has_refs(bare: &std::path::Path) -> Result<bool, ArtifactsError> {
         .await
         .map_err(map_git)?;
     Ok(!out.trim().is_empty())
+}
+
+/// First branch in a bare repository, short name, if it has any refs.
+async fn first_bare_branch(bare: &std::path::Path) -> Option<String> {
+    let git_dir = format!("--git-dir={}", bare.display());
+    let output = run_git(
+        &[
+            &git_dir,
+            "for-each-ref",
+            "--format=%(refname:short)",
+            "refs/heads/",
+        ],
+        &[],
+        QUICK_TIMEOUT,
+    )
+    .await
+    .ok()?;
+    let branch = output.lines().next()?.trim();
+    (!branch.is_empty()).then(|| branch.to_string())
 }
 
 async fn set_symbolic_head(bare: &std::path::Path, branch: &str) -> Result<(), GitError> {

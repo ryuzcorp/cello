@@ -111,6 +111,9 @@ nix.workspace = true
 
 [dev-dependencies]
 futures = "0.3"
+hex.workspace = true
+hmac.workspace = true
+sha2.workspace = true
 lz4_flex.workspace = true
 proptest.workspace = true
 rustls-pemfile = "2.2"

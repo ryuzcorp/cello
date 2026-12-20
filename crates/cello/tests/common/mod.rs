@@ -206,29 +206,51 @@ impl LogPump {
 pub struct DevServer {
     child: std::process::Child,
     port: u16,
+    internal_port: u16,
 }
 
 #[allow(dead_code)] // Each test binary uses only the helpers it needs.
 impl DevServer {
     pub fn start(project: &Path, heap_limit_mb: usize) -> Self {
+        Self::start_with_env(project, heap_limit_mb, NO_EXTRA_ENV)
+    }
+
+    /// [`Self::start`] with extra environment entries for the supervised
+    /// node (operator tokens, webhook endpoints, tuning knobs).
+    pub fn start_with_env(
+        project: &Path,
+        heap_limit_mb: usize,
+        extra_env: impl IntoIterator<Item = (impl AsRef<OsStr>, impl AsRef<OsStr>)>,
+    ) -> Self {
         let heap = heap_limit_mb.to_string();
-        let mut child = cello_command(
-            project,
-            [("NO_COLOR", "1"), ("CELLO_V8_HEAP_LIMIT_MB", heap.as_str())],
-        )
-        .arg("dev")
-        .arg(project)
-        .args(["--port", "0", "--no-watch", "--logs"])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .expect("spawn cello dev");
+        let mut base: Vec<(String, String)> = vec![
+            ("NO_COLOR".to_string(), "1".to_string()),
+            ("CELLO_V8_HEAP_LIMIT_MB".to_string(), heap),
+        ];
+        base.extend(extra_env.into_iter().map(|(key, value)| {
+            (
+                key.as_ref().to_string_lossy().into_owned(),
+                value.as_ref().to_string_lossy().into_owned(),
+            )
+        }));
+        let mut child = cello_command(project, base)
+            .arg("dev")
+            .arg(project)
+            .args(["--port", "0", "--no-watch", "--logs"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn cello dev");
         let lines: Arc<Mutex<Vec<String>>> = Arc::default();
         forward_announce(
             child.stderr.take().expect("piped stderr"),
             Arc::clone(&lines),
         );
-        let mut server = Self { child, port: 0 };
+        let mut server = Self {
+            child,
+            port: 0,
+            internal_port: 0,
+        };
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
         loop {
             if let Some(status) = server.child.try_wait().expect("poll child") {
@@ -245,7 +267,16 @@ impl DevServer {
                         .expect("announced address has a port");
                 }
             }
+            if server.internal_port == 0 {
+                if let Some(addr) = announced(&lines, "cello internal listening on ") {
+                    server.internal_port = addr
+                        .rsplit_once(':')
+                        .and_then(|(_, port)| port.parse().ok())
+                        .expect("announced internal address has a port");
+                }
+            }
             if server.port != 0
+                && server.internal_port != 0
                 && server
                     .request("/.well-known/cello/health", b"Connection: close\r\n")
                     .is_some_and(|response| response.starts_with("HTTP/1.1 200"))
@@ -263,6 +294,12 @@ impl DevServer {
     /// The port `cello dev` listens on, for a client other than [`Self::request`].
     pub fn port(&self) -> u16 {
         self.port
+    }
+
+    /// The port the node's internal (operator) listener announced, for a
+    /// client other than [`Self::request`].
+    pub fn internal_port(&self) -> u16 {
+        self.internal_port
     }
 
     /// GET with raw header lines, including `Connection: close`. `None`
