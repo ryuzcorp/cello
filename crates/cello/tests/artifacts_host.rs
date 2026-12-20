@@ -177,10 +177,26 @@ fn write_project(project: &std::path::Path) {
 }
 
 fn git(work: &std::path::Path, home: &std::path::Path, args: &[&str]) -> std::process::Output {
-    let extra = [
+    git_with_env(work, home, args, &[])
+}
+
+/// `git` with extra environment entries (for `GIT_CONFIG_COUNT`-style
+/// multi-valued config such as several `http.extraHeader` lines).
+fn git_with_env(
+    work: &std::path::Path,
+    home: &std::path::Path,
+    args: &[&str],
+    extra_env: &[(&str, &str)],
+) -> std::process::Output {
+    let mut extra = vec![
         ("GIT_CONFIG_NOSYSTEM".to_string(), "1".to_string()),
         ("HOME".to_string(), home.to_string_lossy().into_owned()),
     ];
+    extra.extend(
+        extra_env
+            .iter()
+            .map(|(key, value)| ((*key).to_string(), (*value).to_string())),
+    );
     let mut command = std::process::Command::new("git");
     command.current_dir(work).args(args);
     common::apply_hermetic_env(&mut command, home, extra);
@@ -931,4 +947,232 @@ fn artifacts_host_push_cap_is_enforced() {
     );
     assert_eq!(status, 200, "log: {log}");
     assert_eq!(log.as_array().map(Vec::len), Some(1));
+}
+
+#[test]
+fn artifacts_host_operator_push_policy_header() {
+    let project = tempfile::TempDir::new().expect("fixture project");
+    write_project(project.path());
+    let server = DevServer::start_with_env(
+        project.path(),
+        256,
+        [("CELLO_OPERATOR_TOKEN", OPERATOR_TOKEN.to_string())],
+    );
+    let op = Some(OPERATOR_TOKEN);
+
+    let (status, created) = host_request(
+        &server,
+        "POST",
+        "/_cello/artifacts/v1/namespaces/default/repos",
+        op,
+        &json!({"name": "policy"}),
+    );
+    assert_eq!(status, 201, "create: {created}");
+
+    let git_work = tempfile::TempDir::new().expect("git workdir");
+    let git_home = tempfile::TempDir::new().expect("git home");
+    let auth = format!("Authorization: Bearer {OPERATOR_TOKEN}");
+    // Two `http.extraHeader` lines via GIT_CONFIG_COUNT: auth + policy.
+    let base_env: Vec<(&str, &str)> = vec![
+        ("GIT_CONFIG_COUNT", "2"),
+        ("GIT_CONFIG_KEY_0", "http.extraHeader"),
+        ("GIT_CONFIG_VALUE_0", &auth),
+        ("GIT_CONFIG_KEY_1", "http.extraHeader"),
+        (
+            "GIT_CONFIG_VALUE_1",
+            "X-Artifacts-Push-Policy: fast-forward",
+        ),
+    ];
+    git_ok(
+        git_work.path(),
+        git_home.path(),
+        &[
+            "-c",
+            &format!("http.extraHeader=Authorization: Bearer {OPERATOR_TOKEN}"),
+            "clone",
+            &format!("http://127.0.0.1:{}/git/default/policy.git", server.port()),
+            "policy",
+        ],
+    );
+    let work = git_work.path().join("policy");
+    let push_with = |args: &[&str]| git_with_env(work.as_path(), git_home.path(), args, &base_env);
+
+    // Create and fast-forward succeed under the header.
+    commit_file(work.as_path(), git_home.path(), "a.txt", b"a\n");
+    let first = git_ok(work.as_path(), git_home.path(), &["rev-parse", "HEAD"])
+        .trim()
+        .to_string();
+    assert!(
+        push_with(&["push", "origin", "HEAD:refs/heads/main"])
+            .status
+            .success(),
+        "create under fast-forward must succeed"
+    );
+    commit_file(work.as_path(), git_home.path(), "b.txt", b"b\n");
+    let second = git_ok(work.as_path(), git_home.path(), &["rev-parse", "HEAD"])
+        .trim()
+        .to_string();
+    assert!(
+        push_with(&["push", "origin", "HEAD:refs/heads/main"])
+            .status
+            .success(),
+        "fast-forward under fast-forward must succeed"
+    );
+
+    // A divergent rewrite is refused, with the standard report-status `ng`.
+    git_ok(
+        work.as_path(),
+        git_home.path(),
+        &["reset", "--hard", &first],
+    );
+    commit_file(
+        work.as_path(),
+        git_home.path(),
+        "diverged.txt",
+        b"diverged\n",
+    );
+    let forced = push_with(&["push", "--force", "origin", "HEAD:refs/heads/main"]);
+    assert!(
+        !forced.status.success(),
+        "force push under fast-forward must fail"
+    );
+    let stderr = String::from_utf8_lossy(&forced.stderr).into_owned();
+    assert!(
+        stderr.contains("rejected") || stderr.contains("non-fast-forward"),
+        "git reports a normal rejection: {stderr}"
+    );
+
+    // So is a delete.
+    let deleted = push_with(&["push", "origin", ":refs/heads/main"]);
+    assert!(
+        !deleted.status.success(),
+        "delete under fast-forward must fail"
+    );
+
+    // Refused refs never land.
+    let advertised = git_ok(
+        work.as_path(),
+        git_home.path(),
+        &[
+            "-c",
+            &format!("http.extraHeader=Authorization: Bearer {OPERATOR_TOKEN}"),
+            "ls-remote",
+            &format!("http://127.0.0.1:{}/git/default/policy.git", server.port()),
+            "refs/heads/main",
+        ],
+    );
+    assert!(
+        advertised.starts_with(&second),
+        "tip untouched: {advertised}"
+    );
+
+    // Absent header: today's behavior, same refusals.
+    let no_header = git(
+        work.as_path(),
+        git_home.path(),
+        &[
+            "-c",
+            &format!("http.extraHeader=Authorization: Bearer {OPERATOR_TOKEN}"),
+            "push",
+            "--force",
+            "origin",
+            "HEAD:refs/heads/main",
+        ],
+    );
+    assert!(
+        !no_header.status.success(),
+        "force push without the header must fail too"
+    );
+
+    // Garbage value: the push fails before any object moves (400).
+    let bad_env: Vec<(&str, &str)> = vec![
+        ("GIT_CONFIG_COUNT", "2"),
+        ("GIT_CONFIG_KEY_0", "http.extraHeader"),
+        ("GIT_CONFIG_VALUE_0", &auth),
+        ("GIT_CONFIG_KEY_1", "http.extraHeader"),
+        ("GIT_CONFIG_VALUE_1", "X-Artifacts-Push-Policy: everything"),
+    ];
+    let bad = git_with_env(
+        work.as_path(),
+        git_home.path(),
+        &["push", "origin", "HEAD:refs/heads/main"],
+        &bad_env,
+    );
+    assert!(!bad.status.success(), "unknown policy must fail");
+
+    // The header is ignored for minted tokens: same garbage still pushes,
+    // because the repo-scoped rules decide.
+    let (status, token) = host_request(
+        &server,
+        "POST",
+        "/_cello/artifacts/v1/namespaces/default/repos/policy/tokens",
+        op,
+        &json!({"scope": "write"}),
+    );
+    assert_eq!(status, 201, "mint: {token}");
+    let minted = token["plaintext"].as_str().expect("minted token");
+    let minted_auth = format!("Authorization: Bearer {minted}");
+    let minted_env: Vec<(&str, &str)> = vec![
+        ("GIT_CONFIG_COUNT", "2"),
+        ("GIT_CONFIG_KEY_0", "http.extraHeader"),
+        ("GIT_CONFIG_VALUE_0", &minted_auth),
+        ("GIT_CONFIG_KEY_1", "http.extraHeader"),
+        ("GIT_CONFIG_VALUE_1", "X-Artifacts-Push-Policy: everything"),
+    ];
+    git_ok(
+        work.as_path(),
+        git_home.path(),
+        &["reset", "--hard", &second],
+    );
+    commit_file(work.as_path(), git_home.path(), "c.txt", b"c\n");
+    let minted_push = git_with_env(
+        work.as_path(),
+        git_home.path(),
+        &["push", "origin", "HEAD:refs/heads/main"],
+        &minted_env,
+    );
+    assert!(
+        minted_push.status.success(),
+        "minted-token push ignores the header: {}",
+        String::from_utf8_lossy(&minted_push.stderr)
+    );
+
+    // An operator push to a readOnly repo succeeds.
+    let (status, _) = host_request(
+        &server,
+        "POST",
+        "/_cello/artifacts/v1/namespaces/default/repos",
+        op,
+        &json!({"name": "frozen", "readOnly": true}),
+    );
+    assert_eq!(status, 201);
+    git_ok(
+        git_work.path(),
+        git_home.path(),
+        &[
+            "-c",
+            &format!("http.extraHeader=Authorization: Bearer {OPERATOR_TOKEN}"),
+            "clone",
+            &format!("http://127.0.0.1:{}/git/default/frozen.git", server.port()),
+            "frozen",
+        ],
+    );
+    let frozen = git_work.path().join("frozen");
+    commit_file(frozen.as_path(), git_home.path(), "op.txt", b"operator\n");
+    let frozen_push = git(
+        frozen.as_path(),
+        git_home.path(),
+        &[
+            "-c",
+            &format!("http.extraHeader=Authorization: Bearer {OPERATOR_TOKEN}"),
+            "push",
+            "origin",
+            "HEAD:refs/heads/main",
+        ],
+    );
+    assert!(
+        frozen_push.status.success(),
+        "operator push to a readOnly repo must succeed: {}",
+        String::from_utf8_lossy(&frozen_push.stderr)
+    );
 }

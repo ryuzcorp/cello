@@ -92,6 +92,12 @@ pub struct Grant {
     pub role: Role,
     pub principal: Option<String>,
     pub tags: Vec<String>,
+    /// Per-request fast-forward restriction: force this push through the
+    /// non-admin git flags (`denyNonFastForwards`, `denyDeletes`) and the
+    /// force-push backstop even when the role would allow more. Carries an
+    /// operator-scoped push-policy header past authorization without a
+    /// second policy implementation.
+    pub restrict_to_fast_forward: bool,
 }
 
 impl Grant {
@@ -100,6 +106,7 @@ impl Grant {
             role,
             principal: None,
             tags: Vec::new(),
+            restrict_to_fast_forward: false,
         }
     }
 
@@ -128,6 +135,14 @@ impl Grant {
         S: Into<String>,
     {
         self.tags = tags.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Refuse non-fast-forward updates and deletions for this push even
+    /// when the role would allow them. The refusal travels the standard
+    /// receive-pack report-status path (`ng <ref> <reason>` per ref).
+    pub fn with_fast_forward_only(mut self) -> Self {
+        self.restrict_to_fast_forward = true;
         self
     }
 
@@ -419,6 +434,18 @@ mod tests {
     impl GitHooks for PushOnly {
         async fn authorize(&self, _repo: &str, _need: Access) -> Result<Grant, AuthError> {
             Ok(Grant::push())
+        }
+    }
+
+    /// An admin grant carrying the per-request fast-forward restriction: a
+    /// stand-in for an operator push-policy header, proving the restriction
+    /// holds by grant flag rather than by role.
+    struct RestrictedAdmin;
+
+    #[async_trait]
+    impl GitHooks for RestrictedAdmin {
+        async fn authorize(&self, _repo: &str, _need: Access) -> Result<Grant, AuthError> {
+            Ok(Grant::admin().with_fast_forward_only())
         }
     }
 
@@ -1016,6 +1043,74 @@ mod tests {
         assert!(
             !deleted.status.success(),
             "delete by non-admin must fail: {}",
+            String::from_utf8_lossy(&deleted.stderr)
+        );
+
+        // The remote tip is untouched by both refusals.
+        let advertised = git(&["ls-remote", &url, "refs/heads/main"], None).await;
+        assert!(advertised.starts_with(&second), "{advertised}");
+        server.abort();
+    }
+
+    /// A fast-forward-only grant refuses force pushes and deletes even with
+    /// an admin role, and leaves the remote tip untouched.
+    #[tokio::test]
+    async fn fast_forward_only_grant_refuses_force_push_and_delete() {
+        let (state, dir) = state(RestrictedAdmin);
+        state.wal().init_repo("demo").await.unwrap();
+        let (addr, server) = server(state).await;
+        let url = format!("http://{addr}/demo");
+        let source = dir.path().join("source");
+        let first = commit_one(dir.path()).await;
+        git(
+            &["push", &url, "refs/heads/main:refs/heads/main"],
+            Some(&source),
+        )
+        .await;
+
+        // Advance the remote once, so the rewrite below truly diverges.
+        tokio::fs::write(source.join("README.md"), "# app\nmore\n")
+            .await
+            .unwrap();
+        git(&["add", "-A"], Some(&source)).await;
+        git(&["commit", "-m", "two"], Some(&source)).await;
+        let second = git(&["rev-parse", "HEAD"], Some(&source)).await;
+        git(
+            &["push", &url, "refs/heads/main:refs/heads/main"],
+            Some(&source),
+        )
+        .await;
+
+        // A divergent rewrite is not a fast-forward: refused with a
+        // report-status `ng`, like any other non-admin push.
+        git(&["reset", "--hard", &first], Some(&source)).await;
+        tokio::fs::write(source.join("README.md"), "# app\ndiverged\n")
+            .await
+            .unwrap();
+        git(&["add", "-A"], Some(&source)).await;
+        git(&["commit", "-m", "diverged"], Some(&source)).await;
+        let forced = git_command()
+            .args(["push", "--force", &url, "refs/heads/main:refs/heads/main"])
+            .current_dir(&source)
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            !forced.status.success(),
+            "force push under a fast-forward-only grant must fail: {}",
+            String::from_utf8_lossy(&forced.stderr)
+        );
+
+        // So is a delete.
+        let deleted = git_command()
+            .args(["push", &url, ":refs/heads/main"])
+            .current_dir(&source)
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            !deleted.status.success(),
+            "delete under a fast-forward-only grant must fail: {}",
             String::from_utf8_lossy(&deleted.stderr)
         );
 

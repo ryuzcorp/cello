@@ -228,10 +228,13 @@ where
         return internal("bare mirror path is not valid UTF-8");
     };
     let mut argv: Vec<String> = Vec::new();
-    if role != Role::Admin {
+    if role != Role::Admin || grant.restrict_to_fast_forward {
         // Defense in depth: git itself refuses non-fast-forward updates and
         // deletions below admin, so a divergence between our parser and git's
-        // cannot become a force-push or a delete.
+        // cannot become a force-push or a delete. A per-request
+        // fast-forward restriction (an operator push-policy header) forces
+        // the same flags even for admin roles; the refusal travels the
+        // standard report-status path, one `ng` per refused ref.
         argv.extend(
             [
                 "-c",
@@ -355,14 +358,36 @@ where
             }
         }
     }
-    if role != Role::Admin {
-        for update in &updates {
-            if update.force {
+    if role != Role::Admin || grant.restrict_to_fast_forward {
+        // The flags above make git refuse each forced ref in-band (`ng`),
+        // so the normal outcome keeps the standard report-status shape and
+        // the push commits what git accepted. Only a ref git actually moved
+        // despite the flags is a parser divergence, and only that fails the
+        // whole push.
+        let after = match crate::git::snapshot_refs(&bare, &state.config.extra_ref_prefixes).await {
+            Ok(after) => after,
+            Err(error) => {
                 let _ = wal.rehydrate_locked(&slug).await;
-                return forbidden(format!(
-                    "rule push-policy: 'push' may not force-push {} (admin only)",
-                    update.refname
-                ));
+                return git_response(error);
+            }
+        };
+        for update in &updates {
+            if update.force && after.refs.get(&update.refname) != before.refs.get(&update.refname) {
+                let _ = wal.rehydrate_locked(&slug).await;
+                // An admin role only reaches this refusal through a
+                // per-request fast-forward restriction.
+                let message = if role == Role::Admin {
+                    format!(
+                        "rule push-policy: a fast-forward-only push may not force-push {}",
+                        update.refname
+                    )
+                } else {
+                    format!(
+                        "rule push-policy: 'push' may not force-push {} (admin only)",
+                        update.refname
+                    )
+                };
+                return forbidden(message);
             }
         }
     }

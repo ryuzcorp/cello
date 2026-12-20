@@ -122,6 +122,18 @@ pub struct ArtifactsHooks {
     webhook: Option<std::sync::Arc<super::host::WebhookPump>>,
 }
 
+/// Request header selecting the push policy for one operator-authenticated
+/// smart-HTTP push. `fast-forward` pins create plus fast-forward-only
+/// updates (no non-FF, no deletes); `any` — like an absent header — is
+/// today's behavior. From non-operator credentials the header is ignored:
+/// minted tokens keep their repo-scoped rules. Unknown values fail the
+/// request (400), never silently widen it.
+pub const PUSH_POLICY_HEADER: &str = "X-Artifacts-Push-Policy";
+/// The `X-Artifacts-Push-Policy` value pinning fast-forward-only pushes.
+pub const PUSH_POLICY_FAST_FORWARD: &str = "fast-forward";
+/// The `X-Artifacts-Push-Policy` value selecting today's behavior.
+pub const PUSH_POLICY_ANY: &str = "any";
+
 /// Whether the presented `Authorization` header carries the operator token,
 /// either as `Bearer <token>` or as an HTTP Basic password (any username).
 /// Both spellings grant the same host access; anything else falls through
@@ -232,7 +244,23 @@ impl GitHooks for ArtifactsHooks {
         // presented operator token grants push on any ready repo, including
         // read-only ones: the operator owns the node, not one repository.
         if operator_presented(&self.operator, headers) {
-            return Ok(Grant::push().with_principal("operator".to_string()));
+            let grant = Grant::push().with_principal("operator".to_string());
+            // The policy header only gates pushes: fetches never consult it,
+            // so a stale header on a clone must not fail the fetch.
+            if need != Access::Push {
+                return Ok(grant);
+            }
+            return match headers
+                .get(PUSH_POLICY_HEADER)
+                .map(|value| value.to_str().unwrap_or_default().trim())
+            {
+                None | Some(PUSH_POLICY_ANY) | Some("") => Ok(grant),
+                Some(PUSH_POLICY_FAST_FORWARD) => Ok(grant.with_fast_forward_only()),
+                Some(unknown) => Err(AuthError::new(
+                    StatusCode::BAD_REQUEST,
+                    format!("unknown {PUSH_POLICY_HEADER} {unknown:?}"),
+                )),
+            };
         }
         authorize_meta(&meta, need, headers)
     }
