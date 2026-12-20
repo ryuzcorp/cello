@@ -77,9 +77,10 @@ pub struct ArtifactsHooks {
 }
 
 /// Whether a smart-HTTP slug segment is an incarnation id (`repo_<24 hex>`)
-/// rather than a repository name. Anything else is looked up by name (the
-/// pre-rewrite passthrough shape), so names starting with `repo_` keep
-/// working through the by-name fallback.
+/// rather than a repository name. Only id-shaped segments are valid hook
+/// input: the pre-routing rewrite maps repository names (including names
+/// starting with `repo_`) to their record id before routing, and the hooks
+/// refuse anything else without a bucket read.
 fn is_repo_id(segment: &str) -> bool {
     segment.len() == 29
         && segment.starts_with("repo_")
@@ -193,7 +194,17 @@ impl GitHooks for ArtifactsHooks {
 pub struct RewriteRouter {
     inner: axum::Router,
     meta: ArtifactsMeta,
+    /// Bounds concurrent pre-routing metadata lookups. The inner Git router
+    /// applies its own limiter after routing, but the rewrite runs before
+    /// it, so without this cap any request bearing an `Authorization`
+    /// header (even garbage) could fan out unbounded bucket GETs.
+    rewrite_permits: std::sync::Arc<tokio::sync::Semaphore>,
 }
+
+/// Pre-routing rewrite lookups allowed in flight at once. Matches the inner
+/// router's request ceiling order so the rewrite can never admit more than
+/// the inner limiter would serve.
+const MAX_CONCURRENT_REWRITES: usize = 64;
 
 impl tower::Service<axum::http::Request<axum::body::Body>> for RewriteRouter {
     type Response = axum::response::Response;
@@ -214,22 +225,27 @@ impl tower::Service<axum::http::Request<axum::body::Body>> for RewriteRouter {
     fn call(&mut self, mut request: axum::http::Request<axum::body::Body>) -> Self::Future {
         let inner = self.inner.clone();
         let meta = self.meta.clone();
+        let permits = self.rewrite_permits.clone();
         Box::pin(async move {
-            // Requests without credentials are refused by the hooks before
-            // any bucket read, so skip the pre-routing metadata lookup for
-            // them: otherwise every unauthenticated probe would drive a
-            // fleet-bucket GET ahead of the concurrency limiter and timeout.
-            if request
-                .headers()
-                .contains_key(axum::http::header::AUTHORIZATION)
-            {
-                // Bound the pre-routing lookup; on timeout the URI stays
-                // unrewritten and the hooks fail closed with the same 401.
-                let _ = crate::asyncrt::timeout(
-                    Duration::from_secs(5),
-                    rewrite_request_uri(&meta, request.uri_mut()),
-                )
-                .await;
+            // Requests the hooks would refuse for lack of credentials
+            // skip the pre-routing metadata lookup entirely: otherwise
+            // every probe, including ones with garbage `Authorization`
+            // values, would drive a fleet-bucket GET ahead of the limiter.
+            // The permit cap bounds even credential-bearing floods; on
+            // timeout or exhaustion the URI stays unrewritten and the
+            // hooks fail closed with the same 401.
+            if git::http::auth::credentials(request.headers()).is_some() {
+                // Queue behind the rewrite cap first; either timeout leaves
+                // the URI unrewritten and the hooks fail closed.
+                if let Ok(Ok(_permit)) =
+                    crate::asyncrt::timeout(Duration::from_secs(5), permits.acquire()).await
+                {
+                    let _ = crate::asyncrt::timeout(
+                        Duration::from_secs(5),
+                        rewrite_request_uri(&meta, request.uri_mut()),
+                    )
+                    .await;
+                }
             }
             use tower::ServiceExt as _;
             inner.oneshot(request).await
@@ -380,6 +396,9 @@ impl ArtifactsService {
         let router = RewriteRouter {
             inner: git::http::router(git.clone()),
             meta: meta.clone(),
+            rewrite_permits: std::sync::Arc::new(tokio::sync::Semaphore::new(
+                MAX_CONCURRENT_REWRITES,
+            )),
         };
         Self {
             meta,
