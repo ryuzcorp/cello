@@ -166,11 +166,19 @@ const routes = {
     }),
   }),
 
-  // #172 the default abort reason; #184 AbortSignal.any's element check.
+  // #172 the default abort reason; #184 AbortSignal.any's element check. A
+  // fresh signal's reason stays undefined until the first abort, as
+  // workerd's does.
   "/abort": () => {
+    const fresh = new AbortController().signal;
     const controller = new AbortController();
     controller.abort();
     return {
+      before: {
+        aborted: fresh.aborted,
+        reason: fresh.reason ?? null,
+        tag: tag(fresh),
+      },
       name: controller.signal.reason.name,
       message: controller.signal.reason.message,
       thrown: settle(() => controller.signal.throwIfAborted()),
@@ -303,7 +311,9 @@ const routes = {
     }),
     bodylessGet: {
       // #176 must not refuse the host's own GET request, which carries an
-      // empty body on the wire.
+      // empty body on the wire. The first copy takes that body, as workerd's
+      // does, so `copyMutable` above already consumed it: a second copy is
+      // refused with the used-body error.
       clone: settle(() => new Request(request).method),
     },
   }),

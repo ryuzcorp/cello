@@ -463,6 +463,29 @@ export const cases = [
       { method: "GET", path: "/request/as-init" },
     ],
   },
+  // Slice A: the pre-abort default signal reason, the Request copy
+  // constructor's buffered-body steal, and the object-model routes that match
+  // by construction. The incoming request is pinned with and without a wire
+  // body, minus the edge-metadata keys cello hardcodes to `{}`.
+  { name: "abort-defaults", fixture: "fetchapi", path: "/abort/defaults" },
+  { name: "request-defaults", fixture: "fetchapi", path: "/request/defaults" },
+  { name: "request-copy-constructor", fixture: "fetchapi", path: "/request/copy-constructor" },
+  { name: "headers-basics", fixture: "fetchapi", path: "/headers/basics" },
+  { name: "response-defaults", fixture: "fetchapi", path: "/response/defaults" },
+  { name: "response-websocket", fixture: "fetchapi", path: "/response/webSocket" },
+  { name: "formdata-basics", fixture: "fetchapi", path: "/formdata/basics" },
+  { name: "abort-static", fixture: "fetchapi", path: "/abort/static" },
+  { name: "incoming-instanceof", fixture: "fetchapi", requests: [{ path: "/incoming/instanceof" }] },
+  { name: "internals-own-keys", fixture: "fetchapi", path: "/internals/own-keys" },
+  { name: "response-static", fixture: "fetchapi", path: "/response/static" },
+  {
+    name: "incoming-request",
+    fixture: "fetchapi",
+    requests: [
+      { method: "GET", path: "/incoming/request?without=cfKeysSorted", body: ["g=1"] },
+      { method: "GET", path: "/incoming/request?without=cfKeysSorted" },
+    ],
+  },
   { name: "response-status", fixture: "fetchapi", path: "/response/status" },
   { name: "body-invalid-json", fixture: "fetchapi", path: "/body/invalid-json" },
   { name: "body-formdata-urlencoded", fixture: "fetchapi", path: "/body/formdata-urlencoded" },

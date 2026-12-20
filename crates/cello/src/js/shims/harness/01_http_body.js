@@ -978,9 +978,12 @@ const __operatorIngressRequests = new WeakSet();
 // script cannot spell them, so neither guard is bypassable. `__INCOMING` says
 // the host built this request (skip the script-facing URL parse and the
 // GET/HEAD body refusal); `__PRIOR_BODY` says the body is a clone's tee'd
-// branch or a revived one, not a body a script supplied with GET/HEAD.
+// branch or a revived one, not a body a script supplied with GET/HEAD;
+// `__PRIOR_COPY` says the copy keeps its own bytes: only `clone()` sets it,
+// so a script-facing `new Request(prior)` steals the buffered bytes instead.
 const __INCOMING = Symbol("celloIncoming");
 const __PRIOR_BODY = Symbol("celloPriorBody");
+const __PRIOR_COPY = Symbol("celloPriorCopy");
 globalThis.Request = class Request {
   #s;
   static #expose = (__requestState = (request) => request.#s);
@@ -1091,8 +1094,9 @@ globalThis.Request = class Request {
     // body a consumer took, or whose stream a reader disturbed, cannot be
     // handed to a second Request (#140). The check sits after `hasBody` so an
     // explicit `init.body` still replaces the prior's, and before the adopt
-    // below, which itself disturbs the prior; `clone()` tees a live stream
-    // and copies an unused buffered body, so it never reaches here disturbed.
+    // below, which takes the prior's body once validation passes; `clone()`
+    // tees a live stream and copies an unused buffered body, so it never
+    // reaches here disturbed.
     if (!hasBody && prior) {
       if (prior.bodyUsed) throw new TypeError(__FETCH_USED);
       // Locked but unread: a reader holds the stream, so the copy cannot
@@ -1106,17 +1110,32 @@ globalThis.Request = class Request {
           init.method !== undefined && priorState.hasBody)
         throw new TypeError(__GET_HEAD_BODY);
     }
+    // Only `clone()` copies a buffered body; a script-facing `new
+    // Request(prior)` steals the bytes and marks the prior used, as
+    // workerd's does. The streaming branch above already worked that way. A
+    // bodyless prior carries nothing to steal: fetching it leaves it unused
+    // and re-fetchable, so it is never marked (#127).
+    const priorCopy = init[__PRIOR_COPY] === true;
+    // Taking the prior's body is decided here but applied only once
+    // construction has validated everything that can throw, so a refused
+    // init leaves the input untouched, as workerd's does (#127).
+    let takePriorBody = false;
     if (!hasBody && prior && priorState.bytes === null) {
       // Adopt the prior request's stream; per spec the prior body
       // is disturbed by the new request.
       stream = priorState.body;
-      __markBodyUsed(prior);
+      takePriorBody = true;
+    } else if (!hasBody && prior && priorState.bytes !== null &&
+        priorState.hasBody === true && !priorCopy) {
+      takePriorBody = true;
     }
     const bytes = stream !== null
       ? null
       : hasBody
         ? (typed ? typed.bytes : __bodyBytes(body))
-        : (prior ? priorState.bytes.slice() : new __primUint8Array());
+        : (prior
+          ? (priorCopy ? priorState.bytes.slice() : priorState.bytes)
+          : new __primUint8Array());
     // Headers are stored raw and built on the first `.headers` access. The
     // hot paths -- a hello world, a Worker that only forwards to a cell --
     // read none, so `new Headers` and the JSON.parse behind it never run.
@@ -1226,6 +1245,9 @@ globalThis.Request = class Request {
     this.#s.body = hasBodyFlag
       ? stream !== null ? stream : new CelloBodyStream(this)
       : null;
+    // Mark the stolen prior only now: every validation above has passed, so
+    // a copy that throws on an invalid init never burns its input (#127).
+    if (takePriorBody) __markBodyUsed(prior);
     // Operator ingress lives in `__operatorIngressRequests`, which only the
     // host's `__makeRequest` adds to when it builds the server-side Request
     // for a call that entered over the authenticated `/runtime/` route. The
@@ -1279,7 +1301,9 @@ globalThis.Request = class Request {
       state.body = left;
       return new Request(this, { body: right, [__PRIOR_BODY]: true });
     }
-    return new Request(this);
+    // A clone copies the buffered bytes and leaves the original usable, as
+    // workerd's does; only a script-facing `new Request(this)` steals them.
+    return new Request(this, { [__PRIOR_COPY]: true });
   }
 };
 __webidlPrototype(globalThis.Request);
@@ -1703,10 +1727,9 @@ const __EGRESS_REFUSAL_MARKER = "CELLO_EGRESS_REFUSED:";
 const __FETCH_TYPE_ERROR_MARKER = "CELLO_FETCH_TYPE_ERROR:";
 // `fetch(request)` consumes the request's body: workerd's Request copy steals
 // it, so the input reports `bodyUsed` afterwards and a second fetch is
-// refused with Request's reconstruction error. The Request constructor itself
-// stays non-marking for the input it copies -- `clone()` and `new Request(r)`
-// rebuild an unused body from the bytes -- so every fetch surface that
-// forwards the body takes it here (#127). A request with no body (a GET) is
+// refused with Request's reconstruction error. The constructor already marks
+// a stolen prior used, so every fetch surface that forwards the body without
+// constructing a copy takes it here (#127). A request with no body (a GET) is
 // not consumed, and an `init` that carries its own `body` leaves the input
 // alone, both as workerd behaves. Presence is a [[Get]] for a non-undefined
 // value, so a Request init counts, exactly as in the constructor (#339).

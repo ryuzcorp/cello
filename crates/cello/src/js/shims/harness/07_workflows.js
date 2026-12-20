@@ -2241,6 +2241,9 @@ if (!globalThis.AbortSignal) {
         throw new TypeError("Illegal constructor");
       }
       super();
+      // No default reason: a fresh signal's `reason` is undefined until the
+      // first abort, as workerd's is (the AbortError default applies to
+      // `abort()` called with no argument, not to the signal's state).
       __weakSetAdd(__abortSignalInstances, this);
     }
     get aborted() { return this.#aborted; }

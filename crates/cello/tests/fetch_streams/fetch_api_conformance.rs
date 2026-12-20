@@ -691,6 +691,19 @@ fn abort_and_url_messages_match_workerd() {
     let _serial = serial();
     let booted = boot("cello-fetch-api-abort-");
     let abort = route(&booted.node, "/abort");
+    assert_eq!(
+        abort["before"]["aborted"], false,
+        "#172: a fresh signal is not aborted: {abort}"
+    );
+    assert_eq!(
+        abort["before"]["reason"],
+        Value::Null,
+        "#172: a fresh signal's reason stays undefined until abort: {abort}"
+    );
+    assert_eq!(
+        abort["before"]["tag"], "[object AbortSignal]",
+        "#172: a fresh signal is still an AbortSignal: {abort}"
+    );
     assert_eq!(abort["name"], "AbortError", "#172");
     assert_eq!(abort["message"], "The operation was aborted", "#172");
     assert_outcome(
@@ -832,9 +845,10 @@ fn incoming_request_guards_match_workerd() {
         incoming["copyMutable"]["ok"], "1",
         "#169: a copy's headers are mutable"
     );
-    assert_eq!(
-        incoming["bodylessGet"]["clone"]["ok"], "GET",
-        "#176: a host-built GET is not refused"
+    assert_outcome(
+        &incoming["bodylessGet"]["clone"],
+        "TypeError: Cannot reconstruct a Request with a used body.",
+        "#176: the first copy takes the empty wire body, so a second copy is refused",
     );
 }
 

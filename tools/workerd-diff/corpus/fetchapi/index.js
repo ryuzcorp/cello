@@ -1140,7 +1140,10 @@ const routes = {
   // -------------------------------------------------------------- incoming
   "/incoming/request": (request) => {
     const base = new URL(request.url).origin;
-    return {
+    // `?without=cfKeysSorted` drops the edge-metadata keys: cello hardcodes
+    // `cf` to `{}`, so the key lists can never agree by construction.
+    const without = new URL(request.url).searchParams.get("without");
+    const out = {
       url: request.url.replace(base, "<base>"),
       method: request.method,
       headers: [...request.headers].filter(([name]) => name !== "host"),
@@ -1158,6 +1161,8 @@ const routes = {
       type: tag(request),
       urlHasTrailing: new URL(request.url).pathname,
     };
+    if (without === "cfKeysSorted") delete out.cfKeysSorted;
+    return out;
   },
 
 
