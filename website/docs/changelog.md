@@ -1,7 +1,24 @@
 ---
 title: Changelog
-description: What shipped in each Cello release, from v0.6.3-ryuzcorp.4 to v0.5.3.
+description: What shipped in each Cello release, from v0.6.3-ryuzcorp.4 to v0.6.0.
 ---
+
+## v0.6.0
+
+0.6.0 adds two new Workers bindings — Artifacts (Git-backed storage with smart-HTTP push/pull) and OIDC/federated credentials (fleet-issued JWTs plus host-side cloud exchanges) — and hardens the Git, Workers Sites, and runtime surfaces found by a full-codebase security review. No configuration key, stored manifest field (other than the version re-stamp), storage format, or wire protocol changes; the engine manifest is re-stamped to `cello_version: "0.6.0"` with no content moves.
+
+### New bindings
+
+- **Artifacts Workers binding and Git smart HTTP.** An `artifacts` binding gives a Worker the Cloudflare Artifacts Workers API (`artifacts/`), with Git smart HTTP served from the same origin. Repositories live in per-incarnation WAL slugs with lifecycle metadata (pending/ready/deleting), heartbeats, CAS delete claims, content-addressed bundle storage, ref caps, and uniform 401s for unknown repos.
+- **OIDC tokens and federated credentials.** `oidc_tokens` bindings mint fleet-issuer JWTs (ES256/RS256) and `federated_credentials` bindings perform host-side AWS, GCP, Anthropic, and OpenAI exchanges, served from the fleet JWKS at `/_cello/oidc`. Both require Cello 0.6 or newer (`oidc-tokens-v1` and `federated-credentials-v1` feature gates).
+
+### Behavior changes (security hardening)
+
+- **Smart-HTTP authorization is strictly id-based.** The Git handlers only serve incarnation ids and refuse anything else before any bucket read; names are rewritten to ids before routing. A stale mirror whose record is gone is purged and refused instead of served, and a push racing a delete is refused instead of resurrecting the incarnation.
+- **Unauthenticated Git requests fail cheap.** Requests without credentials are refused before any metadata or body I/O, and the pre-routing rewrite is skipped for them and bounded for the rest, so probes cannot drive fleet-bucket reads.
+- **Import SSRF hardening.** Import URLs reject backslashes, whitespace, and control characters, pass the normalized URL to git, pin DNS, and require git 2.37+.
+- **Runtime and serving bounds.** Unauthenticated pre-auth body buffering is capped with per-route limits; declined WebSocket bodies are capped at 1 MiB; peer-control headers are stripped on tunneled WebSocket 101s as well as DO responses; HTMLRewriter transforms run on a bounded pool; zlib output is capped at 32 MiB and scrypt at 256 MiB.
+- **Worker-SQLite hardening.** `SQLITE_DBCONFIG_DEFENSIVE=1` and `TRUSTED_SCHEMA=0` on every Worker-SQLite open; FTS5 shadow tables are read-only.
 
 ## v0.5.3
 
