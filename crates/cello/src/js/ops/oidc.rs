@@ -14,10 +14,15 @@ use super::*;
 /// An opaque error reference for failures whose details stay host-side (such
 /// as provider credentials or signing key material). One random 8-byte token
 /// lets an operator join the guest-visible error to the host log.
-fn internal_reference_error() -> String {
+fn internal_reference_error(context: &str, error: Option<&anyhow::Error>) -> String {
     let mut bytes = [0_u8; 8];
     getrandom::fill(&mut bytes).expect("OS random source unavailable");
-    format!("Internal error (reference: {})", hex::encode(bytes))
+    let reference = hex::encode(bytes);
+    match error {
+        Some(error) => tracing::error!(%error, %reference, "OIDC binding: {context}"),
+        None => tracing::error!(%reference, "OIDC binding: {context}"),
+    }
+    format!("Internal error (reference: {reference})")
 }
 
 pub(super) fn op_oidc_get_token(
@@ -43,18 +48,17 @@ pub(super) fn op_oidc_get_token(
         return;
     };
     let Some(service) = crate::oidc::service() else {
-        tracing::error!("OIDC service is not installed on this node");
-        rv.set(rejected_promise(scope, &internal_reference_error()));
+        rv.set(rejected_promise(
+            scope,
+            &internal_reference_error("OIDC service is not installed on this node", None),
+        ));
         return;
     };
     let identity = service.identity(&config.script_name, &config.version);
     let id = asyncrt::enqueue(async move {
         match service.issue_token(&binding, &identity).await {
             Ok(token) => Ok(token),
-            Err(error) => {
-                tracing::error!(%error, "OIDC getToken failed");
-                Err(internal_reference_error())
-            }
+            Err(error) => Err(internal_reference_error("getToken failed", Some(&error))),
         }
     });
     rv.set(promise_for(scope, id));
@@ -187,8 +191,10 @@ pub(super) fn op_oidc_federated_fetch(
             return Err(crate::egress::fetch_refusal_message(&refusal));
         }
         let Some(service) = crate::oidc::service() else {
-            tracing::error!("OIDC service is not installed on this node");
-            return Err(internal_reference_error());
+            return Err(internal_reference_error(
+                "OIDC service is not installed on this node",
+                None,
+            ));
         };
         let identity = service.identity(&script_name, &version);
         let request = crate::oidc::FederatedRequest {

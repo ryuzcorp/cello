@@ -468,7 +468,13 @@ impl OidcService {
                 return Some(PublicOidcResponse::method_not_allowed());
             }
             let body = match self.jwks_json().await {
-                Ok(value) => serde_json::to_string(&value).unwrap_or_default(),
+                Ok(value) => match serde_json::to_string(&value) {
+                    Ok(body) => body,
+                    Err(error) => {
+                        tracing::error!(%error, "serialize OIDC JWKS failed");
+                        return Some(PublicOidcResponse::internal_error());
+                    }
+                },
                 Err(error) => {
                     tracing::error!(%error, "serve OIDC JWKS failed");
                     return Some(PublicOidcResponse::internal_error());
@@ -479,7 +485,13 @@ impl OidcService {
         if !matches!(method, "GET" | "HEAD") {
             return Some(PublicOidcResponse::method_not_allowed());
         }
-        let body = serde_json::to_string(&self.discovery_json(federated).await).unwrap_or_default();
+        let body = match serde_json::to_string(&self.discovery_json(federated).await) {
+            Ok(body) => body,
+            Err(error) => {
+                tracing::error!(%error, "serialize OIDC discovery failed");
+                return Some(PublicOidcResponse::internal_error());
+            }
+        };
         Some(PublicOidcResponse::json(method, body))
     }
 }
