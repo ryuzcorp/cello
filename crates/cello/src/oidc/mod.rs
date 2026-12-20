@@ -61,13 +61,35 @@ struct CachedCredential {
     credential: providers::Credential,
 }
 
+/// How long a failed key load or store suppresses retries. Without it, an
+/// unauthenticated JWKS flood while the bucket is failing (or the stored
+/// key is corrupt) reruns a synchronous RSA-3072 generation per request,
+/// each holding the keys mutex and burning a runtime thread.
+const KEY_FAILURE_BACKOFF: Duration = Duration::from_secs(30);
+
+fn key_lock_index(alg: OidcSigningAlg) -> usize {
+    match alg {
+        OidcSigningAlg::Es256 => 0,
+        OidcSigningAlg::Rs256 => 1,
+    }
+}
+
 pub struct OidcService {
     account_id: String,
     issuer: String,
     federated_issuer: String,
     issuer_path: String,
     bucket: Option<Bucket>,
-    keys: tokio::sync::Mutex<HashMap<OidcSigningAlg, Arc<SigningKey>>>,
+    keys: Mutex<HashMap<OidcSigningAlg, Arc<SigningKey>>>,
+    /// One lock per algorithm (single-flights concurrent first use) so a
+    /// slow bucket or a key generation never blocks the other algorithm's
+    /// issuance. Neither lock is held across bucket I/O longer than the
+    /// one algorithm's own load-or-generate needs.
+    key_locks: [tokio::sync::Mutex<()>; 2],
+    /// When the last load-or-generate for an algorithm failed: JWKS and
+    /// issuance fail fast until the backoff expires instead of hammering
+    /// the bucket and regenerating keys per request.
+    key_failures: Mutex<HashMap<OidcSigningAlg, Instant>>,
     credentials: Mutex<HashMap<String, CachedCredential>>,
     endpoints: ProviderEndpoints,
 }
@@ -104,7 +126,9 @@ impl OidcService {
             federated_issuer,
             issuer_path,
             bucket,
-            keys: tokio::sync::Mutex::new(HashMap::new()),
+            keys: Mutex::new(HashMap::new()),
+            key_locks: [tokio::sync::Mutex::new(()), tokio::sync::Mutex::new(())],
+            key_failures: Mutex::new(HashMap::new()),
             credentials: Mutex::new(HashMap::new()),
             endpoints,
         })
@@ -135,11 +159,68 @@ impl OidcService {
         }
     }
 
+    fn cached_key(&self, alg: OidcSigningAlg) -> Option<Arc<SigningKey>> {
+        self.keys.lock().expect("OIDC keys lock").get(&alg).cloned()
+    }
+
+    fn key_failure_backed_off(&self, alg: OidcSigningAlg) -> bool {
+        self.key_failures
+            .lock()
+            .expect("OIDC key failure lock")
+            .get(&alg)
+            .is_some_and(|failed_at| failed_at.elapsed() < KEY_FAILURE_BACKOFF)
+    }
+
     async fn ensure_key(&self, alg: OidcSigningAlg) -> anyhow::Result<Arc<SigningKey>> {
-        let mut keys = self.keys.lock().await;
-        if let Some(key) = keys.get(&alg) {
-            return Ok(key.clone());
+        if let Some(key) = self.cached_key(alg) {
+            return Ok(key);
         }
+        if self.key_failure_backed_off(alg) {
+            bail!(
+                "OIDC signing key {} is unavailable (retry backoff)",
+                key_file(alg)
+            );
+        }
+        // Single-flight per algorithm: a slow bucket or an RSA generation
+        // for one algorithm never blocks issuance with the other.
+        let _guard = self.key_locks[key_lock_index(alg)].lock().await;
+        if let Some(key) = self.cached_key(alg) {
+            return Ok(key);
+        }
+        if self.key_failure_backed_off(alg) {
+            bail!(
+                "OIDC signing key {} is unavailable (retry backoff)",
+                key_file(alg)
+            );
+        }
+        match self.load_or_generate_key(alg).await {
+            Ok(key) => {
+                let key = Arc::new(key);
+                self.keys
+                    .lock()
+                    .expect("OIDC keys lock")
+                    .insert(alg, key.clone());
+                self.key_failures
+                    .lock()
+                    .expect("OIDC key failure lock")
+                    .remove(&alg);
+                Ok(key)
+            }
+            Err(error) => {
+                self.key_failures
+                    .lock()
+                    .expect("OIDC key failure lock")
+                    .insert(alg, Instant::now());
+                Err(error)
+            }
+        }
+    }
+
+    /// Load the algorithm's key from the bucket, generating and storing one
+    /// when absent. Holds no lock across bucket I/O beyond the caller's
+    /// per-algorithm single-flight guard; key generation runs on a blocking
+    /// thread so an RSA-3072 generation never stalls the async runtime.
+    async fn load_or_generate_key(&self, alg: OidcSigningAlg) -> anyhow::Result<SigningKey> {
         if let Some(bucket) = &self.bucket {
             let key_name = key_file(alg);
             if let Some((bytes, _)) = bucket
@@ -147,17 +228,13 @@ impl OidcService {
                 .await
                 .with_context(|| format!("read OIDC signing key {}", key_name))?
             {
-                let key = decode_stored_key(alg, &bytes)
-                    .with_context(|| format!("decode OIDC signing key {}", key_name))?;
-                let key = Arc::new(key);
-                keys.insert(alg, key.clone());
-                return Ok(key);
+                return decode_stored_key(alg, &bytes)
+                    .with_context(|| format!("decode OIDC signing key {}", key_name));
             }
-        }
-        let stored = generate_stored_key(alg)?;
-        let encoded = serde_json::to_vec(&stored)?;
-        if let Some(bucket) = &self.bucket {
-            let key_name = key_file(alg);
+            let stored = crate::asyncrt::blocking(move || generate_stored_key(alg))
+                .await
+                .map_err(|panic| anyhow!("OIDC key generation failed: {panic}"))??;
+            let encoded = serde_json::to_vec(&stored)?;
             match bucket.put_cas(&key_name, encoded.clone(), None).await {
                 Ok(Some(_)) => {}
                 Ok(None) => {
@@ -172,9 +249,7 @@ impl OidcService {
                             key_name
                         );
                     };
-                    let key = Arc::new(decode_stored_key(alg, &bytes)?);
-                    keys.insert(alg, key.clone());
-                    return Ok(key);
+                    return decode_stored_key(alg, &bytes);
                 }
                 Err(error) => {
                     // put_cas can commit before returning an error (for
@@ -183,8 +258,6 @@ impl OidcService {
                     // never sign with an unconfirmed local key.
                     if let Ok(Some((bytes, _))) = bucket.get(&key_name).await {
                         if let Ok(key) = decode_stored_key(alg, &bytes) {
-                            let key = Arc::new(key);
-                            keys.insert(alg, key.clone());
                             return Ok(key);
                         }
                     }
@@ -192,10 +265,13 @@ impl OidcService {
                         .with_context(|| format!("store OIDC signing key {key_name}"));
                 }
             }
+            return decode_stored_key(alg, &encoded);
         }
-        let key = Arc::new(decode_stored_key(alg, &encoded)?);
-        keys.insert(alg, key.clone());
-        Ok(key)
+        let stored = crate::asyncrt::blocking(move || generate_stored_key(alg))
+            .await
+            .map_err(|panic| anyhow!("OIDC key generation failed: {panic}"))??;
+        let encoded = serde_json::to_vec(&stored)?;
+        decode_stored_key(alg, &encoded)
     }
 
     async fn jwks_json(&self) -> anyhow::Result<(Value, bool)> {
@@ -214,7 +290,7 @@ impl OidcService {
             );
             complete = false;
         }
-        let keys = self.keys.lock().await;
+        let keys = self.keys.lock().expect("OIDC keys lock");
         let mut jwks = Vec::with_capacity(keys.len());
         for alg in [OidcSigningAlg::Es256, OidcSigningAlg::Rs256] {
             if let Some(key) = keys.get(&alg) {
@@ -941,10 +1017,55 @@ mod tests {
             federated_issuer: "https://cello.example/_cello/oidc/accounts/0123456789abcdef0123456789abcdef/federated".to_string(),
             issuer_path: "/_cello/oidc/accounts/0123456789abcdef0123456789abcdef".to_string(),
             bucket: None,
-            keys: tokio::sync::Mutex::new(HashMap::new()),
+            keys: Mutex::new(HashMap::new()),
+            key_locks: [
+                tokio::sync::Mutex::new(()),
+                tokio::sync::Mutex::new(()),
+            ],
+            key_failures: Mutex::new(HashMap::new()),
             credentials: Mutex::new(HashMap::new()),
             endpoints: ProviderEndpoints::production(),
         }
+    }
+
+    fn test_service_with_bucket(bucket: Bucket) -> OidcService {
+        let mut service = test_service();
+        service.bucket = Some(bucket);
+        service
+    }
+
+    /// A corrupt stored key fails closed, and the failure is cached: a
+    /// second request inside the backoff window fails without touching
+    /// the bucket again (here proven by deleting the corrupt object first
+    /// — without the backoff the retry would find nothing stored and
+    /// mint a fresh key instead of failing).
+    #[test]
+    fn corrupt_key_failure_is_cached_behind_backoff() {
+        let runtime = crate::asyncrt::shared_test_runtime();
+        runtime.block_on(async {
+            let dir = tempfile::tempdir().expect("temp dir");
+            let bucket = Bucket::open_dev(&dir.path().join("objects.sqlite3")).expect("dev bucket");
+            bucket
+                .put("oidc/keys/rs256.json", b"not a key".to_vec())
+                .await
+                .expect("corrupt key writes");
+            let service = test_service_with_bucket(bucket.clone());
+            let first = service.ensure_key(OidcSigningAlg::Rs256).await;
+            assert!(first.is_err(), "a corrupt stored key must fail");
+            bucket
+                .delete("oidc/keys/rs256.json")
+                .await
+                .expect("corrupt key deletes");
+            let second = service.ensure_key(OidcSigningAlg::Rs256).await;
+            assert!(
+                second.is_err(),
+                "the backoff must fail fast instead of minting a replacement key"
+            );
+            assert!(
+                service.cached_key(OidcSigningAlg::Rs256).is_none(),
+                "no key may be cached from a failed load"
+            );
+        });
     }
 
     fn decode_jwt_part(value: &str) -> Value {
@@ -954,77 +1075,82 @@ mod tests {
         serde_json::from_slice(&bytes).unwrap()
     }
 
-    #[tokio::test]
-    async fn oidc_token_claims_and_jwks_match() {
-        let service = test_service();
-        let identity = service.identity("orders-worker", "version-1");
-        let binding = OidcTokenBinding {
-            environment: "API_TOKEN".into(),
-            audience: "https://api.example.com".into(),
-            alg: OidcSigningAlg::Es256,
-        };
-        let token = service.issue_token(&binding, &identity).await.unwrap();
-        let parts = token.split('.').collect::<Vec<_>>();
-        assert_eq!(parts.len(), 3);
-        let header = decode_jwt_part(parts[0]);
-        let payload = decode_jwt_part(parts[1]);
-        assert_eq!(header["alg"], "ES256");
-        assert_eq!(header["typ"], "JWT");
-        assert_eq!(payload["iss"], service.issuer);
-        assert_eq!(payload["sub"], format!("worker:{}", identity.worker_id));
-        assert_eq!(payload["aud"], "https://api.example.com");
-        assert_eq!(payload["execution"], "deployed");
-        assert_eq!(payload["worker_id"], identity.worker_id);
-        assert_eq!(payload["version_id"], "version-1");
-        let issued = payload["iat"].as_u64().unwrap();
-        assert_eq!(payload["exp"].as_u64().unwrap() - issued, 300);
-        let wall_now = u64::try_from(crate::asyncrt::wall_ms()).unwrap_or(0) / 1_000;
-        assert!(
-            issued.abs_diff(wall_now) <= 5,
-            "iat {issued} must be Unix seconds near {wall_now}"
-        );
-        assert_eq!(payload["nbf"].as_u64().unwrap(), issued);
-        assert!(payload.get("preview_id").is_none());
+    #[test]
+    fn oidc_token_claims_and_jwks_match() {
+        let runtime = crate::asyncrt::shared_test_runtime();
+        runtime.block_on(async {
+            let service = test_service();
+            let identity = service.identity("orders-worker", "version-1");
+            let binding = OidcTokenBinding {
+                environment: "API_TOKEN".into(),
+                audience: "https://api.example.com".into(),
+                alg: OidcSigningAlg::Es256,
+            };
+            let token = service.issue_token(&binding, &identity).await.unwrap();
+            let parts = token.split('.').collect::<Vec<_>>();
+            assert_eq!(parts.len(), 3);
+            let header = decode_jwt_part(parts[0]);
+            let payload = decode_jwt_part(parts[1]);
+            assert_eq!(header["alg"], "ES256");
+            assert_eq!(header["typ"], "JWT");
+            assert_eq!(payload["iss"], service.issuer);
+            assert_eq!(payload["sub"], format!("worker:{}", identity.worker_id));
+            assert_eq!(payload["aud"], "https://api.example.com");
+            assert_eq!(payload["execution"], "deployed");
+            assert_eq!(payload["worker_id"], identity.worker_id);
+            assert_eq!(payload["version_id"], "version-1");
+            let issued = payload["iat"].as_u64().unwrap();
+            assert_eq!(payload["exp"].as_u64().unwrap() - issued, 300);
+            let wall_now = u64::try_from(crate::asyncrt::wall_ms()).unwrap_or(0) / 1_000;
+            assert!(
+                issued.abs_diff(wall_now) <= 5,
+                "iat {issued} must be Unix seconds near {wall_now}"
+            );
+            assert_eq!(payload["nbf"].as_u64().unwrap(), issued);
+            assert!(payload.get("preview_id").is_none());
 
-        let (jwks, complete) = service.jwks_json().await.unwrap();
-        assert!(complete);
-        let keys = jwks["keys"].as_array().unwrap();
-        assert_eq!(keys.len(), 2);
-        let es = keys
-            .iter()
-            .find(|key| key["alg"] == "ES256")
-            .expect("ES256 key is published");
-        assert_eq!(es["kid"], header["kid"]);
-        assert_eq!(es["kty"], "EC");
-        assert_eq!(es["crv"], "P-256");
-        let rs = keys
-            .iter()
-            .find(|key| key["alg"] == "RS256")
-            .expect("RS256 key is published with the JWKS");
-        assert_eq!(rs["kty"], "RSA");
+            let (jwks, complete) = service.jwks_json().await.unwrap();
+            assert!(complete);
+            let keys = jwks["keys"].as_array().unwrap();
+            assert_eq!(keys.len(), 2);
+            let es = keys
+                .iter()
+                .find(|key| key["alg"] == "ES256")
+                .expect("ES256 key is published");
+            assert_eq!(es["kid"], header["kid"]);
+            assert_eq!(es["kty"], "EC");
+            assert_eq!(es["crv"], "P-256");
+            let rs = keys
+                .iter()
+                .find(|key| key["alg"] == "RS256")
+                .expect("RS256 key is published with the JWKS");
+            assert_eq!(rs["kty"], "RSA");
 
-        use base64::Engine as _;
-        let decode = |value: &Value| {
-            base64::engine::general_purpose::URL_SAFE_NO_PAD
-                .decode(value.as_str().unwrap())
-                .unwrap()
-        };
-        let x = decode(&es["x"]);
-        let y = decode(&es["y"]);
-        let mut sec1 = vec![0x04];
-        sec1.extend_from_slice(&x);
-        sec1.extend_from_slice(&y);
-        let verifying =
-            p256::ecdsa::VerifyingKey::from_sec1_bytes(&sec1).expect("JWK point parses");
-        let signature = p256::ecdsa::Signature::from_slice(&decode(&json!(parts[2]))).unwrap();
-        use p256::ecdsa::signature::Verifier;
-        verifying
-            .verify(format!("{}.{}", parts[0], parts[1]).as_bytes(), &signature)
-            .expect("ES256 signature verifies with the published JWK");
+            use base64::Engine as _;
+            let decode = |value: &Value| {
+                base64::engine::general_purpose::URL_SAFE_NO_PAD
+                    .decode(value.as_str().unwrap())
+                    .unwrap()
+            };
+            let x = decode(&es["x"]);
+            let y = decode(&es["y"]);
+            let mut sec1 = vec![0x04];
+            sec1.extend_from_slice(&x);
+            sec1.extend_from_slice(&y);
+            let verifying =
+                p256::ecdsa::VerifyingKey::from_sec1_bytes(&sec1).expect("JWK point parses");
+            let signature = p256::ecdsa::Signature::from_slice(&decode(&json!(parts[2]))).unwrap();
+            use p256::ecdsa::signature::Verifier;
+            verifying
+                .verify(format!("{}.{}", parts[0], parts[1]).as_bytes(), &signature)
+                .expect("ES256 signature verifies with the published JWK");
+        });
     }
 
-    #[tokio::test]
-    async fn discovery_documents_use_separate_issuers_and_one_jwks() {
+    #[test]
+    fn discovery_documents_use_separate_issuers_and_one_jwks() {
+        let runtime = crate::asyncrt::shared_test_runtime();
+        runtime.block_on(async {
         let service = test_service();
         let account = service
             .public_response("GET", "/_cello/oidc/accounts/0123456789abcdef0123456789abcdef/.well-known/openid-configuration")
@@ -1075,36 +1201,40 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(bad_method.status, 405);
+        });
     }
 
-    #[tokio::test]
-    async fn federated_jwt_carries_aws_claims_and_federated_issuer() {
-        let service = test_service();
-        let identity = service.identity("orders-worker", "version-1");
-        let binding = FederatedCredentialBinding {
-            environment: "AWS".into(),
-            provider: FederatedProvider::Aws {
-                role_arn: "arn:aws:iam::123456789012:role/orders-worker".into(),
-                region: "eu-west-1".into(),
-                audience: "sts.amazonaws.com".into(),
-            },
-        };
-        let token = service
-            .federated_jwt(&binding, &identity, "sts.amazonaws.com")
-            .await
-            .unwrap();
-        let payload = decode_jwt_part(token.split('.').nth(1).unwrap());
-        assert_eq!(payload["iss"], service.federated_issuer);
-        assert_eq!(payload["aud"], "sts.amazonaws.com");
-        assert_eq!(
-            payload["https://aws.amazon.com/roles"],
-            json!(["arn:aws:iam::123456789012:role/orders-worker"])
-        );
-        assert_eq!(
-            payload["https://aws.amazon.com/role_session_name"],
-            format!("worker-{}", identity.worker_id)
-        );
-        assert_eq!(payload["https://aws.amazon.com/session_duration"], 900);
+    #[test]
+    fn federated_jwt_carries_aws_claims_and_federated_issuer() {
+        let runtime = crate::asyncrt::shared_test_runtime();
+        runtime.block_on(async {
+            let service = test_service();
+            let identity = service.identity("orders-worker", "version-1");
+            let binding = FederatedCredentialBinding {
+                environment: "AWS".into(),
+                provider: FederatedProvider::Aws {
+                    role_arn: "arn:aws:iam::123456789012:role/orders-worker".into(),
+                    region: "eu-west-1".into(),
+                    audience: "sts.amazonaws.com".into(),
+                },
+            };
+            let token = service
+                .federated_jwt(&binding, &identity, "sts.amazonaws.com")
+                .await
+                .unwrap();
+            let payload = decode_jwt_part(token.split('.').nth(1).unwrap());
+            assert_eq!(payload["iss"], service.federated_issuer);
+            assert_eq!(payload["aud"], "sts.amazonaws.com");
+            assert_eq!(
+                payload["https://aws.amazon.com/roles"],
+                json!(["arn:aws:iam::123456789012:role/orders-worker"])
+            );
+            assert_eq!(
+                payload["https://aws.amazon.com/role_session_name"],
+                format!("worker-{}", identity.worker_id)
+            );
+            assert_eq!(payload["https://aws.amazon.com/session_duration"], 900);
+        });
     }
 
     #[test]
