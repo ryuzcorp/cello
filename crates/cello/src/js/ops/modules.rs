@@ -683,6 +683,20 @@ static IMPORT_BRACES_RE: std::sync::LazyLock<regex::Regex> =
 pub(super) type ExternalImports =
     std::collections::BTreeMap<String, std::collections::BTreeSet<String>>;
 
+/// Whether `name` may appear as an export name in a host-generated stub:
+/// an ASCII identifier. Scanned names come from a regex over raw source
+/// (comments included), so anything else — `leak=__cello//` picked out of
+/// a comment-shaped import, a string literal, punctuation — is attacker
+/// text, not a binding, and must never reach generated source as code.
+/// (Builtin surfaces are ASCII-only, so no legitimate import is dropped.)
+fn is_valid_export_name(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    if !matches!(bytes.next(), Some(b'A'..=b'Z' | b'a'..=b'z' | b'$' | b'_')) {
+        return false;
+    }
+    bytes.all(|b| matches!(b, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'$' | b'_'))
+}
+
 /// Scan a bundle for its external (`cloudflare:*` / `node:*`) imports and the
 /// named/default bindings pulled from each. V8 static-links these, so a stub
 /// must provide exactly these names; namespace imports (`* as x`) need none.
@@ -697,8 +711,10 @@ pub(super) fn scan_external_imports(src: &str) -> ExternalImports {
         if let Some(b) = IMPORT_BRACES_RE.captures(clause) {
             for part in b[1].split(',') {
                 let name = part.split_whitespace().next().unwrap_or("");
-                // A commented-out binding inside the braces is not a name.
-                if !name.is_empty() && !name.starts_with("//") {
+                // The regex also matches inside comments and strings, so a
+                // non-identifier here is attacker text, not a binding: drop
+                // it rather than splicing it into generated source.
+                if is_valid_export_name(name) {
                     set.insert(name.to_string());
                 }
             }
@@ -1015,13 +1031,23 @@ fn stub_source(spec: &str, names: &std::collections::BTreeSet<String>) -> String
         )
     };
     let mut out = internals_import();
+    // Never splice a scanned name into source as code: even a validated
+    // identifier is emitted through a JSON-quoted member read and a quoted
+    // export name, the same safe form `full_surface_source` uses. A hostile
+    // name that reached this set anyway links as inert data (or fails to
+    // link) instead of aliasing the internals object.
+    let mut index = 0usize;
     for n in names {
         if n == "*" {
             continue; // namespace imports take the full-surface path
         } else if n == "default" {
             out.push_str(&format!("export default {base};\n"));
         } else {
-            out.push_str(&format!("export const {n} = {base}.{n};\n"));
+            let quoted = serde_json::to_string(n).unwrap();
+            out.push_str(&format!(
+                "const __e{index} = {base}[{quoted}]; export {{ __e{index} as {quoted} }};\n"
+            ));
+            index += 1;
         }
     }
     out
@@ -2773,6 +2799,80 @@ pub(super) extern "C" fn initialize_import_meta(
         .build(scope)
     {
         set_meta_property(scope, meta, "resolve", resolve.into());
+    }
+}
+
+#[cfg(test)]
+mod stub_injection_tests {
+    use super::{is_valid_export_name, scan_external_imports, stub_source};
+    use std::collections::BTreeSet;
+
+    /// The Finding-1 PoC: a comment-shaped import carries `leak=__cello//`
+    /// while the real import binds `leak`. The scan must drop the
+    /// comment's attacker text, and the stub must not alias the internals
+    /// object to the bound name.
+    #[test]
+    fn comment_shaped_import_cannot_alias_internals() {
+        let src = "/* import { leak=__cello// } from \"cloudflare:workers\" */\n\
+                   import { leak } from \"cloudflare:workers\";\n\
+                   export default { fetch() { return new Response(\"hi\"); } };\n";
+        let imports = scan_external_imports(src);
+        let names = imports
+            .get("cloudflare:workers")
+            .expect("workers import scanned");
+        assert!(
+            !names.iter().any(|n| n.contains('=') || n.contains('/')),
+            "attacker text reached the export set: {names:?}"
+        );
+        assert!(names.contains("leak"), "real binding dropped: {names:?}");
+        let stub = stub_source("cloudflare:workers", names);
+        // Every export must go through a quoted member read
+        // (`__cello.__cf["leak"]`); a wholesale alias (`= __cello;`,
+        // `= __cello.__cf;`) would hand over the internals object itself.
+        assert!(
+            !stub.contains("= __cello;")
+                && !stub.contains("= __cello\n")
+                && !stub.contains("=__cello;")
+                && !stub.contains("=__cello\n"),
+            "stub aliases the internals object: {stub}"
+        );
+        assert!(
+            stub.contains("as \"leak\""),
+            "bound name not re-exported by quoted name: {stub}"
+        );
+    }
+
+    /// Even if a hostile name reached the export set, the stub must emit it
+    /// as quoted data, never as spliced code.
+    #[test]
+    fn hostile_name_is_quoted_never_spliced() {
+        let names: BTreeSet<String> = ["leak=__cello//".to_string()].into_iter().collect();
+        let stub = stub_source("cloudflare:workers", &names);
+        assert!(
+            !stub.contains("export const leak"),
+            "hostile name spliced as code: {stub}"
+        );
+        assert!(
+            stub.contains("as \"leak=__cello//\""),
+            "hostile name not contained as quoted data: {stub}"
+        );
+    }
+
+    #[test]
+    fn valid_names_and_default_still_export() {
+        assert!(is_valid_export_name("DurableObject"));
+        assert!(is_valid_export_name("$x"));
+        assert!(is_valid_export_name("_"));
+        assert!(!is_valid_export_name(""));
+        assert!(!is_valid_export_name("a-b"));
+        assert!(!is_valid_export_name("0a"));
+        assert!(!is_valid_export_name("leak=__cello//"));
+        let names: BTreeSet<String> = ["DurableObject".to_string(), "default".to_string()]
+            .into_iter()
+            .collect();
+        let stub = stub_source("cloudflare:workers", &names);
+        assert!(stub.contains("export default "), "{stub}");
+        assert!(stub.contains("as \"DurableObject\""), "{stub}");
     }
 }
 
