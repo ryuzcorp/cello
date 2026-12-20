@@ -29,6 +29,7 @@ use std::sync::mpsc;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::OnceLock;
+use std::sync::Weak;
 use std::time::Duration;
 
 #[derive(serde::Deserialize)]
@@ -72,6 +73,12 @@ struct Rewriter {
     cmd_resp_rx: Arc<Mutex<mpsc::Receiver<String>>>,
     event_rx: Arc<tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<String>>>,
     output: Arc<Mutex<VecDeque<u8>>>,
+    /// The request that created this rewriter. Every op below only answers
+    /// its owner: the registry is process-global and ids used to be
+    /// sequential, so any request could read or drive another request's
+    /// (possibly another tenant's) response stream. A dead owner matches
+    /// nothing — retirement already removed the entry.
+    owner: Weak<super::IoContext>,
 }
 
 fn registry() -> &'static Mutex<HashMap<u64, Rewriter>> {
@@ -81,7 +88,36 @@ fn registry() -> &'static Mutex<HashMap<u64, Rewriter>> {
 
 fn next_id() -> u64 {
     static NEXT: AtomicU64 = AtomicU64::new(1);
-    NEXT.fetch_add(1, Ordering::Relaxed)
+    // Unpredictable ids: a sequential counter lets any request guess
+    // another request's rewriter. The shim carries ids as JS Numbers, which
+    // are exact only below 2^53, so stay in that range — a wider id would
+    // round-trip back as a different integer and orphan the rewriter.
+    // Retry on the astronomically unlikely collision with a live entry.
+    // The counter stays as the fallback when the OS gives no randomness;
+    // ownership still refuses cross-request use.
+    const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
+    loop {
+        let id = getrandom::u64().unwrap_or_else(|_| NEXT.fetch_add(1, Ordering::Relaxed))
+            & MAX_SAFE_INTEGER;
+        if id != 0 && !registry().lock().unwrap().contains_key(&id) {
+            return id;
+        }
+    }
+}
+
+/// Whether `id` names a rewriter the calling request created. A foreign
+/// request's id is indistinguishable from a missing one, so a probe learns
+/// nothing and takes nothing.
+fn owned(id: u64, scope: &mut v8::PinScope) -> bool {
+    let Some(current) = super::reaction_or_current_context(scope) else {
+        return false;
+    };
+    registry().lock().unwrap().get(&id).is_some_and(|rewriter| {
+        rewriter
+            .owner
+            .upgrade()
+            .is_some_and(|owner| Arc::ptr_eq(&owner, &current))
+    })
 }
 
 /// The channel ends every handler closure shares. Events go out, and
@@ -563,6 +599,7 @@ pub(super) fn op_hr_create(
             cmd_resp_rx: Arc::new(Mutex::new(cmd_resp_rx)),
             event_rx: Arc::new(tokio::sync::Mutex::new(event_rx)),
             output,
+            owner: Arc::downgrade(&owner),
         },
     );
     rv.set(v8::Number::new(scope, id as f64).into());
@@ -577,6 +614,9 @@ pub(super) fn op_hr_write(
     let Some(bytes) = view_bytes(args.get(1)) else {
         return;
     };
+    if !owned(id, scope) {
+        return;
+    }
     if let Some(rewriter) = registry().lock().unwrap().get(&id) {
         let _ = rewriter.input_tx.send(Input::Chunk(bytes.to_vec()));
     }
@@ -588,6 +628,9 @@ pub(super) fn op_hr_end(
     _rv: v8::ReturnValue<v8::Value>,
 ) {
     let id = args.get(0).integer_value(scope).unwrap_or(0) as u64;
+    if !owned(id, scope) {
+        return;
+    }
     if let Some(rewriter) = registry().lock().unwrap().get(&id) {
         let _ = rewriter.input_tx.send(Input::End);
     }
@@ -607,8 +650,12 @@ pub(super) fn op_hr_cmd(
     let expects_reply = serde_json::from_str::<serde_json::Value>(&cmd)
         .map(|value| value["op"] != "done" && value["op"] != "abort")
         .unwrap_or(true);
-    // Take what the wait needs, then drop the registry guard: the reply
-    // wait must not block another isolate's rewriter ops.
+    // A foreign id answers exactly like a missing one. Take what the wait
+    // needs, then drop the registry guard: the reply wait must not block
+    // another isolate's rewriter ops.
+    if !owned(id, scope) {
+        return loader_throw(scope, "HTMLRewriter is gone");
+    }
     let receiver = {
         let registry = registry().lock().unwrap();
         let Some(rewriter) = registry.get(&id) else {
@@ -641,11 +688,15 @@ pub(super) fn op_hr_event(
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
     let id = args.get(0).integer_value(scope).unwrap_or(0) as u64;
-    let receiver = registry()
-        .lock()
-        .unwrap()
-        .get(&id)
-        .map(|rewriter| rewriter.event_rx.clone());
+    let receiver = if owned(id, scope) {
+        registry()
+            .lock()
+            .unwrap()
+            .get(&id)
+            .map(|rewriter| rewriter.event_rx.clone())
+    } else {
+        None
+    };
     let async_id = asyncrt::enqueue(async move {
         let Some(receiver) = receiver else {
             return Err("HTMLRewriter is gone".to_string());
@@ -665,6 +716,10 @@ pub(super) fn op_hr_take(
     rv: v8::ReturnValue<v8::Value>,
 ) {
     let id = args.get(0).integer_value(scope).unwrap_or(0) as u64;
+    if !owned(id, scope) {
+        webcrypto_return_bytes(scope, rv, &[]);
+        return;
+    }
     let bytes = registry()
         .lock()
         .unwrap()
@@ -689,7 +744,38 @@ pub(super) fn op_hr_free(
     _rv: v8::ReturnValue<v8::Value>,
 ) {
     let id = args.get(0).integer_value(scope).unwrap_or(0) as u64;
+    // A request frees only its own rewriters: freeing another request's
+    // entry would kill its parser thread mid-transform. A foreign id is a
+    // silent no-op, like every other non-owned access.
+    if !owned(id, scope) {
+        return;
+    }
     // Dropping the senders unblocks the thread: a parked closure's
     // `recv` fails and the input loop's `recv` fails, so it exits.
     free(id);
+}
+
+#[cfg(test)]
+mod rewriter_id_tests {
+    use super::next_id;
+    use std::collections::HashSet;
+
+    /// Rewriter ids must be unpredictable: the registry is process-global,
+    /// so sequential ids let any request address another request's (possibly
+    /// another tenant's) response stream. A batch of fresh ids is distinct
+    /// and never sequential.
+    #[test]
+    fn rewriter_ids_are_unique_and_not_sequential() {
+        let ids: Vec<u64> = (0..1024).map(|_| next_id()).collect();
+        assert_eq!(
+            ids.iter().collect::<HashSet<_>>().len(),
+            ids.len(),
+            "rewriter ids collided"
+        );
+        assert!(
+            ids.windows(2)
+                .all(|pair| pair[1] != pair[0].wrapping_add(1)),
+            "rewriter ids are sequential and guessable"
+        );
+    }
 }
