@@ -13,6 +13,7 @@
 //! stays in the node's admin route.
 
 use anyhow::{anyhow, Context};
+use object_store::MultipartUpload as _;
 use serde_json::Value;
 use std::time::Duration;
 
@@ -569,6 +570,19 @@ impl R2Put {
     pub async fn finish(&mut self) -> Result<String, String> {
         self.inner.finish().await
     }
+
+    /// Abort the store-side upload when the body never arrives whole: a
+    /// dropped handle leaves staged parts behind (the reapers abort for
+    /// the same reason), so every early return aborts rather than drops.
+    /// Calling it after `finish` — or twice — is a no-op.
+    pub async fn abort(&mut self) {
+        let Some(mut upload) = self.inner.upload.take() else {
+            return;
+        };
+        if let Err(error) = upload.abort().await {
+            tracing::warn!(%error, "abandoned R2 streaming write could not be aborted");
+        }
+    }
 }
 
 /// One listed object in the binding's shape: the key, size, etag and
@@ -584,4 +598,38 @@ pub fn r2_object_json(object: &Value) -> Value {
         "httpMetadata": object.get("http").cloned().unwrap_or(serde_json::json!({})),
         "customMetadata": object.get("custom").cloned().unwrap_or(serde_json::json!({})),
     })
+}
+
+#[cfg(test)]
+mod data_admin_tests {
+    use super::*;
+
+    /// Aborting a streaming write releases its store-side upload: past one
+    /// part the store holds an open multipart upload, and only the abort
+    /// removes it. Aborting twice — or after `finish` took the upload —
+    /// is a no-op, and nothing is ever stored.
+    #[test]
+    fn r2_put_abort_releases_the_open_upload() {
+        crate::host_channels::set_r2_store(crate::bucket::Bucket::for_test());
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        runtime.block_on(async {
+            let mut put = r2_put_begin(
+                "abort-probe".to_string(),
+                "key".to_string(),
+                r#"{"http":{},"custom":{}}"#,
+            )
+            .expect("begin");
+            assert!(put.inner.upload.is_none());
+            // Past one part the store holds an open upload.
+            put.push(vec![0u8; 9 << 20]).await.expect("push");
+            assert!(put.inner.upload.is_some());
+            put.abort().await;
+            assert!(put.inner.upload.is_none());
+            put.abort().await;
+            assert!(r2_head("abort-probe", "key").await.expect("head").is_none());
+        });
+    }
 }

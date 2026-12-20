@@ -891,6 +891,69 @@ fn admin_r2_put_size_cap() {
 }
 
 #[test]
+fn admin_r2_put_aborted_upload_leaves_no_parts() {
+    // A 10 MiB ingress bound with a 12 MiB chunked body: past 8 MiB the
+    // server holds an open multipart upload, and the cap trips mid-body.
+    // The upload is aborted, not dropped: the key stays absent, the parts
+    // leave with it, and the node keeps serving.
+    let node = TestNode::boot_extra(&[("CELLO_MAX_REQUEST_BODY_BYTES", "10485760")]);
+    let rt = runtime();
+    let big: Vec<u8> = (0..=255u8).cycle().take(12 << 20).collect();
+    // Chunked: no Content-Length, so nothing is refused up front. The
+    // running total trips the cap after the upload opened — the abort
+    // path, not the upfront one.
+    let chunks = big
+        .chunks(1 << 20)
+        .map(|chunk| Ok::<_, std::io::Error>(chunk.to_vec()))
+        .collect::<Vec<_>>();
+    let refused = rt.block_on(async {
+        client()
+            .put(format!(
+                "http://{}/_cello/admin/v1/r2/put?bucket={BUCKET}&key=aborted.bin",
+                node.internal
+            ))
+            .bearer_auth(TOKEN)
+            .body(reqwest::Body::wrap_stream(futures::stream::iter(chunks)))
+            .send()
+            .await
+    });
+    // Either the 413 or a reset write: both are the refusal, and neither
+    // leaves the node wedged behind a half-read body.
+    if let Ok(response) = refused {
+        assert_eq!(response.status().as_u16(), 413);
+    }
+    // Nothing persisted under the key...
+    let (status, miss) = rt.block_on(admin_json(
+        &node,
+        "GET",
+        &format!("/_cello/admin/v1/r2/head?bucket={BUCKET}&key=aborted.bin"),
+        None,
+    ));
+    assert_eq!(status, 404, "{miss}");
+    assert_eq!(miss["error"], "not_found", "{miss}");
+    // ...and the node keeps serving new writes.
+    let small = vec![b'a'; 1024];
+    let put = rt.block_on(send(
+        client()
+            .put(format!(
+                "http://{}/_cello/admin/v1/r2/put?bucket={BUCKET}&key=after.bin",
+                node.internal
+            ))
+            .bearer_auth(TOKEN)
+            .body(small.clone()),
+    ));
+    assert_eq!(put.status().as_u16(), 200);
+    let (status, head) = rt.block_on(admin_json(
+        &node,
+        "GET",
+        &format!("/_cello/admin/v1/r2/head?bucket={BUCKET}&key=after.bin"),
+        None,
+    ));
+    assert_eq!(status, 200, "{head}");
+    assert_eq!(head["size"], 1024, "{head}");
+}
+
+#[test]
 fn admin_cells_list() {
     let node = TestNode::boot();
     let rt = runtime();

@@ -229,7 +229,7 @@ pub async fn run(arguments: Vec<String>) -> anyhow::Result<()> {
             } else {
                 Format::Text
             });
-            out.row(&Head(crate::data_admin::r2_head_json(&key, &meta)))?;
+            out.row(&Head(crate::js::r2_ops::object_json(&key, &meta, None)))?;
             out.finish()?;
         }
         Action::Put {
@@ -1023,6 +1023,38 @@ mod tests {
         let bare = json!({"key": "k", "size": 0, "uploaded": 0});
         assert_eq!(object_json(&bare).get("httpMetadata"), Some(&json!({})));
         assert_eq!(object_json(&bare).get("customMetadata"), Some(&json!({})));
+    }
+
+    /// `cello r2 head` renders the store's record shape, not the binding's:
+    /// the JSON keeps `http`/`custom` (the Worker's binding renames them
+    /// to `httpMetadata`/`customMetadata` itself), and the text prints
+    /// them as `http.`/`custom.` lines. The binding shape lives on the
+    /// HTTP admin surface only.
+    #[test]
+    fn head_renders_the_store_record_shape() {
+        let meta = crate::bucket::BlobMeta {
+            size: 4,
+            etag: Some("\"abc\"".to_string()),
+            version: None,
+            cas: None,
+            uploaded_ms: 1_791_234_567_000,
+            attributes: crate::bucket::BlobAttributes {
+                content_type: Some("text/plain".to_string()),
+                content_language: None,
+                content_disposition: None,
+                content_encoding: None,
+                cache_control: None,
+                metadata: vec![("team".to_string(), "field".to_string())],
+            },
+        };
+        let head = Head(crate::js::r2_ops::object_json("key", &meta, None));
+        assert_eq!(head.json()["http"]["contentType"], "text/plain");
+        assert_eq!(head.json()["custom"], json!({"team": "field"}));
+        assert!(head.json().get("httpMetadata").is_none());
+        assert!(head.json().get("customMetadata").is_none());
+        let text = head.text().into_owned();
+        assert!(text.contains("http.contentType: text/plain"), "{text}");
+        assert!(text.contains("custom.team: field"), "{text}");
     }
 
     async fn put_plain(bucket: &str, key: &str) {

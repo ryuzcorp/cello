@@ -965,10 +965,17 @@ impl PutStream {
             }
             return Err(error);
         }
-        let result = upload
-            .complete()
-            .await
-            .map_err(|error| format!("R2 put of {}: {error}", self.key))?;
+        // A completion the store refused leaves the parts behind exactly
+        // like a refused write does, so they go away the same way.
+        let result = match upload.complete().await {
+            Ok(result) => result,
+            Err(error) => {
+                if let Err(error) = upload.abort().await {
+                    tracing::warn!(%error, key = self.key, "refused R2 write could not be aborted");
+                }
+                return Err(format!("R2 put of {}: {error}", self.key));
+            }
+        };
         let meta = BlobMeta {
             size: self.size,
             etag: result.e_tag.clone(),

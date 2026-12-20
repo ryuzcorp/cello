@@ -1006,20 +1006,41 @@ async fn r2_put(request: Request<Incoming>, app: &AppHandle) -> HttpReply {
     if let Err(reply) = r2_store_ready() {
         return reply;
     }
-    let mut put = match core::r2_put_begin(bucket.clone(), key.clone(), &options) {
-        Ok(put) => put,
-        Err(error) => return bad_request(error),
-    };
     // Frames arrive and leave in pieces, so neither has to fit in memory.
     // The total is capped at the node's own ingress bound: an object
     // larger than the node would serve to a Worker is refused here too.
     let cap = app.max_request_body_bytes as u64;
+    // A declared Content-Length past the cap is refused before a byte
+    // moves and before the store opens anything; without one the running
+    // total below stops the body at the same bound. Either way the
+    // answer is 413.
+    let declared = headers
+        .get(hyper::header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok());
+    if declared.is_some_and(|declared| declared > cap) {
+        return response(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "{\"error\":\"object body too large\"}",
+        );
+    }
+    let mut put = match core::r2_put_begin(bucket.clone(), key.clone(), &options) {
+        Ok(put) => put,
+        Err(error) => return bad_request(error),
+    };
+    // Every exit past this point aborts first: past one part the store
+    // holds an open multipart upload, and a dropped handle would orphan
+    // its staged parts. `finish` aborts its own refusals; the abort
+    // below is a no-op once it has taken the upload.
     let mut total = 0_u64;
     let mut body = request.into_body();
     loop {
         let frame = match body.frame().await {
             Some(Ok(frame)) => frame,
+            // A client that went away mid-body leaves the same orphan a
+            // refused body would, so the upload goes away the same way.
             Some(Err(error)) => {
+                put.abort().await;
                 return bad_request(format!("read the object body: {error}"));
             }
             None => break,
@@ -1029,6 +1050,7 @@ async fn r2_put(request: Request<Incoming>, app: &AppHandle) -> HttpReply {
         };
         total = total.saturating_add(data.len() as u64);
         if total > cap {
+            put.abort().await;
             return response(
                 StatusCode::PAYLOAD_TOO_LARGE,
                 "{\"error\":\"object body too large\"}",
@@ -1039,6 +1061,7 @@ async fn r2_put(request: Request<Incoming>, app: &AppHandle) -> HttpReply {
         // piece while the store waits for a part.
         for chunk in data.chunks(PUT_CHUNK_TARGET) {
             if let Err(error) = put.push(chunk.to_vec()).await {
+                put.abort().await;
                 return response(
                     StatusCode::BAD_GATEWAY,
                     serde_json::json!({ "error": error }).to_string(),
@@ -1046,10 +1069,12 @@ async fn r2_put(request: Request<Incoming>, app: &AppHandle) -> HttpReply {
             }
         }
     }
-    match put.finish().await {
+    let reply = match put.finish().await {
         Ok(answer) => response(StatusCode::OK, answer),
         Err(error) => bad_request(error),
-    }
+    };
+    put.abort().await;
+    reply
 }
 
 async fn r2_delete(request: Request<Incoming>, _app: &AppHandle) -> HttpReply {
