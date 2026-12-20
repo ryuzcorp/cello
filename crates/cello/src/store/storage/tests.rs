@@ -2681,3 +2681,71 @@ mod d1_exec_error_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod defensive_mode_tests {
+    use super::d1_test_db::TestDb;
+    use super::*;
+
+    fn exec_message(db: &TestDb, sql: &str) -> String {
+        match d1_run(
+            &db.scope,
+            &D1Request::Exec {
+                sql: sql.to_string(),
+                rows: false,
+            },
+        ) {
+            Err(failure) => failure.message,
+            Ok(_) => panic!("{sql:?} should have failed"),
+        }
+    }
+
+    /// Shadow tables are not Worker-writable: a vec0 metadata chunk
+    /// carrying an attacker-chosen length drives a native stack over-read
+    /// in sqlite-vec, so `finish_open` enables `SQLITE_DBCONFIG_DEFENSIVE`
+    /// and SQLite itself must refuse the write.
+    #[test]
+    fn vec0_shadow_tables_reject_worker_writes() {
+        let db = TestDb::open_with_vec("defensive-vec0");
+        db.exec(
+            "CREATE VIRTUAL TABLE v USING vec0(embedding float[3], label text); \
+             INSERT INTO v (rowid, embedding, label) VALUES (1, '[1.0, 2.0, 3.0]', 'a');",
+        );
+        let message = exec_message(&db, "UPDATE v_metadatachunks00 SET data = X'00'");
+        assert!(
+            message.contains("may not be modified"),
+            "vec0 shadow write was not refused defensively: {message}"
+        );
+        let message = exec_message(&db, "DELETE FROM v_metadatachunks00");
+        assert!(
+            message.contains("may not be modified"),
+            "vec0 shadow delete was not refused defensively: {message}"
+        );
+    }
+
+    /// FTS5 shadow tables are writable the same way (defense in depth:
+    /// FTS5 is fuzzed against corrupt records, vec0 is not).
+    #[test]
+    fn fts5_shadow_tables_reject_worker_writes() {
+        let db = TestDb::open("defensive-fts5");
+        db.exec("CREATE VIRTUAL TABLE t USING fts5(body)");
+        db.exec("INSERT INTO t (body) VALUES ('hello world')");
+        let message = exec_message(&db, "UPDATE t_data SET block = X'00'");
+        assert!(
+            message.contains("may not be modified"),
+            "FTS5 shadow write was not refused defensively: {message}"
+        );
+    }
+
+    /// Ordinary Worker writes still work with defensive mode on: the
+    /// setting refuses shadow-table and schema-corruption writes only.
+    #[test]
+    fn ordinary_tables_stay_writable() {
+        let db = TestDb::open_with_vec("defensive-ordinary");
+        db.exec("CREATE TABLE u (id INTEGER PRIMARY KEY, v TEXT)");
+        db.exec("INSERT INTO u (v) VALUES ('a')");
+        db.exec("UPDATE u SET v = 'b' WHERE id = 1");
+        db.exec("CREATE VIRTUAL TABLE v USING vec0(embedding float[3])");
+        db.exec("INSERT INTO v (rowid, embedding) VALUES (1, '[1.0, 2.0, 3.0]')");
+    }
+}

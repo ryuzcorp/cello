@@ -1062,6 +1062,21 @@ fn finish_open(
     if compat.sqlite_vec {
         register_vec0_extension(&c)?;
     }
+    // Shadow tables of virtual tables (vec0 `_metadatachunksNN`, FTS5
+    // `_data`/`_idx`/...) are writable by ordinary SQL unless defensive
+    // mode is on, and a Worker can corrupt them into a native out-of-bounds
+    // read (sqlite-vec reads a shadow-table-controlled length off its
+    // stack). Defensive mode makes SQLite itself refuse those writes, and
+    // disabling trusted schema keeps triggers/views from calling SQL
+    // functions. Both are set before the authorizer so every Worker-SQL
+    // connection (cells, facets, D1) carries them; the remaining open
+    // paths are host-only (read-only legacy reads, the in-memory import
+    // source, alarm reads, replica control writes) and never run Worker SQL.
+    c.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)?;
+    c.set_db_config(
+        rusqlite::config::DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA,
+        false,
+    )?;
     schema(&c)?;
     if replicated_wake {
         wake_record::initialize(&c, scope, epoch)?;
