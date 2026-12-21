@@ -102,6 +102,46 @@ pub fn apply_hermetic_env<'a>(
     command
 }
 
+/// Put a spawned `cello dev` supervisor in its own process group, so
+/// [`kill_process_group`] can signal the whole supervisor tree on cleanup.
+/// Must pair with [`kill_process_group`]: without the matching group kill,
+/// the supervisor's `--no-control-plane` node child (which the product
+/// places in a group of its own) would rely solely on its Linux PDEATHSIG
+/// backstop.
+#[allow(dead_code)] // Each test binary uses only the helpers it needs.
+pub fn isolate_process_group(command: &mut Command) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        command.process_group(0);
+    }
+}
+
+/// SIGKILL the supervisor's whole process group, then reap the direct
+/// child. A bare `Child::kill` only signals the supervisor itself: when a
+/// test binary dies (or a test forgets its node, panics mid-boot, or drops
+/// a second reboot node) the supervisor never runs its graceful node stop,
+/// and the node child would keep the fixture's tempdir port busy as an
+/// orphan. The group kill reaches every supervisor-side helper process;
+/// the node child itself dies through the product's PDEATHSIG backstop on
+/// Linux (verified: SIGKILL on the supervisor leaves no `--no-control-plane`
+/// survivor), and through the supervisor's graceful stop whenever the test
+/// SIGTERMs it first.
+#[allow(dead_code)] // Each test binary uses only the helpers it needs.
+pub fn kill_process_group(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        // The group id equals the supervisor pid after
+        // [`isolate_process_group`].
+        let pgid = child.id() as libc::pid_t;
+        unsafe {
+            libc::kill(-pgid, libc::SIGKILL);
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 /// One address of a `cello dev` node, from the announce line the supervisor
 /// forwards to its stderr: `cello listening on <addr> (` names the public
 /// listener, `cello internal listening on <addr> (` the internal one.
@@ -233,14 +273,15 @@ impl DevServer {
                 value.as_ref().to_string_lossy().into_owned(),
             )
         }));
-        let mut child = cello_command(project, base)
+        let mut command = cello_command(project, base);
+        command
             .arg("dev")
             .arg(project)
             .args(["--port", "0", "--no-watch", "--logs"])
             .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .expect("spawn cello dev");
+            .stderr(std::process::Stdio::piped());
+        isolate_process_group(&mut command);
+        let mut child = command.spawn().expect("spawn cello dev");
         let lines: Arc<Mutex<Vec<String>>> = Arc::default();
         forward_announce(
             child.stderr.take().expect("piped stderr"),
@@ -324,8 +365,7 @@ impl DevServer {
 
 impl Drop for DevServer {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        kill_process_group(&mut self.child);
     }
 }
 

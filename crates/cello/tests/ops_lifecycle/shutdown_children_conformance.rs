@@ -18,7 +18,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use super::common;
-use common::{announced, cello_command, forward_announce};
+use common::{
+    announced, cello_command, forward_announce, isolate_process_group, kill_process_group,
+};
 
 fn fixture_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -61,12 +63,12 @@ impl TestNode {
         if clean {
             command.arg("--clean");
         }
-        let mut child = command
+        command
             .arg("--logs")
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("spawn cello dev");
+            .stderr(Stdio::piped());
+        isolate_process_group(&mut command);
+        let mut child = command.spawn().expect("spawn cello dev");
         let mut stdout = child.stdout.take().expect("piped stdout");
         let stderr = child.stderr.take().expect("piped stderr");
         std::thread::spawn(move || {
@@ -90,6 +92,19 @@ impl TestNode {
             probe(&public).then_some(public)
         });
         node
+    }
+}
+
+impl Drop for TestNode {
+    fn drop(&mut self) {
+        // The reboot node at the end of the shutdown test (and any node
+        // orphaned by a panic) must not outlive the test: without this, the
+        // supervisor and its `--no-control-plane` node child survived every
+        // run as orphans. The group kill also covers the supervisor-side
+        // helpers; the node child dies through the product's PDEATHSIG
+        // backstop, or through the graceful stop when the test SIGTERMs the
+        // supervisor first (already-waited children make this a no-op).
+        kill_process_group(&mut self.child);
     }
 }
 
@@ -218,4 +233,48 @@ fn shutdown_tears_down_in_flight_children() {
         state["started"].is_boolean(),
         "rebooted node serves: {state}"
     );
+}
+
+#[test]
+fn dropped_node_leaves_no_survivors() {
+    // Regression test for the orphan leak: dropping a `TestNode` without
+    // an explicit stop (panic mid-test, or a reboot node like `again`
+    // above falling off the end of the test) must leave neither the
+    // `cello dev` supervisor nor its `--no-control-plane` node child
+    // behind. The supervisor owns an isolated process group, so a group
+    // probe going ESRCH proves the whole tree is gone.
+    let fixture = fixture_dir();
+    let dir = tempfile::Builder::new()
+        .prefix("shutdown-children")
+        .tempdir()
+        .expect("fixture tempdir");
+    let project = dir.path().join("shutdown-children");
+    copy_dir(&fixture, &project);
+    let node = TestNode::boot(&project);
+    #[cfg(unix)]
+    let pgid = node.child.id() as libc::pid_t;
+    drop(node);
+    #[cfg(unix)]
+    {
+        let start = Instant::now();
+        loop {
+            // Signal 0 probes existence without signalling. The group kill
+            // is SIGKILL, so any delay here is only delivery + init reaping
+            // the reparented node child.
+            let probed = unsafe { libc::kill(-pgid, 0) };
+            if probed != 0 {
+                assert_eq!(
+                    std::io::Error::last_os_error().raw_os_error(),
+                    Some(libc::ESRCH),
+                    "group probe must fail with ESRCH once the tree is gone"
+                );
+                break;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(15),
+                "process group {pgid} still alive 15 s after drop — orphaned cello dev/node"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
 }
