@@ -1,0 +1,58 @@
+---
+title: "How to easily self-host Cloudflare Workers"
+description: "Run your existing wrangler.json on your own Linux fleet in three commands: local dev, atomic deploy, bucket-coordinated nodes."
+date: 2026-12-21
+---
+
+You have a Workers app that works. What you may not want is the lock-in that comes with where it runs: per-request pricing that scales with your success, state that lives on someone else's infrastructure, and a platform roadmap you don't control. Cello lets you keep the programming model — Workers, Durable Objects, D1, KV, R2, Queues, Workflows, Cron — and run it on Linux machines you own, from an `S3` bucket you own.
+
+## What you need
+
+Three things, and none of them is a control plane:
+
+- **One bucket you own** — Amazon S3, Cloudflare R2, Tigris, GCS, or Azure Blob. It holds deployments, durable state, and ownership records.
+- **Linux nodes** (`amd64` / `arm64`) that can reach the bucket. One is enough to start; add more for capacity and failover.
+- **Your existing `wrangler.json`** — Cello deploys the Wrangler project you already have. No rewrite, no etcd, no ZooKeeper, no Raft cluster. Nodes discover each other through leases in the bucket; there is no join command.
+
+## The 3-command path
+
+```sh
+# 1. Run your existing Wrangler project locally (persistent SQLite, no Docker or bucket)
+cello dev --port 9876
+
+# 2. Deploy atomically to your bucket (or stage first with --no-activate + cello invoke)
+cello deploy . --bucket s3://ledger
+
+# 3. Start one or more Linux nodes against the same bucket — no join command
+cello --bucket s3://ledger \
+  --listen 0.0.0.0:8787 \
+  --internal-listen 10.0.0.12:8788 \
+  --advertise node-a.internal:8788
+```
+
+That is the whole topology. Every extra node is the same third command with its own `--advertise` address, pointed at the same bucket. Walk through it end to end — a counter Durable Object on `cello dev`, then a two-node fleet with a kill-one-node failover test — in the [15-minute Quickstart](/quickstart). Production concerns (listener layout, rebalancing, autoscaling signals, rolling restarts) live in [Run a fleet](/guides/run-fleet).
+
+## What you get
+
+- **The service surface you already use.** Workers, Durable Objects (SQLite & KV), Facets, WebSocket Hibernation, D1, KV, R2, Queues, Workflows, Cron Triggers, Cache API, Dynamic Workers, Static Assets, plus service-backed Workers AI and outbound Email. The full matrix is on the [Supported Services](/services) page.
+- **Durability without a database team.** Every Durable Object is a single-writer cell with its own SQLite database; every acknowledged write is covered by a durability proof before its response goes out (RPO=0). Fleet posture replicates through peers at `~25 ms` per write; bucket posture round-trips the object store at `~600 ms`. The contract is spelled out in [Durability](/concepts/durability).
+- **Predictable cost.** About `$0.02` per resident cell-month on a `$48` / 8 GB node — 86× cheaper at 1k cells and 216× at 10k–100k cells than Cloudflare Durable Objects billing, with 10 nodes holding 10,000 cells plus 20,000 WebSockets in the lab fleet.
+
+## Honest limits
+
+Cello refuses what it cannot run — loudly, at deploy time, not silently in production:
+
+| Cloudflare feature | Cello verdict |
+| --- | --- |
+| Vectorize, Hyperdrive, Browser Rendering, Python Workers | **Not supported** — refused at deploy |
+| `BroadcastChannel` | **Not supported** |
+| OIDC credentials, Containers | **Partial / Experimental** — check the service page first |
+| TLS termination, multi-tenancy | **Yours to provide** — terminate TLS at your ingress, one application per fleet |
+
+The complete list is in [Known limits](/reference/limits) and [Cloudflare compatibility](/reference/cloudflare-compat).
+
+## Next steps
+
+- [Install](/install) — mise, Linux binary, or Docker.
+- [Quickstart](/quickstart) — local dev to two-node failover in 15 minutes.
+- [Run a fleet](/guides/run-fleet) — production listeners, rebalancing, autoscaling, rolling updates.

@@ -2,11 +2,23 @@
 // Blume keeps social links in the footer only, so the header gets its GitHub
 // and Discord icons through the `Search` slot: the icons render after the
 // built-in search trigger, before the theme toggle.
+import Icon from "blume/components/Icon.astro";
 import Search from "blume/components/layout/Search.astro";
 import { SOCIAL_ICONS } from "blume/components/layout/footer-socials.ts";
 import { NEW_TAB_ATTRS } from "blume/core/new-tab.ts";
 
-const links = [
+// Newer Blume ships official GitHub and X marks in their own coordinate
+// systems (Simple Icons dropped both brands), so each icon carries its own
+// `viewBox`. The local type keeps this file compiling under either shape.
+interface HeaderSocial {
+  href: string;
+  label: string;
+  path?: string;
+  viewBox?: string;
+  icon?: string;
+}
+
+const links: HeaderSocial[] = [
   { href: "https://github.com/ryuzcorp/cello", ...SOCIAL_ICONS.github },
   { href: "https://discord.gg/WnVTMCTz74", ...SOCIAL_ICONS.discord },
   { href: "https://x.com/ryuzcorp", ...SOCIAL_ICONS.x },
@@ -27,9 +39,20 @@ const iconButton =
       href={link.href}
       {...NEW_TAB_ATTRS}
     >
-      <svg aria-hidden="true" fill="currentColor" height="16" viewBox="0 0 24 24" width="16">
-        <path d={link.path} />
-      </svg>
+      {link.path ? (
+        <svg
+          aria-hidden="true"
+          class:list={[link.viewBox && "text-black dark:text-white"]}
+          fill="currentColor"
+          height="16"
+          viewBox={link.viewBox ?? "0 0 24 24"}
+          width="16"
+        >
+          <path d={link.path} />
+        </svg>
+      ) : (
+        link.icon && <Icon name={link.icon} size={16} />
+      )}
     </a>
   ))
 }

@@ -6,5 +6,6 @@ export default defineMeta({
     "cello-vs-celld",
     "cello-vs-workerd",
     "cello-vs-openorange-rivet",
+    "self-host-cloudflare-workers",
   ],
 });
