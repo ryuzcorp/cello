@@ -360,9 +360,11 @@ fn admin_d1_crud_and_errors() {
     assert_eq!(status, 400);
 
     // A document past the size cap is refused on its Content-Length
-    // before a byte is read, so the uploading client sees a reset write
-    // rather than a receivable 413 — and the batch never reaches a cell:
-    // the database stays unmaterialized while the node keeps serving.
+    // before a byte is read. Whether the uploading client still receives
+    // the 413 or only sees a reset write depends on how much of the body
+    // the kernel buffered before the close, so both count as a refusal;
+    // either way the batch never reaches a cell: the database stays
+    // unmaterialized while the node keeps serving.
     let padding = "x".repeat(cello::data_admin::BATCH_MAX_BYTES);
     let oversized =
         format!("{{\"database_id\":\"{DB}\",\"statements\":[{{\"sql\":\"SELECT '{padding}'\"}}]}}");
@@ -376,7 +378,12 @@ fn admin_d1_crud_and_errors() {
             .send()
             .await
     });
-    assert!(refused.is_err(), "oversized batch was not refused");
+    assert!(
+        refused
+            .as_ref()
+            .map_or(true, |response| response.status() == 413),
+        "oversized batch was not refused: {refused:?}"
+    );
     // The refusal happened before any dispatch: the failed execute above
     // already materialized the cell identity, but no user table exists
     // (the engine's own `_cf_*` bookkeeping tables do).
