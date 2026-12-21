@@ -102,6 +102,61 @@ export const s = stylex.create({
     width: "2rem",
   },
 
+  /* Release announcement bar */
+  announce: {
+    backgroundColor: clTokens.brandTint,
+    borderBottomColor: clTokens.brandBorder,
+    borderBottomStyle: "solid",
+    borderBottomWidth: 1,
+  },
+
+  announceInner: {
+    alignItems: "center",
+    display: "flex",
+    gap: "0.625rem",
+    justifyContent: "center",
+    marginInline: "auto",
+    maxWidth: "70rem",
+    paddingBlock: "0.5rem",
+    paddingInline: {
+      default: "1.25rem",
+      [MD]: "2rem",
+    },
+  },
+
+  announceText: {
+    color: clTokens.ink,
+    fontSize: "0.8125rem",
+    fontWeight: 500,
+    overflow: "hidden",
+    textOverflow: "ellipsis",
+    whiteSpace: {
+      default: "normal",
+      [MD]: "nowrap",
+    },
+  },
+
+  announceLink: {
+    color: clTokens.brandDeep,
+    flexShrink: 0,
+    fontSize: "0.8125rem",
+    fontWeight: 650,
+    textDecoration: "none",
+    whiteSpace: "nowrap",
+  },
+  announceInlineLink: {
+    color: clTokens.brandDeep,
+    fontWeight: 650,
+    textDecoration: {
+      default: "none",
+      ":hover": {
+        default: null,
+        [FINE_HOVER]: "underline",
+      },
+    },
+    textUnderlineOffset: "2px",
+  },
+
   themeBtn: {
     alignItems: "center",
     backgroundColor: "transparent",

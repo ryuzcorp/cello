@@ -107,6 +107,11 @@ const structuredData = {
   ],
 };
 const structuredDataJson = JSON.stringify(structuredData).replaceAll("<", "\\u003c");
+// Release announcement bar: update per release (message links, changelog href).
+const ANNOUNCE = {
+  href: "/changelog",
+  cta: "See what's new",
+};
 ---
 
 <!doctype html>
@@ -192,6 +197,17 @@ const structuredDataJson = JSON.stringify(structuredData).replaceAll("<", "\\u00
       })();
     </script>
 
+    <div class={sx(s.announce)}>
+      <div class={sx(s.announceInner)}>
+        <span class={sx(s.announceText)}>
+          <a href="/services/artifacts" class={sx(s.announceInlineLink)}>Artifacts</a>
+          {` host API and `}
+          <a href="/services/oidc-credentials" class={sx(s.announceInlineLink)}>OIDC</a>
+          {` workload identity for host platforms `}
+        </span>
+        <a href={ANNOUNCE.href} class={sx(s.announceLink)}>{ANNOUNCE.cta} →</a>
+      </div>
+    </div>
     <header class={sx(s.header)}>
       <div class={sx(s.headerInner)}>
         <a href="/" class={sx(s.brand)}>
